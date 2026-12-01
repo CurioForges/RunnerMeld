@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Tests and tooling
+.coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime state
+/data/
+*.db
+*.db-journal
+*.log
+*.pid
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+secrets/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,30 @@
+{
+  "db_path": "./data/runner-meld.db",
+  "project_root": "./data",
+  "domains": [
+    {
+      "domain_id": "runner_web",
+      "command": "python3",
+      "args": ["-m", "runner_web.domain"],
+      "working_dir": ".",
+      "env": {},
+      "auto_restart": true
+    },
+    {
+      "domain_id": "runner_cluster",
+      "command": "python3",
+      "args": ["-m", "runner_cluster.domain"],
+      "working_dir": ".",
+      "env": {},
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_mock",
+      "command": "python3",
+      "args": ["-m", "provider_mock.domain"],
+      "working_dir": ".",
+      "env": {},
+      "auto_restart": true
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "runner-meld"
+version = "0.1.0.dev0"
+description = "Heterogeneous, quota-aware ephemeral Runner infrastructure built on Atelier Kernel"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{ name = "CurioForge contributors" }]
+keywords = ["ci", "runner", "gitea", "infrastructure", "atelier-kernel"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Environment :: No Input/Output (Daemon)",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/CurioForges/RunnerMeld"
+Repository = "https://github.com/CurioForges/RunnerMeld"
+Issues = "https://github.com/CurioForges/RunnerMeld/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["runner_web*", "runner_cluster*", "provider_*"]
