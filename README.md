@@ -64,14 +64,28 @@ The current baseline is [运行器集群契约 v1](docs/运行器集群契约-v1
 Prerequisites:
 
 - Python 3.11+
-- Atelier Kernel 0.0.4 or a compatible release
-- Atelier Python SDK
+- A compatible prebuilt Atelier Kernel runtime
+- The matching Atelier Python SDK Wheel, or Node.js SDK Tarball for Node domains
+
+RunnerMeld does not build Atelier Kernel or its SDKs from source. Place downloaded release artifacts under the ignored `.runtime/` directory:
+
+```text
+.runtime/
+├── kernel/           # Prebuilt atelier-kernel for the current OS/architecture
+└── sdk/
+    ├── python/       # atelier_sdk-<version>-py3-none-any.whl
+    └── nodejs/       # atelier-sdk-<version>.tgz
+```
+
+Install matching artifacts and assemble the variant:
 
 ```bash
 python3 -m pip install -e .
-python3 -m pip install 'atelier-sdk @ git+https://gitlab.com/AtelierAll/Kernel.git#subdirectory=sdk/python'
-atelier-kernel --check ./kernel_boot.json
+python3 -m pip install .runtime/sdk/python/atelier_sdk-<version>-py3-none-any.whl
+.runtime/kernel/atelier-kernel --check ./kernel_boot.json
 ```
+
+The kernel, Python SDK, and Node.js SDK must come from the same compatible release. Do not substitute a Git source checkout for these artifacts.
 
 Run local contract checks:
 

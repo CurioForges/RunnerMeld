@@ -2,7 +2,7 @@
 
 ## Development principles
 
-1. Atelier Kernel is generic upstream infrastructure. Do not patch it for RunnerMeld business behavior.
+1. Atelier Kernel is generic upstream infrastructure. Do not patch or compile it for RunnerMeld; use matching prebuilt kernel and SDK release artifacts.
 2. Each directory under `src/` is one independently hosted domain.
 3. Domains communicate through the official Atelier SDK. Do not import another domain's implementation or open its database directly.
 4. Provider-specific APIs, quota formulas, and configuration rules stay inside that Provider domain.
