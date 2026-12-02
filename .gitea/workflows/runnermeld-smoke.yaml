@@ -1,0 +1,18 @@
+name: RunnerMeld Live Dispatch Smoke
+on:
+  push:
+    branches:
+      - test/runnermeld-dispatch
+  workflow_dispatch:
+
+jobs:
+  smoke-windows:
+    runs-on: windows-x64
+    steps:
+      - name: Verify RunnerMeld Native Dispatch
+        shell: pwsh
+        run: |
+          Write-Host "RunnerMeld live job started at $(Get-Date -Format o)"
+          Write-Host "Host: $env:COMPUTERNAME | Runner: $env:RUNNER_NAME"
+          Start-Sleep -Seconds 6
+          Write-Host "RunnerMeld live job completed cleanly!"
