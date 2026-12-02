@@ -15,11 +15,8 @@ PROVIDER_HANDLERS = {
     "get_config",
     "set_config",
     "set_enabled",
-    "estimate",
-    "reserve",
-    "provision",
-    "get_status",
-    "release",
+    "start_host",
+    "stop_host",
     "reconcile",
 }
 

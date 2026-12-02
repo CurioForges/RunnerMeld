@@ -7,7 +7,15 @@
       "command": "python3",
       "args": ["-m", "runner_web.domain"],
       "working_dir": ".",
-      "env": {},
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "ports": [
+        {
+          "name": "http",
+          "listen": "127.0.0.1:8795"
+        }
+      ],
       "auto_restart": true
     },
     {
@@ -15,7 +23,9 @@
       "command": "python3",
       "args": ["-m", "runner_cluster.domain"],
       "working_dir": ".",
-      "env": {},
+      "env": {
+        "PYTHONPATH": "src"
+      },
       "auto_restart": true
     },
     {
@@ -23,7 +33,9 @@
       "command": "python3",
       "args": ["-m", "provider_mock.domain"],
       "working_dir": ".",
-      "env": {},
+      "env": {
+        "PYTHONPATH": "src"
+      },
       "auto_restart": true
     }
   ]

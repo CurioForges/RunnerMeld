@@ -23,25 +23,25 @@ def _not_implemented():
 
 @domain.handler("sync_provider")
 async def sync_provider(msg):
-    """Idempotently replace the scheduling view with a complete provider snapshot."""
+    """Idempotently replace the host and quota view with a complete provider snapshot."""
     _not_implemented()
 
 
 @domain.handler("get_snapshot")
 async def get_snapshot(msg):
-    """Return the current cluster view."""
+    """Return the current cluster view including hosts, quotas, and external queue demand."""
     _not_implemented()
 
 
 @domain.handler("set_provider_enabled")
 async def set_provider_enabled(msg):
-    """Change provider scheduling admission through the aligned Provider contract."""
+    """Change provider or host scheduling admission and drain running hosts when disabled."""
     _not_implemented()
 
 
 @domain.handler("refresh_provider")
 async def refresh_provider(msg):
-    """Reconcile a provider and refresh its authoritative snapshot."""
+    """Reconcile a provider and refresh its snapshot alongside Gitea queue/runner observation."""
     _not_implemented()
 
 

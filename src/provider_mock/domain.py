@@ -1,4 +1,4 @@
-"""Non-production Provider domain used to exercise the RunnerMeld contract."""
+"""Non-production Provider domain used to exercise the RunnerMeld host contract."""
 
 import asyncio
 
@@ -23,13 +23,13 @@ def _not_implemented():
 
 @domain.handler("get_snapshot")
 async def get_snapshot(msg):
-    """Return the complete mock provider snapshot."""
+    """Return the complete mock provider snapshot with managed hosts and quota."""
     _not_implemented()
 
 
 @domain.handler("get_quota")
 async def get_quota(msg):
-    """Return mock native quota dimensions."""
+    """Return mock native free-quota dimensions and thresholds."""
     _not_implemented()
 
 
@@ -47,49 +47,31 @@ async def get_config(msg):
 
 @domain.handler("set_config")
 async def set_config(msg):
-    """Validate and persist mock provider configuration."""
+    """Validate and persist mock provider configuration and secret references."""
     _not_implemented()
 
 
 @domain.handler("set_enabled")
 async def set_enabled(msg):
-    """Change mock scheduling admission."""
+    """Change mock provider or host scheduling admission."""
     _not_implemented()
 
 
-@domain.handler("estimate")
-async def estimate(msg):
-    """Estimate usage and free admission for an allocation."""
+@domain.handler("start_host")
+async def start_host(msg):
+    """Persist and accept an idempotent host start intent."""
     _not_implemented()
 
 
-@domain.handler("reserve")
-async def reserve(msg):
-    """Atomically reserve mock capacity for an allocation."""
-    _not_implemented()
-
-
-@domain.handler("provision")
-async def provision(msg):
-    """Persist and accept a mock provisioning intent."""
-    _not_implemented()
-
-
-@domain.handler("get_status")
-async def get_status(msg):
-    """Return the state of a mock allocation."""
-    _not_implemented()
-
-
-@domain.handler("release")
-async def release(msg):
-    """Persist and accept a mock release intent."""
+@domain.handler("stop_host")
+async def stop_host(msg):
+    """Persist and accept an idempotent host stop intent."""
     _not_implemented()
 
 
 @domain.handler("reconcile")
 async def reconcile(msg):
-    """Reconcile mock provider state."""
+    """Reconcile mock host power states and native free-quota status."""
     _not_implemented()
 
 
