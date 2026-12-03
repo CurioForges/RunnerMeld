@@ -1,16 +1,10 @@
-name: RunnerMeld CNB Live Smoke
+name: RunnerMeld Verify runner-local-windows-x64-01
 on:
   push:
-    branches:
-      - test/runnermeld-dispatch
-
+    branches: [test/runnermeld-dispatch]
 jobs:
-  smoke-cnb:
-    runs-on: linux
+  smoke:
+    runs-on: windows-x64
     steps:
-      - name: Verify CNB On-Demand Workspace Lifecycle
-        shell: pwsh
-        run: |
-          Write-Host "CNB smoke job started at $(Get-Date -Format o)"
-          Start-Sleep -Seconds 25
-          Write-Host "CNB smoke job completed!"
+      - name: Echo runner verification
+        run: echo "Verified runner-local-windows-x64-01 (windows-x64) at 20261203-123622"
