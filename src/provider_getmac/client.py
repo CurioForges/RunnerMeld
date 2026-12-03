@@ -7,6 +7,7 @@ authentication.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import ssl
 import time
@@ -73,7 +74,7 @@ class GetMacClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         last_exc: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout, context=ctx) as resp:
                     raw = resp.read().decode("utf-8", errors="replace").strip()
@@ -88,15 +89,25 @@ class GetMacClient:
                 except Exception:  # noqa: BLE001
                     pass
                 retryable = exc.code >= 500 or exc.code == 429
+                if retryable and attempt < 3:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
                 raise GetMacApiError(
                     f"GetMac API {method} {path} returned HTTP {exc.code}: {err_body or exc.reason}",
                     status_code=exc.code,
                     retryable=retryable,
                 ) from exc
-            except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionResetError) as exc:
+            except (
+                urllib.error.URLError,
+                ssl.SSLError,
+                TimeoutError,
+                ConnectionResetError,
+                http.client.HTTPException,
+                OSError,
+            ) as exc:
                 last_exc = exc
-                if attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
+                if attempt < 3:
+                    time.sleep(0.5 * (2**attempt))
                     continue
                 raise GetMacApiError(f"GetMac API network error on {path}: {exc}", retryable=True) from exc
         raise GetMacApiError(f"GetMac API network error on {path}: {last_exc}", retryable=True)

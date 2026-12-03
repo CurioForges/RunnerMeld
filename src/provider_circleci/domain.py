@@ -406,31 +406,38 @@ class CircleCiComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
+        self.sdk.logger.info(
+            f"CircleCI triggered pipeline {pipe_id} ({res_id}, spec={spec_id}, rc={rc})",
+            component=PROVIDER_ID,
+        )
         if pipe_id:
             self._spawn(self._poll_pipeline_workflow(res_id, pipe_id, rc))
         return result
 
     async def _poll_pipeline_workflow(self, res_id: str, pipe_id: str, rc: str) -> None:
         client = self._make_client()
-        for _ in range(40):
-            await asyncio.sleep(3.0)
+        for step in range(360):
             async with self.lock:
                 res = self.resources.get(res_id)
-                if not res or res.get("state") != "creating":
+                if not res or res.get("state") not in ("creating", "ready"):
                     return
+                cur_state = res.get("state")
+            await asyncio.sleep(3.0 if cur_state == "creating" and step < 40 else 10.0)
             try:
                 workflows = await client.list_pipeline_workflows(pipe_id)
                 if workflows:
                     wf = workflows[0]
                     wf_id = str(wf.get("id") or "")
                     st = str(wf.get("status") or "").lower()
+                    transitioned = False
+                    terminal = False
                     async with self.lock:
                         res = self.resources.get(res_id)
-                        if not res or res.get("state") != "creating":
+                        if not res or res.get("state") not in ("creating", "ready"):
                             return
                         if wf_id:
                             res["workflow_id"] = wf_id
-                        if st == "running":
+                        if st == "running" and res.get("state") == "creating":
                             res["state"] = "ready"
                             res["updated_at"] = utc_now()
                             self._ephemeral_access[res_id] = {
@@ -440,14 +447,25 @@ class CircleCiComputeProvider:
                                 "resource_class": rc,
                             }
                             await self._persist_all_locked()
-                            await self._notify_changed("resource", f"res:{res_id}")
-                            return
-                        if st in ("success", "failed", "canceled", "error"):
-                            res["state"] = "released" if st == "success" else "failed"
+                            transitioned = True
+                        elif st in ("success", "failed", "canceled", "error", "failing", "unauthorized"):
+                            new_state = "released" if st == "success" else "failed"
+                            res["state"] = new_state
+                            if new_state == "failed":
+                                res["last_error"] = f"CircleCI workflow {wf_id or pipe_id} ended with '{st}'"
                             res["updated_at"] = utc_now()
                             await self._persist_all_locked()
-                            await self._notify_changed("resource", f"res:{res_id}")
-                            return
+                            transitioned = True
+                            terminal = True
+                    if transitioned:
+                        await self._notify_changed("resource", f"res:{res_id}")
+                    if terminal:
+                        if st != "success":
+                            self.sdk.logger.warn(f"CircleCI workflow {wf_id or pipe_id} ({res_id}) failed: {st}", component=PROVIDER_ID)
+                        else:
+                            self.sdk.logger.info(f"CircleCI workflow {wf_id or pipe_id} ({res_id}) completed", component=PROVIDER_ID)
+                        self._spawn(self._post_release_quota_refresh())
+                        return
             except CircleCiApiError:
                 pass
 
@@ -585,8 +603,34 @@ class CircleCiComputeProvider:
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 CircleCI Credits 用量失败: {exc}", retryable=exc.retryable)
 
+        active_pipes: list[tuple[str, str]] = []
+        if not quota_only:
+            async with self.lock:
+                for rid, res in self.resources.items():
+                    if res.get("state") in ("creating", "ready") and res.get("provider_instance_ref"):
+                        active_pipes.append((rid, str(res["provider_instance_ref"])))
+
+        pipe_states: dict[str, tuple[str, str]] = {}
+        for rid, pid_ref in active_pipes:
+            try:
+                wfs = await client.list_pipeline_workflows(pid_ref)
+                if wfs:
+                    pipe_states[rid] = (str(wfs[0].get("id") or ""), str(wfs[0].get("status") or "").lower())
+            except CircleCiApiError:
+                pass
+
+        res_changed = False
         async with self.lock:
             self.quota = build_quota_from_insights(summary_resp, self.config, self.specs)
+            for rid, (wf_id, st) in pipe_states.items():
+                res = self.resources.get(rid)
+                if res and res.get("state") in ("creating", "ready"):
+                    if wf_id:
+                        res["workflow_id"] = wf_id
+                    if st in ("success", "failed", "canceled", "error", "failing", "unauthorized"):
+                        res["state"] = "released" if st == "success" else "failed"
+                        res["updated_at"] = utc_now()
+                        res_changed = True
             await self._persist_all_locked()
             out = {
                 "provider_id": PROVIDER_ID,
@@ -599,6 +643,8 @@ class CircleCiComputeProvider:
                 "observed_at": self.quota["observed_at"],
             }
 
+        if res_changed:
+            await self._notify_changed("resource")
         await self._notify_changed("quota", "current")
         return out
 

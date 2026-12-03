@@ -80,6 +80,8 @@ function validateField(raw, fieldPath, allowedWidgets) {
     label,
     required: Boolean(raw.required),
   };
+  if (raw.readonly) field.readonly = true;
+  if (raw.copyable) field.copyable = true;
 
   if (raw.description !== undefined && raw.description !== null) {
     if (typeof raw.description !== "string") {

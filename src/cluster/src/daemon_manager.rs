@@ -223,10 +223,23 @@ pub fn build_ephemeral_bootstrap_script(os: &str, arch: &str) -> String {
     if os_l == "windows" {
         return r#"$ErrorActionPreference = 'Stop'
 $ver = '0.2.13'
-$bin = Join-Path $env:TEMP 'act_runner.exe'
-if (-not (Test-Path $bin)) {
-  Invoke-WebRequest -Uri "https://dl.gitea.com/act_runner/$ver/act_runner-$ver-windows-amd64.exe" -OutFile $bin -TimeoutSec 180
+$work = Join-Path $env:TEMP ("rm-runner-" + [guid]::NewGuid().ToString('N').Substring(0,8))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+Set-Location $work
+$bin = Join-Path $work 'act_runner.exe'
+$url = "https://dl.gitea.com/act_runner/$ver/act_runner-$ver-windows-amd64.exe"
+$ok = $false
+for ($i = 1; $i -le 3; $i++) {
+  try {
+    Invoke-WebRequest -Uri $url -OutFile $bin -TimeoutSec 180
+    $ok = $true
+    break
+  } catch {
+    Write-Warning "Download attempt $i failed: $_"
+    if ($i -lt 3) { Start-Sleep -Seconds 5 }
+  }
 }
+if (-not $ok) { throw "Failed to download act_runner after 3 attempts" }
 $labelsHost = (($env:RM_LABELS -split ',') | ForEach-Object { "$($_.Trim()):host" }) -join ','
 & $bin register --no-interactive --instance $env:RM_ENDPOINT --token $env:RM_TOKEN --name $env:RM_INSTANCE_NAME --labels $labelsHost --ephemeral
 & $bin daemon
@@ -234,7 +247,7 @@ $labelsHost = (($env:RM_LABELS -split ',') | ForEach-Object { "$($_.Trim()):host
         .to_string();
     }
     let dl_os = if os_l == "macos" { "darwin" } else { "linux" };
-    let dl_arch = if arch_l == "arm64" { "arm64" } else { "amd64" };
+    let _ = arch_l;
     format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -242,7 +255,10 @@ VER="0.2.13"
 WORK="$(mktemp -d /tmp/rm-runner-XXXXXX)"
 cd "$WORK"
 BIN="$WORK/act_runner"
-curl -fsSL "https://dl.gitea.com/act_runner/$VER/act_runner-$VER-{dl_os}-{dl_arch}" -o "$BIN"
+ARCH="$(uname -m)"
+if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then DL_ARCH="arm64"; else DL_ARCH="amd64"; fi
+echo "[runnermeld] host=$(uname -s)/$ARCH -> act_runner-$VER-{dl_os}-$DL_ARCH"
+curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 180 "https://dl.gitea.com/act_runner/$VER/act_runner-$VER-{dl_os}-$DL_ARCH" -o "$BIN"
 chmod +x "$BIN"
 LABELS_HOST="$(echo "$RM_LABELS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sed 's/$/:host/' | paste -sd ',' -)"
 "$BIN" register --no-interactive --instance "$RM_ENDPOINT" --token "$RM_TOKEN" --name "$RM_INSTANCE_NAME" --labels "$LABELS_HOST" --ephemeral

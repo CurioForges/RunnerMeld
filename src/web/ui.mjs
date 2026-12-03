@@ -709,15 +709,23 @@ function renderObserve() {
       </div>
 
       <div class="panel">
-        <div class="panel-head"><h3>内核近期日志（hub_logs）</h3><small class="sec-meta">只读直查</small></div>
+        <div class="panel-head"><h3>调度与运行日志（hub_logs）</h3><small class="sec-meta">\${(o.logs || []).length} 条</small></div>
         <div class="panel-body logs">
-          \${(o.logs || []).length ? o.logs.map((l) => \`
+          \${(o.logs || []).length ? o.logs.map((l) => {
+            const lvl = String(l.level || "INFO").toUpperCase();
+            const dotColor = lvl === "ERROR" ? "var(--red)" : (lvl === "WARN" || lvl === "WARNING") ? "var(--orange)" : "var(--gray)";
+            const src = l.component || l.source_domain || "kernel";
+            const tsText = typeof l.ts === "number" && Number.isFinite(l.ts)
+              ? new Date(l.ts * 1000).toTimeString().slice(0, 8)
+              : String(l.timestamp || "").slice(11, 19);
+            return \`
             <div class="log-row">
-              <span class="dot" style="margin-top:6px;color:\${l.level === "ERROR" ? "var(--red)" : l.level === "WARN" ? "var(--orange)" : "var(--gray)"}"></span>
-              <div>\${esc(l.message || l.msg || "")}<small>\${esc(l.source_domain || "kernel")} · \${esc(l.level || "INFO")}</small></div>
-              <time>\${esc(String(l.timestamp || "").slice(11, 19))}</time>
+              <span class="dot" style="margin-top:6px;color:\${dotColor}"></span>
+              <div>\${esc(l.message || l.msg || "")}<small>\${esc(src)} · \${esc(lvl)}</small></div>
+              <time>\${esc(tsText)}</time>
             </div>
-          \`).join("") : '<div class="empty">暂无内核日志记录</div>'}
+          \`;
+          }).join("") : '<div class="empty">暂无运行日志记录</div>'}
         </div>
       </div>
     </section>
@@ -742,13 +750,18 @@ function renderWidget(field, value, disabled, allValues) {
     </div>\`;
   }
   if (field.widget === "text") {
-    return \`<div class="field">
-      <label class="field-label" for="\${esc(id)}">\${esc(field.label)}\${reqMark}</label>
-      <input class="input" id="\${esc(id)}" type="text" data-field="\${esc(field.key)}" data-widget="text"
+    const ro = field.readonly ? "readonly" : "";
+    const inputHtml = \`<input class="input" id="\${esc(id)}" type="text" data-field="\${esc(field.key)}" data-widget="text"
         value="\${esc(value ?? "")}" placeholder="\${esc(field.placeholder || "")}"
         \${field.max_length ? \`maxlength="\${field.max_length}"\` : ""}
         \${field.pattern ? \`pattern="\${esc(field.pattern)}"\` : ""}
-        \${field.required ? "required" : ""} \${dis}>
+        \${field.required ? "required" : ""} \${ro} \${dis}>\`;
+    const body = field.copyable
+      ? \`<div class="secret-wrap">\${inputHtml}<button type="button" class="btn btn-sm" data-copy-input="\${esc(id)}">复制</button></div>\`
+      : inputHtml;
+    return \`<div class="field">
+      <label class="field-label" for="\${esc(id)}">\${esc(field.label)}\${reqMark}</label>
+      \${body}
       \${help}
     </div>\`;
   }
@@ -1030,6 +1043,21 @@ $("#btn-settings").onclick = async () => {
 document.addEventListener("click", async (e) => {
   const btn = e.target.closest("button");
   if (btn) {
+    if (btn.dataset.copyInput) {
+      const target = document.getElementById(btn.dataset.copyInput);
+      const text = target ? String(target.value || "") : "";
+      if (text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast("已复制到剪贴板");
+        } catch {
+          target.select();
+          document.execCommand("copy");
+          toast("已复制到剪贴板");
+        }
+      }
+      return;
+    }
     if (btn.dataset.selectGroup) {
       if (dirty && !confirm("切换域将丢弃当前未保存修改，继续？")) return;
       selectedDomain = btn.dataset.selectGroup;

@@ -59,6 +59,7 @@ def default_config() -> dict[str, Any]:
         "image": "macos-sequoia",
         "usage_api_token": "",
         "cloud_api_key": "",
+        "ssh_private_key_path": "",
         "quota_policy": "strict_free",
         "minutes_soft_remaining": 15,
         "minutes_hard_remaining": 3,
@@ -199,6 +200,15 @@ def build_settings_schema() -> dict[str, Any]:
                         "placeholder": "输入 GetMac Cloud API Key",
                         "required": False,
                     },
+                    {
+                        "key": "ssh_public_key",
+                        "widget": "text",
+                        "label": "专属 SSH 公钥（自动生成，只读）",
+                        "description": "请点击右侧「复制」，将其粘贴到 GetMac 后台 https://cloud.getmac.io/ssh-keys 保存（仅需配置一次，私钥由本机自动托管）。",
+                        "readonly": True,
+                        "copyable": True,
+                        "required": False,
+                    },
                 ],
             },
             {
@@ -266,6 +276,12 @@ def validate_config_update(current: dict[str, Any], incoming: Any) -> dict[str, 
             if not isinstance(val, str) or len(val.strip()) > 120:
                 raise ValueError(f"{key} 必须为不超过 120 字符的字符串")
             next_cfg[key] = val.strip()
+
+    if "ssh_private_key_path" in incoming:
+        val = incoming["ssh_private_key_path"]
+        if not isinstance(val, str) or len(val.strip()) > 260:
+            raise ValueError("ssh_private_key_path 必须为不超过 260 字符的字符串")
+        next_cfg["ssh_private_key_path"] = val.strip()
 
     for secret_key in ("usage_api_token", "cloud_api_key"):
         if secret_key in incoming:

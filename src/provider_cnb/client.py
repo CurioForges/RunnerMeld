@@ -192,6 +192,11 @@ class CnbClient:
             body["env"] = {str(k): str(v) for k, v in env.items()}
         return await self._request("POST", f"/{repo}/-/build/start", body=body)
 
+    async def get_build_status(self, repo_slug: str, sn: str) -> dict[str, Any]:
+        """Query CNB cloud-native build status (`GET /{repo}/-/build/status/{sn}`)."""
+        repo = repo_slug.strip("/")
+        return await self._request("GET", f"/{repo}/-/build/status/{sn}")
+
     async def stop_build(self, repo_slug: str, sn: str) -> dict[str, Any]:
         repo = repo_slug.strip("/")
         return await self._request("POST", f"/{repo}/-/build/stop/{urllib.parse.quote(sn, safe='')}")

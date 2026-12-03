@@ -197,22 +197,36 @@ export class KernelBridge {
       return ka.localeCompare(kb);
     });
 
-    allResources.sort((a, b) =>
-      String(b.updated_at || b.created_at || "").localeCompare(
+    const activeRank = (st) => (st === "creating" || st === "ready" || st === "uncertain" ? 0 : 1);
+    allResources.sort((a, b) => {
+      const ra = activeRank(String(a.state || "").toLowerCase());
+      const rb = activeRank(String(b.state || "").toLowerCase());
+      if (ra !== rb) return ra - rb;
+      return String(b.updated_at || b.created_at || "").localeCompare(
         String(a.updated_at || a.created_at || "")
-      )
-    );
+      );
+    });
+    const visibleResources = allResources.slice(0, 50);
 
     let logs = [];
     try {
-      const logRes = await this.domain.queryLogs({ limit: 25 });
+      const logRes = await this.domain.queryLogs({ limit: 200 });
       if (logRes && Array.isArray(logRes.logs)) {
-        logs = logRes.logs.filter((l) => {
-          const src = l?.source_domain;
-          if (!src) return true;
-          const rt = runtimeDomains[src];
+        const activeLogs = logRes.logs.filter((l) => {
+          const dom = l?.component || l?.source_domain;
+          if (!dom || dom === "kernel" || dom === "settings_registry") return true;
+          const rt = runtimeDomains[dom];
           return !rt || rt.active;
         });
+        const opLogs = activeLogs.filter((l) => {
+          const layer = String(l?.layer || "").toUpperCase();
+          const lvl = String(l?.level || "INFO").toUpperCase();
+          if (layer === "NOTIFY" && lvl !== "WARN" && lvl !== "WARNING" && lvl !== "ERROR") {
+            return false;
+          }
+          return true;
+        });
+        logs = (opLogs.length ? opLogs : activeLogs).slice(0, 40);
       }
     } catch {
       logs = [];
@@ -232,7 +246,7 @@ export class KernelBridge {
         allocations,
       },
       providers,
-      resources: allResources,
+      resources: visibleResources,
       logs,
     };
   }

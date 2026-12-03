@@ -436,22 +436,27 @@ class AzurePipelinesComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if initial_state == "creating" and run_id:
+        self.sdk.logger.info(
+            f"Azure Pipelines started run #{run_id} ({res_id}, spec={spec_id}, vmImage={vm_image})",
+            component=PROVIDER_ID,
+        )
+        if initial_state in ("creating", "ready") and run_id:
             self._spawn(self._poll_run_ready(res_id, project, pipe_id, run_id, vm_image))
         return result
 
     async def _poll_run_ready(self, res_id: str, project: str, pipe_id: str, run_id: str, vm_image: str) -> None:
         client = self._make_client()
-        for _ in range(40):
-            await asyncio.sleep(3.0)
+        for step in range(360):
             async with self.lock:
                 res = self.resources.get(res_id)
-                if not res or res.get("state") != "creating":
+                if not res or res.get("state") not in ("creating", "ready"):
                     return
+                cur_state = res.get("state")
+            await asyncio.sleep(3.0 if cur_state == "creating" and step < 40 else 10.0)
             try:
                 run = await client.get_run(project, pipe_id, run_id)
                 st = str(run.get("state") or "").lower()
-                if st == "inprogress":
+                if st == "inprogress" and cur_state == "creating":
                     async with self.lock:
                         res = self.resources.get(res_id)
                         if not res or res.get("state") != "creating":
@@ -466,15 +471,24 @@ class AzurePipelinesComputeProvider:
                         }
                         await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
-                    return
-                if st == "completed":
+                elif st == "completed":
+                    bres = str(run.get("result") or "").lower()
+                    new_state = "released" if bres in ("succeeded", "partiallysucceeded") else "failed"
                     async with self.lock:
                         res = self.resources.get(res_id)
-                        if res:
-                            res["state"] = "released"
-                            res["updated_at"] = utc_now()
-                            await self._persist_all_locked()
+                        if not res or res.get("state") not in ("creating", "ready"):
+                            return
+                        res["state"] = new_state
+                        if new_state == "failed":
+                            res["last_error"] = f"Azure Pipelines run #{run_id} ended with '{bres or 'failed'}'"
+                        res["updated_at"] = utc_now()
+                        await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
+                    if new_state == "failed":
+                        self.sdk.logger.warn(f"Azure Pipelines run #{run_id} ({res_id}) failed: {bres}", component=PROVIDER_ID)
+                    else:
+                        self.sdk.logger.info(f"Azure Pipelines run #{run_id} ({res_id}) completed", component=PROVIDER_ID)
+                    self._spawn(self._post_release_quota_refresh())
                     return
             except AzurePipelinesApiError:
                 pass
@@ -607,7 +621,18 @@ class AzurePipelinesComputeProvider:
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 Azure Pipelines 月度构建用量失败: {exc}", retryable=exc.retryable)
 
+        builds_by_id = {str(b.get("id")): b for b in builds if b.get("id") is not None}
         async with self.lock:
+            for res in self.resources.values():
+                if res.get("state") in ACTIVE_RESOURCE_STATES:
+                    ref = str(res.get("provider_instance_ref") or "").strip()
+                    if ref and ref in builds_by_id:
+                        b = builds_by_id[ref]
+                        bst = str(b.get("status") or "").lower()
+                        bres = str(b.get("result") or "").lower()
+                        if bst == "completed":
+                            res["state"] = "released" if bres in ("succeeded", "partiallysucceeded", "canceled") else "failed"
+                            res["updated_at"] = utc_now()
             self.quota = build_quota_from_builds(builds, self.config, self.specs, now=now_dt)
             await self._persist_all_locked()
             out = {

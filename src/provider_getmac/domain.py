@@ -76,6 +76,40 @@ class GetMacComputeProvider:
         self.meta: dict[str, Any] = {}
         self._ephemeral_access: dict[str, dict[str, Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._managed_ssh_key_path: str = ""
+        self._managed_ssh_public_key: str = ""
+
+    def _ensure_managed_ssh_keypair(self) -> tuple[str, str]:
+        """Auto-generate a dedicated ed25519 keypair once under data/provider_getmac/."""
+        import os
+        import subprocess
+
+        key_dir = os.path.abspath(os.path.join("data", "provider_getmac"))
+        os.makedirs(key_dir, exist_ok=True)
+        priv_path = os.path.join(key_dir, "id_ed25519")
+        pub_path = priv_path + ".pub"
+        if not (os.path.isfile(priv_path) and os.path.isfile(pub_path)):
+            try:
+                if os.path.isfile(priv_path):
+                    os.remove(priv_path)
+                if os.path.isfile(pub_path):
+                    os.remove(pub_path)
+                subprocess.run(
+                    ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "runnermeld-getmac", "-f", priv_path, "-q"],
+                    check=True,
+                    capture_output=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.sdk.logger.warn(f"Failed to auto-generate GetMac SSH keypair: {exc}", component=PROVIDER_ID)
+                return "", ""
+        try:
+            with open(pub_path, "r", encoding="utf-8") as fh:
+                pub_text = fh.read().strip()
+        except OSError:
+            pub_text = ""
+        self._managed_ssh_key_path = priv_path
+        self._managed_ssh_public_key = pub_text
+        return priv_path, pub_text
 
     def _make_client(self) -> GetMacClient:
         return self._client_factory(
@@ -119,6 +153,7 @@ class GetMacComputeProvider:
                 str(o["operation_id"]): o for o in op_rows if isinstance(o.get("operation_id"), str)
             }
 
+            self._ensure_managed_ssh_keypair()
             await self._persist_all_locked()
 
     async def _persist_all_locked(self) -> None:
@@ -169,6 +204,9 @@ class GetMacComputeProvider:
             values[key] = ""
             values[f"{key}_configured"] = bool(raw)
             values[f"{key}_hint"] = mask_secret_hint(raw)
+        if not self._managed_ssh_public_key:
+            self._ensure_managed_ssh_keypair()
+        values["ssh_public_key"] = self._managed_ssh_public_key
         return {"values": values}
 
     async def set_config(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -342,22 +380,184 @@ class GetMacComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if initial_state == "creating" and inst_id:
+        self.sdk.logger.info(
+            f"GetMac created instance {inst_id} ({res_id}, spec={spec_id})",
+            component=PROVIDER_ID,
+        )
+        startup_script = str(data.get("startup_script") or "")
+        startup_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        if initial_state in ("creating", "ready") and inst_id:
             self._spawn(self._poll_instance_ready(res_id, inst_id))
+            if startup_script.strip():
+                self._spawn(self._run_startup_via_ssh(res_id, inst_id, startup_script, startup_env))
         return result
+
+    def _resolve_ssh_key_path(self) -> str | None:
+        import os
+
+        if not self._managed_ssh_key_path or not os.path.isfile(self._managed_ssh_key_path):
+            self._ensure_managed_ssh_keypair()
+        if self._managed_ssh_key_path and os.path.isfile(self._managed_ssh_key_path):
+            return self._managed_ssh_key_path
+        configured = str(self.config.get("ssh_private_key_path") or "").strip()
+        if configured:
+            expanded = os.path.expanduser(configured)
+            if os.path.isfile(expanded):
+                return expanded
+        return None
+
+    async def _run_startup_via_ssh(
+        self,
+        res_id: str,
+        inst_id: str,
+        startup_script: str,
+        startup_env: dict[str, Any],
+    ) -> None:
+        """Connect to GetMac SSH gateway (`<inst_id>@ssh.getmac.io:22`) and execute startup_script."""
+        import os
+        import time
+
+        key_path = self._resolve_ssh_key_path()
+        if not key_path:
+            msg = "未找到 GetMac SSH 私钥；请在 https://cloud.getmac.io/ssh-keys 添加公钥并在设置中填写 ssh_private_key_path"
+            async with self.lock:
+                res = self.resources.get(res_id)
+                if res and res.get("state") in ("creating", "ready"):
+                    res["state"] = "failed"
+                    res["last_error"] = msg
+                    res["updated_at"] = utc_now()
+                    await self._persist_all_locked()
+            await self._notify_changed("resource", f"res:{res_id}")
+            self.sdk.logger.warn(f"GetMac SSH bootstrap aborted for {inst_id}: {msg}", component=PROVIDER_ID)
+            return
+
+        # Build env exports + script delivered strictly via stdin (never in argv)
+        env_lines: list[str] = []
+        for k, v in startup_env.items():
+            ks = str(k).strip()
+            if not ks or not all(ch.isalnum() or ch == "_" for ch in ks):
+                continue
+            vs = str(v).replace("'", "'\"'\"'")
+            env_lines.append(f"export {ks}='{vs}'")
+        payload = ("\n".join(env_lines) + "\n" + startup_script + "\n").encode("utf-8")
+
+        null_hosts = "NUL" if os.name == "nt" else "/dev/null"
+        cmd = [
+            "ssh",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", f"UserKnownHostsFile={null_hosts}",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=4",
+            "-i", key_path,
+            f"{inst_id}@ssh.getmac.io",
+            "bash -s",
+        ]
+
+        # Phase 1: wait for VM to leave `creating` (pending) and reach `ready` (running) — up to 20m
+        for _ in range(240):
+            async with self.lock:
+                res = self.resources.get(res_id)
+                if not res or res.get("state") not in ("creating", "ready"):
+                    return
+                if res.get("state") == "ready":
+                    break
+            await asyncio.sleep(5.0)
+        else:
+            async with self.lock:
+                res = self.resources.get(res_id)
+                if res and res.get("state") == "creating":
+                    res["state"] = "failed"
+                    res["last_error"] = "等待 GetMac 虚拟机进入 running 状态超时（20分钟）"
+                    res["updated_at"] = utc_now()
+                    await self._persist_all_locked()
+            await self._notify_changed("resource", f"res:{res_id}")
+            self.sdk.logger.warn(f"GetMac VM {inst_id} ({res_id}) stayed pending > 20m", component=PROVIDER_ID)
+            return
+
+        # Phase 2: VM is running; connect via ssh.getmac.io:22 (up to 5m retry window)
+        last_err = ""
+        for attempt in range(1, 61):
+            async with self.lock:
+                res = self.resources.get(res_id)
+                if not res or res.get("state") not in ("creating", "ready"):
+                    return
+            t0 = time.monotonic()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr_bytes = await proc.communicate(payload)
+                rc = proc.returncode or 0
+                elapsed = time.monotonic() - t0
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            except Exception as exc:
+                rc = 255
+                elapsed = time.monotonic() - t0
+                stderr_text = str(exc)
+
+            if rc == 0:
+                async with self.lock:
+                    res = self.resources.get(res_id)
+                    if res and res.get("state") in ("creating", "ready"):
+                        res["state"] = "released"
+                        res["updated_at"] = utc_now()
+                        await self._persist_all_locked()
+                await self._notify_changed("resource", f"res:{res_id}")
+                self.sdk.logger.info(
+                    f"GetMac SSH startup completed for {inst_id} ({res_id}, elapsed={elapsed:.1f}s)",
+                    component=PROVIDER_ID,
+                )
+                self._spawn(self._post_release_quota_refresh())
+                return
+
+            last_err = stderr_text[:240] if stderr_text else f"ssh exit code {rc}"
+            # Early boot rejects SSH (rc=255 in < 15s); retry until VM is reachable
+            if rc == 255 and elapsed < 15.0 and attempt < 60:
+                await asyncio.sleep(5.0)
+                continue
+
+            async with self.lock:
+                res = self.resources.get(res_id)
+                if res and res.get("state") in ("creating", "ready"):
+                    res["state"] = "failed"
+                    res["last_error"] = f"GetMac SSH 执行失败 (rc={rc}): {last_err}"
+                    res["updated_at"] = utc_now()
+                    await self._persist_all_locked()
+            await self._notify_changed("resource", f"res:{res_id}")
+            self.sdk.logger.warn(
+                f"GetMac SSH bootstrap failed for {inst_id} ({res_id}, rc={rc}): {last_err}",
+                component=PROVIDER_ID,
+            )
+            return
+
+        async with self.lock:
+            res = self.resources.get(res_id)
+            if res and res.get("state") in ("creating", "ready"):
+                res["state"] = "failed"
+                res["last_error"] = f"等待 GetMac SSH 网关就绪超时: {last_err}"
+                res["updated_at"] = utc_now()
+                await self._persist_all_locked()
+        await self._notify_changed("resource", f"res:{res_id}")
+        self.sdk.logger.warn(f"GetMac SSH gateway timed out for {inst_id} ({res_id}): {last_err}", component=PROVIDER_ID)
 
     async def _poll_instance_ready(self, res_id: str, inst_id: str) -> None:
         client = self._make_client()
-        for _ in range(40):
-            await asyncio.sleep(3.0)
+        for step in range(240):
             async with self.lock:
                 res = self.resources.get(res_id)
-                if not res or res.get("state") != "creating":
+                if not res or res.get("state") not in ("creating", "ready"):
                     return
+                cur_state = res.get("state")
+            await asyncio.sleep(3.0 if cur_state == "creating" and step < 40 else 15.0)
             try:
                 inst = await client.get_instance(inst_id, project_id=str(self.config.get("project_id") or ""))
                 st = str(inst.get("status") or inst.get("state") or "").lower()
-                if st in ("running", "ready"):
+                if st in ("running", "ready") and cur_state == "creating":
                     async with self.lock:
                         res = self.resources.get(res_id)
                         if not res or res.get("state") != "creating":
@@ -373,15 +573,23 @@ class GetMacComputeProvider:
                         }
                         await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
-                    return
-                if st in ("terminated", "deleted", "failed"):
+                elif st in ("terminated", "deleted", "failed"):
+                    new_state = "failed" if st == "failed" else "released"
                     async with self.lock:
                         res = self.resources.get(res_id)
-                        if res:
-                            res["state"] = "failed" if st == "failed" else "released"
-                            res["updated_at"] = utc_now()
-                            await self._persist_all_locked()
+                        if not res or res.get("state") not in ("creating", "ready"):
+                            return
+                        res["state"] = new_state
+                        if new_state == "failed":
+                            res["last_error"] = f"GetMac instance {inst_id} ended with '{st}'"
+                        res["updated_at"] = utc_now()
+                        await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
+                    if new_state == "failed":
+                        self.sdk.logger.warn(f"GetMac instance {inst_id} ({res_id}) failed", component=PROVIDER_ID)
+                    else:
+                        self.sdk.logger.info(f"GetMac instance {inst_id} ({res_id}) terminated", component=PROVIDER_ID)
+                    self._spawn(self._post_release_quota_refresh())
                     return
             except GetMacApiError:
                 pass
@@ -480,13 +688,47 @@ class GetMacComputeProvider:
         try:
             usage_resp = await client.get_usage()
         except GetMacApiError as exc:
-            async with self.lock:
-                self.quota["status"] = "unknown"
-                self.quota["observed_at"] = utc_now()
-                await self._persist_all_locked()
-            await self._notify_changed("quota", "current")
+            keep_recent = False
+            if exc.retryable and self.quota.get("status") == "authoritative" and self.quota.get("observed_at"):
+                try:
+                    obs = datetime.fromisoformat(str(self.quota["observed_at"]).replace("Z", "+00:00"))
+                    if (datetime.now(timezone.utc) - obs).total_seconds() < 1800:
+                        keep_recent = True
+                except Exception:  # noqa: BLE001
+                    keep_recent = False
+            if keep_recent:
+                self.sdk.logger.warn(
+                    f"GetMac usage reconcile transient error (keeping recent authoritative quota): {exc}",
+                    component=PROVIDER_ID,
+                )
+            else:
+                async with self.lock:
+                    self.quota["status"] = "unknown"
+                    self.quota["observed_at"] = utc_now()
+                    await self._persist_all_locked()
+                await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 GetMac 权威用量失败: {exc}", retryable=exc.retryable)
 
+        active_insts: list[tuple[str, str]] = []
+        if not quota_only:
+            async with self.lock:
+                for rid, res in self.resources.items():
+                    if res.get("state") in ("creating", "ready") and res.get("provider_instance_ref"):
+                        active_insts.append((rid, str(res["provider_instance_ref"])))
+
+        pid_for_query = str(usage_resp.get("project_id") or self.config.get("project_id") or "").strip()
+        inst_states: dict[str, str] = {}
+        for rid, iid in active_insts:
+            try:
+                inst = await client.get_instance(iid, project_id=pid_for_query)
+                st = str(inst.get("status") or inst.get("state") or "").lower()
+                if st:
+                    inst_states[rid] = st
+            except GetMacApiError as exc:
+                if exc.status_code == 404:
+                    inst_states[rid] = "deleted"
+
+        res_changed = False
         async with self.lock:
             pid = str(usage_resp.get("project_id") or "").strip()
             if pid:
@@ -494,6 +736,13 @@ class GetMacComputeProvider:
             cap_limit = usage_resp.get("instance_count_limit")
             if isinstance(cap_limit, (int, float)) and int(cap_limit) >= 1 and "macos-arm64" in self.specs:
                 self.specs["macos-arm64"]["capacity"] = int(cap_limit)
+            for rid, st in inst_states.items():
+                res = self.resources.get(rid)
+                if res and res.get("state") in ("creating", "ready"):
+                    if st in ("terminated", "deleted", "failed"):
+                        res["state"] = "failed" if st == "failed" else "released"
+                        res["updated_at"] = utc_now()
+                        res_changed = True
             self.quota = build_quota_from_usage(usage_resp, self.config, self.specs)
             await self._persist_all_locked()
             out = {
@@ -505,6 +754,8 @@ class GetMacComputeProvider:
                 "observed_at": self.quota["observed_at"],
             }
 
+        if res_changed:
+            await self._notify_changed("resource")
         await self._notify_changed("quota", "current")
         return out
 

@@ -393,11 +393,14 @@ class CnbComputeProvider:
                     f"        tags: {cnb_tag}\n"
                     f"        cpus: {cpus}\n"
                     f"      docker:\n"
-                    f"        image: rust:1.85-bookworm\n"
+                    f"        image: rust:bookworm\n"
                     f"      stages:\n"
                     f"        - name: bootstrap\n"
                     f"          script: |\n"
                     f"            set -eu\n"
+                    f"            if ! command -v node >/dev/null 2>&1; then\n"
+                    f"              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs >/dev/null\n"
+                    f"            fi\n"
                     f"            printf '%s' \"$RM_BOOTSTRAP_B64\" | base64 -d > /tmp/rm_bootstrap.sh\n"
                     f"            chmod +x /tmp/rm_bootstrap.sh\n"
                     f"            bash /tmp/rm_bootstrap.sh\n"
@@ -445,9 +448,49 @@ class CnbComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if not is_build_mode:
+        self.sdk.logger.info(
+            f"CNB created {res_id} (spec={spec_id}, mode={'build' if is_build_mode else 'workspace'}, sn={sn})",
+            component=PROVIDER_ID,
+        )
+        if is_build_mode:
+            if sn:
+                self._spawn(self._poll_build_lifecycle(res_id, repo, sn))
+        else:
             self._spawn(self._poll_workspace_ready(res_id, repo, sn))
         return result
+
+    async def _poll_build_lifecycle(self, res_id: str, repo: str, sn: str) -> None:
+        """Track CNB cloud-native build until terminal state so failures/completions free slots."""
+        client = self._make_client()
+        for _ in range(360):
+            await asyncio.sleep(10.0)
+            async with self.lock:
+                res = self.resources.get(res_id)
+                if not res or res.get("state") not in ("creating", "ready"):
+                    return
+            try:
+                info = await client.get_build_status(repo, sn)
+                st = str(info.get("status") or "").lower()
+                if st in ("success", "failed", "error", "cancel", "canceled", "timeout"):
+                    new_state = "released" if st == "success" else "failed"
+                    async with self.lock:
+                        res = self.resources.get(res_id)
+                        if not res or res.get("state") not in ("creating", "ready"):
+                            return
+                        res["state"] = new_state
+                        if new_state == "failed":
+                            res["last_error"] = f"CNB build {sn} ended with status '{st}'"
+                        res["updated_at"] = utc_now()
+                        await self._persist_all_locked()
+                    await self._notify_changed("resource", f"res:{res_id}")
+                    if new_state == "failed":
+                        self.sdk.logger.warn(f"CNB build {sn} ({res_id}) failed: {st}", component=PROVIDER_ID)
+                    else:
+                        self.sdk.logger.info(f"CNB build {sn} ({res_id}) completed", component=PROVIDER_ID)
+                    self._spawn(self._post_release_quota_refresh())
+                    return
+            except CnbApiError:
+                pass
 
     async def _poll_workspace_ready(self, res_id: str, repo: str, sn: str) -> None:
         """Poll CNB workspace detail until SSH access becomes available."""
@@ -678,35 +721,68 @@ class CnbComputeProvider:
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 CNB 月度额度失败: {exc}", retryable=exc.retryable)
 
-        # 2. Optionally reconcile live workspace list
+        # 2. Optionally reconcile live workspace & active build states
         ws_by_sn: dict[str, dict[str, Any]] = {}
+        ws_fetched = False
+        active_builds: list[tuple[str, str]] = []
         if not quota_only:
             try:
                 ws_list = await client.list_workspaces(slug=repo, page_size=100)
                 ws_by_sn = {str(w.get("sn")): w for w in ws_list if w.get("sn")}
+                ws_fetched = True
             except CnbApiError as exc:
                 self.sdk.logger.warn(f"CNB list_workspaces error: {exc}", component=PROVIDER_ID)
+            async with self.lock:
+                for rid, res in self.resources.items():
+                    if res.get("mode") == "build" and res.get("state") in ("creating", "ready", "uncertain") and res.get("provider_instance_ref"):
+                        active_builds.append((rid, str(res["provider_instance_ref"])))
 
+        build_status_map: dict[str, str] = {}
+        for rid, bsn in active_builds:
+            try:
+                binfo = await client.get_build_status(repo, bsn)
+                bst = str(binfo.get("status") or "").lower()
+                if bst:
+                    build_status_map[rid] = bst
+            except CnbApiError:
+                pass
+
+        res_changed = False
         async with self.lock:
             removed_specs = sync_specs_from_cnb_quota(self.specs, quota_resp)
             for sid in removed_specs:
                 await self.sdk.storage_delete(record_id=f"spec:{sid}")
             self.quota = build_quota_from_cnb(quota_resp, volume_resp, self.config, self.specs)
-            if not quota_only and ws_by_sn:
-                for res in self.resources.values():
-                    sn = res.get("provider_instance_ref")
-                    if not sn:
-                        continue
-                    remote = ws_by_sn.get(sn)
-                    if remote:
-                        remote_status = str(remote.get("status") or "").lower()
-                        if remote_status == "running" and res.get("state") in ("creating", "uncertain"):
-                            res["state"] = "ready"
+            if not quota_only:
+                for rid, bst in build_status_map.items():
+                    res = self.resources.get(rid)
+                    if res and res.get("state") in ("creating", "ready", "uncertain"):
+                        if bst in ("success", "failed", "error", "cancel", "canceled", "timeout"):
+                            res["state"] = "released" if bst == "success" else "failed"
                             res["updated_at"] = utc_now()
-                        elif remote_status == "closed" and res.get("state") in ("ready", "creating", "uncertain"):
-                            res["state"] = "stopped"
+                            res_changed = True
+                if ws_fetched:
+                    for res in self.resources.values():
+                        sn = res.get("provider_instance_ref")
+                        if not sn or res.get("mode") == "build":
+                            continue
+                        remote = ws_by_sn.get(sn)
+                        if remote:
+                            remote_status = str(remote.get("status") or "").lower()
+                            if remote_status == "running" and res.get("state") in ("creating", "uncertain"):
+                                res["state"] = "ready"
+                                res["updated_at"] = utc_now()
+                                res_changed = True
+                            elif remote_status == "closed" and res.get("state") in ("ready", "creating", "uncertain"):
+                                res["state"] = "released"
+                                res["updated_at"] = utc_now()
+                                self._ephemeral_access.pop(res["resource_id"], None)
+                                res_changed = True
+                        elif res.get("state") in ("uncertain", "ready", "creating"):
+                            res["state"] = "released"
                             res["updated_at"] = utc_now()
                             self._ephemeral_access.pop(res["resource_id"], None)
+                            res_changed = True
             await self._persist_all_locked()
             out = {
                 "provider_id": PROVIDER_ID,
@@ -718,6 +794,8 @@ class CnbComputeProvider:
                 "observed_at": self.quota["observed_at"],
             }
 
+        if res_changed:
+            await self._notify_changed("resource")
         await self._notify_changed("quota", "current")
         return out
 

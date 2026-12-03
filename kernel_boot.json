@@ -83,6 +83,16 @@
       "auto_restart": true
     },
     {
+      "domain_id": "provider_blacksmith",
+      "command": "python3",
+      "args": ["-m", "provider_blacksmith.domain"],
+      "working_dir": ".",
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "auto_restart": true
+    },
+    {
       "domain_id": "provider_local",
       "command": "python3",
       "args": ["-m", "provider_local.domain"],
