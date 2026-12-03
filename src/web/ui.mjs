@@ -131,11 +131,8 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .spec-meta{font:10px var(--mono);color:var(--muted)}
 .card-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--border);margin-top:auto;padding-top:10px}
 
-.pool-block{margin:0 0 10px;padding:8px 10px;background:#F7F4EC;border:1px solid var(--border);border-radius:4px;font-size:11px}
-.pool-hdr{display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--muted);margin-bottom:5px}
-.pool-hdr strong{font:600 11px var(--mono);color:var(--ink)}
-.pool-specs{display:flex;flex-wrap:wrap;gap:5px}
-.pool-chip{font:500 10px var(--mono);padding:2px 6px;border-radius:3px;border:1px solid var(--border);background:var(--paper);color:var(--muted)}
+.pool-badge{font:600 10px var(--mono);padding:1px 6px;border-radius:3px;border:1px solid #CFC9BC;background:#EAE5DA;color:var(--ink);white-space:nowrap}
+.pool-chip{font:500 10px var(--mono);padding:1px 6px;border-radius:3px;border:1px solid var(--border);background:var(--paper);color:var(--muted)}
 .pool-chip.st-idle{background:#E4F0E9;border-color:#B4D3C0;color:#1F4E37}
 .pool-chip.st-busy{background:#FBF0D9;border-color:#E3C58A;color:#6B4A0F}
 .pool-chip.st-constrained{background:#F7E3DE;border-color:#DFB0A3;color:#7D2F1E}
@@ -144,15 +141,15 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .matrix-legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted)}
 .legend-item{display:inline-flex;align-items:center;gap:5px}
 .legend-swatch{width:11px;height:11px;border-radius:3px;border:1px solid transparent;display:inline-block}
-.matrix-groups{display:grid;gap:12px}
-.os-group{background:var(--paper);border:1px solid var(--border);border-radius:5px;padding:13px 15px}
-.os-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #ECE8DF}
-.os-title{font-weight:700;font-size:13px;display:flex;align-items:center;gap:8px}
-.os-stats{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font:11px var(--mono);color:var(--muted)}
+.matrix-groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:stretch}
+.os-group{background:var(--paper);border:1px solid var(--border);border-radius:5px;padding:13px 14px;display:flex;flex-direction:column}
+.os-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #ECE8DF}
+.os-title{font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px}
+.os-stats{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font:10px var(--mono);color:var(--muted)}
 .os-stats b{color:var(--ink);font-weight:600}
-.runner-matrix{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px}
+.runner-matrix{display:grid;grid-template-columns:repeat(auto-fill,minmax(94px,1fr));gap:7px;align-content:start}
 .runner-tile{
-  height:62px;padding:7px 9px;border-radius:5px;border:1px solid transparent;
+  height:58px;padding:6px 8px;border-radius:5px;border:1px solid transparent;
   display:flex;flex-direction:column;justify-content:space-between;text-align:left;
   font-family:var(--sans);transition:border-color .15s,filter .15s;
 }
@@ -269,6 +266,7 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
 
 @media(max-width:1024px){
   .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .matrix-groups{grid-template-columns:1fr}
   .lower-grid{grid-template-columns:1fr}
   .settings-shell{grid-template-columns:1fr}
   .group-nav{display:flex;overflow-x:auto}
@@ -444,12 +442,28 @@ function badge(label, cls) {
   return \`<span class="badge \${cls || "muted"}"><span class="dot"></span>\${esc(label)}</span>\`;
 }
 
-function renderQuotaDimensions(quota) {
+function renderQuotaDimensions(provider, runners) {
+  const quota = provider?.quota;
   const dims = quota?.dimensions || [];
+  const pools = Array.isArray(provider?.shared_pools) ? provider.shared_pools : [];
+  const primaryPool = pools[0] || null;
+  const poolOccupied = primaryPool ? Number(primaryPool.active || 0) + Number(primaryPool.reserved || 0) : 0;
+  const poolLimit = primaryPool ? Number(primaryPool.limit || 0) : 0;
+  const poolSpecSet = new Set(Array.isArray(primaryPool?.spec_ids) ? primaryPool.spec_ids : []);
+
+  const specState = (sid) => {
+    const list = (runners || []).filter((r) => r.provider_id === provider.provider_id && r.spec_id === sid);
+    const states = list.map(normalizeMatrixState);
+    if (states.includes("busy")) return "busy";
+    if (states.includes("constrained")) return "constrained";
+    if (states.includes("idle")) return "idle";
+    return "offline";
+  };
+
   if (!dims.length) {
     return \`<div class="quota-block"><div class="quota-hdr"><span>配额状态</span><strong>\${esc(quota?.status || "unknown")}</strong></div></div>\`;
   }
-  return \`<div class="quota-block">\${dims.map((d) => {
+  return \`<div class="quota-block">\${dims.map((d, idx) => {
     const limit = Number(d.limit || 0);
     const used = Number(d.used || 0);
     const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
@@ -459,8 +473,18 @@ function renderQuotaDimensions(quota) {
       : d.scope === "spec" && d.spec_id
         ? [d.spec_id]
         : [];
-    const specsRow = boundSpecs.length
-      ? \`<div class="quota-specs">\${boundSpecs.map((s) => \`<span class="quota-spec-pill">\${esc(s)}</span>\`).join("")}</div>\`
+    const poolPill = idx === 0 && primaryPool
+      ? \`<span class="pool-badge" title="\${esc(primaryPool.name || primaryPool.pool_id)}">共享并发 \${poolOccupied}/\${poolLimit}</span>\`
+      : "";
+    const specPills = boundSpecs.map((s) => {
+      if (poolSpecSet.has(s)) {
+        const st = specState(s);
+        return \`<span class="pool-chip st-\${st}" title="\${esc(s)}：\${esc(MATRIX_LABELS[st])}">\${esc(s)}</span>\`;
+      }
+      return \`<span class="quota-spec-pill">\${esc(s)}</span>\`;
+    }).join("");
+    const specsRow = (poolPill || specPills)
+      ? \`<div class="quota-specs">\${poolPill}\${specPills}</div>\`
       : "";
     return \`<div class="quota-row">
       <div class="quota-hdr"><span>\${esc(d.name || "quota")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(d.unit || "")}</strong></div>
@@ -483,29 +507,6 @@ function normalizeMatrixState(r) {
   const ms = String(r?.matrix_state || "").toLowerCase();
   if (ms === "idle" || ms === "busy" || ms === "constrained" || ms === "offline") return ms;
   return "offline";
-}
-
-function renderSharedPoolsBlock(provider, runners) {
-  const pools = Array.isArray(provider.shared_pools) ? provider.shared_pools : [];
-  if (!pools.length) return "";
-  return pools.map((pool) => {
-    const limit = Number(pool.limit || 0);
-    const occupied = Number(pool.active || 0) + Number(pool.reserved || 0);
-    const specIds = Array.isArray(pool.spec_ids) ? pool.spec_ids : [];
-    const chips = specIds.map((sid) => {
-      const specRunners = runners.filter((r) => r.provider_id === provider.provider_id && r.spec_id === sid);
-      const states = specRunners.map(normalizeMatrixState);
-      let st = "offline";
-      if (states.includes("busy")) st = "busy";
-      else if (states.includes("constrained")) st = "constrained";
-      else if (states.includes("idle")) st = "idle";
-      return \`<span class="pool-chip st-\${st}">\${esc(sid)}：\${esc(MATRIX_LABELS[st])}</span>\`;
-    }).join("");
-    return \`<div class="pool-block">
-      <div class="pool-hdr"><span>\${esc(pool.name || pool.pool_id || "共享并发")}</span><strong>\${occupied} / \${limit}</strong></div>
-      <div class="pool-specs">\${chips}</div>
-    </div>\`;
-  }).join("");
 }
 
 function computeEffectiveCapacity(providers) {
@@ -597,8 +598,7 @@ function renderObserve() {
             </div>
             \${!p.enabled ? badge("已停用", "muted") : badge(p.status === "ready" ? "允许供给" : p.status, p.status === "ready" ? "good" : "warn")}
           </div>
-          \${renderQuotaDimensions(p.quota)}
-          \${renderSharedPoolsBlock(p, runners)}
+          \${renderQuotaDimensions(p, runners)}
           <div class="spec-list">
             \${(p.specs || []).length ? p.specs.map((s) => \`
               <div class="spec-item">
