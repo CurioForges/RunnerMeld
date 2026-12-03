@@ -1,54 +1,69 @@
 # RunnerMeld
 
-Quota-aware, auto-hibernating Runner host management built on [Atelier Kernel](https://git.curioforge.top/Atelier/core-kernel).
+Heterogeneous compute supply and runner availability control system built on [Atelier Kernel](https://git.curioforge.top/Atelier/core-kernel) — **not a secondary scheduler**.
 
-RunnerMeld manages **when pre-registered Runner hosts run and when they stop** — stepping in only when **free quota runs low** or **no jobs need execution** (plus waking hosts when queued jobs arrive). Runner registration and job execution remain 100% pass-through via Gitea's native runner mechanism.
+RunnerMeld decouples **resident native Runner daemons** from **on-demand compute resource lifecycles**, and strictly enforces a **Single Source of Truth** model over Atelier Kernel's Storage Hub (`kernel.storage`).
 
-> **Project status:** early design and scaffolding. The v1 contract is a design baseline, not a claim of production readiness or working provider integrations.
+> **Project status:** early design and scaffolding. The v1 architecture contract is a design baseline, not a claim of production readiness or working provider integrations.
 
 ## Architecture
 
 ```text
-Gitea (native workflow queue & native act_runner connection)
-   ▲                                            │
-   │ native runner online / job execution       │ read-only queue & runner busy state
-   │ (pass-through, pre-registered on host)     ▼
-managed runner hosts  ◄── start / stop ── runner_cluster ◄── admission ── runner_web
-   ▲                                            ▲                            ▲
-   └─────── provider_a / provider_b ────────────┴───── full snapshots ───────┘
+                       ┌──────────────────────┐
+                       │         web          │
+                       │  Stateless Display · │
+                       │  Config · Commands   │
+                       └───┬──────────────┬───┘
+            manage runners │              │ configure & toggle supply
+                           ▼              ▼
+┌────────────────────────────┐          ┌────────────────────────────┐
+│          cluster           │─────────▶│     provider_<vendor>      │
+│  Owns: logical runners &   │ create / │  Owns: specs, compute      │
+│  execution sessions        │ access / │  resources & native quota  │
+└──────┬──────────────┬──────┘ release  └──────┬──────────────┬──────┘
+       │              │                        │              │
+       │              ▼                        ▼              │
+       │        ┌────────────────────────────────────┐        │
+       │        │   Atelier Kernel Storage Hub       │        │
+       │        │  store_cluster · store_provider_*  │        │
+       │        │ (write-isolated, cross-read SSOT)  │        │
+       │        └────────────────────────────────────┘        │
+       ▼                                                      ▼
+ Gitea native scheduler                             Actual compute resources
+(all online runners visible)                        (on-demand, released idle)
 ```
 
-- **Pass-through Runner plane:** each managed host registers its own native Gitea Runner (`act_runner`) directly. RunnerMeld never touches runner registration tokens or proxies job execution.
-- **Cluster (`runner_cluster`):** observes Gitea queued jobs and runner busy states; wakes a quota-healthy host on demand, drains/switches hosts when free quota hits soft limits, force-stops at hard limits, and hibernates idle hosts after a grace window.
-- **Providers (`provider_<name>`):** encapsulate vendor power APIs (`start_host` / `stop_host`), native free-quota dimensions, soft/hard admission stages, and authoritative reconciliation.
-- **Web (`runner_web`):** observability, provider quota/config view, and scheduling admission toggle — never a job submission API or direct host power switch.
-- **Atelier Kernel:** generic multi-domain runtime and IPC substrate, unmodified for RunnerMeld.
+Core principles:
+
+- **Single Source of Truth (zero state replicas):** every state record is owned and mutated solely by the domain where the change happens (`store_cluster` or `store_provider_<vendor>`). Other domains read authoritative records directly via `storage_query(domain=...)` rather than copying snapshots across domains.
+- **Zero secondary scheduling:** no multi-provider candidate pools, no provider priorities, no cross-provider failover routing, and no secondary label matching. Each logical Runner is statically bound to a single `(provider_id, spec_id)` and independently visible to Gitea's native scheduler.
+- **Spec-level availability reconciliation (`cluster`):** reconciles online `act_runner` daemon counts per `(provider_id, spec_id)` directly from authoritative `spec.allocatable` and target `spec.capacity` records.
+- **Standalone generic compute domains (`provider_<vendor>`):** completely unaware of Gitea, `cluster`, or `web`, implementing an aligned 10-handler compute contract with atomic quota/capacity checks on `create_resource` and `start_resource`.
 
 ## Repository layout
 
 ```text
 src/
-├── runner_web/       # Web observability & configuration domain
-├── runner_cluster/   # Host wake/idle/quota control loop & Gitea read-only observer
-└── provider_mock/    # Development provider skeleton; no real cloud resources
+├── web/              # Single-page UI, unified settings renderer & command issuer (2 handlers)
+├── cluster/          # Runner daemon supervision & availability reconciler (8 handlers)
+└── provider_mock/    # Development generic compute provider skeleton (10 handlers)
 
-docs/                 # Versioned domain and message contracts
-tests/                # Contract and assembly tests
+docs/                 # Architecture design, storage schemas, and handler contracts
+tests/                # Static contract, single-source-of-truth, and assembly tests
 kernel_boot.json      # Development variant assembly
 ```
 
-Each directory directly under `src/` is one independently hosted domain. Add real providers as `src/provider_<name>/`; do not create shared runtime imports between domains.
+Each directory directly under `src/` is one independently hosted domain (`web`, `cluster`, and `provider_<vendor>`). Do not create shared runtime imports between domains.
 
-## Contract
+## Architecture & Contract
 
-The current baseline is [运行器集群契约 v1](docs/运行器集群契约-v1.md). It defines:
+The authoritative design baseline is [架构设计 (v1)](docs/架构设计.md). It defines:
 
-- pass-through native runner registration and read-only Gitea queue/runner observation;
-- snapshot-only state synchronization (`sync_provider` / `get_snapshot`) with `(provider_epoch, revision)` ordering;
-- managed `host_id` lifecycle (`stopped` / `starting` / `running` / `stopping`) and idempotent `operation_id` power controls (`start_host` / `stop_host`);
-- native free-quota dimensions and 4-stage admission (`healthy`, `soft_limit`, `hard_limit`, `blocked`);
-- wake-on-demand, idle hibernation, graceful soft-limit drain, and hard-limit cutoff rules;
-- secret-safe provider configuration via `secret_ref`.
+- Single Source of Truth public read schemas on `kernel.storage` (`store_provider_<vendor>` and `store_cluster`) plus ephemeral `StateChanged` wakeup hints (`kernel.notify`);
+- `(provider_id, spec_id)` availability reconciliation (`drain_all` / `reconcile_capacity`) and `spec.capacity` target concurrency invariants;
+- sidebar-free single-page `web` console with a compact settings toggle, rendering provider-registered declarative schemas (`web.register_settings_schema`) through unified UI widgets and passing edited values straight back to each owning domain;
+- orthogonal, non-overlapping handler definitions for `web` (2 handlers), `cluster` (8 handlers), and `provider_<vendor>` (10 handlers);
+- write-ahead session allocation ledgers and redacted-on-read secret configuration (`secret` widget).
 
 ## Development
 
@@ -76,8 +91,6 @@ python3 -m pip install .runtime/sdk/python/atelier_sdk-<version>-py3-none-any.wh
 .runtime/kernel/atelier-kernel --check ./kernel_boot.json
 ```
 
-The kernel, Python SDK, and Node.js SDK must come from the same compatible release. Do not substitute a Git source checkout for these artifacts.
-
 Run local contract checks:
 
 ```bash
@@ -85,11 +98,11 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q src
 ```
 
-The mock domain is intentionally not connected to a real provider. Secret values must never be placed in `kernel_boot.json`, ordinary domain messages, snapshots, logs, or commits.
+The mock domain is intentionally not connected to a real provider. Secret values must never be placed in `kernel_boot.json`, `store_<domain_id>` records, messages, logs, or commits.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Provider additions must implement the complete aligned 9-Handler contract and pass the shared contract checks without adding vendor-specific logic to `runner_cluster`.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Provider additions must implement the complete aligned 10-handler compute contract and public `store_provider_<vendor>` schemas without introducing Gitea/Runner concepts or multi-copy snapshot caches.
 
 ## Security
 
@@ -97,4 +110,4 @@ See [SECURITY.md](SECURITY.md). Do not disclose vulnerabilities or credentials i
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE). See also [NOTICE](NOTICE).

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "runner-meld"
 version = "0.1.0.dev0"
-description = "Heterogeneous, quota-aware ephemeral Runner infrastructure built on Atelier Kernel"
+description = "Heterogeneous compute supply and runner availability control system built on Atelier Kernel"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -30,4 +30,4 @@ Issues = "https://github.com/CurioForges/RunnerMeld/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["runner_web*", "runner_cluster*", "provider_*"]
+include = ["provider_*"]

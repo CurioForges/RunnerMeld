@@ -1,0 +1,14 @@
+{
+  "name": "@runnermeld/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "RunnerMeld stateless Web console and unified declarative settings host (Atelier Kernel Node.js domain)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node domain.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

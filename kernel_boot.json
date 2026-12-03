@@ -3,13 +3,10 @@
   "project_root": "./data",
   "domains": [
     {
-      "domain_id": "runner_web",
-      "command": "python3",
-      "args": ["-m", "runner_web.domain"],
-      "working_dir": ".",
-      "env": {
-        "PYTHONPATH": "src"
-      },
+      "domain_id": "web",
+      "command": "node",
+      "args": ["domain.mjs"],
+      "working_dir": "src/web",
       "ports": [
         {
           "name": "http",
@@ -19,9 +16,16 @@
       "auto_restart": true
     },
     {
-      "domain_id": "runner_cluster",
+      "domain_id": "cluster",
+      "command": "./target/debug/runnermeld-cluster.exe",
+      "args": [],
+      "working_dir": "src/cluster",
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_mock",
       "command": "python3",
-      "args": ["-m", "runner_cluster.domain"],
+      "args": ["-m", "provider_mock.domain"],
       "working_dir": ".",
       "env": {
         "PYTHONPATH": "src"
@@ -29,9 +33,59 @@
       "auto_restart": true
     },
     {
-      "domain_id": "provider_mock",
+      "domain_id": "provider_cnb",
       "command": "python3",
-      "args": ["-m", "provider_mock.domain"],
+      "args": ["-m", "provider_cnb.domain"],
+      "working_dir": ".",
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_circleci",
+      "command": "python3",
+      "args": ["-m", "provider_circleci.domain"],
+      "working_dir": ".",
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_codemagic",
+      "command": "python3",
+      "args": ["-m", "provider_codemagic.domain"],
+      "working_dir": ".",
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_azure_pipelines",
+      "command": "python3",
+      "args": ["-m", "provider_azure_pipelines.domain"],
+      "working_dir": ".",
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_getmac",
+      "command": "python3",
+      "args": ["-m", "provider_getmac.domain"],
+      "working_dir": ".",
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_local",
+      "command": "python3",
+      "args": ["-m", "provider_local.domain"],
       "working_dir": ".",
       "env": {
         "PYTHONPATH": "src"
