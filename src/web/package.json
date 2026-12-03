@@ -10,5 +10,8 @@
   "scripts": {
     "start": "node domain.mjs",
     "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "atelier-sdk": "https://git.curioforge.top/Atelier/core-kernel/releases/download/v0.0.4/atelier-sdk-0.0.4.tgz"
   }
 }
