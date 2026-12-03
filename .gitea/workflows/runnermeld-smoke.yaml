@@ -1,18 +1,16 @@
-name: RunnerMeld Live Dispatch Smoke
+name: RunnerMeld CNB Live Smoke
 on:
   push:
     branches:
       - test/runnermeld-dispatch
-  workflow_dispatch:
 
 jobs:
-  smoke-windows:
-    runs-on: windows-x64
+  smoke-cnb:
+    runs-on: linux
     steps:
-      - name: Verify RunnerMeld Native Dispatch
+      - name: Verify CNB On-Demand Workspace Lifecycle
         shell: pwsh
         run: |
-          Write-Host "RunnerMeld live job started at $(Get-Date -Format o)"
-          Write-Host "Host: $env:COMPUTERNAME | Runner: $env:RUNNER_NAME"
-          Start-Sleep -Seconds 6
-          Write-Host "RunnerMeld live job completed cleanly!"
+          Write-Host "CNB smoke job started at $(Get-Date -Format o)"
+          Start-Sleep -Seconds 25
+          Write-Host "CNB smoke job completed!"
