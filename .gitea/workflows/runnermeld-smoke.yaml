@@ -1,10 +1,19 @@
-name: RunnerMeld Verify runner-azure-pipelines-macos-arm64-01
+name: CNB Real Cloud Bridge Verify (20261203-145904)
 on:
   push:
     branches: [test/runnermeld-dispatch]
 jobs:
-  smoke:
-    runs-on: macos-arm64
+  verify-cnb:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [linux-x64, linux-arm64]
+    runs-on: ${{ matrix.arch }}
     steps:
-      - name: Echo runner verification
-        run: echo "Verified runner-azure-pipelines-macos-arm64-01 (macos-arm64) at 20261203-132646"
+      - name: Verify real cloud Linux environment
+        shell: bash
+        run: |
+          echo "=== REAL CLOUD HOST CHECK (20261203-145904) ==="
+          uname -a
+          rustc --version
+          cargo --version
