@@ -1,4 +1,4 @@
-name: RunnerMeld Verify runner-azure-pipelines-macos-arm64-01
+name: RunnerMeld Verify runner-getmac-macos-arm64-01
 on:
   push:
     branches: [test/runnermeld-dispatch]
@@ -7,4 +7,4 @@ jobs:
     runs-on: macos-arm64
     steps:
       - name: Echo runner verification
-        run: echo "Verified runner-azure-pipelines-macos-arm64-01 (macos-arm64) at 20261203-125419"
+        run: echo "Verified runner-getmac-macos-arm64-01 (macos-arm64) at 20261203-130634"
