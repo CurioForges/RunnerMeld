@@ -367,15 +367,18 @@ class AzurePipelinesComputeProvider:
 
         raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
         startup_script = str(data.get("startup_script") or "").strip()
-        run_vars: dict[str, dict[str, Any]] = {}
-        for k, v in raw_env.items():
-            ks = str(k)
-            run_vars[ks] = {"value": str(v), "isSecret": ("TOKEN" in ks.upper() or "SECRET" in ks.upper())}
+        tpl_params: dict[str, Any] = {"vmImage": vm_image}
+        if raw_env:
+            if raw_env.get("RM_ENDPOINT"):
+                tpl_params["rmEndpoint"] = str(raw_env["RM_ENDPOINT"])
+            if raw_env.get("RM_TOKEN"):
+                tpl_params["rmToken"] = str(raw_env["RM_TOKEN"])
+            if raw_env.get("RM_LABELS"):
+                tpl_params["rmLabels"] = str(raw_env["RM_LABELS"])
+            if raw_env.get("RM_INSTANCE_NAME"):
+                tpl_params["rmInstanceName"] = str(raw_env["RM_INSTANCE_NAME"])
         if startup_script:
-            run_vars["RM_BOOTSTRAP_B64"] = {
-                "value": base64.b64encode(startup_script.encode("utf-8")).decode("ascii"),
-                "isSecret": False,
-            }
+            tpl_params["rmBootstrapB64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
 
         try:
             try:
@@ -383,8 +386,7 @@ class AzurePipelinesComputeProvider:
                     project,
                     pipe_id,
                     branch=branch,
-                    template_parameters={"vmImage": vm_image},
-                    variables=run_vars or None,
+                    template_parameters=tpl_params,
                 )
             except AzurePipelinesApiError as exc:
                 if exc.status_code == 400 and "Unexpected parameter" in str(exc):
@@ -393,7 +395,6 @@ class AzurePipelinesComputeProvider:
                         pipe_id,
                         branch=branch,
                         template_parameters=None,
-                        variables=run_vars or None,
                     )
                 else:
                     raise

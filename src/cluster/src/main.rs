@@ -88,6 +88,7 @@ struct ClusterState {
     runners: HashMap<String, RunnerRecord>,
     allocations: HashMap<String, AllocationRecord>,
     op_dedup: HashMap<String, Value>,
+    failed_job_cooldowns: HashMap<(u64, String), tokio::time::Instant>,
     daemons: DaemonManager,
 }
 
@@ -109,6 +110,7 @@ impl ClusterService {
                     runners: HashMap::new(),
                     allocations: HashMap::new(),
                     op_dedup: HashMap::new(),
+                    failed_job_cooldowns: HashMap::new(),
                     daemons: DaemonManager::new(),
                 }),
                 reconcile_lock: Mutex::new(()),
@@ -1308,7 +1310,10 @@ impl ClusterService {
 
         let mut to_dispatch: Vec<(String, GiteaActionJob)> = Vec::new();
         {
-            let st = self.state.lock().await;
+            let mut st = self.state.lock().await;
+            let now_inst = tokio::time::Instant::now();
+            st.failed_job_cooldowns.retain(|_, exp| *exp > now_inst);
+
             let active_job_ids: HashSet<u64> = st
                 .allocations
                 .values()
@@ -1329,6 +1334,9 @@ impl ClusterService {
                             && r.matrix_state == "idle"
                             && r.active_allocation_id.is_none()
                             && !claimed_runners.contains(&r.runner_id)
+                            && !st
+                                .failed_job_cooldowns
+                                .contains_key(&(job.id, r.provider_id.clone()))
                             && job.labels.iter().all(|jl| {
                                 r.labels.iter().any(|rl| rl.eq_ignore_ascii_case(jl))
                             })
@@ -1493,6 +1501,13 @@ impl ClusterService {
         }
 
         let Some(res_id) = resource_id else {
+            {
+                let mut st = self.state.lock().await;
+                st.failed_job_cooldowns.insert(
+                    (job.id, provider_id.clone()),
+                    tokio::time::Instant::now() + Duration::from_secs(600),
+                );
+            }
             self.handle_task_finished(runner_id, "cloud create_resource failed").await;
             return;
         };
