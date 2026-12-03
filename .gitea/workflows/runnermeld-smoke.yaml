@@ -1,22 +1,14 @@
-name: Cloud Bridge Verify CircleCI + Codemagic (20261203-175411)
+name: Cloud Bridge Verify Azure macOS (20261203-175926)
 on:
   push:
     branches: [test/runnermeld-dispatch]
 jobs:
-  verify-circleci-win:
-    runs-on: windows-x64
-    steps:
-      - name: Check CircleCI Windows host
-        run: |
-          Write-Output "=== CIRCLECI WINDOWS (20261203-175411) ==="
-          [System.Environment]::OSVersion.VersionString
-          hostname
-  verify-codemagic-mac:
+  verify-azure-mac:
     runs-on: macos-arm64
     steps:
-      - name: Check Codemagic macOS M2 host
+      - name: Check Azure Pipelines macOS host
         shell: bash
         run: |
-          echo "=== CODEMAGIC MACOS (20261203-175411) ==="
+          echo "=== AZURE PIPELINES MACOS (20261203-175926) ==="
           uname -a
           sysctl -n machdep.cpu.brand_string
