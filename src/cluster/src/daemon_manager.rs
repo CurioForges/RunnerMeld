@@ -71,7 +71,7 @@ pub async fn ensure_runner_config_vfs(
         })
         .collect();
     let yaml = format!(
-        "log:\n  level: debug\nrunner:\n  file: .runner\n  capacity: 1\n  labels:\n{}\ncache:\n  enabled: false\n",
+        "log:\n  level: debug\nrunner:\n  file: .runner\n  capacity: 1\n  fetch_interval: 10s\n  fetch_timeout: 15s\n  labels:\n{}\ncache:\n  enabled: false\n",
         formatted_labels.join("\n")
     );
     let vpath = format!("vfs://runners/{runner_id}/config.yaml");
@@ -223,6 +223,7 @@ impl DaemonManager {
             }
 
             self.children.insert(runner_id.to_string(), child);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             Ok(())
         } else {
             self.stop_daemon(runner_id).await;
