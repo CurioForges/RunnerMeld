@@ -1,19 +1,22 @@
-name: CNB Real Cloud Bridge Verify (20261203-145904)
+name: Cloud Bridge Verify CircleCI + Codemagic (20261203-175411)
 on:
   push:
     branches: [test/runnermeld-dispatch]
 jobs:
-  verify-cnb:
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [linux-x64, linux-arm64]
-    runs-on: ${{ matrix.arch }}
+  verify-circleci-win:
+    runs-on: windows-x64
     steps:
-      - name: Verify real cloud Linux environment
+      - name: Check CircleCI Windows host
+        run: |
+          Write-Output "=== CIRCLECI WINDOWS (20261203-175411) ==="
+          [System.Environment]::OSVersion.VersionString
+          hostname
+  verify-codemagic-mac:
+    runs-on: macos-arm64
+    steps:
+      - name: Check Codemagic macOS M2 host
         shell: bash
         run: |
-          echo "=== REAL CLOUD HOST CHECK (20261203-145904) ==="
+          echo "=== CODEMAGIC MACOS (20261203-175411) ==="
           uname -a
-          rustc --version
-          cargo --version
+          sysctl -n machdep.cpu.brand_string
