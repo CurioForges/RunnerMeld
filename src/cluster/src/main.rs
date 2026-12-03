@@ -89,6 +89,7 @@ struct ClusterState {
 struct ClusterService {
     sdk: AtelierDomain,
     state: Mutex<ClusterState>,
+    reconcile_lock: Mutex<()>,
     daemon_tx: UnboundedSender<DaemonEvent>,
 }
 
@@ -105,6 +106,7 @@ impl ClusterService {
                     op_dedup: HashMap::new(),
                     daemons: DaemonManager::new(),
                 }),
+                reconcile_lock: Mutex::new(()),
                 daemon_tx,
             },
             daemon_rx,
@@ -336,6 +338,7 @@ impl ClusterService {
     }
 
     async fn run_reconcile(&self) -> Result<Value, DomainExecutionFailed> {
+        let _reconcile_guard = self.reconcile_lock.lock().await;
         let (active_providers, supply, shared_pools) = self.read_live_supply().await;
         let now = now_iso();
 
