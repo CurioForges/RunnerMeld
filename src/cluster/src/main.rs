@@ -10,7 +10,7 @@ mod reconciler;
 
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed};
 use chrono::Utc;
-use daemon_manager::{runner_work_dir, DaemonEvent, DaemonManager};
+use daemon_manager::{cleanup_permanent_runner_identity, runner_work_dir, DaemonEvent, DaemonManager};
 use reconciler::{
     build_settings_schema, normalize_arch, normalize_os, parse_runner_index, reconcile_runners,
     redacted_config_json, validate_config_update, ClusterConfig, RunnerRecord, SharedPoolSnapshot,
@@ -425,10 +425,10 @@ impl ClusterService {
         }
 
         // Phase 3: Commit created/removed runners, evaluate final states, and sync daemons
-        let (changed_vec, removed_any, total, online) = {
+        let (changed_vec, removed_ids, total, online, admin_token_for_cleanup) = {
             let mut st = self.state.lock().await;
             let mut changed_ids: HashSet<String> = initial_changed.into_iter().collect();
-            let mut removed_any = false;
+            let mut removed_ids: Vec<String> = Vec::new();
 
             for rec in created_records {
                 if !st.runners.contains_key(&rec.runner_id) {
@@ -449,12 +449,13 @@ impl ClusterService {
                     .storage_delete(json!({ "record_id": format!("runner:{rid}") }))
                     .await;
                 if st.runners.remove(rid).is_some() {
-                    removed_any = true;
+                    removed_ids.push(rid.clone());
                     changed_ids.remove(rid);
                 }
             }
 
             let cfg_snap = st.config.clone();
+            let admin_tok = cfg_snap.admin_api_token.clone();
             let pass2 = reconcile_runners(
                 &mut st.runners,
                 &active_providers,
@@ -515,10 +516,29 @@ impl ClusterService {
                 .count();
             let mut changed_vec: Vec<String> = changed_ids.into_iter().collect();
             changed_vec.sort();
-            (changed_vec, removed_any, total, online)
+            (changed_vec, removed_ids, total, online, admin_tok)
         };
 
-        if !changed_vec.is_empty() || removed_any {
+        // Clean up remote Gitea runner records & local `.runner` files for permanently scaled-down runners
+        for rid in &removed_ids {
+            match cleanup_permanent_runner_identity(&gitea_url, &admin_token_for_cleanup, rid).await {
+                Ok(Some(gid)) => {
+                    let _ = self
+                        .sdk
+                        .log("INFO", &format!("Removed scaled-down runner {rid} from Gitea (id={gid})"), json!({}))
+                        .await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = self
+                        .sdk
+                        .log("WARN", &format!("Remote Gitea cleanup for {rid} failed: {e}"), json!({}))
+                        .await;
+                }
+            }
+        }
+
+        if !changed_vec.is_empty() || !removed_ids.is_empty() {
             self.notify_changed("runner", None).await;
         }
 

@@ -10,7 +10,7 @@ use std::{
     process::Stdio,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::mpsc::UnboundedSender,
 };
@@ -83,6 +83,59 @@ pub async fn ensure_runner_config_vfs(
         .and_then(|v| v.as_str())
         .map(ToString::to_string)
         .ok_or_else(|| "内核未返回配置文件 physical_path".to_string())
+}
+
+/// Read numeric Gitea runner ID from `.runner` identity file if present.
+pub fn read_gitea_runner_numeric_id(runner_id: &str) -> Option<u64> {
+    let raw = std::fs::read_to_string(runner_work_dir(runner_id).join(".runner")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("id").and_then(|v| v.as_u64()).filter(|id| *id > 0)
+}
+
+/// On permanent runner scale-down/removal, optionally delete the runner record from Gitea
+/// via `DELETE /api/v1/admin/actions/runners/{id}` (token passed via stdin `-K -`, never in argv)
+/// and clean up the local `.runner` identity file.
+pub async fn cleanup_permanent_runner_identity(
+    gitea_url: &str,
+    admin_api_token: &str,
+    runner_id: &str,
+) -> Result<Option<u64>, String> {
+    let numeric_id = read_gitea_runner_numeric_id(runner_id);
+    let token = admin_api_token.trim();
+    let base = gitea_url.trim().trim_end_matches('/');
+
+    let mut deleted_id = None;
+    if !token.is_empty() && !base.is_empty() {
+        if let Some(gid) = numeric_id {
+            let url = format!("{base}/api/v1/admin/actions/runners/{gid}");
+            let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            let mut child = Command::new("curl")
+                .args(["-sS", "-o", null_sink, "-w", "%{http_code}", "-X", "DELETE", "-K", "-", &url])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("启动 curl 清理远端 Runner 失败: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let cfg_line = format!("header = \"Authorization: token {token}\"\n");
+                let _ = stdin.write_all(cfg_line.as_bytes()).await;
+            }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("等待 curl 清理远端 Runner 失败: {e}"))?;
+            let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if code.starts_with('2') || code == "404" {
+                deleted_id = Some(gid);
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("Gitea 删除 Runner #{gid} 返回 HTTP {code} {stderr}"));
+            }
+        }
+    }
+
+    let _ = tokio::fs::remove_file(runner_work_dir(runner_id).join(".runner")).await;
+    Ok(deleted_id)
 }
 
 pub struct DaemonManager {
