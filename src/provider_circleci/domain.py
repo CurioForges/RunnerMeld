@@ -365,11 +365,19 @@ class CircleCiComputeProvider:
             self.resources[res_id] = resource
             await self._persist_all_locked()
 
+        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        pipe_params: dict[str, Any] = {"rm_spec_id": spec_id, "rm_resource_class": rc}
+        for k, v in raw_env.items():
+            key_l = str(k).strip().lower()
+            val_s = str(v)
+            if key_l and len(val_s) <= 500:
+                pipe_params[key_l] = val_s
+
         try:
             pipe = await client.trigger_pipeline(
                 project_slug,
                 branch=branch,
-                parameters={"spec_id": spec_id, "resource_class": rc, "resource_id": res_id},
+                parameters=pipe_params,
             )
             pipe_id = str(pipe.get("id") or "").strip()
         except CircleCiApiError as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -294,12 +295,20 @@ class CodemagicComputeProvider:
             self.resources[res_id] = resource
             await self._persist_all_locked()
 
+        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        startup_script = str(data.get("startup_script") or "").strip()
+        env_vars: dict[str, str] = {"RM_RESOURCE_ID": res_id, "RM_CLIENT_REF": client_ref}
+        for k, v in raw_env.items():
+            env_vars[str(k)] = str(v)
+        if startup_script:
+            env_vars["RM_BOOTSTRAP_B64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
+
         try:
             resp = await client.start_build(
                 app_id,
                 wf_id,
                 branch=branch,
-                environment={"variables": {"RUNNERMELD_RESOURCE_ID": res_id, "RUNNERMELD_CLIENT_REF": client_ref}},
+                environment={"variables": env_vars},
             )
             build_id = str(resp.get("buildId") or resp.get("_id") or "").strip()
         except CodemagicApiError as exc:

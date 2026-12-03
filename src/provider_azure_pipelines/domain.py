@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -364,17 +365,36 @@ class AzurePipelinesComputeProvider:
             self.resources[res_id] = resource
             await self._persist_all_locked()
 
+        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        startup_script = str(data.get("startup_script") or "").strip()
+        run_vars: dict[str, dict[str, Any]] = {}
+        for k, v in raw_env.items():
+            ks = str(k)
+            run_vars[ks] = {"value": str(v), "isSecret": ("TOKEN" in ks.upper() or "SECRET" in ks.upper())}
+        if startup_script:
+            run_vars["RM_BOOTSTRAP_B64"] = {
+                "value": base64.b64encode(startup_script.encode("utf-8")).decode("ascii"),
+                "isSecret": False,
+            }
+
         try:
             try:
                 run = await client.run_pipeline(
                     project,
                     pipe_id,
                     branch=branch,
-                    template_parameters={"vmImage": vm_image, "spec_id": spec_id, "resource_id": res_id},
+                    template_parameters={"vmImage": vm_image},
+                    variables=run_vars or None,
                 )
             except AzurePipelinesApiError as exc:
                 if exc.status_code == 400 and "Unexpected parameter" in str(exc):
-                    run = await client.run_pipeline(project, pipe_id, branch=branch, template_parameters=None)
+                    run = await client.run_pipeline(
+                        project,
+                        pipe_id,
+                        branch=branch,
+                        template_parameters=None,
+                        variables=run_vars or None,
+                    )
                 else:
                     raise
             run_id = str(run.get("id") or "").strip()

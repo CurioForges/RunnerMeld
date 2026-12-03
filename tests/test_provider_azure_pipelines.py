@@ -68,8 +68,8 @@ class FakeAzureClient:
         end = datetime(now.year, now.month, 1, 2, 30, 0, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
         return [{"id": 101, "startTime": start, "finishTime": end}]
 
-    async def run_pipeline(self, project, pipeline_id, *, branch="main", template_parameters=None):
-        self.calls.append(("run_pipeline", project, pipeline_id, template_parameters))
+    async def run_pipeline(self, project, pipeline_id, *, branch="main", template_parameters=None, variables=None):
+        self.calls.append(("run_pipeline", project, pipeline_id, template_parameters, variables))
         return {"id": 202, "state": "inProgress", "_links": {"web": {"href": "https://dev.azure.com/curio/runner/_build/results?buildId=202"}}}
 
     async def get_run(self, project, pipeline_id, run_id):

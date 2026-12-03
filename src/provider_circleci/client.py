@@ -131,7 +131,15 @@ class CircleCiClient:
                 "config": {"branch": branch},
                 "checkout": {"branch": branch},
             }
-            return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
+            if parameters:
+                run_body["parameters"] = parameters
+            try:
+                return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
+            except CircleCiApiError as exc:
+                if exc.status_code == 400 and parameters and "Unexpected argument" in str(exc):
+                    run_body.pop("parameters", None)
+                    return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
+                raise
 
         body: dict[str, Any] = {"branch": branch}
         if parameters:
