@@ -1,10 +1,10 @@
-name: RunnerMeld Verify runner-local-windows-x64-01
+name: RunnerMeld Verify runner-cnb-linux-arm64-01
 on:
   push:
     branches: [test/runnermeld-dispatch]
 jobs:
   smoke:
-    runs-on: windows-x64
+    runs-on: linux-arm64
     steps:
       - name: Echo runner verification
-        run: echo "Verified runner-local-windows-x64-01 (windows-x64) at 20261203-123622"
+        run: echo "Verified runner-cnb-linux-arm64-01 (linux-arm64) at 20261203-123725"
