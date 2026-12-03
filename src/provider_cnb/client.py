@@ -168,3 +168,30 @@ class CnbClient:
 
     async def delete_workspace(self, sn: str) -> dict[str, Any]:
         return await self._request("POST", "/workspace/delete", body={"sn": sn})
+
+    async def start_build(
+        self,
+        repo_slug: str,
+        *,
+        branch: str = "main",
+        event: str = "api_trigger_runnermeld",
+        title: str = "Ephemeral compute",
+        config_yaml: str = "",
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        repo = repo_slug.strip("/")
+        body: dict[str, Any] = {
+            "branch": branch,
+            "event": event,
+            "title": title,
+            "sync": "false",
+        }
+        if config_yaml:
+            body["config"] = config_yaml
+        if env:
+            body["env"] = {str(k): str(v) for k, v in env.items()}
+        return await self._request("POST", f"/{repo}/-/build/start", body=body)
+
+    async def stop_build(self, repo_slug: str, sn: str) -> dict[str, Any]:
+        repo = repo_slug.strip("/")
+        return await self._request("POST", f"/{repo}/-/build/stop/{urllib.parse.quote(sn, safe='')}")

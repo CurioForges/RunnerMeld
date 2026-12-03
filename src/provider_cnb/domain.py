@@ -10,6 +10,7 @@ via `/{repo}/-/workspace/start`, issues SSH access descriptors solely via
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -373,9 +374,46 @@ class CnbComputeProvider:
             self.resources[res_id] = resource
             await self._persist_all_locked()
 
+        startup_script = str(data.get("startup_script") or "").strip()
+        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        is_build_mode = bool(startup_script)
+
         # Call CNB Open API outside lock
         try:
-            start_resp = await client.start_workspace(repo, branch=branch)
+            if is_build_mode:
+                arch = str(spec.get("arch") or "x64").lower()
+                cnb_tag = "cnb:arch:arm64:v8" if arch == "arm64" else "cnb:arch:amd64"
+                cpus = int((spec.get("hardware") or {}).get("cpu_cores") or 8)
+                event_name = "api_trigger_compute"
+                build_branch = "main"
+                inline_yaml = (
+                    f"{build_branch}:\n"
+                    f"  {event_name}:\n"
+                    f"    - runner:\n"
+                    f"        tags: {cnb_tag}\n"
+                    f"        cpus: {cpus}\n"
+                    f"      docker:\n"
+                    f"        image: rust:1.85-bookworm\n"
+                    f"      stages:\n"
+                    f"        - name: bootstrap\n"
+                    f"          script: |\n"
+                    f"            set -eu\n"
+                    f"            printf '%s' \"$RM_BOOTSTRAP_B64\" | base64 -d > /tmp/rm_bootstrap.sh\n"
+                    f"            chmod +x /tmp/rm_bootstrap.sh\n"
+                    f"            bash /tmp/rm_bootstrap.sh\n"
+                )
+                build_env = {str(k): str(v) for k, v in raw_env.items()}
+                build_env["RM_BOOTSTRAP_B64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
+                start_resp = await client.start_build(
+                    repo,
+                    branch=build_branch,
+                    event=event_name,
+                    title=f"Compute {spec_id} {res_id}",
+                    config_yaml=inline_yaml,
+                    env=build_env,
+                )
+            else:
+                start_resp = await client.start_workspace(repo, branch=branch)
             sn = str(start_resp.get("sn") or "").strip()
         except CnbApiError as exc:
             async with self.lock:
@@ -387,15 +425,18 @@ class CnbComputeProvider:
             await self._notify_changed("resource", f"res:{res_id}")
             _fail("provider_error", str(exc), retryable=exc.retryable)
 
+        initial_state = "ready" if is_build_mode else "creating"
         async with self.lock:
             res = self.resources[res_id]
+            res["mode"] = "build" if is_build_mode else "workspace"
+            res["state"] = initial_state
             res["provider_instance_ref"] = sn or None
             res["updated_at"] = utc_now()
             await self._persist_all_locked()
             result = {
                 "resource_id": res_id,
                 "spec_id": spec_id,
-                "state": "creating",
+                "state": initial_state,
                 "provider_instance_ref": sn or None,
                 "build_log_url": start_resp.get("buildLogUrl"),
             }
@@ -404,7 +445,8 @@ class CnbComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        self._spawn(self._poll_workspace_ready(res_id, repo, sn))
+        if not is_build_mode:
+            self._spawn(self._poll_workspace_ready(res_id, repo, sn))
         return result
 
     async def _poll_workspace_ready(self, res_id: str, repo: str, sn: str) -> None:
@@ -558,6 +600,8 @@ class CnbComputeProvider:
             if res.get("state") == "released":
                 return {"resource_id": res_id, "state": "released", "idempotent_hit": True}
             sn = res.get("provider_instance_ref")
+            mode = res.get("mode", "workspace")
+            repo = self.config["workspace_repo"]
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
             self._ephemeral_access.pop(res_id, None)
@@ -565,14 +609,20 @@ class CnbComputeProvider:
             client = self._make_client()
 
         if sn and is_configured(self.config):
-            try:
-                await client.stop_workspace(sn)
-            except CnbApiError:
-                pass
-            try:
-                await client.delete_workspace(sn)
-            except CnbApiError as exc:
-                self.sdk.logger.warn(f"CNB delete_workspace({sn}) error: {exc}", component=PROVIDER_ID)
+            if mode == "build":
+                try:
+                    await client.stop_build(repo, sn)
+                except CnbApiError as exc:
+                    self.sdk.logger.warn(f"CNB stop_build({sn}) error: {exc}", component=PROVIDER_ID)
+            else:
+                try:
+                    await client.stop_workspace(sn)
+                except CnbApiError:
+                    pass
+                try:
+                    await client.delete_workspace(sn)
+                except CnbApiError as exc:
+                    self.sdk.logger.warn(f"CNB delete_workspace({sn}) error: {exc}", component=PROVIDER_ID)
 
         async with self.lock:
             res = self.resources[res_id]

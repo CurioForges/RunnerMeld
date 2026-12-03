@@ -138,6 +138,119 @@ pub async fn cleanup_permanent_runner_identity(
     Ok(deleted_id)
 }
 
+/// Minimal Gitea Actions job summary from `GET /api/v1/admin/actions/jobs`.
+#[derive(Clone, Debug)]
+pub struct GiteaActionJob {
+    pub id: u64,
+    pub name: String,
+    pub labels: Vec<String>,
+    pub status: String,
+}
+
+/// Query Gitea global Actions jobs via `GET /api/v1/admin/actions/jobs` using `admin_api_token`
+/// passed strictly on stdin (`curl -K -`), never on the command line or in logs.
+pub async fn list_gitea_actions_jobs(
+    gitea_url: &str,
+    admin_api_token: &str,
+    status_filter: Option<&str>,
+) -> Result<Vec<GiteaActionJob>, String> {
+    let base = gitea_url.trim().trim_end_matches('/');
+    let token = admin_api_token.trim();
+    if base.is_empty() || token.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = match status_filter {
+        Some(st) if !st.is_empty() => format!("{base}/api/v1/admin/actions/jobs?status={st}&limit=50"),
+        _ => format!("{base}/api/v1/admin/actions/jobs?limit=50"),
+    };
+    let mut child = Command::new("curl")
+        .args(["-sS", "--max-time", "12", "-K", "-", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 curl 查询 Gitea 队列失败: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg = format!("header = \"Authorization: token {token}\"\nheader = \"Accept: application/json\"\n");
+        let _ = stdin.write_all(cfg.as_bytes()).await;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("等待 curl 查询 Gitea 队列失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("curl 查询 Gitea 队列失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("解析 Gitea 队列 JSON 失败: {e}"))?;
+    let arr = parsed
+        .get("jobs")
+        .and_then(|v| v.as_array())
+        .or_else(|| parsed.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut jobs = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let status = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let labels: Vec<String> = item
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        jobs.push(GiteaActionJob { id, name, labels, status });
+    }
+    Ok(jobs)
+}
+
+/// Build an ephemeral `act_runner --ephemeral` bootstrap script for cloud compute targets.
+/// Reads `RM_ENDPOINT`, `RM_TOKEN`, `RM_LABELS`, and `RM_INSTANCE_NAME` from environment.
+pub fn build_ephemeral_bootstrap_script(os: &str, arch: &str) -> String {
+    let os_l = os.to_ascii_lowercase();
+    let arch_l = arch.to_ascii_lowercase();
+    if os_l == "windows" {
+        return r#"$ErrorActionPreference = 'Stop'
+$ver = '0.2.13'
+$bin = Join-Path $env:TEMP 'act_runner.exe'
+if (-not (Test-Path $bin)) {
+  Invoke-WebRequest -Uri "https://dl.gitea.com/act_runner/$ver/act_runner-$ver-windows-amd64.exe" -OutFile $bin -TimeoutSec 180
+}
+$labelsHost = (($env:RM_LABELS -split ',') | ForEach-Object { "$($_.Trim()):host" }) -join ','
+& $bin register --no-interactive --instance $env:RM_ENDPOINT --token $env:RM_TOKEN --name $env:RM_INSTANCE_NAME --labels $labelsHost --ephemeral
+& $bin daemon
+"#
+        .to_string();
+    }
+    let dl_os = if os_l == "macos" { "darwin" } else { "linux" };
+    let dl_arch = if arch_l == "arm64" { "arm64" } else { "amd64" };
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+VER="0.2.13"
+WORK="$(mktemp -d /tmp/rm-runner-XXXXXX)"
+cd "$WORK"
+BIN="$WORK/act_runner"
+curl -fsSL "https://dl.gitea.com/act_runner/$VER/act_runner-$VER-{dl_os}-{dl_arch}" -o "$BIN"
+chmod +x "$BIN"
+LABELS_HOST="$(echo "$RM_LABELS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sed 's/$/:host/' | paste -sd ',' -)"
+"$BIN" register --no-interactive --instance "$RM_ENDPOINT" --token "$RM_TOKEN" --name "$RM_INSTANCE_NAME" --labels "$LABELS_HOST" --ephemeral
+"$BIN" daemon
+"#
+    )
+}
+
 pub struct DaemonManager {
     children: HashMap<String, Child>,
 }
