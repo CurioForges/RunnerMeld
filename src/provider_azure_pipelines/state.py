@@ -427,6 +427,37 @@ def evaluate_dimension_stage(dim: dict[str, Any]) -> tuple[str, str | None]:
     return "healthy", None
 
 
+def compute_shared_pools(
+    cfg: dict[str, Any],
+    specs: dict[str, dict[str, Any]],
+    resources: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    spec_ids = sorted(specs.keys())
+    if not spec_ids:
+        return []
+    reserved = 0
+    active = 0
+    for res in resources.values():
+        if res.get("spec_id") not in specs:
+            continue
+        st = res.get("state")
+        if st in ("creating", "starting"):
+            reserved += 1
+        elif st in ("ready", "stopping", "releasing", "uncertain"):
+            active += 1
+    limit = max(1, int(cfg.get("shared_concurrency_limit", 1)))
+    return [
+        {
+            "pool_id": "azure-hosted-free",
+            "name": "Microsoft-hosted 共享并发",
+            "limit": limit,
+            "active": active,
+            "reserved": reserved,
+            "spec_ids": spec_ids,
+        }
+    ]
+
+
 def recompute_spec_admission(
     cfg: dict[str, Any],
     quota: dict[str, Any],
@@ -441,6 +472,9 @@ def recompute_spec_admission(
             if sid in active_by_spec:
                 active_by_spec[sid] += 1
 
+    shared_pools = compute_shared_pools(cfg, specs, resources)
+    pool_id = shared_pools[0]["pool_id"] if shared_pools else None
+
     configured = is_configured(cfg)
     quota_status = str(quota.get("status") or "unknown")
     dimensions = quota.get("dimensions") if isinstance(quota.get("dimensions"), list) else []
@@ -448,6 +482,7 @@ def recompute_spec_admission(
     any_allocatable = False
     for sid, spec in specs.items():
         spec["active_count"] = active_by_spec.get(sid, 0)
+        spec["pool_id"] = pool_id
         spec["updated_at"] = now
 
         if not cfg.get("enabled", True):
@@ -506,5 +541,6 @@ def recompute_spec_admission(
         "enabled": bool(cfg["enabled"]),
         "status": provider_status,
         "status_reason": status_reason,
+        "shared_pools": shared_pools,
         "updated_at": now,
     }

@@ -168,6 +168,7 @@ export class KernelBridge {
         enabled: Boolean(meta.enabled),
         status: meta.status || "ready",
         status_reason: meta.status_reason ?? null,
+        shared_pools: Array.isArray(meta.shared_pools) ? meta.shared_pools : [],
         updated_at: meta.updated_at ?? null,
         specs,
         quota,

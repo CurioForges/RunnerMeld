@@ -324,6 +324,21 @@ class AzurePipelinesComputeProvider:
                 _fail(code, f"规格 '{spec_id}' 当前不可分配: {reason}")
             if int(spec["active_count"]) >= int(spec["capacity"]):
                 _fail("capacity_unavailable", f"规格 '{spec_id}' 并发容量已达上限", retryable=True)
+            for pool in self.meta.get("shared_pools") or []:
+                if spec_id in (pool.get("spec_ids") or []):
+                    occupied = int(pool.get("active", 0)) + int(pool.get("reserved", 0))
+                    limit = int(pool.get("limit", 1))
+                    if occupied >= limit:
+                        _fail(
+                            "capacity_unavailable",
+                            f"共享并发池 '{pool.get('pool_id')}' 已满 ({occupied}/{limit})",
+                            retryable=True,
+                            details={
+                                "pool_id": pool.get("pool_id"),
+                                "limit": limit,
+                                "occupied": occupied,
+                            },
+                        )
 
             project = self.config["project"]
             pipe_id = self.config["pipeline_id"]
@@ -493,24 +508,34 @@ class AzurePipelinesComputeProvider:
             await self._persist_all_locked()
             client = self._make_client()
 
+        release_uncertain_err: str | None = None
         if run_id and is_configured(self.config):
             try:
                 await client.cancel_build(project, run_id)
             except AzurePipelinesApiError as exc:
                 self.sdk.logger.warn(f"Azure Pipelines cancel_build({run_id}) error: {exc}", component=PROVIDER_ID)
+                if exc.retryable:
+                    release_uncertain_err = str(exc)
 
         async with self.lock:
             res = self.resources[res_id]
-            res["state"] = "released"
-            res["updated_at"] = utc_now()
-            await self._persist_all_locked()
-            result = {"resource_id": res_id, "state": "released"}
-            rec = {"operation_id": op_id, "action": "release_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            if release_uncertain_err is not None:
+                res["state"] = "uncertain"
+                res["last_error"] = release_uncertain_err
+                res["updated_at"] = utc_now()
+                await self._persist_all_locked()
+                result = {"resource_id": res_id, "state": "uncertain"}
+            else:
+                res["state"] = "released"
+                res["updated_at"] = utc_now()
+                await self._persist_all_locked()
+                result = {"resource_id": res_id, "state": "released"}
+                rec = {"operation_id": op_id, "action": "release_resource", "result": result, "updated_at": utc_now()}
+                self.op_dedup[op_id] = rec
+                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if is_configured(self.config):
+        if release_uncertain_err is None and is_configured(self.config):
             self._spawn(self._post_release_quota_refresh())
         return result
 

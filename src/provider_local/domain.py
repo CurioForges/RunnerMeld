@@ -287,6 +287,17 @@ class LocalComputeProvider:
                     f"规格 '{spec_id}' 并发槽位已满 ({spec['active_count']}/{spec['capacity']})",
                     retryable=True,
                 )
+            for pool in self.meta.get("shared_pools") or []:
+                if spec_id in (pool.get("spec_ids") or []):
+                    occupied = int(pool.get("active", 0)) + int(pool.get("reserved", 0))
+                    limit = int(pool.get("limit", 1))
+                    if occupied >= limit:
+                        _fail(
+                            "capacity_unavailable",
+                            f"本机共享并发槽池 '{pool.get('pool_id')}' 已满 ({occupied}/{limit})",
+                            retryable=True,
+                            details={"pool_id": pool.get("pool_id"), "limit": limit, "occupied": occupied},
+                        )
 
             res_id = f"loc-{uuid.uuid4().hex[:8]}"
             now = utc_now()

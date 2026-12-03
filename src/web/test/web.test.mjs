@@ -234,6 +234,9 @@ test("WebHttpServer serves sidebar-free CurioForge UI, stateless overview, setti
     assert.ok(html.includes('id="btn-settings"'), "Compact settings toggle button must be present");
     assert.ok(!html.includes('class="sidebar"'), "Left dark sidebar must not exist");
     assert.ok(!html.includes("btn-toggle-offline-providers"), "Offline domain toggle button must not exist");
+    assert.ok(!html.includes('id="btn-register-runner"'), "Manual register runner button must be removed");
+    assert.ok(html.includes("runner-matrix"), "OS-grouped runner status matrix must be present");
+    assert.ok(html.includes("st-constrained"), "4-state matrix styles must be present");
 
     // 2. Stateless overview reads directly from authoritative tables
     const ovRes = await fetch(`${base}/api/overview`);

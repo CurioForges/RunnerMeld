@@ -10,14 +10,19 @@ mod reconciler;
 
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed};
 use chrono::Utc;
-use daemon_manager::{DaemonEvent, DaemonManager};
+use daemon_manager::{runner_work_dir, DaemonEvent, DaemonManager};
 use reconciler::{
-    build_settings_schema, reconcile_runners, redacted_config_json, validate_config_update,
-    ClusterConfig, RunnerRecord, SpecSupply,
+    build_settings_schema, normalize_arch, normalize_os, parse_runner_index, reconcile_runners,
+    redacted_config_json, validate_config_update, ClusterConfig, RunnerRecord, SharedPoolSnapshot,
+    SpecSupply,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     Mutex,
@@ -196,11 +201,19 @@ impl ClusterService {
         }
     }
 
-    /// Read authoritative supply status directly from each active `store_provider_*` table.
-    async fn read_live_supply(&self) -> HashMap<(String, String), SpecSupply> {
+    /// Read authoritative supply status & shared concurrency pools directly from each active `store_provider_*` table.
+    async fn read_live_supply(
+        &self,
+    ) -> (
+        HashSet<String>,
+        HashMap<(String, String), SpecSupply>,
+        HashMap<(String, String), SharedPoolSnapshot>,
+    ) {
+        let mut active_set = HashSet::new();
         let mut supply_map = HashMap::new();
+        let mut shared_pools = HashMap::new();
         let Ok(rt) = self.sdk.query_runtime(json!({})).await else {
-            return supply_map;
+            return (active_set, supply_map, shared_pools);
         };
 
         let mut active_providers = Vec::new();
@@ -237,20 +250,36 @@ impl ClusterService {
         }
 
         for pid in active_providers {
-            let meta_ok = match self
+            active_set.insert(pid.clone());
+            let mut meta_ok = false;
+            let mut display_name = pid.clone();
+            let mut spec_to_pool: HashMap<String, String> = HashMap::new();
+
+            if let Ok(res) = self
                 .sdk
                 .storage_query(json!({ "domain": pid, "record_id": "state" }))
                 .await
             {
-                Ok(res) => extract_rows(&res)
-                    .first()
-                    .map(|m| {
-                        m.get("enabled").and_then(Value::as_bool).unwrap_or(false)
-                            && m.get("status").and_then(Value::as_str).unwrap_or("") != "disabled"
-                    })
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
+                if let Some(m) = extract_rows(&res).first() {
+                    meta_ok = m.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                        && m.get("status").and_then(Value::as_str).unwrap_or("") != "disabled";
+                    if let Some(dn) = m.get("display_name").and_then(Value::as_str) {
+                        if !dn.trim().is_empty() {
+                            display_name = dn.trim().to_string();
+                        }
+                    }
+                    if let Some(arr) = m.get("shared_pools").and_then(Value::as_array) {
+                        for pval in arr {
+                            if let Ok(pool) = serde_json::from_value::<SharedPoolSnapshot>(pval.clone()) {
+                                for s in &pool.spec_ids {
+                                    spec_to_pool.insert(s.clone(), pool.pool_id.clone());
+                                }
+                                shared_pools.insert((pid.clone(), pool.pool_id.clone()), pool);
+                            }
+                        }
+                    }
+                }
+            }
 
             if let Ok(res) = self
                 .sdk
@@ -261,9 +290,27 @@ impl ClusterService {
                     let Some(sid) = spec.get("spec_id").and_then(Value::as_str) else {
                         continue;
                     };
+                    let os = spec.get("os").and_then(Value::as_str).unwrap_or("");
+                    let arch = spec.get("arch").and_then(Value::as_str).unwrap_or("");
+                    let gpu = spec
+                        .get("hardware")
+                        .and_then(|h| h.get("gpu"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let pool_id = spec
+                        .get("pool_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| spec_to_pool.get(sid).cloned());
                     supply_map.insert(
                         (pid.clone(), sid.to_string()),
                         SpecSupply {
+                            provider_id: pid.clone(),
+                            provider_display_name: display_name.clone(),
+                            spec_id: sid.to_string(),
+                            os: normalize_os(os, sid),
+                            arch: normalize_arch(arch, sid),
+                            gpu,
                             provider_enabled: meta_ok,
                             spec_enabled: spec.get("enabled").and_then(Value::as_bool).unwrap_or(false),
                             allocatable: spec.get("allocatable").and_then(Value::as_bool).unwrap_or(false),
@@ -272,24 +319,150 @@ impl ClusterService {
                                 .and_then(Value::as_str)
                                 .unwrap_or("blocked")
                                 .to_string(),
+                            allocatable_reason: spec
+                                .get("allocatable_reason")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
                             capacity: spec.get("capacity").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            active_count: spec.get("active_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            pool_id,
                         },
                     );
                 }
             }
         }
 
-        supply_map
+        (active_set, supply_map, shared_pools)
     }
 
     async fn run_reconcile(&self) -> Result<Value, DomainExecutionFailed> {
-        let supply = self.read_live_supply().await;
+        let (active_providers, supply, shared_pools) = self.read_live_supply().await;
         let now = now_iso();
-        let (changed, total, online) = {
+
+        // Phase 1: Plan auto-creates, scale-downs, and state transitions
+        let (to_create, to_remove, initial_changed, native_mode, runner_bin, gitea_url, default_token) = {
             let mut st = self.state.lock().await;
-            let changed = reconcile_runners(&mut st.runners, &supply, &now);
-            let native_mode = st.config.runner_mode == "native";
-            let runner_bin = st.config.runner_binary.clone();
+            let cfg_snap = st.config.clone();
+            let outcome = reconcile_runners(
+                &mut st.runners,
+                &active_providers,
+                &supply,
+                &shared_pools,
+                &cfg_snap,
+                &now,
+            );
+            (
+                outcome.to_create,
+                outcome.to_remove,
+                outcome.changed,
+                cfg_snap.runner_mode == "native",
+                cfg_snap.runner_binary,
+                cfg_snap.gitea_url,
+                cfg_snap.default_registration_token,
+            )
+        };
+
+        // Phase 2: Register newly derived logical runners outside the state lock
+        let mut created_records: Vec<RunnerRecord> = Vec::new();
+        for mut rec in to_create {
+            if native_mode {
+                let already_has_identity = runner_work_dir(&rec.runner_id).join(".runner").exists();
+                if already_has_identity {
+                    rec.registration_state = "registered".to_string();
+                    rec.last_error = None;
+                } else if default_token.trim().is_empty() {
+                    rec.registration_state = "unregistered".to_string();
+                    rec.daemon_state = "offline".to_string();
+                    rec.matrix_state = "offline".to_string();
+                    rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
+                    rec.last_error = Some("请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string());
+                } else {
+                    let tmp_mgr = DaemonManager::new();
+                    match tmp_mgr
+                        .register_native(
+                            &self.sdk,
+                            &runner_bin,
+                            &gitea_url,
+                            &rec.runner_id,
+                            &rec.gitea_runner_name,
+                            &rec.labels,
+                            &default_token,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            rec.registration_state = "registered".to_string();
+                            rec.last_error = None;
+                            let _ = self
+                                .sdk
+                                .log(
+                                    "INFO",
+                                    &format!("Auto-registered logical runner {} ({}/{})", rec.runner_id, rec.provider_id, rec.spec_id),
+                                    json!({}),
+                                )
+                                .await;
+                        }
+                        Err(err_msg) => {
+                            rec.registration_state = "failed".to_string();
+                            rec.daemon_state = "error".to_string();
+                            rec.matrix_state = "offline".to_string();
+                            rec.constrained_reason = Some("自动注册失败".to_string());
+                            rec.last_error = Some(err_msg.clone());
+                            let _ = self
+                                .sdk
+                                .log("WARN", &format!("Auto-register {} failed: {err_msg}", rec.runner_id), json!({}))
+                                .await;
+                        }
+                    }
+                }
+            } else {
+                rec.registration_state = "registered".to_string();
+            }
+            created_records.push(rec);
+        }
+
+        // Phase 3: Commit created/removed runners, evaluate final states, and sync daemons
+        let (changed_vec, removed_any, total, online) = {
+            let mut st = self.state.lock().await;
+            let mut changed_ids: HashSet<String> = initial_changed.into_iter().collect();
+            let mut removed_any = false;
+
+            for rec in created_records {
+                if !st.runners.contains_key(&rec.runner_id) {
+                    changed_ids.insert(rec.runner_id.clone());
+                    st.runners.insert(rec.runner_id.clone(), rec);
+                }
+            }
+
+            for rid in &to_remove {
+                if let Some(r) = st.runners.get(rid) {
+                    if r.active_allocation_id.is_some() || r.daemon_state == "online_busy" {
+                        continue;
+                    }
+                }
+                st.daemons.stop_daemon(rid).await;
+                let _ = self
+                    .sdk
+                    .storage_delete(json!({ "record_id": format!("runner:{rid}") }))
+                    .await;
+                if st.runners.remove(rid).is_some() {
+                    removed_any = true;
+                    changed_ids.remove(rid);
+                }
+            }
+
+            let cfg_snap = st.config.clone();
+            let pass2 = reconcile_runners(
+                &mut st.runners,
+                &active_providers,
+                &supply,
+                &shared_pools,
+                &cfg_snap,
+                &now,
+            );
+            for rid in pass2.changed {
+                changed_ids.insert(rid);
+            }
 
             if native_mode {
                 let runner_list: Vec<(String, Vec<String>, bool)> = st
@@ -311,8 +484,11 @@ impl ClusterService {
                     {
                         if let Some(rec) = st.runners.get_mut(&rid) {
                             rec.daemon_state = "error".to_string();
+                            rec.matrix_state = "offline".to_string();
+                            rec.constrained_reason = Some("守护进程启动失败".to_string());
                             rec.last_error = Some(err_msg);
                             rec.updated_at = now.clone();
+                            changed_ids.insert(rid);
                         }
                     }
                 }
@@ -320,7 +496,7 @@ impl ClusterService {
                 st.daemons.stop_all().await;
             }
 
-            for rid in &changed {
+            for rid in &changed_ids {
                 if let Some(rec) = st.runners.get(rid) {
                     self.sdk
                         .storage_insert(&format!("runner:{rid}"), "runner", json!(rec), true)
@@ -332,12 +508,14 @@ impl ClusterService {
             let online = st
                 .runners
                 .values()
-                .filter(|r| matches!(r.daemon_state.as_str(), "online_idle" | "online_busy"))
+                .filter(|r| matches!(r.matrix_state.as_str(), "idle" | "busy"))
                 .count();
-            (changed, total, online)
+            let mut changed_vec: Vec<String> = changed_ids.into_iter().collect();
+            changed_vec.sort();
+            (changed_vec, removed_any, total, online)
         };
 
-        if !changed.is_empty() {
+        if !changed_vec.is_empty() || removed_any {
             self.notify_changed("runner", None).await;
         }
 
@@ -345,7 +523,7 @@ impl ClusterService {
             "reconciled": true,
             "total_runners": total,
             "online_runners": online,
-            "changed_runners": changed,
+            "changed_runners": changed_vec,
             "observed_at": now,
         }))
     }
@@ -501,6 +679,13 @@ impl ClusterService {
                     admin_enabled,
                     registration_state: "registered".to_string(),
                     daemon_state: "offline".to_string(),
+                    matrix_state: "offline".to_string(),
+                    constrained_reason: None,
+                    os: normalize_os("", &spec_id),
+                    arch: normalize_arch("", &spec_id),
+                    index: parse_runner_index(&rid).unwrap_or(1),
+                    pool_id: None,
+                    managed: true,
                     acquire_timeout_seconds: acquire_timeout,
                     max_exec_seconds: max_exec,
                     active_allocation_id: None,
@@ -705,7 +890,7 @@ impl ClusterService {
     /// Executes the on-demand compute session flow: write-ahead allocation ->
     /// `provider.create_resource` -> wait `ready` -> `provider.acquire_access`.
     async fn handle_task_started(&self, runner_id: &str, trigger_line: &str) {
-        let (alloc, provider_id, spec_id) = {
+        let (alloc, provider_id, spec_id, acquire_timeout) = {
             let mut st = self.state.lock().await;
             let Some(rec) = st.runners.get_mut(runner_id) else {
                 return;
@@ -728,11 +913,14 @@ impl ClusterService {
                 finished_at: None,
             };
             rec.daemon_state = "online_busy".to_string();
+            rec.matrix_state = "busy".to_string();
+            rec.constrained_reason = None;
             rec.active_allocation_id = Some(alloc_id.clone());
             rec.updated_at = now_iso();
             let rec_snap = rec.clone();
             let pid = rec.provider_id.clone();
             let sid = rec.spec_id.clone();
+            let acq_timeout = rec.acquire_timeout_seconds.max(30);
             st.allocations.insert(alloc_id.clone(), alloc.clone());
 
             let _ = self
@@ -743,7 +931,7 @@ impl ClusterService {
                 .sdk
                 .storage_insert(&format!("alloc:{alloc_id}"), "allocation", json!(alloc), true)
                 .await;
-            (alloc, pid, sid)
+            (alloc, pid, sid, acq_timeout)
         };
 
         let _ = self
@@ -755,36 +943,78 @@ impl ClusterService {
             )
             .await;
         self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
+        // Immediately reconcile sibling runners in any shared concurrency pool so they stop accepting new jobs
+        let _ = self.run_reconcile().await;
 
-        let create_res = self
-            .sdk
-            .request(
-                &format!("{provider_id}.create_resource"),
-                "CreateResource",
-                json!({}),
-                json!({
-                    "operation_id": alloc.create_op_id,
-                    "client_ref": alloc.allocation_id,
-                    "spec_id": spec_id,
-                }),
-                Some(Duration::from_secs(15)),
-            )
-            .await;
-
-        let resource_id = match create_res {
-            Ok(resp) => resp
-                .data
-                .get("resource_id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            Err(e) => {
-                let _ = self
-                    .sdk
-                    .log("WARN", &format!("[{runner_id}] create_resource failed: {e}"), json!({}))
-                    .await;
-                None
+        // Safe-wait loop for shared-pool / capacity contention windows
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(acquire_timeout);
+        let mut resource_id: Option<String> = None;
+        loop {
+            {
+                let st = self.state.lock().await;
+                if let Some(a) = st.allocations.get(&alloc.allocation_id) {
+                    if a.session_phase == "releasing" || a.session_phase == "closed" {
+                        return;
+                    }
+                }
             }
-        };
+
+            let create_res = self
+                .sdk
+                .request(
+                    &format!("{provider_id}.create_resource"),
+                    "CreateResource",
+                    json!({}),
+                    json!({
+                        "operation_id": alloc.create_op_id,
+                        "client_ref": alloc.allocation_id,
+                        "spec_id": spec_id,
+                    }),
+                    Some(Duration::from_secs(15)),
+                )
+                .await;
+
+            match create_res {
+                Ok(resp) => {
+                    resource_id = resp
+                        .data
+                        .get("resource_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    break;
+                }
+                Err(e) => {
+                    let err_text = e.to_string();
+                    let is_capacity_wait = err_text.contains("capacity_unavailable");
+                    if is_capacity_wait && tokio::time::Instant::now() < deadline {
+                        {
+                            let mut st = self.state.lock().await;
+                            if let Some(a) = st.allocations.get_mut(&alloc.allocation_id) {
+                                if a.session_phase != "waiting_capacity"
+                                    && a.session_phase != "releasing"
+                                    && a.session_phase != "closed"
+                                {
+                                    a.session_phase = "waiting_capacity".to_string();
+                                    let _ = self
+                                        .sdk
+                                        .storage_insert(&format!("alloc:{}", a.allocation_id), "allocation", json!(a), true)
+                                        .await;
+                                }
+                            }
+                        }
+                        self.notify_changed("allocation", Some(&format!("alloc:{}", alloc.allocation_id)))
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    let _ = self
+                        .sdk
+                        .log("WARN", &format!("[{runner_id}] create_resource failed: {err_text}"), json!({}))
+                        .await;
+                    break;
+                }
+            }
+        }
 
         let Some(res_id) = resource_id else {
             return;

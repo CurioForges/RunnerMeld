@@ -261,12 +261,36 @@ def recompute_spec_admission(
         provider_status = "degraded"
         status_reason = "所有节点规格均已停用"
 
+    spec_ids = sorted(specs.keys())
+    reserved = sum(1 for r in resources.values() if r.get("spec_id") in specs and r.get("state") in ("creating", "starting"))
+    active = sum(
+        1 for r in resources.values() if r.get("spec_id") in specs and r.get("state") in ("ready", "stopping", "releasing", "uncertain")
+    )
+    max_slots = max(1, int(cfg.get("max_concurrent_slots", 4)))
+    shared_pools = (
+        [
+            {
+                "pool_id": "local-slots",
+                "name": "本机共享并发槽",
+                "limit": max_slots,
+                "active": active,
+                "reserved": reserved,
+                "spec_ids": spec_ids,
+            }
+        ]
+        if spec_ids
+        else []
+    )
+    for spec in specs.values():
+        spec["pool_id"] = "local-slots" if spec_ids else None
+
     meta = {
         "provider_id": PROVIDER_ID,
         "display_name": cfg["display_name"],
         "enabled": bool(cfg["enabled"]),
         "status": provider_status,
         "status_reason": status_reason,
+        "shared_pools": shared_pools,
         "updated_at": now,
     }
     quota = build_local_quota(specs, resources)

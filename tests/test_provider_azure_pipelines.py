@@ -121,5 +121,64 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(c[0] == "cancel_build" for client in self.clients for c in client.calls))
 
 
+    async def test_shared_concurrency_pool_and_uncertain_release_holds_capacity(self):
+        from provider_azure_pipelines.client import AzurePipelinesApiError
+        from provider_azure_pipelines.domain import DomainExecutionFailed
+
+        await self.provider.set_config(
+            {
+                "operation_id": "op-azp-pool-cfg",
+                "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788"},
+            }
+        )
+        # 1. Allocate linux-x64 -> occupies shared pool 1/1
+        first = await self.provider.create_resource(
+            {"operation_id": "op-azp-p1", "client_ref": "alloc-p1", "spec_id": "linux-x64"}
+        )
+        res_id = first["resource_id"]
+        pools = self.provider.meta.get("shared_pools") or []
+        self.assertEqual(len(pools), 1)
+        self.assertEqual(pools[0]["limit"], 1)
+        self.assertEqual(pools[0]["active"], 1)
+
+        # 2. Concurrent windows-x64 must be rejected by shared pool atomically
+        with self.assertRaises(DomainExecutionFailed) as ctx:
+            await self.provider.create_resource(
+                {"operation_id": "op-azp-p2", "client_ref": "alloc-p2", "spec_id": "windows-x64"}
+            )
+        self.assertEqual(ctx.exception.payload["error"]["code"], "capacity_unavailable")
+        self.assertEqual(ctx.exception.payload["error"]["details"]["pool_id"], "azure-hosted-free")
+
+        # 3. Retryable release failure -> resource becomes `uncertain` and STILL holds shared capacity
+        orig_factory = self.provider._client_factory
+
+        def failing_factory(api_base, org, api_token):
+            c = orig_factory(api_base, org, api_token)
+
+            async def fail_cancel(project, build_id):
+                raise AzurePipelinesApiError("503 service unavailable", status_code=503, retryable=True)
+
+            c.cancel_build = fail_cancel
+            return c
+
+        self.provider._client_factory = failing_factory
+        rel_unc = await self.provider.release_resource({"operation_id": "op-azp-rel-fail", "resource_id": res_id})
+        self.assertEqual(rel_unc["state"], "uncertain")
+        with self.assertRaises(DomainExecutionFailed) as ctx2:
+            await self.provider.create_resource(
+                {"operation_id": "op-azp-p3", "client_ref": "alloc-p3", "spec_id": "macos-arm64"}
+            )
+        self.assertEqual(ctx2.exception.payload["error"]["code"], "capacity_unavailable")
+
+        # 4. Once cancel succeeds, capacity is returned and macos-arm64 allocates cleanly
+        self.provider._client_factory = orig_factory
+        rel_ok = await self.provider.release_resource({"operation_id": "op-azp-rel-ok", "resource_id": res_id})
+        self.assertEqual(rel_ok["state"], "released")
+        second = await self.provider.create_resource(
+            {"operation_id": "op-azp-p4", "client_ref": "alloc-p4", "spec_id": "macos-arm64"}
+        )
+        self.assertEqual(second["state"], "ready")
+
+
 if __name__ == "__main__":
     unittest.main()
