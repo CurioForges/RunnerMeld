@@ -8,7 +8,7 @@ jobs:
     steps:
       - name: Stream live Blacksmith Apple M4 diagnostics
         run: |
-          echo "=== BLACKSMITH APPLE M4 (20261203-200611) ==="
+          echo "=== BLACKSMITH APPLE M4 (20261203-200826) ==="
           uname -a
           hostname
           sw_vers
