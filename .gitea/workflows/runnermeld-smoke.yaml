@@ -1,4 +1,4 @@
-name: Cloud Bridge Verify Azure macOS (20261203-175926)
+name: Azure Real macOS Verify (20261203-181235)
 on:
   push:
     branches: [test/runnermeld-dispatch]
@@ -6,9 +6,9 @@ jobs:
   verify-azure-mac:
     runs-on: macos-arm64
     steps:
-      - name: Check Azure Pipelines macOS host
+      - name: Check Azure macOS host
         shell: bash
         run: |
-          echo "=== AZURE PIPELINES MACOS (20261203-175926) ==="
+          echo "=== AZURE REAL MACOS (20261203-181235) ==="
           uname -a
           sysctl -n machdep.cpu.brand_string
