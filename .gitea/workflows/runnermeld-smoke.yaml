@@ -1,19 +1,14 @@
-name: Verify Azure Pipelines macOS Live Logs
+name: Verify GetMac Apple M4 Live Logs
 on:
   push:
     branches: [test/runnermeld-dispatch]
 jobs:
-  verify-azure-mac:
+  verify-getmac-m4:
     runs-on: macos-arm64
     steps:
-      - name: Stream live Azure macOS diagnostics
+      - name: Quick GetMac M4 check
         run: |
-          echo "=== AZURE PIPELINES REAL MACOS (20261203-190429) ==="
+          echo "=== GETMAC APPLE M4 (20261203-192106) ==="
           uname -a
-          hostname
           sw_vers
           sysctl -n machdep.cpu.brand_string || true
-          for i in 1 2 3; do
-            echo "[live-stream tick $i] $(date -u +%H:%M:%SZ)"
-            sleep 2
-          done
