@@ -537,6 +537,8 @@ class CnbComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
+        if is_configured(self.config):
+            self._spawn(self._post_release_quota_refresh())
         return result
 
     async def release_resource(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -583,7 +585,16 @@ class CnbComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
+        if is_configured(self.config):
+            self._spawn(self._post_release_quota_refresh())
         return result
+
+    async def _post_release_quota_refresh(self) -> None:
+        await asyncio.sleep(2.0)
+        try:
+            await self.reconcile({"quota_only": True})
+        except Exception:  # noqa: BLE001
+            pass
 
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
         quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
