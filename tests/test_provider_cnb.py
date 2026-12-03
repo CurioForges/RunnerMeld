@@ -1,0 +1,202 @@
+"""Unit tests for provider_cnb (CNB Cloud) OpenAPI integration, quota parsing, and lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from atelier_sdk import DomainExecutionFailed  # noqa: E402
+from provider_cnb.client import parse_ssh_command  # noqa: E402
+from provider_cnb.domain import CnbComputeProvider  # noqa: E402
+
+
+class FakeLogger:
+    def info(self, *args, **kwargs):
+        pass
+
+    def warn(self, *args, **kwargs):
+        pass
+
+    def error(self, *args, **kwargs):
+        pass
+
+
+class FakeSdk:
+    def __init__(self) -> None:
+        self.logger = FakeLogger()
+        self.store: dict[str, dict] = {}
+        self.notifications: list[dict] = []
+
+    async def storage_insert(self, record_id, category, data, upsert=True):
+        self.store[record_id] = {"record_id": record_id, "category": category, "data": data}
+        return {"ok": True}
+
+    async def storage_query(self, domain=None, record_id=None, category=None, filter=None, limit=500):
+        rows = list(self.store.values())
+        if record_id is not None:
+            rows = [r for r in rows if r["record_id"] == record_id]
+        if category is not None:
+            rows = [r for r in rows if r["category"] == category]
+        return {"records": rows[:limit]}
+
+    async def storage_delete(self, record_id=None, category=None):
+        if record_id is not None:
+            self.store.pop(record_id, None)
+        return {"ok": True}
+
+    async def notify(self, level, message, title="", details=None):
+        self.notifications.append({"level": level, "message": message, "title": title, "details": details or {}})
+        return {"ok": True}
+
+    async def request(self, target, message_type, params=None, data=None, timeout=None):
+        return {"status": "completed", "data": {"registered": True}}
+
+
+class FakeCnbClient:
+    def __init__(self, api_base: str, api_token: str) -> None:
+        self.api_base = api_base
+        self.api_token = api_token
+        self.calls: list[tuple] = []
+        self.quota_resp = {
+            "dev_in_sec": {"free": 1600 * 3600, "total": 1600 * 3600},
+            "dev_gpu_in_sec": {"free": 1600 * 3600, "total": 1600 * 3600},
+        }
+        self.volume_resp = {
+            "dev_in_sec": 200 * 3600,
+            "freeze_dev_in_sec": 10 * 3600,
+            "dev_gpu_in_sec": 1580 * 3600,
+            "freeze_dev_gpu_in_sec": 0,
+        }
+        self.started_sn = "cnb-sn-9988"
+
+    async def get_charge_quota(self, org_slug: str):
+        self.calls.append(("get_charge_quota", org_slug))
+        return self.quota_resp
+
+    async def get_charge_volume(self, org_slug: str, month: str | None = None):
+        self.calls.append(("get_charge_volume", org_slug))
+        return self.volume_resp
+
+    async def list_workspaces(self, *, slug=None, status=None, page_size=100):
+        self.calls.append(("list_workspaces", slug))
+        return [{"sn": self.started_sn, "status": "running", "slug": slug}]
+
+    async def start_workspace(self, repo_slug: str, branch: str = "main"):
+        self.calls.append(("start_workspace", repo_slug, branch))
+        return {"sn": self.started_sn, "buildLogUrl": "https://cnb.cool/logs/9988"}
+
+    async def get_workspace_detail(self, repo_slug: str, sn: str):
+        self.calls.append(("get_workspace_detail", repo_slug, sn))
+        return {
+            "ssh": "ssh cnb.9988@ssh.cnb.cool -p 2222",
+            "remoteSsh": "ssh://cnb.9988@ssh.cnb.cool:2222/workspace",
+        }
+
+    async def stop_workspace(self, sn: str):
+        self.calls.append(("stop_workspace", sn))
+        return {"sn": sn, "message": "stopped"}
+
+    async def delete_workspace(self, sn: str):
+        self.calls.append(("delete_workspace", sn))
+        return {"code": 0, "message": "deleted"}
+
+
+class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.sdk = FakeSdk()
+        self.clients: list[FakeCnbClient] = []
+
+        def factory(api_base: str, api_token: str) -> FakeCnbClient:
+            c = FakeCnbClient(api_base, api_token)
+            self.clients.append(c)
+            return c
+
+        self.provider = CnbComputeProvider(self.sdk, client_factory=factory)
+        await self.provider.bootstrap()
+
+    def test_parse_ssh_command(self):
+        acc = parse_ssh_command("ssh cnb.abc123@ssh.cnb.cool -p 2222")
+        self.assertEqual(acc["protocol"], "ssh")
+        self.assertEqual(acc["user"], "cnb.abc123")
+        self.assertEqual(acc["host"], "ssh.cnb.cool")
+        self.assertEqual(acc["port"], 2222)
+
+    async def test_unconfigured_blocks_allocation_then_config_reconciles_authoritative_quota(self):
+        # Unconfigured provider starts degraded with no specs until real free quotas are discovered
+        self.assertEqual(self.provider.specs, {})
+        self.assertEqual(self.provider.meta["status"], "degraded")
+
+        res = await self.provider.set_config(
+            {
+                "operation_id": "op-cnb-cfg-1",
+                "values": {
+                    "org_slug": "curioforge",
+                    "workspace_repo": "curioforge/runner-env",
+                    "api_token": "cnb_tok_secret9876",
+                },
+            }
+        )
+        # Token redacted on read-back
+        self.assertEqual(res["values"]["api_token"], "")
+        self.assertTrue(res["values"]["api_token_configured"])
+        self.assertEqual(res["values"]["api_token_hint"], "••••9876")
+
+        # Authoritative quota reconciled from CNB (1600 - 210 = 1390 core_hour remaining)
+        self.assertEqual(self.provider.quota["status"], "authoritative")
+        cpu_dim = next(d for d in self.provider.quota["dimensions"] if d["name"] == "dev_cpu_core_hours")
+        self.assertEqual(cpu_dim["limit"], 1600.0)
+        self.assertEqual(cpu_dim["used"], 210.0)
+        self.assertEqual(cpu_dim["remaining"], 1390.0)
+        self.assertEqual(cpu_dim["spec_ids"], ["linux-arm64", "linux-x64"])
+        self.assertTrue(self.provider.specs["linux-x64"]["allocatable"])
+        self.assertTrue(self.provider.specs["linux-arm64"]["allocatable"])
+        self.assertEqual(self.provider.meta["status"], "ready")
+
+        # Leaving api_token blank preserves existing secret
+        await self.provider.set_config({"operation_id": "op-cnb-cfg-2", "values": {"api_token": ""}})
+        self.assertEqual(self.provider.config["api_token"], "cnb_tok_secret9876")
+
+    async def test_workspace_create_ready_access_and_release(self):
+        await self.provider.set_config(
+            {
+                "operation_id": "op-cnb-init",
+                "values": {
+                    "org_slug": "curioforge",
+                    "workspace_repo": "curioforge/runner-env",
+                    "api_token": "cnb_tok_live1234",
+                },
+            }
+        )
+        created = await self.provider.create_resource(
+            {"operation_id": "op-cr-1", "client_ref": "alloc-cnb-1", "spec_id": "linux-x64"}
+        )
+        res_id = created["resource_id"]
+        self.assertEqual(created["provider_instance_ref"], "cnb-sn-9988")
+        self.assertEqual(self.provider.specs["linux-x64"]["active_count"], 1)
+
+        # Reconcile promotes creating -> ready based on CNB workspace list
+        await self.provider.reconcile({"quota_only": False})
+        self.assertEqual(self.provider.resources[res_id]["state"], "ready")
+
+        acc = await self.provider.acquire_access({"resource_id": res_id})
+        self.assertEqual(acc["access"]["host"], "ssh.cnb.cool")
+        self.assertEqual(acc["access"]["port"], 2222)
+
+        rel = await self.provider.release_resource({"operation_id": "op-rel-1", "resource_id": res_id})
+        self.assertEqual(rel["state"], "released")
+        self.assertEqual(self.provider.specs["linux-x64"]["active_count"], 0)
+        self.assertTrue(any(c[0] == "delete_workspace" for client in self.clients for c in client.calls))
+
+        # Ephemeral spec rejects start_resource
+        with self.assertRaises(DomainExecutionFailed) as ctx:
+            await self.provider.start_resource({"resource_id": res_id})
+        self.assertEqual(ctx.exception.payload["error"]["code"], "invalid_request")
+
+
+if __name__ == "__main__":
+    unittest.main()

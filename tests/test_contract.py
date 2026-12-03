@@ -1,43 +1,97 @@
-"""Static checks for domain assembly and aligned Provider Handler contracts."""
+"""Static checks for polyglot (Python/Node/Rust) domain assembly, SSOT rules, and aligned Handler contracts."""
 
 import ast
 import json
+import re
 import unittest
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
+
+WEB_HANDLERS = {
+    "get_info",
+    "register_settings_schema",
+}
+
+CLUSTER_HANDLERS = {
+    "get_config_schema",
+    "get_config",
+    "set_config",
+    "register_runner",
+    "update_runner",
+    "remove_runner",
+    "set_runner_enabled",
+    "reconcile",
+}
+
 PROVIDER_HANDLERS = {
-    "get_snapshot",
-    "get_quota",
     "get_config_schema",
     "get_config",
     "set_config",
     "set_enabled",
-    "start_host",
-    "stop_host",
+    "create_resource",
+    "acquire_access",
+    "start_resource",
+    "stop_resource",
+    "release_resource",
     "reconcile",
 }
 
 
+def find_domain_entrypoint(domain_dir: Path) -> Path:
+    for candidate in ("domain.py", "domain.mjs", "domain.js", "src/main.rs"):
+        path = domain_dir / candidate
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"No domain entrypoint found in {domain_dir}")
+
+
 def registered_handlers(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    handlers = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for decorator in node.decorator_list:
-            if not isinstance(decorator, ast.Call):
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".py":
+        tree = ast.parse(text, filename=str(path))
+        handlers = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            if not isinstance(decorator.func, ast.Attribute):
-                continue
-            if decorator.func.attr != "handler" or not decorator.args:
-                continue
-            name = decorator.args[0]
-            if isinstance(name, ast.Constant) and isinstance(name.value, str):
-                handlers.add(name.value)
-    return handlers
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call):
+                    continue
+                if not isinstance(decorator.func, ast.Attribute):
+                    continue
+                if decorator.func.attr != "handler" or not decorator.args:
+                    continue
+                name = decorator.args[0]
+                if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                    handlers.add(name.value)
+        return handlers
+
+    return set(re.findall(r"""\bdomain\.handler\s*\(\s*["']([^"']+)["']""", text))
+
+
+def declared_domain_id(path: Path) -> str | None:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".py":
+        tree = ast.parse(text, filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "AtelierDomain"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                return node.args[0].value
+        return None
+    if path.suffix == ".rs":
+        match = re.search(r"""AtelierDomain::new\s*\(\s*"([^"]+)"\s*\)""", text)
+        return match.group(1) if match else None
+
+    match = re.search(r"""new\s+AtelierDomain\s*\(\s*["']([^"']+)["']\s*\)""", text)
+    return match.group(1) if match else None
 
 
 class ContractTests(unittest.TestCase):
@@ -46,24 +100,79 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(providers, "at least one development provider is required")
         for provider in providers:
             with self.subTest(provider=provider.name):
-                actual = registered_handlers(provider / "domain.py")
+                actual = registered_handlers(find_domain_entrypoint(provider))
                 self.assertEqual(PROVIDER_HANDLERS, actual)
 
     def test_cluster_handlers(self):
-        actual = registered_handlers(SRC / "runner_cluster" / "domain.py")
-        self.assertEqual(
-            {
-                "sync_provider",
-                "get_snapshot",
-                "set_provider_enabled",
-                "refresh_provider",
-            },
-            actual,
-        )
+        actual = registered_handlers(find_domain_entrypoint(SRC / "cluster"))
+        self.assertEqual(CLUSTER_HANDLERS, actual)
 
     def test_web_handlers(self):
-        actual = registered_handlers(SRC / "runner_web" / "domain.py")
-        self.assertEqual({"sync_provider"}, actual)
+        actual = registered_handlers(find_domain_entrypoint(SRC / "web"))
+        self.assertEqual(WEB_HANDLERS, actual)
+
+    def test_domain_ids_match_directory_names(self):
+        for domain_dir in sorted(path for path in SRC.iterdir() if path.is_dir()):
+            with self.subTest(domain=domain_dir.name):
+                self.assertEqual(domain_dir.name, declared_domain_id(find_domain_entrypoint(domain_dir)))
+
+    def test_no_state_replication_sync_handlers(self):
+        for domain_dir in sorted(path for path in SRC.iterdir() if path.is_dir()):
+            handlers = registered_handlers(find_domain_entrypoint(domain_dir))
+            for handler in handlers:
+                with self.subTest(domain=domain_dir.name, handler=handler):
+                    self.assertFalse(
+                        handler.startswith("sync_"),
+                        "state must stay in its owner's store_<domain> table rather than replicated via sync_*",
+                    )
+
+    def test_provider_domains_are_consumer_and_gitea_agnostic(self):
+        forbidden_terms = (
+            "gitea",
+            "act_runner",
+            "runner_id",
+            "runner_name",
+            "store_cluster",
+            "store_web",
+        )
+        for provider in sorted(path for path in SRC.glob("provider_*") if path.is_dir()):
+            for src_file in sorted(provider.rglob("*")):
+                if (
+                    src_file.suffix not in {".py", ".mjs", ".js", ".ts", ".rs"}
+                    or "node_modules" in src_file.parts
+                    or "target" in src_file.parts
+                ):
+                    continue
+                text = src_file.read_text(encoding="utf-8").lower()
+                for term in forbidden_terms:
+                    with self.subTest(file=str(src_file.relative_to(ROOT)), term=term):
+                        self.assertNotIn(term, text)
+
+    def test_domains_do_not_bypass_kernel_storage(self):
+        forbidden_py = {"sqlite3", "aiosqlite", "apsw", "sqlalchemy", "peewee"}
+        forbidden_js = re.compile(
+            r"""from\s+["'](node:sqlite|better-sqlite3|sqlite3)["']|require\(["'](node:sqlite|better-sqlite3|sqlite3)["']\)"""
+        )
+        forbidden_rs = re.compile(r"""\b(rusqlite|sqlx|diesel|libsqlite3_sys)\b""")
+        for src_file in sorted(SRC.rglob("*")):
+            if "node_modules" in src_file.parts or "target" in src_file.parts or not src_file.is_file():
+                continue
+            if src_file.suffix == ".py":
+                tree = ast.parse(src_file.read_text(encoding="utf-8"), filename=str(src_file))
+                imported = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        imported.update(alias.name.split(".")[0] for alias in node.names)
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        imported.add(node.module.split(".")[0])
+                with self.subTest(file=str(src_file.relative_to(ROOT))):
+                    self.assertFalse(imported & forbidden_py)
+            elif src_file.suffix in {".mjs", ".js", ".ts"}:
+                with self.subTest(file=str(src_file.relative_to(ROOT))):
+                    self.assertIsNone(forbidden_js.search(src_file.read_text(encoding="utf-8")))
+            elif src_file.suffix == ".rs":
+                with self.subTest(file=str(src_file.relative_to(ROOT))):
+                    self.assertIsNone(forbidden_rs.search(src_file.read_text(encoding="utf-8")))
 
     def test_boot_domains_match_source_directories(self):
         boot = json.loads((ROOT / "kernel_boot.json").read_text(encoding="utf-8"))

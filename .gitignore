@@ -12,6 +12,11 @@ dist/
 .mypy_cache/
 .ruff_cache/
 
+# Node.js / Rust
+node_modules/
+package-lock.json
+target/
+
 # Downloaded kernel and SDK artifacts
 .runtime/
 
