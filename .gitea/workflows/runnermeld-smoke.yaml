@@ -1,4 +1,4 @@
-name: Azure Real macOS Verify (20261203-181235)
+name: Verify Azure Pipelines macOS Live Logs
 on:
   push:
     branches: [test/runnermeld-dispatch]
@@ -6,9 +6,14 @@ jobs:
   verify-azure-mac:
     runs-on: macos-arm64
     steps:
-      - name: Check Azure macOS host
-        shell: bash
+      - name: Stream live Azure macOS diagnostics
         run: |
-          echo "=== AZURE REAL MACOS (20261203-181235) ==="
+          echo "=== AZURE PIPELINES REAL MACOS (20261203-190429) ==="
           uname -a
-          sysctl -n machdep.cpu.brand_string
+          hostname
+          sw_vers
+          sysctl -n machdep.cpu.brand_string || true
+          for i in 1 2 3; do
+            echo "[live-stream tick $i] $(date -u +%H:%M:%SZ)"
+            sleep 2
+          done
