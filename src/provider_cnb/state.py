@@ -549,6 +549,38 @@ def evaluate_dimension_stage(dim: dict[str, Any]) -> tuple[str, str | None]:
     return "healthy", None
 
 
+def _parse_iso_dt(ts: Any) -> datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def compute_active_core_hours(
+    specs: dict[str, dict[str, Any]],
+    resources: dict[str, dict[str, Any]],
+    now_dt: datetime | None = None,
+) -> float:
+    """Compute real-time CNB CPU core-hours of currently active (creating/ready) resources."""
+    dt_now = now_dt or datetime.now(timezone.utc)
+    total = 0.0
+    for res in resources.values():
+        if str(res.get("state") or "").lower() not in ACTIVE_RESOURCE_STATES:
+            continue
+        created = _parse_iso_dt(res.get("created_at"))
+        if not created:
+            continue
+        secs = min(7200.0, max(0.0, (dt_now - created).total_seconds()))
+        if secs <= 0.0:
+            continue
+        spec = specs.get(str(res.get("spec_id") or "")) or {}
+        cores = float((spec.get("hardware") or {}).get("cpu_cores") or 4.0)
+        total += (secs / 3600.0) * cores
+    return round(total, 4)
+
+
 def recompute_spec_admission(
     cfg: dict[str, Any],
     quota: dict[str, Any],
@@ -566,6 +598,17 @@ def recompute_spec_admission(
     configured = is_configured(cfg)
     quota_status = str(quota.get("status") or "unknown")
     dimensions = quota.get("dimensions") if isinstance(quota.get("dimensions"), list) else []
+
+    active_ch = compute_active_core_hours(specs, resources)
+    for dim in dimensions:
+        if dim.get("name") == "dev_cpu_core_hours":
+            api_used = float(dim.get("api_used", dim.get("used", 0.0)))
+            dim["api_used"] = round(api_used, 4)
+            dim["active_local_used"] = active_ch
+            eff_used = round(api_used + active_ch, 2)
+            limit_val = float(dim.get("limit", 0.0))
+            dim["used"] = eff_used
+            dim["remaining"] = round(max(0.0, limit_val - eff_used), 2)
 
     any_allocatable = False
     for sid, spec in specs.items():

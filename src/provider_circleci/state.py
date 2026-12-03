@@ -421,6 +421,41 @@ def evaluate_dimension_stage(dim: dict[str, Any]) -> tuple[str, str | None]:
     return "healthy", None
 
 
+def _parse_iso_dt(ts: Any) -> datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def compute_local_monthly_credits(
+    specs: dict[str, dict[str, Any]],
+    resources: dict[str, dict[str, Any]],
+    now_dt: datetime | None = None,
+) -> float:
+    """Compute real-time CircleCI credits consumed this UTC month from tracked resource runtimes."""
+    dt_now = now_dt or datetime.now(timezone.utc)
+    month_start = datetime(dt_now.year, dt_now.month, 1, tzinfo=timezone.utc)
+    total = 0.0
+    for res in resources.values():
+        if not res.get("provider_instance_ref"):
+            continue
+        created = _parse_iso_dt(res.get("created_at"))
+        if not created or created < month_start:
+            continue
+        st = str(res.get("state") or "").lower()
+        end = dt_now if st in ACTIVE_RESOURCE_STATES else (_parse_iso_dt(res.get("updated_at")) or dt_now)
+        secs = min(3600.0, max(0.0, (end - created).total_seconds()))
+        if secs <= 0.0:
+            continue
+        spec = specs.get(str(res.get("spec_id") or "")) or {}
+        cpm = float(spec.get("credits_per_min") or 10.0)
+        total += (secs / 60.0) * cpm
+    return round(total, 2)
+
+
 def recompute_spec_admission(
     cfg: dict[str, Any],
     quota: dict[str, Any],
@@ -438,6 +473,17 @@ def recompute_spec_admission(
     configured = is_configured(cfg)
     quota_status = str(quota.get("status") or "unknown")
     dimensions = quota.get("dimensions") if isinstance(quota.get("dimensions"), list) else []
+
+    local_credits = compute_local_monthly_credits(specs, resources)
+    for dim in dimensions:
+        if dim.get("name") == "circleci_credits":
+            api_used = float(dim.get("api_used", dim.get("used", 0.0)))
+            dim["api_used"] = round(api_used, 2)
+            dim["local_used"] = local_credits
+            eff_used = round(max(api_used, local_credits), 2)
+            limit_val = float(dim.get("limit", 0.0))
+            dim["used"] = eff_used
+            dim["remaining"] = round(max(0.0, limit_val - eff_used), 2)
 
     any_allocatable = False
     for sid, spec in specs.items():

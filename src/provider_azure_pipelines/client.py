@@ -115,6 +115,7 @@ class AzurePipelinesClient:
         *,
         branch: str = "main",
         template_parameters: dict[str, Any] | None = None,
+        variables: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")
         ref_name = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
@@ -123,6 +124,8 @@ class AzurePipelinesClient:
         }
         if template_parameters:
             body["templateParameters"] = template_parameters
+        if variables:
+            body["variables"] = variables
         return await self._request("POST", f"/{proj}/_apis/pipelines/{pipeline_id}/runs", body=body)
 
     async def get_run(self, project: str, pipeline_id: int | str, run_id: int | str) -> dict[str, Any]:

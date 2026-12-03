@@ -1,17 +1,22 @@
-//! Deterministic per-(provider_id, spec_id) runner availability reconciler and config validation.
+//! Deterministic per-(provider_id, spec_id) runner auto-reconciler, shared-pool
+//! concurrency controller, and config validation.
 //!
 //! RunnerMeld is an availability control system, not a secondary scheduler:
 //! every logical runner is statically bound to a single `(provider_id, spec_id)`.
+//! Cluster automatically creates, scales, drains, and constrains logical runners
+//! from authoritative `store_provider_*` specs and shared concurrency pools.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterConfig {
     pub gitea_url: String,
     #[serde(default)]
     pub default_registration_token: String,
+    #[serde(default)]
+    pub admin_api_token: String,
     #[serde(default = "default_runner_mode")]
     pub runner_mode: String,
     #[serde(default = "default_runner_binary")]
@@ -29,11 +34,20 @@ fn default_runner_binary() -> String {
     "../../.runtime/runner/act_runner.exe".to_string()
 }
 
+fn default_matrix_state() -> String {
+    "offline".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
             gitea_url: "https://git.curioforge.top".to_string(),
             default_registration_token: String::new(),
+            admin_api_token: String::new(),
             runner_mode: default_runner_mode(),
             runner_binary: default_runner_binary(),
             default_acquire_timeout_seconds: 300,
@@ -62,6 +76,9 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "default_registration_token": "",
         "default_registration_token_configured": !cfg.default_registration_token.is_empty(),
         "default_registration_token_hint": mask_secret_hint(&cfg.default_registration_token),
+        "admin_api_token": "",
+        "admin_api_token_configured": !cfg.admin_api_token.is_empty(),
+        "admin_api_token_hint": mask_secret_hint(&cfg.admin_api_token),
         "runner_mode": cfg.runner_mode,
         "runner_binary": cfg.runner_binary,
         "default_acquire_timeout_seconds": cfg.default_acquire_timeout_seconds,
@@ -81,6 +98,20 @@ pub struct RunnerRecord {
     pub admin_enabled: bool,
     pub registration_state: String,
     pub daemon_state: String,
+    #[serde(default = "default_matrix_state")]
+    pub matrix_state: String,
+    #[serde(default)]
+    pub constrained_reason: Option<String>,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub pool_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub managed: bool,
     pub acquire_timeout_seconds: u64,
     pub max_exec_seconds: u64,
     pub active_allocation_id: Option<String>,
@@ -88,26 +119,109 @@ pub struct RunnerRecord {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharedPoolSnapshot {
+    pub pool_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub limit: usize,
+    pub active: usize,
+    pub reserved: usize,
+    pub spec_ids: Vec<String>,
+}
+
 /// Authoritative supply snapshot read on-the-fly from `store_provider_<id>` (never persisted in cluster).
 #[derive(Clone, Debug)]
 pub struct SpecSupply {
+    pub provider_id: String,
+    pub provider_display_name: String,
+    pub spec_id: String,
+    pub os: String,
+    pub arch: String,
+    pub gpu: Option<String>,
     pub provider_enabled: bool,
     pub spec_enabled: bool,
     pub allocatable: bool,
     pub supply_stage: String,
+    pub allocatable_reason: Option<String>,
     pub capacity: usize,
+    pub active_count: usize,
+    pub pool_id: Option<String>,
+}
+
+/// Output plan of a deterministic reconciliation pass.
+#[derive(Clone, Debug, Default)]
+pub struct ReconcileOutcome {
+    pub to_create: Vec<RunnerRecord>,
+    pub to_remove: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+pub fn normalize_os(os: &str, spec_id: &str) -> String {
+    let raw = if !os.trim().is_empty() {
+        os.trim().to_ascii_lowercase()
+    } else {
+        spec_id.to_ascii_lowercase()
+    };
+    if raw.contains("mac") || raw.contains("darwin") {
+        "macos".to_string()
+    } else if raw.contains("win") {
+        "windows".to_string()
+    } else {
+        "linux".to_string()
+    }
+}
+
+pub fn normalize_arch(arch: &str, spec_id: &str) -> String {
+    let raw = if !arch.trim().is_empty() {
+        arch.trim().to_ascii_lowercase()
+    } else {
+        spec_id.to_ascii_lowercase()
+    };
+    if raw.contains("arm64") || raw.contains("aarch64") {
+        "arm64".to_string()
+    } else {
+        "x64".to_string()
+    }
+}
+
+pub fn parse_runner_index(runner_id: &str) -> Option<u32> {
+    runner_id
+        .rsplit('-')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+}
+
+pub fn derive_runner_id(provider_id: &str, spec_id: &str, index: u32) -> String {
+    let vendor = provider_id
+        .trim_start_matches("provider_")
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let spec_slug = spec_id.to_ascii_lowercase().replace('_', "-");
+    format!("runner-{vendor}-{spec_slug}-{index:02}")
+}
+
+pub fn derive_runner_labels(os: &str, arch: &str, gpu: Option<&str>) -> Vec<String> {
+    let mut labels = vec![os.to_string(), format!("{os}-{arch}")];
+    if let Some(g) = gpu {
+        if !g.trim().is_empty() {
+            labels.push("gpu".to_string());
+        }
+    }
+    labels
 }
 
 pub fn build_settings_schema() -> Value {
     json!({
         "group_title": "Runner Cluster",
-        "group_description": "原生逻辑 Runner 托管、Gitea 接入与可用性状态协调全局参数",
+        "group_description": "原生逻辑 Runner 自动协调、Gitea 接入与可用性控制全局参数",
         "order": 5,
         "sections": [
             {
                 "section_id": "gitea",
                 "title": "Gitea 接入配置",
-                "description": "配置 Gitea 实例地址与默认 Runner 注册令牌；令牌仅保存在 cluster 域存储中，回读脱敏、不写日志。",
+                "description": "配置 Gitea 实例地址与默认 Runner 注册令牌；Cluster 将根据各厂商规格容量自动注册并维护对应数量的逻辑 Runner。",
                 "fields": [
                     {
                         "key": "gitea_url",
@@ -121,8 +235,16 @@ pub fn build_settings_schema() -> Value {
                         "key": "default_registration_token",
                         "widget": "secret",
                         "label": "默认 Gitea Runner 注册令牌",
-                        "description": "直接粘贴 Gitea 管理后台生成的注册令牌；保存后立即生效，留空提交则保持已保存的令牌不变。",
+                        "description": "直接粘贴 Gitea 管理后台生成的注册令牌；自动扩容新 Runner 时使用，回读脱敏、不写日志。",
                         "placeholder": "输入 Gitea Runner 注册令牌",
+                        "required": false
+                    },
+                    {
+                        "key": "admin_api_token",
+                        "widget": "secret",
+                        "label": "Gitea 管理员 API 令牌（可选）",
+                        "description": "需具备 write:admin 权限；填写后在永久缩容或删除规格时自动调用 DELETE /api/v1/admin/actions/runners/{id} 清理远端记录。",
+                        "placeholder": "可选：输入 Gitea 管理员 PAT",
                         "required": false
                     },
                     {
@@ -212,6 +334,16 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
         }
     }
 
+    if let Some(v) = obj.get("admin_api_token") {
+        let s = v.as_str().map(str::trim).unwrap_or("");
+        if s.len() > 512 {
+            return Err("admin_api_token 长度不能超过 512 字符".to_string());
+        }
+        if !s.is_empty() {
+            next.admin_api_token = s.to_string();
+        }
+    }
+
     if let Some(v) = obj.get("runner_mode") {
         let s = v.as_str().unwrap_or("");
         if s != "mock" && s != "native" {
@@ -246,194 +378,518 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
     Ok(next)
 }
 
-/// Apply the core state-reconciliation algorithm across all logical runners.
-/// Returns the list of `runner_id`s whose `daemon_state` transitioned.
+fn is_busy_runner(r: &RunnerRecord) -> bool {
+    r.daemon_state == "online_busy" || r.daemon_state == "draining" || r.active_allocation_id.is_some()
+}
+
+/// Apply full auto-reconciliation:
+/// 1. Derive missing logical runners up to `spec.capacity` for every active provider spec.
+/// 2. Remove excess idle runners when `spec.capacity` scales down or a spec is deleted
+///    (while preserving busy runners in `draining` until their job completes, and never
+///    deleting runners belonging to temporarily offline providers).
+/// 3. Compute authoritative `daemon_state`, `matrix_state` (`idle` / `busy` / `constrained` / `offline`),
+///    and `constrained_reason` taking into account provider shared concurrency pools.
 pub fn reconcile_runners(
     runners: &mut HashMap<String, RunnerRecord>,
+    active_providers: &HashSet<String>,
     supply_map: &HashMap<(String, String), SpecSupply>,
+    shared_pools: &HashMap<(String, String), SharedPoolSnapshot>,
+    cfg: &ClusterConfig,
     now: &str,
-) -> Vec<String> {
-    let mut changed = Vec::new();
+) -> ReconcileOutcome {
+    let mut outcome = ReconcileOutcome::default();
 
-    // Group runner_ids by immutable (provider_id, spec_id) binding
-    let mut by_pool: HashMap<(String, String), Vec<String>> = HashMap::new();
+    // 1. Backfill metadata (os, arch, index, pool_id) on existing runners
+    for r in runners.values_mut() {
+        let mut touched = false;
+        if let Some(sup) = supply_map.get(&(r.provider_id.clone(), r.spec_id.clone())) {
+            let os = normalize_os(&sup.os, &sup.spec_id);
+            let arch = normalize_arch(&sup.arch, &sup.spec_id);
+            if r.os != os {
+                r.os = os;
+                touched = true;
+            }
+            if r.arch != arch {
+                r.arch = arch;
+                touched = true;
+            }
+            if r.pool_id != sup.pool_id {
+                r.pool_id = sup.pool_id.clone();
+                touched = true;
+            }
+        } else {
+            if r.os.is_empty() {
+                r.os = normalize_os("", &r.spec_id);
+                touched = true;
+            }
+            if r.arch.is_empty() {
+                r.arch = normalize_arch("", &r.spec_id);
+                touched = true;
+            }
+        }
+        if r.index == 0 {
+            r.index = parse_runner_index(&r.runner_id).unwrap_or(1);
+            touched = true;
+        }
+        if touched {
+            r.updated_at = now.to_string();
+            outcome.changed.push(r.runner_id.clone());
+        }
+    }
+
+    // 2. Plan auto-creation for any active provider spec where existing < capacity
+    let mut existing_by_spec: HashMap<(String, String), Vec<String>> = HashMap::new();
     for r in runners.values() {
-        by_pool
+        existing_by_spec
             .entry((r.provider_id.clone(), r.spec_id.clone()))
             .or_default()
             .push(r.runner_id.clone());
     }
 
-    for ((pid, sid), mut ids) in by_pool {
-        ids.sort();
-        let supply = supply_map.get(&(pid, sid));
-        let can_supply = supply
-            .map(|s| s.provider_enabled && s.spec_enabled && s.allocatable)
-            .unwrap_or(false);
-        let hard_stop = supply.map(|s| s.supply_stage == "hard_limit").unwrap_or(false);
+    let mut sorted_specs: Vec<&SpecSupply> = supply_map.values().collect();
+    sorted_specs.sort_by(|a, b| a.provider_id.cmp(&b.provider_id).then_with(|| a.spec_id.cmp(&b.spec_id)));
 
-        if !can_supply {
+    for sup in sorted_specs {
+        if !active_providers.contains(&sup.provider_id) || sup.capacity == 0 {
+            continue;
+        }
+        let key = (sup.provider_id.clone(), sup.spec_id.clone());
+        let existing_ids = existing_by_spec.entry(key).or_default();
+        let current_count = existing_ids.len();
+        if current_count < sup.capacity {
+            let used_indices: HashSet<u32> = existing_ids
+                .iter()
+                .filter_map(|rid| runners.get(rid).map(|r| r.index).or_else(|| parse_runner_index(rid)))
+                .collect();
+            let os = normalize_os(&sup.os, &sup.spec_id);
+            let arch = normalize_arch(&sup.arch, &sup.spec_id);
+            let labels = derive_runner_labels(&os, &arch, sup.gpu.as_deref());
+            let vendor_short = sup
+                .provider_id
+                .trim_start_matches("provider_")
+                .to_ascii_uppercase();
+
+            let mut next_idx: u32 = 1;
+            let mut needed = sup.capacity - current_count;
+            while needed > 0 && next_idx < 1000 {
+                if !used_indices.contains(&next_idx) {
+                    let rid = derive_runner_id(&sup.provider_id, &sup.spec_id, next_idx);
+                    if !runners.contains_key(&rid) {
+                        let rec = RunnerRecord {
+                            runner_id: rid.clone(),
+                            provider_id: sup.provider_id.clone(),
+                            spec_id: sup.spec_id.clone(),
+                            display_name: format!("{vendor_short} · {} #{next_idx:02}", sup.spec_id),
+                            gitea_runner_name: format!("rm-{rid}"),
+                            labels: labels.clone(),
+                            admin_enabled: true,
+                            registration_state: "pending".to_string(),
+                            daemon_state: "offline".to_string(),
+                            matrix_state: "offline".to_string(),
+                            constrained_reason: None,
+                            os: os.clone(),
+                            arch: arch.clone(),
+                            index: next_idx,
+                            pool_id: sup.pool_id.clone(),
+                            managed: true,
+                            acquire_timeout_seconds: cfg.default_acquire_timeout_seconds,
+                            max_exec_seconds: cfg.default_max_exec_seconds,
+                            active_allocation_id: None,
+                            last_error: None,
+                            updated_at: now.to_string(),
+                        };
+                        outcome.to_create.push(rec);
+                        needed -= 1;
+                    }
+                }
+                next_idx += 1;
+            }
+        }
+    }
+
+    // 3. Compute live shared-pool occupancy (max of provider authoritative count and cluster busy runners)
+    let mut busy_by_pool: HashMap<(String, String), usize> = HashMap::new();
+    for r in runners.values() {
+        if is_busy_runner(r) {
+            if let Some(ref pool_id) = r.pool_id {
+                *busy_by_pool.entry((r.provider_id.clone(), pool_id.clone())).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut pool_occupied: HashMap<(String, String), (usize, usize, String)> = HashMap::new();
+    for ((pid, pool_id), snap) in shared_pools {
+        let prov_occ = snap.active + snap.reserved;
+        let cluster_occ = busy_by_pool.get(&(pid.clone(), pool_id.clone())).copied().unwrap_or(0);
+        let occ = prov_occ.max(cluster_occ);
+        let label = if snap.name.is_empty() {
+            pool_id.clone()
+        } else {
+            snap.name.clone()
+        };
+        pool_occupied.insert((pid.clone(), pool_id.clone()), (occ, snap.limit, label));
+    }
+
+    // 4. Reconcile state & scale-down per (provider_id, spec_id)
+    let mut by_spec: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for r in runners.values() {
+        by_spec
+            .entry((r.provider_id.clone(), r.spec_id.clone()))
+            .or_default()
+            .push(r.runner_id.clone());
+    }
+
+    for ((pid, sid), mut ids) in by_spec {
+        ids.sort_by(|a, b| {
+            let ia = runners.get(a).map(|r| r.index).unwrap_or(999);
+            let ib = runners.get(b).map(|r| r.index).unwrap_or(999);
+            ia.cmp(&ib).then_with(|| a.cmp(b))
+        });
+
+        let provider_online = active_providers.contains(&pid);
+        let supply = supply_map.get(&(pid.clone(), sid.clone()));
+
+        // Case A: Provider is offline -> keep runner identities, mark offline (Gray)
+        if !provider_online {
             for rid in ids {
                 if let Some(r) = runners.get_mut(&rid) {
-                    let next_state = if !r.admin_enabled {
-                        if r.daemon_state == "online_busy" && !hard_stop {
-                            "draining"
-                        } else {
-                            "offline"
-                        }
-                    } else if r.daemon_state == "online_busy" && !hard_stop {
-                        "draining"
+                    let (next_daemon, next_matrix, reason) = if is_busy_runner(r) {
+                        ("draining", "busy", Some("厂商域离线，等待当前任务完成".to_string()))
                     } else {
-                        "offline_supply"
+                        ("offline_supply", "offline", Some("厂商域当前离线".to_string()))
                     };
-                    if r.daemon_state != next_state {
-                        r.daemon_state = next_state.to_string();
-                        r.updated_at = now.to_string();
-                        changed.push(rid);
+                    if apply_state(r, next_daemon, next_matrix, reason, now) {
+                        outcome.changed.push(rid);
                     }
                 }
             }
             continue;
         }
 
-        let target_capacity = supply.map(|s| s.capacity).unwrap_or(0);
-
-        // First, any admin_enabled == false or unregistered runner must go offline / draining
-        let mut eligible: Vec<String> = Vec::new();
-        for rid in &ids {
-            if let Some(r) = runners.get_mut(rid) {
-                if !r.admin_enabled || r.registration_state != "registered" {
-                    let next_state = if r.daemon_state == "online_busy" { "draining" } else { "offline" };
-                    if r.daemon_state != next_state {
-                        r.daemon_state = next_state.to_string();
-                        r.updated_at = now.to_string();
-                        changed.push(rid.clone());
+        // Case B: Provider is online, but spec was deleted -> drain busy, remove idle
+        let Some(sup) = supply else {
+            for rid in ids {
+                if let Some(r) = runners.get_mut(&rid) {
+                    if is_busy_runner(r) {
+                        if apply_state(r, "draining", "busy", Some("规格已移除，等待当前任务结束".to_string()), now) {
+                            outcome.changed.push(rid);
+                        }
+                    } else {
+                        outcome.to_remove.push(rid);
                     }
-                } else {
-                    eligible.push(rid.clone());
+                }
+            }
+            continue;
+        };
+
+        // Case C: Scale-down excess runners when existing > spec.capacity
+        let target_capacity = sup.capacity;
+        let mut keep_ids = ids.clone();
+        if keep_ids.len() > target_capacity {
+            // Keep busy runners first, then lowest index
+            keep_ids.sort_by(|a, b| {
+                let ba = runners.get(a).map(is_busy_runner).unwrap_or(false);
+                let bb = runners.get(b).map(is_busy_runner).unwrap_or(false);
+                bb.cmp(&ba)
+                    .then_with(|| {
+                        let ia = runners.get(a).map(|r| r.index).unwrap_or(999);
+                        let ib = runners.get(b).map(|r| r.index).unwrap_or(999);
+                        ia.cmp(&ib)
+                    })
+                    .then_with(|| a.cmp(b))
+            });
+            let excess: Vec<String> = keep_ids.split_off(target_capacity);
+            for rid in excess {
+                if let Some(r) = runners.get_mut(&rid) {
+                    if is_busy_runner(r) {
+                        if apply_state(r, "draining", "busy", Some("规格缩容排空中，任务完成后退出".to_string()), now) {
+                            outcome.changed.push(rid);
+                        }
+                    } else {
+                        outcome.to_remove.push(rid);
+                    }
                 }
             }
         }
 
-        let desired_online = eligible.len().min(target_capacity);
+        // Case D: Evaluate supply admission & shared pool constraint for kept runners
+        let can_supply = sup.provider_enabled && sup.spec_enabled && sup.allocatable;
+        let hard_stop = sup.supply_stage == "hard_limit";
 
-        // Preserve busy runners first, then already-online idle runners, then deterministic runner_id order
-        eligible.sort_by(|a, b| {
-            let rank = |id: &str| match runners.get(id).map(|r| r.daemon_state.as_str()) {
-                Some("online_busy") => 0,
-                Some("online_idle") | Some("starting") => 1,
-                _ => 2,
+        if !can_supply {
+            let offline_reason = if !sup.provider_enabled {
+                "厂商供给已停用".to_string()
+            } else if !sup.spec_enabled {
+                "规格供给已关闭".to_string()
+            } else if let Some(ref ar) = sup.allocatable_reason {
+                ar.clone()
+            } else {
+                format!("供给不可分配 ({})", sup.supply_stage)
             };
-            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            for rid in keep_ids {
+                if let Some(r) = runners.get_mut(&rid) {
+                    let (next_daemon, next_matrix, reason) = if is_busy_runner(r) && !hard_stop {
+                        ("draining", "busy", Some(offline_reason.clone()))
+                    } else if !r.admin_enabled {
+                        ("offline", "offline", Some("运行器已停用".to_string()))
+                    } else {
+                        ("offline_supply", "offline", Some(offline_reason.clone()))
+                    };
+                    if apply_state(r, next_daemon, next_matrix, reason, now) {
+                        outcome.changed.push(rid);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Check shared concurrency pool status for this spec
+        let shared_pool_block: Option<String> = sup.pool_id.as_ref().and_then(|pool_id| {
+            pool_occupied.get(&(pid.clone(), pool_id.clone())).and_then(|(occ, lim, label)| {
+                if *occ >= *lim {
+                    Some(format!("{label} 已满 ({occ}/{lim})"))
+                } else {
+                    None
+                }
+            })
         });
 
-        for (idx, rid) in eligible.iter().enumerate() {
-            if let Some(r) = runners.get_mut(rid) {
-                let next_state = if idx < desired_online {
-                    if r.daemon_state == "online_busy" {
-                        "online_busy"
+        for rid in keep_ids {
+            if let Some(r) = runners.get_mut(&rid) {
+                if !r.admin_enabled {
+                    let (nd, nm, rs) = if is_busy_runner(r) {
+                        ("draining", "busy", Some("运行器排空中".to_string()))
                     } else {
-                        "online_idle"
+                        ("offline", "offline", Some("运行器已停用".to_string()))
+                    };
+                    if apply_state(r, nd, nm, rs, now) {
+                        outcome.changed.push(rid);
                     }
-                } else if r.daemon_state == "online_busy" {
-                    "draining"
-                } else {
-                    "offline"
-                };
-                if r.daemon_state != next_state {
-                    r.daemon_state = next_state.to_string();
-                    r.updated_at = now.to_string();
-                    changed.push(rid.clone());
+                    continue;
+                }
+                if r.registration_state != "registered" {
+                    let rs = r.last_error.clone().or_else(|| Some("等待 Gitea 注册".to_string()));
+                    if apply_state(r, "offline", "offline", rs, now) {
+                        outcome.changed.push(rid);
+                    }
+                    continue;
+                }
+                if is_busy_runner(r) {
+                    if apply_state(r, "online_busy", "busy", None, now) {
+                        outcome.changed.push(rid);
+                    }
+                    continue;
+                }
+                if let Some(ref block_reason) = shared_pool_block {
+                    if apply_state(r, "constrained", "constrained", Some(block_reason.clone()), now) {
+                        outcome.changed.push(rid);
+                    }
+                } else if apply_state(r, "online_idle", "idle", None, now) {
+                    outcome.changed.push(rid);
                 }
             }
         }
     }
 
-    changed
+    outcome.changed.sort();
+    outcome.changed.dedup();
+    outcome
+}
+
+fn apply_state(
+    r: &mut RunnerRecord,
+    daemon_state: &str,
+    matrix_state: &str,
+    constrained_reason: Option<String>,
+    now: &str,
+) -> bool {
+    if r.daemon_state != daemon_state
+        || r.matrix_state != matrix_state
+        || r.constrained_reason != constrained_reason
+    {
+        r.daemon_state = daemon_state.to_string();
+        r.matrix_state = matrix_state.to_string();
+        r.constrained_reason = constrained_reason;
+        r.updated_at = now.to_string();
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mk_runner(id: &str, pid: &str, sid: &str, state: &str) -> RunnerRecord {
+    fn mk_runner(id: &str, pid: &str, sid: &str, idx: u32, state: &str) -> RunnerRecord {
         RunnerRecord {
             runner_id: id.into(),
             provider_id: pid.into(),
             spec_id: sid.into(),
             display_name: id.into(),
-            gitea_runner_name: id.into(),
-            labels: vec!["linux".into()],
+            gitea_runner_name: format!("rm-{id}"),
+            labels: vec!["linux".into(), "linux-x64".into()],
             admin_enabled: true,
             registration_state: "registered".into(),
             daemon_state: state.into(),
+            matrix_state: if state == "online_busy" { "busy".into() } else { "idle".into() },
+            constrained_reason: None,
+            os: "linux".into(),
+            arch: "x64".into(),
+            index: idx,
+            pool_id: None,
+            managed: true,
             acquire_timeout_seconds: 300,
             max_exec_seconds: 7200,
-            active_allocation_id: None,
+            active_allocation_id: if state == "online_busy" { Some("alloc-1".into()) } else { None },
             last_error: None,
             updated_at: "2026-12-03T00:00:00Z".into(),
         }
     }
 
-    #[test]
-    fn reconciles_capacity_and_preserves_busy_runners_on_scale_down() {
-        let mut runners = HashMap::new();
-        runners.insert("r1".into(), mk_runner("r1", "provider_a", "linux-x64", "online_idle"));
-        runners.insert("r2".into(), mk_runner("r2", "provider_a", "linux-x64", "online_busy"));
-        runners.insert("r3".into(), mk_runner("r3", "provider_a", "linux-x64", "online_idle"));
-
-        let mut supply = HashMap::new();
-        supply.insert(
-            ("provider_a".into(), "linux-x64".into()),
-            SpecSupply {
-                provider_enabled: true,
-                spec_enabled: true,
-                allocatable: true,
-                supply_stage: "healthy".into(),
-                capacity: 2,
-            },
-        );
-
-        let changed = reconcile_runners(&mut runners, &supply, "2026-12-03T01:00:00Z");
-        assert_eq!(changed.len(), 1);
-        assert_eq!(runners["r2"].daemon_state, "online_busy");
-        assert_eq!(runners["r1"].daemon_state, "online_idle");
-        assert_eq!(runners["r3"].daemon_state, "offline");
+    fn mk_supply(pid: &str, sid: &str, os: &str, arch: &str, cap: usize, pool_id: Option<&str>) -> SpecSupply {
+        SpecSupply {
+            provider_id: pid.into(),
+            provider_display_name: pid.into(),
+            spec_id: sid.into(),
+            os: os.into(),
+            arch: arch.into(),
+            gpu: None,
+            provider_enabled: true,
+            spec_enabled: true,
+            allocatable: true,
+            supply_stage: "healthy".into(),
+            allocatable_reason: None,
+            capacity: cap,
+            active_count: 0,
+            pool_id: pool_id.map(ToString::to_string),
+        }
     }
 
     #[test]
-    fn drains_only_exhausted_spec_while_keeping_other_specs_online() {
+    fn auto_creates_target_runners_from_empty_pool_idempotently() {
         let mut runners = HashMap::new();
-        runners.insert("lx1".into(), mk_runner("lx1", "provider_a", "linux-x64", "online_idle"));
-        runners.insert("wx1".into(), mk_runner("wx1", "provider_a", "windows-x64", "online_idle"));
-        runners.insert("wx2".into(), mk_runner("wx2", "provider_a", "windows-x64", "online_busy"));
+        let active = HashSet::from(["provider_cnb".to_string()]);
+        let mut supply = HashMap::new();
+        supply.insert(
+            ("provider_cnb".into(), "linux-x64".into()),
+            mk_supply("provider_cnb", "linux-x64", "linux", "x64", 2, None),
+        );
+        let pools = HashMap::new();
+        let cfg = ClusterConfig::default();
 
+        let out = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:00:00Z");
+        assert_eq!(out.to_create.len(), 2);
+        assert_eq!(out.to_create[0].runner_id, "runner-cnb-linux-x64-01");
+        assert_eq!(out.to_create[1].runner_id, "runner-cnb-linux-x64-02");
+
+        // Register them and re-reconcile -> zero duplicates
+        for mut r in out.to_create {
+            r.registration_state = "registered".into();
+            runners.insert(r.runner_id.clone(), r);
+        }
+        let out2 = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:00:01Z");
+        assert!(out2.to_create.is_empty());
+        assert!(out2.to_remove.is_empty());
+        assert_eq!(runners["runner-cnb-linux-x64-01"].matrix_state, "idle");
+        assert_eq!(runners["runner-cnb-linux-x64-02"].matrix_state, "idle");
+    }
+
+    #[test]
+    fn scales_down_idle_first_and_drains_busy_runner() {
+        let mut runners = HashMap::new();
+        runners.insert("runner-a-linux-x64-01".into(), mk_runner("runner-a-linux-x64-01", "provider_a", "linux-x64", 1, "online_idle"));
+        runners.insert("runner-a-linux-x64-02".into(), mk_runner("runner-a-linux-x64-02", "provider_a", "linux-x64", 2, "online_busy"));
+        runners.insert("runner-a-linux-x64-03".into(), mk_runner("runner-a-linux-x64-03", "provider_a", "linux-x64", 3, "online_idle"));
+
+        let active = HashSet::from(["provider_a".to_string()]);
         let mut supply = HashMap::new();
         supply.insert(
             ("provider_a".into(), "linux-x64".into()),
-            SpecSupply {
-                provider_enabled: true,
-                spec_enabled: true,
-                allocatable: true,
-                supply_stage: "healthy".into(),
-                capacity: 4,
-            },
+            mk_supply("provider_a", "linux-x64", "linux", "x64", 2, None),
         );
-        supply.insert(
-            ("provider_a".into(), "windows-x64".into()),
-            SpecSupply {
-                provider_enabled: true,
-                spec_enabled: true,
-                allocatable: false,
-                supply_stage: "soft_limit".into(),
-                capacity: 2,
-            },
-        );
+        let pools = HashMap::new();
+        let cfg = ClusterConfig::default();
 
-        reconcile_runners(&mut runners, &supply, "2026-12-03T01:00:00Z");
-        assert_eq!(runners["lx1"].daemon_state, "online_idle");
-        assert_eq!(runners["wx1"].daemon_state, "offline_supply");
-        assert_eq!(runners["wx2"].daemon_state, "draining");
+        let out = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:00:00Z");
+        assert_eq!(out.to_remove, vec!["runner-a-linux-x64-03".to_string()]);
+        assert_eq!(runners["runner-a-linux-x64-02"].daemon_state, "online_busy");
+        assert_eq!(runners["runner-a-linux-x64-01"].daemon_state, "online_idle");
+    }
+
+    #[test]
+    fn shared_pool_constrains_sibling_specs_and_recovers_on_release() {
+        let mut runners = HashMap::new();
+        let mut r_lin = mk_runner("runner-azure-pipelines-linux-x64-01", "provider_azure_pipelines", "linux-x64", 1, "online_busy");
+        r_lin.pool_id = Some("azure-hosted-free".into());
+        let mut r_win = mk_runner("runner-azure-pipelines-windows-x64-01", "provider_azure_pipelines", "windows-x64", 1, "online_idle");
+        r_win.os = "windows".into();
+        r_win.pool_id = Some("azure-hosted-free".into());
+        let mut r_mac = mk_runner("runner-azure-pipelines-macos-arm64-01", "provider_azure_pipelines", "macos-arm64", 1, "online_idle");
+        r_mac.os = "macos".into();
+        r_mac.arch = "arm64".into();
+        r_mac.pool_id = Some("azure-hosted-free".into());
+
+        runners.insert(r_lin.runner_id.clone(), r_lin);
+        runners.insert(r_win.runner_id.clone(), r_win);
+        runners.insert(r_mac.runner_id.clone(), r_mac);
+
+        let active = HashSet::from(["provider_azure_pipelines".to_string()]);
+        let mut supply = HashMap::new();
+        supply.insert(("provider_azure_pipelines".into(), "linux-x64".into()), mk_supply("provider_azure_pipelines", "linux-x64", "linux", "x64", 1, Some("azure-hosted-free")));
+        supply.insert(("provider_azure_pipelines".into(), "windows-x64".into()), mk_supply("provider_azure_pipelines", "windows-x64", "windows", "x64", 1, Some("azure-hosted-free")));
+        supply.insert(("provider_azure_pipelines".into(), "macos-arm64".into()), mk_supply("provider_azure_pipelines", "macos-arm64", "macos", "arm64", 1, Some("azure-hosted-free")));
+
+        let mut pools = HashMap::new();
+        pools.insert(
+            ("provider_azure_pipelines".into(), "azure-hosted-free".into()),
+            SharedPoolSnapshot {
+                pool_id: "azure-hosted-free".into(),
+                name: "Microsoft-hosted 共享并发".into(),
+                limit: 1,
+                active: 1,
+                reserved: 0,
+                spec_ids: vec!["linux-x64".into(), "macos-arm64".into(), "windows-x64".into()],
+            },
+        );
+        let cfg = ClusterConfig::default();
+
+        reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:00:00Z");
+        assert_eq!(runners["runner-azure-pipelines-linux-x64-01"].matrix_state, "busy");
+        assert_eq!(runners["runner-azure-pipelines-windows-x64-01"].matrix_state, "constrained");
+        assert_eq!(runners["runner-azure-pipelines-macos-arm64-01"].matrix_state, "constrained");
+        assert!(runners["runner-azure-pipelines-windows-x64-01"].constrained_reason.is_some());
+
+        // Release slot -> sibling runners recover to idle
+        runners.get_mut("runner-azure-pipelines-linux-x64-01").unwrap().daemon_state = "online_idle".into();
+        runners.get_mut("runner-azure-pipelines-linux-x64-01").unwrap().active_allocation_id = None;
+        pools.get_mut(&("provider_azure_pipelines".into(), "azure-hosted-free".into())).unwrap().active = 0;
+
+        reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:01:00Z");
+        assert_eq!(runners["runner-azure-pipelines-linux-x64-01"].matrix_state, "idle");
+        assert_eq!(runners["runner-azure-pipelines-windows-x64-01"].matrix_state, "idle");
+        assert_eq!(runners["runner-azure-pipelines-macos-arm64-01"].matrix_state, "idle");
+    }
+
+    #[test]
+    fn preserves_identities_on_provider_offline_and_restores_on_recovery() {
+        let mut runners = HashMap::new();
+        runners.insert("runner-a-linux-x64-01".into(), mk_runner("runner-a-linux-x64-01", "provider_a", "linux-x64", 1, "online_idle"));
+        let empty_active = HashSet::new();
+        let empty_supply = HashMap::new();
+        let pools = HashMap::new();
+        let cfg = ClusterConfig::default();
+
+        let out = reconcile_runners(&mut runners, &empty_active, &empty_supply, &pools, &cfg, "2026-12-03T01:00:00Z");
+        assert!(out.to_remove.is_empty());
+        assert_eq!(runners["runner-a-linux-x64-01"].matrix_state, "offline");
+        assert_eq!(runners["runner-a-linux-x64-01"].daemon_state, "offline_supply");
+
+        let active = HashSet::from(["provider_a".to_string()]);
+        let mut supply = HashMap::new();
+        supply.insert(("provider_a".into(), "linux-x64".into()), mk_supply("provider_a", "linux-x64", "linux", "x64", 1, None));
+        reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:01:00Z");
+        assert_eq!(runners["runner-a-linux-x64-01"].matrix_state, "idle");
     }
 
     #[test]

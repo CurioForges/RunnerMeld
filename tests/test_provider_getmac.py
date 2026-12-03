@@ -68,11 +68,11 @@ class FakeGetMacClient:
         self.calls.append(("create_instance", project_id, image, name))
         return {"id": "gm-vm-777", "status": "running", "ssh_host": "m4.getmac.io", "ssh_port": 22, "ssh_user": "runner"}
 
-    async def get_instance(self, instance_id):
+    async def get_instance(self, instance_id, *, project_id=""):
         return {"id": instance_id, "status": "running"}
 
-    async def delete_instance(self, instance_id):
-        self.calls.append(("delete_instance", instance_id))
+    async def delete_instance(self, instance_id, *, project_id=""):
+        self.calls.append(("delete_instance", instance_id, project_id))
         return {}
 
 

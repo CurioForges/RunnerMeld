@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -294,12 +295,20 @@ class CodemagicComputeProvider:
             self.resources[res_id] = resource
             await self._persist_all_locked()
 
+        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        startup_script = str(data.get("startup_script") or "").strip()
+        env_vars: dict[str, str] = {"RM_RESOURCE_ID": res_id, "RM_CLIENT_REF": client_ref}
+        for k, v in raw_env.items():
+            env_vars[str(k)] = str(v)
+        if startup_script:
+            env_vars["RM_BOOTSTRAP_B64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
+
         try:
             resp = await client.start_build(
                 app_id,
                 wf_id,
                 branch=branch,
-                environment={"variables": {"RUNNERMELD_RESOURCE_ID": res_id, "RUNNERMELD_CLIENT_REF": client_ref}},
+                environment={"variables": env_vars},
             )
             build_id = str(resp.get("buildId") or resp.get("_id") or "").strip()
         except CodemagicApiError as exc:
@@ -328,22 +337,27 @@ class CodemagicComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
+        self.sdk.logger.info(
+            f"Codemagic triggered build {build_id} ({res_id}, spec={spec_id})",
+            component=PROVIDER_ID,
+        )
         if build_id:
             self._spawn(self._poll_build_ready(res_id, build_id))
         return result
 
     async def _poll_build_ready(self, res_id: str, build_id: str) -> None:
         client = self._make_client()
-        for _ in range(40):
-            await asyncio.sleep(3.0)
+        for step in range(360):
             async with self.lock:
                 res = self.resources.get(res_id)
-                if not res or res.get("state") != "creating":
+                if not res or res.get("state") not in ("creating", "ready"):
                     return
+                cur_state = res.get("state")
+            await asyncio.sleep(3.0 if cur_state == "creating" and step < 40 else 10.0)
             try:
                 b = await client.get_build(build_id)
                 st = str(b.get("status") or "").lower()
-                if st in ("building", "preparing", "fetching", "testing"):
+                if st in ("building", "preparing", "fetching", "testing") and cur_state == "creating":
                     async with self.lock:
                         res = self.resources.get(res_id)
                         if not res or res.get("state") != "creating":
@@ -357,15 +371,23 @@ class CodemagicComputeProvider:
                         }
                         await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
-                    return
-                if st in ("finished", "canceled", "failed", "timeout"):
+                elif st in ("finished", "canceled", "failed", "timeout"):
+                    new_state = "released" if st == "finished" else "failed"
                     async with self.lock:
                         res = self.resources.get(res_id)
-                        if res:
-                            res["state"] = "released" if st == "finished" else "failed"
-                            res["updated_at"] = utc_now()
-                            await self._persist_all_locked()
+                        if not res or res.get("state") not in ("creating", "ready"):
+                            return
+                        res["state"] = new_state
+                        if new_state == "failed":
+                            res["last_error"] = f"Codemagic build {build_id} ended with '{st}'"
+                        res["updated_at"] = utc_now()
+                        await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
+                    if new_state == "failed":
+                        self.sdk.logger.warn(f"Codemagic build {build_id} ({res_id}) failed: {st}", component=PROVIDER_ID)
+                    else:
+                        self.sdk.logger.info(f"Codemagic build {build_id} ({res_id}) completed", component=PROVIDER_ID)
+                    self._spawn(self._post_release_quota_refresh())
                     return
             except CodemagicApiError:
                 pass
@@ -436,7 +458,16 @@ class CodemagicComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
+        if is_configured(self.config):
+            self._spawn(self._post_release_quota_refresh())
         return result
+
+    async def _post_release_quota_refresh(self) -> None:
+        await asyncio.sleep(2.0)
+        try:
+            await self.reconcile({"quota_only": True})
+        except Exception:  # noqa: BLE001
+            pass
 
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
         quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
@@ -475,8 +506,23 @@ class CodemagicComputeProvider:
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 Codemagic 构建用量失败: {exc}", retryable=exc.retryable)
 
+        builds_by_id = {
+            str(b.get("_id") or b.get("id") or ""): str(b.get("status") or "").lower()
+            for b in builds
+            if isinstance(b, dict) and (b.get("_id") or b.get("id"))
+        }
+        res_changed = False
         async with self.lock:
             self.quota = build_quota_from_builds(builds, self.config, self.specs)
+            if not quota_only:
+                for res in self.resources.values():
+                    if res.get("state") in ("creating", "ready"):
+                        ref = str(res.get("provider_instance_ref") or "")
+                        bst = builds_by_id.get(ref, "")
+                        if bst in ("finished", "canceled", "failed", "timeout"):
+                            res["state"] = "released" if bst == "finished" else "failed"
+                            res["updated_at"] = utc_now()
+                            res_changed = True
             await self._persist_all_locked()
             out = {
                 "provider_id": PROVIDER_ID,
@@ -487,6 +533,8 @@ class CodemagicComputeProvider:
                 "observed_at": self.quota["observed_at"],
             }
 
+        if res_changed:
+            await self._notify_changed("resource")
         await self._notify_changed("quota", "current")
         return out
 

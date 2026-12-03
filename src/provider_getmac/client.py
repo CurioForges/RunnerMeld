@@ -7,7 +7,10 @@ authentication.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,60 +52,107 @@ class GetMacClient:
         path: str,
         *,
         body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         url = f"{base}{path}"
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
+            "Connection": "close",
             "User-Agent": "RunnerMeld-ProviderGetMac/0.1",
         }
+        if extra_headers:
+            headers.update(extra_headers)
         data: bytes | None = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
+        ctx = ssl.create_default_context()
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace").strip()
-                if not raw:
-                    return {}
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, dict) else {"items": parsed}
-        except urllib.error.HTTPError as exc:
-            err_body = ""
+        last_exc: Exception | None = None
+        for attempt in range(4):
             try:
-                err_body = exc.read().decode("utf-8", errors="replace").strip()[:300]
-            except Exception:  # noqa: BLE001
-                pass
-            retryable = exc.code >= 500 or exc.code == 429
-            raise GetMacApiError(
-                f"GetMac API {method} {path} returned HTTP {exc.code}: {err_body or exc.reason}",
-                status_code=exc.code,
-                retryable=retryable,
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise GetMacApiError(f"GetMac API network error on {path}: {exc.reason}", retryable=True) from exc
-        except TimeoutError as exc:
-            raise GetMacApiError(f"GetMac API timeout on {path}", retryable=True) from exc
+                with urllib.request.urlopen(req, timeout=self.timeout, context=ctx) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace").strip()
+                    if not raw:
+                        return {}
+                    parsed = json.loads(raw)
+                    return parsed if isinstance(parsed, dict) else {"items": parsed}
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace").strip()[:300]
+                except Exception:  # noqa: BLE001
+                    pass
+                retryable = exc.code >= 500 or exc.code == 429
+                if retryable and attempt < 3:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise GetMacApiError(
+                    f"GetMac API {method} {path} returned HTTP {exc.code}: {err_body or exc.reason}",
+                    status_code=exc.code,
+                    retryable=retryable,
+                ) from exc
+            except (
+                urllib.error.URLError,
+                ssl.SSLError,
+                TimeoutError,
+                ConnectionResetError,
+                http.client.HTTPException,
+                OSError,
+            ) as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise GetMacApiError(f"GetMac API network error on {path}: {exc}", retryable=True) from exc
+        raise GetMacApiError(f"GetMac API network error on {path}: {last_exc}", retryable=True)
 
     async def get_usage(self) -> dict[str, Any]:
         token = self.usage_token or self.cloud_api_key
         return await asyncio.to_thread(self._request_sync, self.usage_base, token, "GET", "/usage")
 
-    async def create_instance(self, project_id: str, *, image: str = "macos-15", name: str = "") -> dict[str, Any]:
+    async def create_instance(
+        self,
+        project_id: str,
+        *,
+        image: str = "macos-sequoia",
+        name: str = "",
+        region: str = "eu-central-ltu-1",
+        machine_type: str = "mac-m4-c4-m8",
+    ) -> dict[str, Any]:
         token = self.cloud_api_key or self.usage_token
-        body: dict[str, Any] = {"project_id": project_id, "image": image}
-        if name:
-            body["name"] = name
-        return await asyncio.to_thread(self._request_sync, self.api_base, token, "POST", "/instances", body=body)
+        img = "macos-sequoia" if image in ("", "macos-15") else image
+        body: dict[str, Any] = {
+            "name": name or "runnermeld-vm",
+            "image": img,
+            "region": region or "eu-central-ltu-1",
+            "type": machine_type or "mac-m4-c4-m8",
+        }
+        pid = urllib.parse.quote(project_id.strip(), safe="")
+        path = f"/instances?project_id={pid}" if pid else "/instances"
+        return await asyncio.to_thread(
+            self._request_sync, self.api_base, token, "POST", path, body=body
+        )
 
-    async def get_instance(self, instance_id: str) -> dict[str, Any]:
+    async def get_instance(self, instance_id: str, *, project_id: str = "") -> dict[str, Any]:
         token = self.cloud_api_key or self.usage_token
         iid = urllib.parse.quote(instance_id.strip(), safe="")
-        return await asyncio.to_thread(self._request_sync, self.api_base, token, "GET", f"/instances/{iid}")
+        pid = urllib.parse.quote(project_id.strip(), safe="")
+        path = f"/instances/{iid}?project_id={pid}" if pid else f"/instances/{iid}"
+        return await asyncio.to_thread(
+            self._request_sync, self.api_base, token, "GET", path
+        )
 
-    async def delete_instance(self, instance_id: str) -> dict[str, Any]:
+    async def delete_instance(self, instance_id: str, *, project_id: str = "") -> dict[str, Any]:
         token = self.cloud_api_key or self.usage_token
         iid = urllib.parse.quote(instance_id.strip(), safe="")
-        return await asyncio.to_thread(self._request_sync, self.api_base, token, "DELETE", f"/instances/{iid}")
+        pid = urllib.parse.quote(project_id.strip(), safe="")
+        path = f"/instances/{iid}?project_id={pid}" if pid else f"/instances/{iid}"
+        return await asyncio.to_thread(
+            self._request_sync, self.api_base, token, "DELETE", path
+        )

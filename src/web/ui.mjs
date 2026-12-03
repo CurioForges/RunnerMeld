@@ -131,6 +131,44 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .spec-meta{font:10px var(--mono);color:var(--muted)}
 .card-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--border);margin-top:auto;padding-top:10px}
 
+.pool-badge{font:600 10px var(--mono);padding:1px 6px;border-radius:3px;border:1px solid #CFC9BC;background:#EAE5DA;color:var(--ink);white-space:nowrap}
+.pool-chip{font:500 10px var(--mono);padding:1px 6px;border-radius:3px;border:1px solid var(--border);background:var(--paper);color:var(--muted)}
+.pool-chip.st-idle{background:#E4F0E9;border-color:#B4D3C0;color:#1F4E37}
+.pool-chip.st-busy{background:#FBF0D9;border-color:#E3C58A;color:#6B4A0F}
+.pool-chip.st-constrained{background:#F7E3DE;border-color:#DFB0A3;color:#7D2F1E}
+.pool-chip.st-offline{background:#EAE7DF;border-color:#D2CEC4;color:#5B6068}
+
+.matrix-legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted)}
+.legend-item{display:inline-flex;align-items:center;gap:5px}
+.legend-swatch{width:11px;height:11px;border-radius:3px;border:1px solid transparent;display:inline-block}
+.matrix-groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:stretch}
+.os-group{background:var(--paper);border:1px solid var(--border);border-radius:5px;padding:13px 14px;display:flex;flex-direction:column}
+.os-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #ECE8DF}
+.os-title{font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px}
+.os-stats{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font:10px var(--mono);color:var(--muted)}
+.os-stats b{color:var(--ink);font-weight:600}
+.runner-matrix{display:grid;grid-template-columns:repeat(auto-fill,minmax(94px,1fr));gap:7px;align-content:start}
+.runner-tile{
+  height:58px;padding:6px 8px;border-radius:5px;border:1px solid transparent;
+  display:flex;flex-direction:column;justify-content:space-between;text-align:left;
+  font-family:var(--sans);transition:border-color .15s,filter .15s;
+}
+.runner-tile:hover{filter:brightness(.97)}
+.tile-top{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:11px;font-weight:700;line-height:1.2;white-space:nowrap;overflow:hidden}
+.tile-vendor{overflow:hidden;text-overflow:ellipsis}
+.tile-idx{font:600 10px var(--mono);opacity:.85;flex:none}
+.tile-arch{font:600 10px var(--mono);letter-spacing:.4px;opacity:.9}
+
+.st-idle{background:#E4F0E9;border-color:#B4D3C0;color:#1F4E37}
+.st-busy{background:#FBF0D9;border-color:#E3C58A;color:#6B4A0F}
+.st-constrained{background:#F7E3DE;border-color:#DFB0A3;color:#7D2F1E}
+.st-offline{background:#EAE7DF;border-color:#D2CEC4;color:#5B6068}
+
+.detail-grid{display:grid;grid-template-columns:120px 1fr;gap:8px 12px;font-size:12px}
+.detail-grid dt{color:var(--muted);font-weight:600}
+.detail-grid dd{margin:0;word-break:break-all}
+.detail-grid code{font:600 11px var(--mono)}
+
 .panel{background:var(--paper);border:1px solid var(--border);border-radius:5px;overflow:hidden}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .panel-head h3{margin:0;font-size:13px}
@@ -150,8 +188,11 @@ tbody tr:hover{background:#F6F3EB}
 .tag{font:10px var(--mono);border:1px solid var(--border);background:var(--warm);padding:2px 6px;border-radius:3px;display:inline-block;margin:1px 3px 1px 0}
 .empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:12px}
 
-.lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr);gap:12px;margin-top:24px}
-.logs{display:grid;gap:9px;max-height:340px;overflow-y:auto}
+.lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr);gap:12px;margin-top:24px;align-items:stretch}
+.lower-grid>.panel{display:flex;flex-direction:column;height:380px}
+.lower-grid .table-scroll{flex:1;min-height:0;overflow:auto}
+.lower-grid thead th{position:sticky;top:0;z-index:1}
+.logs{flex:1;min-height:0;display:flex;flex-direction:column;gap:9px;overflow-y:auto}
 .log-row{display:grid;grid-template-columns:7px 1fr auto;gap:9px;align-items:start;font-size:11px;padding-bottom:8px;border-bottom:1px solid #ECE8DF}
 .log-row:last-child{border-bottom:0;padding-bottom:0}
 .log-row small{display:block;font:10px var(--mono);color:var(--muted);margin-top:2px}
@@ -228,6 +269,7 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
 
 @media(max-width:1024px){
   .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .matrix-groups{grid-template-columns:1fr}
   .lower-grid{grid-template-columns:1fr}
   .settings-shell{grid-template-columns:1fr}
   .group-nav{display:flex;overflow-x:auto}
@@ -293,8 +335,6 @@ let settingsData = null;
 let selectedDomain = null;
 let draftValues = {};
 let dirty = false;
-let runnerQuery = "";
-let runnerProviderFilter = "all";
 
 function toast(msg) {
   const el = $("#toast");
@@ -371,9 +411,17 @@ function updateTopbar() {
   }
 }
 
+const MATRIX_LABELS = {
+  idle: "空闲待命",
+  busy: "执行中",
+  constrained: "并发受限",
+  offline: "离线",
+};
+
 const DAEMON_LABELS = {
   online_idle: ["在线待命", "good"],
   online_busy: ["执行中", "good"],
+  constrained: ["并发受限", "warn"],
   starting: ["启动中", "warn"],
   draining: ["排空中", "warn"],
   offline_supply: ["供给下线", "muted"],
@@ -397,12 +445,28 @@ function badge(label, cls) {
   return \`<span class="badge \${cls || "muted"}"><span class="dot"></span>\${esc(label)}</span>\`;
 }
 
-function renderQuotaDimensions(quota) {
+function renderQuotaDimensions(provider, runners) {
+  const quota = provider?.quota;
   const dims = quota?.dimensions || [];
+  const pools = Array.isArray(provider?.shared_pools) ? provider.shared_pools : [];
+  const primaryPool = pools[0] || null;
+  const poolOccupied = primaryPool ? Number(primaryPool.active || 0) + Number(primaryPool.reserved || 0) : 0;
+  const poolLimit = primaryPool ? Number(primaryPool.limit || 0) : 0;
+  const poolSpecSet = new Set(Array.isArray(primaryPool?.spec_ids) ? primaryPool.spec_ids : []);
+
+  const specState = (sid) => {
+    const list = (runners || []).filter((r) => r.provider_id === provider.provider_id && r.spec_id === sid);
+    const states = list.map(normalizeMatrixState);
+    if (states.includes("busy")) return "busy";
+    if (states.includes("constrained")) return "constrained";
+    if (states.includes("idle")) return "idle";
+    return "offline";
+  };
+
   if (!dims.length) {
     return \`<div class="quota-block"><div class="quota-hdr"><span>配额状态</span><strong>\${esc(quota?.status || "unknown")}</strong></div></div>\`;
   }
-  return \`<div class="quota-block">\${dims.map((d) => {
+  return \`<div class="quota-block">\${dims.map((d, idx) => {
     const limit = Number(d.limit || 0);
     const used = Number(d.used || 0);
     const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
@@ -412,8 +476,18 @@ function renderQuotaDimensions(quota) {
       : d.scope === "spec" && d.spec_id
         ? [d.spec_id]
         : [];
-    const specsRow = boundSpecs.length
-      ? \`<div class="quota-specs">\${boundSpecs.map((s) => \`<span class="quota-spec-pill">\${esc(s)}</span>\`).join("")}</div>\`
+    const poolPill = idx === 0 && primaryPool
+      ? \`<span class="pool-badge" title="\${esc(primaryPool.name || primaryPool.pool_id)}">共享并发 \${poolOccupied}/\${poolLimit}</span>\`
+      : "";
+    const specPills = boundSpecs.map((s) => {
+      if (poolSpecSet.has(s)) {
+        const st = specState(s);
+        return \`<span class="pool-chip st-\${st}" title="\${esc(s)}：\${esc(MATRIX_LABELS[st])}">\${esc(s)}</span>\`;
+      }
+      return \`<span class="quota-spec-pill">\${esc(s)}</span>\`;
+    }).join("");
+    const specsRow = (poolPill || specPills)
+      ? \`<div class="quota-specs">\${poolPill}\${specPills}</div>\`
       : "";
     return \`<div class="quota-row">
       <div class="quota-hdr"><span>\${esc(d.name || "quota")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(d.unit || "")}</strong></div>
@@ -424,53 +498,97 @@ function renderQuotaDimensions(quota) {
   }).join("")}</div>\`;
 }
 
+function vendorShortLabel(providerId, displayName) {
+  const slug = String(providerId || "").replace(/^provider_/, "");
+  if (slug === "azure_pipelines") return "AZURE";
+  if (slug === "local") return "LOCAL";
+  if (slug) return slug.replace(/_/g, "-").toUpperCase();
+  return String(displayName || "VENDOR").slice(0, 10).toUpperCase();
+}
+
+function normalizeMatrixState(r) {
+  const ms = String(r?.matrix_state || "").toLowerCase();
+  if (ms === "idle" || ms === "busy" || ms === "constrained" || ms === "offline") return ms;
+  return "offline";
+}
+
+function computeEffectiveCapacity(providers) {
+  let total = 0;
+  for (const p of providers) {
+    if (!p.enabled) continue;
+    const healthySpecs = (p.specs || []).filter((s) => s.enabled && s.allocatable);
+    const pooledSpecIds = new Set();
+    for (const pool of p.shared_pools || []) {
+      const specIds = Array.isArray(pool.spec_ids) ? pool.spec_ids : [];
+      let sumInPool = 0;
+      for (const s of healthySpecs) {
+        if (specIds.includes(s.spec_id)) {
+          pooledSpecIds.add(s.spec_id);
+          sumInPool += Number(s.capacity || 0);
+        }
+      }
+      if (sumInPool > 0) {
+        total += Math.min(sumInPool, Number(pool.limit || 0));
+      }
+    }
+    for (const s of healthySpecs) {
+      if (!pooledSpecIds.has(s.spec_id)) {
+        total += Number(s.capacity || 0);
+      }
+    }
+  }
+  return total;
+}
+
 function renderObserve() {
   const o = overview || { providers: [], resources: [], logs: [], cluster: { runners: [], allocations: [] } };
   const providers = (o.providers || []).filter((p) => p.online);
-  if (runnerProviderFilter !== "all" && !providers.some((p) => p.provider_id === runnerProviderFilter)) {
-    runnerProviderFilter = "all";
-  }
+  const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
   const clusterOnline = Boolean(o.cluster?.online);
   const runners = clusterOnline ? (o.cluster?.runners || []) : [];
+  const allocations = clusterOnline ? (o.cluster?.allocations || []) : [];
   const resources = o.resources || [];
 
   const allSpecs = providers.flatMap((p) => (p.specs || []).map((s) => ({ ...s, _provider_enabled: p.enabled })));
   const healthySpecs = allSpecs.filter((s) => s._provider_enabled && s.enabled && s.allocatable).length;
-  const totalCap = allSpecs.filter((s) => s._provider_enabled && s.enabled && s.allocatable).reduce((a, s) => a + Number(s.capacity || 0), 0);
-  const onlineRunners = runners.filter((r) => ["online_idle", "online_busy", "starting", "draining"].includes(r.daemon_state)).length;
-  const busyRunners = runners.filter((r) => r.daemon_state === "online_busy").length;
+  const targetRunners = allSpecs.reduce((a, s) => a + Number(s.capacity || 0), 0);
+  const effectiveCap = computeEffectiveCapacity(providers);
+  const idleRunners = runners.filter((r) => normalizeMatrixState(r) === "idle").length;
+  const busyRunners = runners.filter((r) => normalizeMatrixState(r) === "busy").length;
+  const constrainedRunners = runners.filter((r) => normalizeMatrixState(r) === "constrained").length;
+  const activeAllocations = allocations.filter((a) => a.session_phase !== "closed").length;
   const activeResources = resources.filter((r) => ["creating", "starting", "ready", "stopping", "releasing"].includes(r.state)).length;
+  const uncertainResources = resources.filter((r) => r.state === "uncertain").length;
 
-  const filteredRunners = runners.filter((r) => {
-    if (runnerProviderFilter !== "all" && r.provider_id !== runnerProviderFilter) return false;
-    if (runnerQuery) {
-      const hay = \`\${r.runner_id} \${r.display_name || ""} \${r.provider_id} \${r.spec_id} \${(r.labels || []).join(" ")}\`.toLowerCase();
-      if (!hay.includes(runnerQuery.toLowerCase())) return false;
-    }
-    return true;
-  });
+  const osSections = [
+    { key: "linux", label: "Linux" },
+    { key: "windows", label: "Windows" },
+    { key: "macos", label: "macOS" },
+  ];
+
+  const archRank = (a) => (String(a || "").toLowerCase() === "x64" ? 0 : 1);
 
   $("#content").innerHTML = \`
     <div class="page-head">
       <div>
         <div class="eyebrow">01 / COMPUTE SUPPLY &amp; RUNNER AVAILABILITY</div>
         <h1>算力供给与运行器可用性观测</h1>
-        <p>单一真相源直读 kernel.storage · 逻辑 Runner 常驻待命，实际算力按需创建并即用即放。</p>
+        <p>单一真相源直读 kernel.storage · Cluster 按厂商规格容量自动协调逻辑 Runner，无需手动逐个维护。</p>
       </div>
       <div class="timestamp">观测时间<b>\${esc(fmtTime(o.observed_at))}</b></div>
     </div>
 
     <section class="kpis">
-      <div class="kpi"><div class="kpi-top">可分配规格池</div><div class="kpi-val">\${healthySpecs}<span> / \${allSpecs.length}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商域</div></div>
-      <div class="kpi"><div class="kpi-top">在线逻辑 Runner</div><div class="kpi-val">\${onlineRunners}<span> / \${runners.length}</span></div><div class="kpi-sub">当前执行中 \${busyRunners} 个</div></div>
-      <div class="kpi"><div class="kpi-top">活跃计算资源</div><div class="kpi-val">\${activeResources}<span> / \${totalCap}</span></div><div class="kpi-sub">目标并发容量上界 \${totalCap}</div></div>
+      <div class="kpi"><div class="kpi-top">可分配规格 / 有效并发容量</div><div class="kpi-val">\${healthySpecs}<span> / \${allSpecs.length}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 有效并发上限 \${effectiveCap}</div></div>
+      <div class="kpi"><div class="kpi-top">逻辑 Runner（实际 / 目标）</div><div class="kpi-val">\${runners.length}<span> / \${targetRunners}</span></div><div class="kpi-sub">空闲 \${idleRunners} · 执行中 \${busyRunners} · 受限 \${constrainedRunners}</div></div>
+      <div class="kpi"><div class="kpi-top">活跃资源 / 执行中任务</div><div class="kpi-val">\${activeResources}<span> / \${effectiveCap}</span></div><div class="kpi-sub">执行中任务 \${Math.max(busyRunners, activeAllocations)} · 待对账资源 \${uncertainResources}</div></div>
       <div class="kpi"><div class="kpi-top">Gitea 调度平台</div><div class="kpi-val" style="font-size:22px;padding-top:5px">\${clusterOnline ? "已连接" : "未连接"}</div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "等待调度域上线")}</div></div>
     </section>
 
     <div class="sec-head">
       <h2><span class="sec-idx">01</span>厂商算力供给与原生额度</h2>
       <div class="sec-meta">
-        <span>额度以厂商原生单位展示，不跨厂商相加</span>
+        <span>额度以厂商原生单位展示，不跨厂商相加 · 调整规格容量即自动扩缩 Runner</span>
       </div>
     </div>
     <section class="providers-grid">
@@ -483,7 +601,7 @@ function renderObserve() {
             </div>
             \${!p.enabled ? badge("已停用", "muted") : badge(p.status === "ready" ? "允许供给" : p.status, p.status === "ready" ? "good" : "warn")}
           </div>
-          \${renderQuotaDimensions(p.quota)}
+          \${renderQuotaDimensions(p, runners)}
           <div class="spec-list">
             \${(p.specs || []).length ? p.specs.map((s) => \`
               <div class="spec-item">
@@ -508,36 +626,63 @@ function renderObserve() {
 
     \${clusterOnline ? \`
     <div class="sec-head">
-      <h2><span class="sec-idx">02</span>逻辑 Runner 可用性池（Cluster）</h2>
+      <h2><span class="sec-idx">02</span>运行器状态矩阵（按平台分组）</h2>
       <div class="filters">
-        <input class="input" id="runner-search" placeholder="搜索 Runner ID / 标签 / 规格" value="\${esc(runnerQuery)}">
-        <select id="runner-provider">
-          <option value="all">全部厂商</option>
-          \${providers.map((p) => \`<option value="\${esc(p.provider_id)}" \${p.provider_id === runnerProviderFilter ? "selected" : ""}>\${esc(p.display_name)}</option>\`).join("")}
-        </select>
+        <div class="matrix-legend">
+          <span class="legend-item"><i class="legend-swatch st-idle"></i>空闲待命</span>
+          <span class="legend-item"><i class="legend-swatch st-busy"></i>执行中</span>
+          <span class="legend-item"><i class="legend-swatch st-constrained"></i>并发受限</span>
+          <span class="legend-item"><i class="legend-swatch st-offline"></i>离线</span>
+        </div>
         <button class="btn sm" type="button" id="btn-cluster-reconcile">\${ico("refresh")}协调巡检</button>
-        <button class="btn sm primary" type="button" id="btn-register-runner">\${ico("plus")}注册 Runner</button>
       </div>
     </div>
-    <section class="panel">
-      <div class="table-scroll">
-        <table>
-          <thead><tr><th>逻辑 Runner</th><th>静态绑定 (provider / spec)</th><th>Gitea 标签</th><th>守护进程状态</th><th>管理开关</th><th>操作</th></tr></thead>
-          <tbody>
-            \${filteredRunners.length ? filteredRunners.map((r) => {
-              const [lbl, cls] = DAEMON_LABELS[r.daemon_state] || [r.daemon_state || "unknown", "muted"];
-              return \`<tr>
-                <td><strong>\${esc(r.runner_id)}</strong><div class="card-sub">\${esc(r.display_name || r.gitea_runner_name || "")}</div></td>
-                <td><code>\${esc(r.provider_id)}</code> / <code>\${esc(r.spec_id)}</code></td>
-                <td>\${(r.labels || []).map((l) => \`<span class="tag">\${esc(l)}</span>\`).join("") || "—"}</td>
-                <td>\${badge(lbl, cls)}</td>
-                <td><input type="checkbox" class="switch" data-runner-toggle="\${esc(r.runner_id)}" \${r.admin_enabled ? "checked" : ""} aria-label="切换逻辑 Runner 管理开关"></td>
-                <td><button class="btn sm danger" type="button" data-runner-remove="\${esc(r.runner_id)}" \${["offline", "offline_supply", "error"].includes(r.daemon_state) ? "" : "disabled"}>移除</button></td>
-              </tr>\`;
-            }).join("") : '<tr><td colspan="6" class="empty">暂无逻辑 Runner 记录（可点击右上角“注册 Runner”创建）</td></tr>'}
-          </tbody>
-        </table>
-      </div>
+    <section class="matrix-groups">
+      \${osSections.map((sec) => {
+        const list = runners
+          .filter((r) => String(r.os || "").toLowerCase() === sec.key)
+          .sort((a, b) =>
+            archRank(a.arch) - archRank(b.arch) ||
+            String(a.provider_id || "").localeCompare(String(b.provider_id || "")) ||
+            Number(a.index || 0) - Number(b.index || 0) ||
+            String(a.runner_id || "").localeCompare(String(b.runner_id || ""))
+          );
+        const cIdle = list.filter((r) => normalizeMatrixState(r) === "idle").length;
+        const cBusy = list.filter((r) => normalizeMatrixState(r) === "busy").length;
+        const cCon = list.filter((r) => normalizeMatrixState(r) === "constrained").length;
+        const cOff = list.length - cIdle - cBusy - cCon;
+        return \`<div class="os-group">
+          <div class="os-head">
+            <div class="os-title">\${esc(sec.label)}</div>
+            <div class="os-stats">
+              <span>总数 <b>\${list.length}</b></span>
+              <span>空闲 <b>\${cIdle}</b></span>
+              <span>执行中 <b>\${cBusy}</b></span>
+              <span>受限 <b>\${cCon}</b></span>
+              <span>离线 <b>\${cOff}</b></span>
+            </div>
+          </div>
+          \${list.length ? \`<div class="runner-matrix">\${list.map((r) => {
+            const st = normalizeMatrixState(r);
+            const p = providerMap.get(r.provider_id);
+            const vendor = vendorShortLabel(r.provider_id, p?.display_name);
+            const archText = String(r.arch || "x64").toUpperCase();
+            const idxText = "#" + String(r.index || 1).padStart(2, "0");
+            const tip = [
+              \`Runner ID: \${r.runner_id}\`,
+              \`厂商: \${p?.display_name || r.provider_id}\`,
+              \`规格: \${r.spec_id}\`,
+              \`平台: \${sec.label} / \${archText}\`,
+              \`状态: \${MATRIX_LABELS[st]}\`,
+              r.constrained_reason ? \`受限原因: \${r.constrained_reason}\` : "",
+            ].filter(Boolean).join("\\n");
+            return \`<button type="button" class="runner-tile st-\${st}" data-runner-detail="\${esc(r.runner_id)}" title="\${esc(tip)}">
+              <div class="tile-top"><span class="tile-vendor">\${esc(vendor)}</span><span class="tile-idx">\${esc(idxText)}</span></div>
+              <div class="tile-arch">\${esc(archText)}</div>
+            </button>\`;
+          }).join("")}</div>\` : '<div class="empty" style="padding:14px">该平台当前无逻辑 Runner</div>'}
+        </div>\`;
+      }).join("")}
     </section>
     \` : ""}
 
@@ -564,15 +709,23 @@ function renderObserve() {
       </div>
 
       <div class="panel">
-        <div class="panel-head"><h3>内核近期日志（hub_logs）</h3><small class="sec-meta">只读直查</small></div>
+        <div class="panel-head"><h3>调度与运行日志（hub_logs）</h3><small class="sec-meta">\${(o.logs || []).length} 条</small></div>
         <div class="panel-body logs">
-          \${(o.logs || []).length ? o.logs.map((l) => \`
+          \${(o.logs || []).length ? o.logs.map((l) => {
+            const lvl = String(l.level || "INFO").toUpperCase();
+            const dotColor = lvl === "ERROR" ? "var(--red)" : (lvl === "WARN" || lvl === "WARNING") ? "var(--orange)" : "var(--gray)";
+            const src = l.component || l.source_domain || "kernel";
+            const tsText = typeof l.ts === "number" && Number.isFinite(l.ts)
+              ? new Date(l.ts * 1000).toTimeString().slice(0, 8)
+              : String(l.timestamp || "").slice(11, 19);
+            return \`
             <div class="log-row">
-              <span class="dot" style="margin-top:6px;color:\${l.level === "ERROR" ? "var(--red)" : l.level === "WARN" ? "var(--orange)" : "var(--gray)"}"></span>
-              <div>\${esc(l.message || l.msg || "")}<small>\${esc(l.source_domain || "kernel")} · \${esc(l.level || "INFO")}</small></div>
-              <time>\${esc(String(l.timestamp || "").slice(11, 19))}</time>
+              <span class="dot" style="margin-top:6px;color:\${dotColor}"></span>
+              <div>\${esc(l.message || l.msg || "")}<small>\${esc(src)} · \${esc(lvl)}</small></div>
+              <time>\${esc(tsText)}</time>
             </div>
-          \`).join("") : '<div class="empty">暂无内核日志记录</div>'}
+          \`;
+          }).join("") : '<div class="empty">暂无运行日志记录</div>'}
         </div>
       </div>
     </section>
@@ -582,11 +735,6 @@ function renderObserve() {
       <span>单一真相源（kernel.storage）· 不接管 Gitea 任务调度</span>
     </footer>
   \`;
-
-  const searchInput = $("#runner-search");
-  if (searchInput) searchInput.oninput = (e) => { runnerQuery = e.target.value; renderObserve(); };
-  const providerSelect = $("#runner-provider");
-  if (providerSelect) providerSelect.onchange = (e) => { runnerProviderFilter = e.target.value; renderObserve(); };
 }
 
 function renderWidget(field, value, disabled, allValues) {
@@ -602,13 +750,18 @@ function renderWidget(field, value, disabled, allValues) {
     </div>\`;
   }
   if (field.widget === "text") {
-    return \`<div class="field">
-      <label class="field-label" for="\${esc(id)}">\${esc(field.label)}\${reqMark}</label>
-      <input class="input" id="\${esc(id)}" type="text" data-field="\${esc(field.key)}" data-widget="text"
+    const ro = field.readonly ? "readonly" : "";
+    const inputHtml = \`<input class="input" id="\${esc(id)}" type="text" data-field="\${esc(field.key)}" data-widget="text"
         value="\${esc(value ?? "")}" placeholder="\${esc(field.placeholder || "")}"
         \${field.max_length ? \`maxlength="\${field.max_length}"\` : ""}
         \${field.pattern ? \`pattern="\${esc(field.pattern)}"\` : ""}
-        \${field.required ? "required" : ""} \${dis}>
+        \${field.required ? "required" : ""} \${ro} \${dis}>\`;
+    const body = field.copyable
+      ? \`<div class="secret-wrap">\${inputHtml}<button type="button" class="btn btn-sm" data-copy-input="\${esc(id)}">复制</button></div>\`
+      : inputHtml;
+    return \`<div class="field">
+      <label class="field-label" for="\${esc(id)}">\${esc(field.label)}\${reqMark}</label>
+      \${body}
       \${help}
     </div>\`;
   }
@@ -812,143 +965,54 @@ function renderSettings() {
   }
 }
 
-function deriveRunnerDefaults(provider, spec, existingRunners) {
-  const vendorSlug = String(provider.provider_id || "provider")
-    .replace(/^provider_/, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-") || "vendor";
-  const vendorShort = vendorSlug.toUpperCase();
-  const specSlug = String(spec.spec_id || "spec")
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-");
-
-  const existingIds = new Set((existingRunners || []).map((r) => r.runner_id));
-  let seq = 1;
-  let runnerId = "";
-  while (seq < 1000) {
-    const nn = String(seq).padStart(2, "0");
-    const candidate = \`runner-\${vendorSlug}-\${specSlug}-\${nn}\`;
-    if (!existingIds.has(candidate)) {
-      runnerId = candidate;
-      break;
-    }
-    seq += 1;
-  }
-  const nn = String(seq).padStart(2, "0");
-  const displayName = \`\${vendorShort} · \${spec.spec_id} #\${nn}\`;
-
-  const labels = [];
-  const pushLabel = (val) => {
-    const s = String(val || "").trim().toLowerCase();
-    if (s && !labels.includes(s)) labels.push(s);
-  };
-  if (spec.os) pushLabel(spec.os);
-  if (spec.os && spec.arch) pushLabel(\`\${spec.os}-\${spec.arch}\`);
-  if (spec.spec_id) pushLabel(spec.spec_id);
-  if (spec.hardware?.gpu) pushLabel("gpu");
-  if (!labels.length) pushLabel("self-hosted");
-
-  return { runnerId, displayName, labelsText: labels.join(",") };
-}
-
-function openRegisterRunnerModal() {
+function openRunnerDetailModal(runnerId) {
+  const runners = overview?.cluster?.runners || [];
+  const allocations = overview?.cluster?.allocations || [];
+  const resources = overview?.resources || [];
   const providers = overview?.providers || [];
-  const existingRunners = overview?.cluster?.runners || [];
-  const specs = providers.flatMap((p) =>
-    (p.specs || []).map((s) => ({
-      key: \`\${p.provider_id}|\${s.spec_id}\`,
-      provider: p,
-      spec: s,
-      label: \`\${p.display_name} / \${s.spec_id}\`,
-    }))
-  );
-  const specByKey = new Map(specs.map((item) => [item.key, item]));
+
+  const r = runners.find((x) => x.runner_id === runnerId);
+  if (!r) return;
+  const p = providers.find((x) => x.provider_id === r.provider_id);
+  const alloc = r.active_allocation_id
+    ? allocations.find((a) => a.allocation_id === r.active_allocation_id)
+    : null;
+  const res = alloc?.resource_id
+    ? resources.find((x) => x.resource_id === alloc.resource_id)
+    : null;
+  const pool = r.pool_id
+    ? (p?.shared_pools || []).find((pl) => pl.pool_id === r.pool_id)
+    : null;
+  const st = normalizeMatrixState(r);
+  const [daemonLbl] = DAEMON_LABELS[r.daemon_state] || [r.daemon_state || "—"];
 
   const dlg = $("#modal");
   dlg.innerHTML = \`
-    <div class="panel-head"><h3>注册逻辑 Runner（静态绑定至指定规格）</h3><button class="dlg-close" type="button" id="dlg-close">×</button></div>
-    <form id="reg-form" class="panel-body field-grid">
-      <div class="field">
-        <label class="field-label">绑定厂商与规格</label>
-        <select id="reg-target" required>
-          \${specs.length ? specs.map((s) => \`<option value="\${esc(s.key)}">\${esc(s.label)}</option>\`).join("") : '<option value="">暂无可用规格</option>'}
-        </select>
+    <div class="panel-head">
+      <h3>运行器详情 · \${esc(r.runner_id)}</h3>
+      <button class="dlg-close" type="button" id="dlg-close">×</button>
+    </div>
+    <div class="panel-body">
+      <dl class="detail-grid">
+        <dt>矩阵状态</dt><dd><span class="pool-chip st-\${st}">\${esc(MATRIX_LABELS[st])}</span>\${r.constrained_reason ? \` <span style="color:var(--muted)">（\${esc(r.constrained_reason)}）</span>\` : ""}</dd>
+        <dt>Gitea 注册身份</dt><dd><code>\${esc(r.gitea_runner_name || "—")}</code> · \${esc(r.registration_state || "—")}</dd>
+        <dt>守护进程状态</dt><dd>\${esc(daemonLbl)} (<code>\${esc(r.daemon_state || "—")}</code>)</dd>
+        <dt>静态绑定</dt><dd>\${esc(p?.display_name || r.provider_id)} / <code>\${esc(r.spec_id)}</code></dd>
+        <dt>平台与架构</dt><dd>\${esc(String(r.os || "—").toUpperCase())} / \${esc(String(r.arch || "—").toUpperCase())}</dd>
+        <dt>Gitea 标签</dt><dd>\${(r.labels || []).map((l) => \`<span class="tag">\${esc(l)}</span>\`).join("") || "—"}</dd>
+        <dt>当前执行任务</dt><dd>\${alloc ? \`<code>\${esc(alloc.allocation_id)}</code>（阶段：\${esc(alloc.session_phase || "—")}）\` : "当前无活跃任务"}</dd>
+        <dt>关联计算资源</dt><dd>\${res ? \`<code>\${esc(res.resource_id)}</code> · \${esc(res.state)}\${res.provider_instance_ref ? \` (\${esc(res.provider_instance_ref)})\` : ""}\` : (alloc?.resource_id ? \`<code>\${esc(alloc.resource_id)}</code>\` : "—")}</dd>
+        <dt>共享并发池</dt><dd>\${pool ? \`\${esc(pool.name || pool.pool_id)}（\${Number(pool.active || 0) + Number(pool.reserved || 0)} / \${Number(pool.limit || 0)}）\` : "无跨规格共享池限制"}</dd>
+        <dt>最近更新时间</dt><dd>\${esc(fmtTime(r.updated_at))}</dd>
+        \${r.last_error ? \`<dt>最近错误</dt><dd style="color:var(--red)">\${esc(r.last_error)}</dd>\` : ""}
+      </dl>
+      <div style="display:flex;justify-content:flex-end;margin-top:16px">
+        <button type="button" class="btn" id="dlg-cancel">关闭</button>
       </div>
-      <div class="field">
-        <label class="field-label">Runner ID</label>
-        <input class="input" id="reg-id" required placeholder="自动推导">
-        <div class="field-help">已根据厂商与规格自动递增生成，可按需修改。</div>
-      </div>
-      <div class="field">
-        <label class="field-label">显示名称</label>
-        <input class="input" id="reg-name" placeholder="留空默认使用 厂商缩写 · 规格 #序号">
-      </div>
-      <div class="field">
-        <label class="field-label">Gitea 标签（逗号分隔）</label>
-        <input class="input" id="reg-labels" required placeholder="自动按规格推导">
-        <div class="field-help">已根据所选规格的 OS / 架构自动推导，可追加自定义标签。</div>
-      </div>
-      <div class="field">
-        <label class="field-label">注册令牌（可选）</label>
-        <input class="input" id="reg-secret" type="password" autocomplete="new-password" placeholder="留空则使用 cluster 设置中的默认注册令牌">
-        <div class="field-help">mock 模式可留空；native 模式会直接传给 act_runner register，不写入日志。</div>
-      </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
-        <button type="button" class="btn" id="dlg-cancel">取消</button>
-        <button type="submit" class="btn primary" \${specs.length ? "" : "disabled"}>提交至 cluster 域</button>
-      </div>
-    </form>
+    </div>
   \`;
-
-  const touched = { id: false, name: false, labels: false };
-  const applyDerived = (forceAll = false) => {
-    const item = specByKey.get($("#reg-target").value);
-    if (!item) return;
-    const d = deriveRunnerDefaults(item.provider, item.spec, existingRunners);
-    if (forceAll || !touched.id) $("#reg-id").value = d.runnerId;
-    if (forceAll || !touched.name) {
-      $("#reg-name").value = d.displayName;
-      $("#reg-name").placeholder = d.displayName;
-    }
-    if (forceAll || !touched.labels) $("#reg-labels").value = d.labelsText;
-  };
-
-  $("#reg-id").oninput = () => { touched.id = $("#reg-id").value.trim() !== ""; };
-  $("#reg-name").oninput = () => { touched.name = $("#reg-name").value.trim() !== ""; };
-  $("#reg-labels").oninput = () => { touched.labels = $("#reg-labels").value.trim() !== ""; };
-  $("#reg-target").onchange = () => applyDerived(false);
-  applyDerived(true);
-
   $("#dlg-close").onclick = () => dlg.close();
   $("#dlg-cancel").onclick = () => dlg.close();
-  $("#reg-form").onsubmit = async (e) => {
-    e.preventDefault();
-    const item = specByKey.get($("#reg-target").value);
-    if (!item) return;
-    const defaults = deriveRunnerDefaults(item.provider, item.spec, existingRunners);
-    const runner_id = $("#reg-id").value.trim() || defaults.runnerId;
-    const display_name = $("#reg-name").value.trim() || defaults.displayName;
-    const labels = $("#reg-labels").value.split(",").map((s) => s.trim()).filter(Boolean);
-    const registration_token = $("#reg-secret").value.trim();
-    try {
-      await apiJson("/api/cluster/runners", {
-        method: "POST",
-        body: JSON.stringify({
-          provider_id: item.provider.provider_id,
-          spec_id: item.spec.spec_id,
-          runners: [{ runner_id, display_name }],
-          labels,
-          ...(registration_token ? { registration_token } : {}),
-          admin_enabled: true,
-        }),
-      });
-      dlg.close();
-      toast(\`已提交注册逻辑 Runner: \${runner_id}\`);
-      await loadOverview();
-    } catch (err) {
-      toast(err.message);
-    }
-  };
   dlg.showModal();
 }
 
@@ -979,6 +1043,21 @@ $("#btn-settings").onclick = async () => {
 document.addEventListener("click", async (e) => {
   const btn = e.target.closest("button");
   if (btn) {
+    if (btn.dataset.copyInput) {
+      const target = document.getElementById(btn.dataset.copyInput);
+      const text = target ? String(target.value || "") : "";
+      if (text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast("已复制到剪贴板");
+        } catch {
+          target.select();
+          document.execCommand("copy");
+          toast("已复制到剪贴板");
+        }
+      }
+      return;
+    }
     if (btn.dataset.selectGroup) {
       if (dirty && !confirm("切换域将丢弃当前未保存修改，继续？")) return;
       selectedDomain = btn.dataset.selectGroup;
@@ -1015,18 +1094,8 @@ document.addEventListener("click", async (e) => {
       } catch (err) { toast(err.message); }
       return;
     }
-    if (btn.id === "btn-register-runner") {
-      openRegisterRunnerModal();
-      return;
-    }
-    if (btn.dataset.runnerRemove) {
-      const rid = btn.dataset.runnerRemove;
-      if (!confirm(\`确认移除已下线的逻辑 Runner "\${rid}"？\`)) return;
-      try {
-        await apiJson(\`/api/cluster/runners/\${encodeURIComponent(rid)}\`, { method: "DELETE" });
-        toast(\`已移除 \${rid}\`);
-        await loadOverview();
-      } catch (err) { toast(err.message); }
+    if (btn.dataset.runnerDetail) {
+      openRunnerDetailModal(btn.dataset.runnerDetail);
       return;
     }
     if (btn.dataset.kvAdd) {
@@ -1057,19 +1126,6 @@ document.addEventListener("click", async (e) => {
         body: JSON.stringify({ spec_id: sid, enabled: input.checked }),
       });
       toast(\`已更新 \${pid} / \${sid} 供给开关\`);
-      await loadOverview();
-    } catch (err) {
-      input.checked = !input.checked;
-      toast(err.message);
-    }
-  } else if (input && input.dataset.runnerToggle) {
-    const rid = input.dataset.runnerToggle;
-    try {
-      await apiJson("/api/cluster/runners/enabled", {
-        method: "POST",
-        body: JSON.stringify({ runner_id: rid, enabled: input.checked, stop_mode: "drain" }),
-      });
-      toast(\`已更新逻辑 Runner \${rid} 管理开关\`);
       await loadOverview();
     } catch (err) {
       input.checked = !input.checked;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -324,6 +325,21 @@ class AzurePipelinesComputeProvider:
                 _fail(code, f"规格 '{spec_id}' 当前不可分配: {reason}")
             if int(spec["active_count"]) >= int(spec["capacity"]):
                 _fail("capacity_unavailable", f"规格 '{spec_id}' 并发容量已达上限", retryable=True)
+            for pool in self.meta.get("shared_pools") or []:
+                if spec_id in (pool.get("spec_ids") or []):
+                    occupied = int(pool.get("active", 0)) + int(pool.get("reserved", 0))
+                    limit = int(pool.get("limit", 1))
+                    if occupied >= limit:
+                        _fail(
+                            "capacity_unavailable",
+                            f"共享并发池 '{pool.get('pool_id')}' 已满 ({occupied}/{limit})",
+                            retryable=True,
+                            details={
+                                "pool_id": pool.get("pool_id"),
+                                "limit": limit,
+                                "occupied": occupied,
+                            },
+                        )
 
             project = self.config["project"]
             pipe_id = self.config["pipeline_id"]
@@ -349,13 +365,39 @@ class AzurePipelinesComputeProvider:
             self.resources[res_id] = resource
             await self._persist_all_locked()
 
+        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        startup_script = str(data.get("startup_script") or "").strip()
+        tpl_params: dict[str, Any] = {"vmImage": vm_image}
+        if raw_env:
+            if raw_env.get("RM_ENDPOINT"):
+                tpl_params["rmEndpoint"] = str(raw_env["RM_ENDPOINT"])
+            if raw_env.get("RM_TOKEN"):
+                tpl_params["rmToken"] = str(raw_env["RM_TOKEN"])
+            if raw_env.get("RM_LABELS"):
+                tpl_params["rmLabels"] = str(raw_env["RM_LABELS"])
+            if raw_env.get("RM_INSTANCE_NAME"):
+                tpl_params["rmInstanceName"] = str(raw_env["RM_INSTANCE_NAME"])
+        if startup_script:
+            tpl_params["rmBootstrapB64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
+
         try:
-            run = await client.run_pipeline(
-                project,
-                pipe_id,
-                branch=branch,
-                template_parameters={"vmImage": vm_image, "spec_id": spec_id, "resource_id": res_id},
-            )
+            try:
+                run = await client.run_pipeline(
+                    project,
+                    pipe_id,
+                    branch=branch,
+                    template_parameters=tpl_params,
+                )
+            except AzurePipelinesApiError as exc:
+                if exc.status_code == 400 and "Unexpected parameter" in str(exc):
+                    run = await client.run_pipeline(
+                        project,
+                        pipe_id,
+                        branch=branch,
+                        template_parameters=None,
+                    )
+                else:
+                    raise
             run_id = str(run.get("id") or "").strip()
             run_state = str(run.get("state") or "").lower()
             web_url = str((run.get("_links") or {}).get("web", {}).get("href") or "")
@@ -394,22 +436,27 @@ class AzurePipelinesComputeProvider:
             await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if initial_state == "creating" and run_id:
+        self.sdk.logger.info(
+            f"Azure Pipelines started run #{run_id} ({res_id}, spec={spec_id}, vmImage={vm_image})",
+            component=PROVIDER_ID,
+        )
+        if initial_state in ("creating", "ready") and run_id:
             self._spawn(self._poll_run_ready(res_id, project, pipe_id, run_id, vm_image))
         return result
 
     async def _poll_run_ready(self, res_id: str, project: str, pipe_id: str, run_id: str, vm_image: str) -> None:
         client = self._make_client()
-        for _ in range(40):
-            await asyncio.sleep(3.0)
+        for step in range(360):
             async with self.lock:
                 res = self.resources.get(res_id)
-                if not res or res.get("state") != "creating":
+                if not res or res.get("state") not in ("creating", "ready"):
                     return
+                cur_state = res.get("state")
+            await asyncio.sleep(3.0 if cur_state == "creating" and step < 40 else 10.0)
             try:
                 run = await client.get_run(project, pipe_id, run_id)
                 st = str(run.get("state") or "").lower()
-                if st == "inprogress":
+                if st == "inprogress" and cur_state == "creating":
                     async with self.lock:
                         res = self.resources.get(res_id)
                         if not res or res.get("state") != "creating":
@@ -424,15 +471,24 @@ class AzurePipelinesComputeProvider:
                         }
                         await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
-                    return
-                if st == "completed":
+                elif st == "completed":
+                    bres = str(run.get("result") or "").lower()
+                    new_state = "released" if bres in ("succeeded", "partiallysucceeded") else "failed"
                     async with self.lock:
                         res = self.resources.get(res_id)
-                        if res:
-                            res["state"] = "released"
-                            res["updated_at"] = utc_now()
-                            await self._persist_all_locked()
+                        if not res or res.get("state") not in ("creating", "ready"):
+                            return
+                        res["state"] = new_state
+                        if new_state == "failed":
+                            res["last_error"] = f"Azure Pipelines run #{run_id} ended with '{bres or 'failed'}'"
+                        res["updated_at"] = utc_now()
+                        await self._persist_all_locked()
                     await self._notify_changed("resource", f"res:{res_id}")
+                    if new_state == "failed":
+                        self.sdk.logger.warn(f"Azure Pipelines run #{run_id} ({res_id}) failed: {bres}", component=PROVIDER_ID)
+                    else:
+                        self.sdk.logger.info(f"Azure Pipelines run #{run_id} ({res_id}) completed", component=PROVIDER_ID)
+                    self._spawn(self._post_release_quota_refresh())
                     return
             except AzurePipelinesApiError:
                 pass
@@ -487,24 +543,43 @@ class AzurePipelinesComputeProvider:
             await self._persist_all_locked()
             client = self._make_client()
 
+        release_uncertain_err: str | None = None
         if run_id and is_configured(self.config):
             try:
                 await client.cancel_build(project, run_id)
             except AzurePipelinesApiError as exc:
                 self.sdk.logger.warn(f"Azure Pipelines cancel_build({run_id}) error: {exc}", component=PROVIDER_ID)
+                if exc.retryable:
+                    release_uncertain_err = str(exc)
 
         async with self.lock:
             res = self.resources[res_id]
-            res["state"] = "released"
-            res["updated_at"] = utc_now()
-            await self._persist_all_locked()
-            result = {"resource_id": res_id, "state": "released"}
-            rec = {"operation_id": op_id, "action": "release_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            if release_uncertain_err is not None:
+                res["state"] = "uncertain"
+                res["last_error"] = release_uncertain_err
+                res["updated_at"] = utc_now()
+                await self._persist_all_locked()
+                result = {"resource_id": res_id, "state": "uncertain"}
+            else:
+                res["state"] = "released"
+                res["updated_at"] = utc_now()
+                await self._persist_all_locked()
+                result = {"resource_id": res_id, "state": "released"}
+                rec = {"operation_id": op_id, "action": "release_resource", "result": result, "updated_at": utc_now()}
+                self.op_dedup[op_id] = rec
+                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
 
         await self._notify_changed("resource", f"res:{res_id}")
+        if release_uncertain_err is None and is_configured(self.config):
+            self._spawn(self._post_release_quota_refresh())
         return result
+
+    async def _post_release_quota_refresh(self) -> None:
+        await asyncio.sleep(2.0)
+        try:
+            await self.reconcile({"quota_only": True})
+        except Exception:  # noqa: BLE001
+            pass
 
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
         quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
@@ -546,7 +621,18 @@ class AzurePipelinesComputeProvider:
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 Azure Pipelines 月度构建用量失败: {exc}", retryable=exc.retryable)
 
+        builds_by_id = {str(b.get("id")): b for b in builds if b.get("id") is not None}
         async with self.lock:
+            for res in self.resources.values():
+                if res.get("state") in ACTIVE_RESOURCE_STATES:
+                    ref = str(res.get("provider_instance_ref") or "").strip()
+                    if ref and ref in builds_by_id:
+                        b = builds_by_id[ref]
+                        bst = str(b.get("status") or "").lower()
+                        bres = str(b.get("result") or "").lower()
+                        if bst == "completed":
+                            res["state"] = "released" if bres in ("succeeded", "partiallysucceeded", "canceled") else "failed"
+                            res["updated_at"] = utc_now()
             self.quota = build_quota_from_builds(builds, self.config, self.specs, now=now_dt)
             await self._persist_all_locked()
             out = {
