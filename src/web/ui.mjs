@@ -188,8 +188,11 @@ tbody tr:hover{background:#F6F3EB}
 .tag{font:10px var(--mono);border:1px solid var(--border);background:var(--warm);padding:2px 6px;border-radius:3px;display:inline-block;margin:1px 3px 1px 0}
 .empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:12px}
 
-.lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr);gap:12px;margin-top:24px}
-.logs{display:grid;gap:9px;max-height:340px;overflow-y:auto}
+.lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr);gap:12px;margin-top:24px;align-items:stretch}
+.lower-grid>.panel{display:flex;flex-direction:column;height:380px}
+.lower-grid .table-scroll{flex:1;min-height:0;overflow:auto}
+.lower-grid thead th{position:sticky;top:0;z-index:1}
+.logs{flex:1;min-height:0;display:flex;flex-direction:column;gap:9px;overflow-y:auto}
 .log-row{display:grid;grid-template-columns:7px 1fr auto;gap:9px;align-items:start;font-size:11px;padding-bottom:8px;border-bottom:1px solid #ECE8DF}
 .log-row:last-child{border-bottom:0;padding-bottom:0}
 .log-row small{display:block;font:10px var(--mono);color:var(--muted);margin-top:2px}
