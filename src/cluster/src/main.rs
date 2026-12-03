@@ -790,19 +790,61 @@ impl ClusterService {
             return;
         };
 
-        {
+        let already_closing = {
             let mut st = self.state.lock().await;
             if let Some(a) = st.allocations.get_mut(&alloc.allocation_id) {
                 a.resource_id = Some(res_id.clone());
+                let closing = a.session_phase == "releasing" || a.session_phase == "closed";
+                let rel_op = a
+                    .release_op_id
+                    .clone()
+                    .unwrap_or_else(|| format!("op-rel-{}", a.allocation_id));
                 let _ = self
                     .sdk
                     .storage_insert(&format!("alloc:{}", a.allocation_id), "allocation", json!(a), true)
                     .await;
+                if closing {
+                    Some(rel_op)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        };
+
+        if let Some(rel_op) = already_closing {
+            let _ = self
+                .sdk
+                .log(
+                    "INFO",
+                    &format!("[{runner_id}] Job already finished while {res_id} was creating; releasing immediately"),
+                    json!({}),
+                )
+                .await;
+            let _ = self
+                .sdk
+                .request(
+                    &format!("{provider_id}.release_resource"),
+                    "ReleaseResource",
+                    json!({}),
+                    json!({ "operation_id": rel_op, "resource_id": res_id }),
+                    Some(Duration::from_secs(15)),
+                )
+                .await;
+            return;
         }
 
         // Poll store_provider_<id> until resource reaches `ready`
         for _ in 0..40 {
+            {
+                let st = self.state.lock().await;
+                if let Some(a) = st.allocations.get(&alloc.allocation_id) {
+                    if a.session_phase == "releasing" || a.session_phase == "closed" {
+                        break;
+                    }
+                }
+            }
             if let Ok(q) = self
                 .sdk
                 .storage_query(json!({ "domain": provider_id, "record_id": format!("res:{res_id}") }))

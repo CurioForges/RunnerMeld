@@ -350,12 +350,18 @@ class AzurePipelinesComputeProvider:
             await self._persist_all_locked()
 
         try:
-            run = await client.run_pipeline(
-                project,
-                pipe_id,
-                branch=branch,
-                template_parameters={"vmImage": vm_image, "spec_id": spec_id, "resource_id": res_id},
-            )
+            try:
+                run = await client.run_pipeline(
+                    project,
+                    pipe_id,
+                    branch=branch,
+                    template_parameters={"vmImage": vm_image, "spec_id": spec_id, "resource_id": res_id},
+                )
+            except AzurePipelinesApiError as exc:
+                if exc.status_code == 400 and "Unexpected parameter" in str(exc):
+                    run = await client.run_pipeline(project, pipe_id, branch=branch, template_parameters=None)
+                else:
+                    raise
             run_id = str(run.get("id") or "").strip()
             run_state = str(run.get("state") or "").lower()
             web_url = str((run.get("_links") or {}).get("web", {}).get("href") or "")

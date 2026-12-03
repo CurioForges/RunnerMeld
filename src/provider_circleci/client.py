@@ -99,6 +99,16 @@ class CircleCiClient:
         slug = org_slug.strip("/")
         return await self._request("GET", f"/insights/{slug}/summary", params={"reporting-window": window})
 
+    async def get_project(self, project_slug: str) -> dict[str, Any]:
+        slug = project_slug.strip("/")
+        return await self._request("GET", f"/project/{slug}")
+
+    async def list_pipeline_definitions(self, project_id: str) -> list[dict[str, Any]]:
+        pid = urllib.parse.quote(project_id.strip(), safe="")
+        resp = await self._request("GET", f"/projects/{pid}/pipeline-definitions")
+        items = resp.get("pipeline_definitions") or resp.get("items")
+        return items if isinstance(items, list) else []
+
     async def trigger_pipeline(
         self,
         project_slug: str,
@@ -107,6 +117,22 @@ class CircleCiClient:
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         slug = project_slug.strip("/")
+        if slug.startswith("circleci/"):
+            proj = await self.get_project(slug)
+            project_id = str(proj.get("id") or "").strip()
+            if not project_id:
+                raise CircleCiApiError(f"CircleCI project '{slug}' did not return a project UUID")
+            defs = await self.list_pipeline_definitions(project_id)
+            if not defs or not defs[0].get("id"):
+                raise CircleCiApiError(f"CircleCI project '{slug}' has no pipeline definitions configured")
+            def_id = str(defs[0]["id"]).strip()
+            run_body: dict[str, Any] = {
+                "definition_id": def_id,
+                "config": {"branch": branch},
+                "checkout": {"branch": branch},
+            }
+            return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
+
         body: dict[str, Any] = {"branch": branch}
         if parameters:
             body["parameters"] = parameters

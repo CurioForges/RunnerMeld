@@ -355,7 +355,7 @@ class GetMacComputeProvider:
                 if not res or res.get("state") != "creating":
                     return
             try:
-                inst = await client.get_instance(inst_id)
+                inst = await client.get_instance(inst_id, project_id=str(self.config.get("project_id") or ""))
                 st = str(inst.get("status") or inst.get("state") or "").lower()
                 if st in ("running", "ready"):
                     async with self.lock:
@@ -436,7 +436,7 @@ class GetMacComputeProvider:
 
         if inst_id and is_configured(self.config):
             try:
-                await client.delete_instance(inst_id)
+                await client.delete_instance(inst_id, project_id=str(self.config.get("project_id") or ""))
             except GetMacApiError as exc:
                 self.sdk.logger.warn(f"GetMac delete_instance({inst_id}) error: {exc}", component=PROVIDER_ID)
 
@@ -480,7 +480,7 @@ class GetMacComputeProvider:
 
         async with self.lock:
             pid = str(usage_resp.get("project_id") or "").strip()
-            if pid and not self.config.get("project_id"):
+            if pid:
                 self.config["project_id"] = pid
             cap_limit = usage_resp.get("instance_count_limit")
             if isinstance(cap_limit, (int, float)) and int(cap_limit) >= 1 and "macos-arm64" in self.specs:

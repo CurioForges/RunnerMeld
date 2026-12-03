@@ -56,7 +56,7 @@ def default_config() -> dict[str, Any]:
         "usage_base": "https://usage.getmac.io/v1",
         "api_base": "https://api.getmac.io/v1",
         "project_id": "",
-        "image": "macos-15",
+        "image": "macos-sequoia",
         "usage_api_token": "",
         "cloud_api_key": "",
         "quota_policy": "strict_free",
@@ -71,7 +71,7 @@ def default_specs() -> dict[str, dict[str, Any]]:
         "macos-arm64": {
             "spec_id": "macos-arm64",
             "display_name": "GetMac Apple M4 (4 vCPU / 8 GiB)",
-            "image": "macos-15",
+            "image": "macos-sequoia",
             "enabled": True,
             "allocatable": False,
             "supply_stage": "blocked",
