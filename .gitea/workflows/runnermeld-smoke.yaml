@@ -1,10 +1,10 @@
-name: RunnerMeld Verify runner-circleci-linux-arm64-01
+name: RunnerMeld Verify runner-codemagic-macos-arm64-01
 on:
   push:
     branches: [test/runnermeld-dispatch]
 jobs:
   smoke:
-    runs-on: linux-arm64
+    runs-on: macos-arm64
     steps:
       - name: Echo runner verification
-        run: echo "Verified runner-circleci-linux-arm64-01 (linux-arm64) at 20261203-125154"
+        run: echo "Verified runner-codemagic-macos-arm64-01 (macos-arm64) at 20261203-125303"
