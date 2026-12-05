@@ -77,6 +77,7 @@ class AzurePipelinesComputeProvider:
         self.meta: dict[str, Any] = {}
         self._ephemeral_access: dict[str, dict[str, Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._quota_recovery: asyncio.Task[Any] | None = None
 
     def _make_client(self) -> AzurePipelinesClient:
         return self._client_factory(
@@ -586,6 +587,28 @@ class AzurePipelinesComputeProvider:
         except Exception:  # noqa: BLE001
             pass
 
+    async def _recover_quota_after_network_failure(self) -> None:
+        delay = 5
+        while True:
+            await asyncio.sleep(delay)
+            async with self.lock:
+                if (
+                    self.quota.get("status") != "unknown"
+                    or not self.config.get("enabled", True)
+                    or not is_configured(self.config)
+                ):
+                    return
+            try:
+                await self.reconcile({"quota_only": True})
+            except DomainExecutionFailed as exc:
+                error = exc.payload["error"]
+                if not error.get("retryable") or not error.get("details", {}).get("network_error"):
+                    return
+                delay = min(delay * 2, 60)
+            else:
+                self.sdk.logger.info("Azure Pipelines quota recovered after a network failure", component=PROVIDER_ID)
+                return
+
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
         quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
         async with self.lock:
@@ -619,12 +642,18 @@ class AzurePipelinesComputeProvider:
         try:
             builds = await client.list_builds(project, min_time=month_start_iso)
         except AzurePipelinesApiError as exc:
+            network_error = exc.retryable and exc.status_code is None
             async with self.lock:
                 self.quota["status"] = "unknown"
                 self.quota["observed_at"] = utc_now()
                 await self._persist_all_locked()
+                if network_error and (self._quota_recovery is None or self._quota_recovery.done()):
+                    self._quota_recovery = self._spawn(self._recover_quota_after_network_failure())
             await self._notify_changed("quota", "current")
-            _fail("provider_error", f"拉取 Azure Pipelines 月度构建用量失败: {exc}", retryable=exc.retryable)
+            _fail(
+                "provider_error", f"拉取 Azure Pipelines 月度构建用量失败: {exc}",
+                retryable=exc.retryable, details={"network_error": network_error},
+            )
 
         builds_by_id = {str(b.get("id")): b for b in builds if b.get("id") is not None}
         async with self.lock:

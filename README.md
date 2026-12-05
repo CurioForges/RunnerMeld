@@ -90,9 +90,10 @@ RunnerMeld does not build Atelier Kernel or its SDKs from source. Place download
     └── nodejs/       # atelier-sdk-<version>.tgz
 ```
 
-Install matching artifacts and assemble the variant:
+Configure pip to authenticate to the private Atelier PyPI registry through your credential store. Then install matching artifacts and assemble the variant:
 
 ```bash
+python3 -m pip install --index-url https://git.curioforge.top/api/packages/Atelier/pypi/simple --no-deps atelier-provider-http==0.1.0
 python3 -m pip install -e .
 python3 -m pip install .runtime/sdk/python/atelier_sdk-<version>-py3-none-any.whl
 .runtime/kernel/atelier-kernel --check ./kernel_boot.json

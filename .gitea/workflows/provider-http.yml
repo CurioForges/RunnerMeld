@@ -1,0 +1,31 @@
+name: Provider HTTP
+on:
+  pull_request:
+    branches: [master]
+    paths: ['src/provider_*/client.py', 'tests/test_provider_http.py', 'pyproject.toml', '.gitea/workflows/provider-http.yml']
+  push:
+    branches: [master]
+    paths: ['src/provider_*/client.py', 'tests/test_provider_http.py', 'pyproject.toml', '.gitea/workflows/provider-http.yml']
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  test:
+    runs-on: linux-x64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned internal wheel
+        env:
+          PACKAGE_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -eu
+          wheel=atelier_provider_http-0.1.0-py3-none-any.whl
+          printf 'header = "Authorization: token %s"\n' "$PACKAGE_TOKEN" |
+            curl --config - --fail --silent --show-error --max-time 20 --output "$wheel" "https://git.curioforge.top/api/packages/Atelier/pypi/files/atelier-provider-http/0.1.0/$wheel"
+          printf '%s  %s\n' d25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf "$wheel" | sha256sum -c -
+          printf 'PROVIDER_HTTP_WHEEL=%s\n' "$wheel" >> "$GITHUB_ENV"
+      - name: Exercise network faults through all providers
+        # The dependency is a pure-Python wheel and can be imported directly.
+        run: PYTHONPATH="$PROVIDER_HTTP_WHEEL" python3 -m unittest discover -s tests -p test_provider_http.py -v

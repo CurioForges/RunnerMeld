@@ -21,7 +21,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Software Development :: Build Tools",
 ]
-dependencies = []
+dependencies = ["atelier-provider-http==0.1.0"]
 
 [project.urls]
 Homepage = "https://github.com/CurioForges/RunnerMeld"
