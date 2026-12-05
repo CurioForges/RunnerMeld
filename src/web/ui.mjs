@@ -54,7 +54,8 @@ button:disabled{cursor:not-allowed;opacity:.5}
   font:600 11px var(--mono);color:var(--muted);
   border-left:1px solid var(--border);padding-left:12px;margin-left:4px;white-space:nowrap;
 }
-.top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.top-actions{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px;flex:none}
+.top-actions>*{height:26px;justify-content:center;white-space:nowrap}
 .conn-pill{
   display:inline-flex;align-items:center;gap:6px;
   font:600 11px var(--mono);padding:5px 9px;border-radius:4px;
@@ -90,12 +91,12 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .kpi{background:var(--paper);border:1px solid var(--border);border-radius:5px;padding:15px 16px}
 .kpi-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)}
 .kpi-val{font:600 28px/1.2 var(--mono);letter-spacing:-1px;margin:8px 0 3px}
-.kpi-val span{font-size:14px;color:var(--gray);letter-spacing:0}
+.kpi-val span{font-size:28px;font-weight:800;color:var(--gray);letter-spacing:0}
+.kpi-val .kpi-status{font:400 16px "Noto Sans SC","DengXian",var(--sans);color:inherit;vertical-align:middle}
 .kpi-sub{font-size:11px;color:var(--muted)}
 
 .sec-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 10px;flex-wrap:wrap}
-.sec-head h2{margin:0;font-size:15px;display:flex;align-items:center;gap:8px}
-.sec-idx{font:700 10px var(--mono);color:var(--gray);letter-spacing:1px}
+.sec-head h2{margin:0;font-size:15px}
 .sec-meta{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 .providers-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px;margin-bottom:26px}
@@ -179,21 +180,21 @@ button:disabled{cursor:not-allowed;opacity:.5}
   padding:7px 10px;font-size:12px;min-width:0;
 }
 .input:focus,select:focus,textarea:focus{border-color:var(--ink)}
-.table-scroll{overflow-x:auto}
-table{width:100%;border-collapse:collapse;text-align:left;font-size:12px;min-width:680px}
-th{background:var(--surface);color:var(--muted);font:600 10px var(--mono);letter-spacing:.4px;white-space:nowrap}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:12px;overflow-wrap:anywhere}
+th{background:var(--surface);color:var(--muted);font:600 10px var(--mono);letter-spacing:.4px}
 th,td{padding:10px 14px;border-bottom:1px solid var(--border)}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover{background:#F6F3EB}
 .tag{font:10px var(--mono);border:1px solid var(--border);background:var(--warm);padding:2px 6px;border-radius:3px;display:inline-block;margin:1px 3px 1px 0}
 .empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:12px}
 
-.lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr);gap:12px;margin-top:24px;align-items:stretch}
+.lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:12px;margin-top:24px;align-items:stretch}
 .lower-grid>.panel{display:flex;flex-direction:column;height:380px}
-.lower-grid .table-scroll{flex:1;min-height:0;overflow:auto}
+.lower-grid .table-scroll{flex:1;min-height:0;overflow-y:auto}
 .lower-grid thead th{position:sticky;top:0;z-index:1}
 .logs{flex:1;min-height:0;display:flex;flex-direction:column;gap:9px;overflow-y:auto}
-.log-row{display:grid;grid-template-columns:7px 1fr auto;gap:9px;align-items:start;font-size:11px;padding-bottom:8px;border-bottom:1px solid #ECE8DF}
+.log-row{display:grid;grid-template-columns:7px minmax(0,1fr) max-content;gap:9px;align-items:start;font-size:11px;padding-bottom:8px;border-bottom:1px solid #ECE8DF}
+.log-row>div{overflow-wrap:anywhere}
 .log-row:last-child{border-bottom:0;padding-bottom:0}
 .log-row small{display:block;font:10px var(--mono);color:var(--muted);margin-top:2px}
 .log-row time{font:10px var(--mono);color:var(--muted)}
@@ -270,16 +271,18 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
 @media(max-width:1024px){
   .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .matrix-groups{grid-template-columns:1fr}
-  .lower-grid{grid-template-columns:1fr}
+  .lower-grid{grid-template-columns:minmax(0,1fr)}
   .settings-shell{grid-template-columns:1fr}
   .group-nav{display:flex;overflow-x:auto}
   .group-btn{flex:none;width:auto;min-width:160px}
 }
 @media(max-width:640px){
   .topbar{padding:0 14px}
+  .brand-title{flex-wrap:wrap;gap:0 8px}
   .content{padding:18px 14px 32px}
   .view-pill{display:none}
   .kpis{grid-template-columns:1fr 1fr}
+  th,td{padding-inline:8px}
 }
 </style>
 </head>
@@ -307,8 +310,7 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
   </div>
   <div class="top-actions">
     <span class="conn-pill" id="conn-pill"><span class="dot"></span>连接中</span>
-    <button class="btn" id="btn-refresh" type="button" title="刷新权威状态"></button>
-    <button class="btn" id="btn-settings" type="button" title="按域管理设置项"></button>
+    <button class="btn sm" id="btn-settings" type="button" title="按域管理设置项"></button>
   </div>
 </header>
 
@@ -400,15 +402,12 @@ function updateTopbar() {
     pill.className = "conn-pill warn";
     pill.innerHTML = '<span class="dot"></span>等待域上线';
   }
-  $("#btn-refresh").innerHTML = ico("refresh") + "<span>刷新</span>";
-  const sBtn = $("#btn-settings");
-  if (view === "settings") {
-    sBtn.className = "btn active-toggle";
-    sBtn.innerHTML = ico("back") + "<span>返回观测</span>";
-  } else {
-    sBtn.className = "btn";
-    sBtn.innerHTML = ico("settings") + "<span>设置</span>";
-  }
+  const settingsButton = $("#btn-settings");
+  const isSettingsView = view === "settings";
+  settingsButton.classList.toggle("active-toggle", isSettingsView);
+  settingsButton.innerHTML = isSettingsView
+    ? ico("back") + "<span>返回观测</span>"
+    : ico("settings") + "<span>设置</span>";
 }
 
 const MATRIX_LABELS = {
@@ -556,8 +555,11 @@ function renderObserve() {
   const idleRunners = runners.filter((r) => normalizeMatrixState(r) === "idle").length;
   const busyRunners = runners.filter((r) => normalizeMatrixState(r) === "busy").length;
   const constrainedRunners = runners.filter((r) => normalizeMatrixState(r) === "constrained").length;
-  const activeAllocations = allocations.filter((a) => a.session_phase !== "closed").length;
   const activeResources = resources.filter((r) => ["creating", "starting", "ready", "stopping", "releasing"].includes(r.state)).length;
+  const releasingResources = resources.filter((r) => ["stopping", "releasing"].includes(r.state)).length;
+  const executingTasks = allocations.filter((a) =>
+    a.session_phase === "executing" && (a.assigned_gitea_job_id != null || a.provider_id === "provider_local")
+  ).length;
   const uncertainResources = resources.filter((r) => r.state === "uncertain").length;
 
   const osSections = [
@@ -571,7 +573,7 @@ function renderObserve() {
   $("#content").innerHTML = \`
     <div class="page-head">
       <div>
-        <div class="eyebrow">01 / COMPUTE SUPPLY &amp; RUNNER AVAILABILITY</div>
+        <div class="eyebrow">COMPUTE SUPPLY &amp; RUNNER AVAILABILITY</div>
         <h1>算力供给与运行器可用性观测</h1>
         <p>单一真相源直读 kernel.storage · Cluster 按厂商规格容量自动协调逻辑 Runner，无需手动逐个维护。</p>
       </div>
@@ -579,14 +581,14 @@ function renderObserve() {
     </div>
 
     <section class="kpis">
-      <div class="kpi"><div class="kpi-top">可分配规格 / 有效并发容量</div><div class="kpi-val">\${healthySpecs}<span> / \${allSpecs.length}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 有效并发上限 \${effectiveCap}</div></div>
+      <div class="kpi"><div class="kpi-top">可分配规格 / 规格总数</div><div class="kpi-val">\${healthySpecs}<span> / \${allSpecs.length}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 有效并发上限 \${effectiveCap}</div></div>
       <div class="kpi"><div class="kpi-top">逻辑 Runner（实际 / 目标）</div><div class="kpi-val">\${runners.length}<span> / \${targetRunners}</span></div><div class="kpi-sub">空闲 \${idleRunners} · 执行中 \${busyRunners} · 受限 \${constrainedRunners}</div></div>
-      <div class="kpi"><div class="kpi-top">活跃资源 / 执行中任务</div><div class="kpi-val">\${activeResources}<span> / \${effectiveCap}</span></div><div class="kpi-sub">执行中任务 \${Math.max(busyRunners, activeAllocations)} · 待对账资源 \${uncertainResources}</div></div>
-      <div class="kpi"><div class="kpi-top">Gitea 调度平台</div><div class="kpi-val" style="font-size:22px;padding-top:5px">\${clusterOnline ? "已连接" : "未连接"}</div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "等待调度域上线")}</div></div>
+      <div class="kpi"><div class="kpi-top">活跃资源 / 执行中任务</div><div class="kpi-val">\${activeResources}<span> / \${executingTasks}</span></div><div class="kpi-sub">回收中资源 \${releasingResources} · 待对账资源 \${uncertainResources}</div></div>
+      <div class="kpi"><div class="kpi-top">Gitea 调度平台</div><div class="kpi-val"><span class="kpi-status">\${clusterOnline ? "已连接" : "未连接"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "等待调度域上线")}</div></div>
     </section>
 
     <div class="sec-head">
-      <h2><span class="sec-idx">01</span>厂商算力供给与原生额度</h2>
+      <h2>厂商算力供给与原生额度</h2>
       <div class="sec-meta">
         <span>额度以厂商原生单位展示，不跨厂商相加 · 调整规格容量即自动扩缩 Runner</span>
       </div>
@@ -626,7 +628,7 @@ function renderObserve() {
 
     \${clusterOnline ? \`
     <div class="sec-head">
-      <h2><span class="sec-idx">02</span>运行器状态矩阵（按平台分组）</h2>
+      <h2>运行器状态矩阵（按平台分组）</h2>
       <div class="filters">
         <div class="matrix-legend">
           <span class="legend-item"><i class="legend-swatch st-idle"></i>空闲待命</span>
@@ -688,7 +690,7 @@ function renderObserve() {
 
     <section class="lower-grid">
       <div class="panel">
-        <div class="panel-head"><h3><span class="sec-idx">03</span>底层计算资源实例（Provider）</h3><small class="sec-meta">\${resources.length} 条记录</small></div>
+        <div class="panel-head"><h3>底层计算资源实例（Provider）</h3><small class="sec-meta">\${resources.length} 条记录</small></div>
         <div class="table-scroll">
           <table>
             <thead><tr><th>Resource ID</th><th>厂商 / 规格</th><th>模式</th><th>状态</th><th>关联分配</th></tr></thead>
@@ -1015,16 +1017,6 @@ function openRunnerDetailModal(runnerId) {
   $("#dlg-cancel").onclick = () => dlg.close();
   dlg.showModal();
 }
-
-$("#btn-refresh").onclick = async () => {
-  try {
-    if (view === "observe") await loadOverview();
-    else await loadSettings();
-    toast("已从权威存储刷新");
-  } catch (err) {
-    toast(err.message);
-  }
-};
 
 $("#btn-settings").onclick = async () => {
   if (view === "observe") {

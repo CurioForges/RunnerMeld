@@ -178,7 +178,8 @@ class ContractTests(unittest.TestCase):
         boot = json.loads((ROOT / "kernel_boot.json").read_text(encoding="utf-8"))
         configured = {item["domain_id"] for item in boot["domains"]}
         source_domains = {path.name for path in SRC.iterdir() if path.is_dir()}
-        self.assertEqual(source_domains, configured)
+        self.assertIn("provider_local", source_domains)
+        self.assertEqual(source_domains - {"provider_local"}, configured)
         self.assertEqual(len(configured), len(boot["domains"]))
 
 

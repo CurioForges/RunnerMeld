@@ -536,6 +536,8 @@ class AzurePipelinesComputeProvider:
             if res.get("state") == "released":
                 return {"resource_id": res_id, "state": "released", "idempotent_hit": True}
             run_id = res.get("provider_instance_ref")
+            if res.get("state") == "creating" and not run_id:
+                _fail("resource_not_ready", "Azure 构建尚未返回 ID，暂无法取消", retryable=True)
             project = self.config["project"]
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
@@ -544,12 +546,14 @@ class AzurePipelinesComputeProvider:
             client = self._make_client()
 
         release_uncertain_err: str | None = None
-        if run_id and is_configured(self.config):
-            try:
-                await client.cancel_build(project, run_id)
-            except AzurePipelinesApiError as exc:
-                self.sdk.logger.warn(f"Azure Pipelines cancel_build({run_id}) error: {exc}", component=PROVIDER_ID)
-                if exc.retryable:
+        if run_id:
+            if not is_configured(self.config):
+                release_uncertain_err = "Azure Pipelines 配置不可用，无法取消构建"
+            else:
+                try:
+                    await client.cancel_build(project, run_id)
+                except AzurePipelinesApiError as exc:
+                    self.sdk.logger.warn(f"Azure Pipelines cancel_build({run_id}) error: {exc}", component=PROVIDER_ID)
                     release_uncertain_err = str(exc)
 
         async with self.lock:
@@ -562,6 +566,7 @@ class AzurePipelinesComputeProvider:
                 result = {"resource_id": res_id, "state": "uncertain"}
             else:
                 res["state"] = "released"
+                res["last_error"] = None
                 res["updated_at"] = utc_now()
                 await self._persist_all_locked()
                 result = {"resource_id": res_id, "state": "released"}

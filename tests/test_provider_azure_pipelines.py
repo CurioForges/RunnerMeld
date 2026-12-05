@@ -172,8 +172,9 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
 
         # 4. Once cancel succeeds, capacity is returned and macos-arm64 allocates cleanly
         self.provider._client_factory = orig_factory
-        rel_ok = await self.provider.release_resource({"operation_id": "op-azp-rel-ok", "resource_id": res_id})
+        rel_ok = await self.provider.release_resource({"operation_id": "op-azp-rel-fail", "resource_id": res_id})
         self.assertEqual(rel_ok["state"], "released")
+        self.assertIsNone(self.sdk.store[f"res:{res_id}"]["data"]["last_error"])
         second = await self.provider.create_resource(
             {"operation_id": "op-azp-p4", "client_ref": "alloc-p4", "spec_id": "macos-arm64"}
         )

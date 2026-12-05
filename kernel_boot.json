@@ -17,18 +17,12 @@
     },
     {
       "domain_id": "cluster",
-      "command": "./target/debug/runnermeld-cluster.exe",
-      "args": [],
+      "command": "cargo",
+      "args": ["run", "--locked"],
       "working_dir": "src/cluster",
-      "auto_restart": true
-    },
-    {
-      "domain_id": "provider_mock",
-      "command": "python3",
-      "args": ["-m", "provider_mock.domain"],
-      "working_dir": ".",
       "env": {
-        "PYTHONPATH": "src"
+        "TMP": ".",
+        "TEMP": "."
       },
       "auto_restart": true
     },
@@ -53,49 +47,9 @@
       "auto_restart": true
     },
     {
-      "domain_id": "provider_codemagic",
-      "command": "python3",
-      "args": ["-m", "provider_codemagic.domain"],
-      "working_dir": ".",
-      "env": {
-        "PYTHONPATH": "src"
-      },
-      "auto_restart": true
-    },
-    {
       "domain_id": "provider_azure_pipelines",
       "command": "python3",
       "args": ["-m", "provider_azure_pipelines.domain"],
-      "working_dir": ".",
-      "env": {
-        "PYTHONPATH": "src"
-      },
-      "auto_restart": true
-    },
-    {
-      "domain_id": "provider_getmac",
-      "command": "python3",
-      "args": ["-m", "provider_getmac.domain"],
-      "working_dir": ".",
-      "env": {
-        "PYTHONPATH": "src"
-      },
-      "auto_restart": true
-    },
-    {
-      "domain_id": "provider_blacksmith",
-      "command": "python3",
-      "args": ["-m", "provider_blacksmith.domain"],
-      "working_dir": ".",
-      "env": {
-        "PYTHONPATH": "src"
-      },
-      "auto_restart": true
-    },
-    {
-      "domain_id": "provider_local",
-      "command": "python3",
-      "args": ["-m", "provider_local.domain"],
       "working_dir": ".",
       "env": {
         "PYTHONPATH": "src"
