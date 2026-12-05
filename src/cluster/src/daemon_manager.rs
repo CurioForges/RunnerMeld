@@ -61,6 +61,9 @@ pub async fn ensure_runner_config_vfs(
     runner_id: &str,
     labels: &[String],
 ) -> Result<String, String> {
+    if labels.iter().any(|label| label.split_once(':').is_some_and(|(_, executor)| executor != "host")) {
+        return Err("运行器基础环境仅支持 host 执行器".into());
+    }
     let formatted_labels: Vec<String> = labels
         .iter()
         .map(|l| {
@@ -317,56 +320,59 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
     Ok(jobs)
 }
 
-/// Build an ephemeral `act_runner --ephemeral` bootstrap script for cloud compute targets.
-/// Reads `RM_ENDPOINT`, `RM_TOKEN`, `RM_LABELS`, and `RM_INSTANCE_NAME` from environment.
+const RUNNER_ENVIRONMENT: &str = include_str!("runner_environment.py");
+
+/// Cloud transports run this wrapper in the same host execution environment as the daemon.
 pub fn build_ephemeral_bootstrap_script(os: &str, arch: &str) -> String {
-    let os_l = os.to_ascii_lowercase();
-    let arch_l = arch.to_ascii_lowercase();
-    if os_l == "windows" {
-        return r#"$ErrorActionPreference = 'Stop'
-$ver = '0.2.13'
-$work = Join-Path $env:TEMP ("rm-runner-" + [guid]::NewGuid().ToString('N').Substring(0,8))
-New-Item -ItemType Directory -Force -Path $work | Out-Null
-Set-Location $work
-$bin = Join-Path $work 'act_runner.exe'
-$url = "https://dl.gitea.com/act_runner/$ver/act_runner-$ver-windows-amd64.exe"
-$ok = $false
-for ($i = 1; $i -le 3; $i++) {
-  try {
-    Invoke-WebRequest -Uri $url -OutFile $bin -TimeoutSec 180
-    $ok = $true
-    break
-  } catch {
-    Write-Warning "Download attempt $i failed: $_"
-    if ($i -lt 3) { Start-Sleep -Seconds 5 }
-  }
-}
-if (-not $ok) { throw "Failed to download act_runner after 3 attempts" }
-$labelsHost = (($env:RM_LABELS -split ',') | ForEach-Object { "$($_.Trim()):host" }) -join ','
-& $bin register --no-interactive --instance $env:RM_ENDPOINT --token $env:RM_TOKEN --name $env:RM_INSTANCE_NAME --labels $labelsHost --ephemeral
-& $bin daemon
+    if os == "windows" {
+        format!(
+            r#"$work = Join-Path $env:TEMP ("rm-runner-" + [guid]::NewGuid().ToString('N'))
+@'
+{RUNNER_ENVIRONMENT}
+'@ | python - bootstrap {os} {arch} $work
+exit $LASTEXITCODE
 "#
-        .to_string();
-    }
-    let dl_os = if os_l == "macos" { "darwin" } else { "linux" };
-    let _ = arch_l;
-    format!(
-        r#"#!/usr/bin/env bash
+        )
+    } else {
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
-VER="0.2.13"
-WORK="$(mktemp -d /tmp/rm-runner-XXXXXX)"
-cd "$WORK"
-BIN="$WORK/act_runner"
-ARCH="$(uname -m)"
-if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then DL_ARCH="arm64"; else DL_ARCH="amd64"; fi
-echo "[runnermeld] host=$(uname -s)/$ARCH -> act_runner-$VER-{dl_os}-$DL_ARCH"
-curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 180 "https://dl.gitea.com/act_runner/$VER/act_runner-$VER-{dl_os}-$DL_ARCH" -o "$BIN"
-chmod +x "$BIN"
-LABELS_HOST="$(echo "$RM_LABELS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sed 's/$/:host/' | paste -sd ',' -)"
-"$BIN" register --no-interactive --instance "$RM_ENDPOINT" --token "$RM_TOKEN" --name "$RM_INSTANCE_NAME" --labels "$LABELS_HOST" --ephemeral
-"$BIN" daemon
+work="$(mktemp -d)"
+exec python3 - bootstrap {os} {arch} "$work" <<'RM_ENVIRONMENT'
+{RUNNER_ENVIRONMENT}
+RM_ENVIRONMENT
 "#
-    )
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct RunnerEnvironment {
+    path: String,
+    profile: String,
+}
+
+async fn local_runner_environment(work: &Path, os: &str, arch: &str) -> Result<RunnerEnvironment, String> {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut child = Command::new(python)
+        .args(["-", "prepare", os, arch])
+        .arg(work.join("environment"))
+        .current_dir(work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("启动运行器环境检查失败: {e}"))?;
+    child.stdin.take().unwrap().write_all(RUNNER_ENVIRONMENT.as_bytes()).await
+        .map_err(|e| format!("写入运行器环境脚本失败: {e}"))?;
+    let output = child.wait_with_output().await
+        .map_err(|e| format!("运行器环境检查失败: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("无法读取运行器环境检查结果: {e}"))
 }
 
 pub struct DaemonManager {
@@ -451,6 +457,7 @@ impl DaemonManager {
         runner_binary: &str,
         runner_id: &str,
         labels: &[String],
+        platform: (&str, &str),
         should_run: bool,
         event_tx: &UnboundedSender<DaemonEvent>,
     ) -> Result<(), String> {
@@ -476,8 +483,11 @@ impl DaemonManager {
             }
             let config_path = ensure_runner_config_vfs(sdk, runner_id, labels).await?;
 
+            let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
             let mut child = Command::new(bin)
                 .args(["daemon", "-c", &config_path])
+                .env("PATH", environment.path)
+                .env("RUNNERMELD_ENVIRONMENT", environment.profile)
                 .current_dir(&work_dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

@@ -615,7 +615,7 @@ impl ClusterService {
             }
 
             if native_mode {
-                let runner_list: Vec<(String, Vec<String>, bool)> = st
+                let runner_list: Vec<_> = st
                     .runners
                     .values()
                     .map(|r| {
@@ -624,13 +624,13 @@ impl ClusterService {
                                 r.daemon_state.as_str(),
                                 "online_idle" | "online_busy" | "starting" | "draining"
                             );
-                        (r.runner_id.clone(), r.labels.clone(), should_run)
+                        (r.runner_id.clone(), r.labels.clone(), r.os.clone(), r.arch.clone(), should_run)
                     })
                     .collect();
-                for (rid, labels, should_run) in runner_list {
+                for (rid, labels, os, arch, should_run) in runner_list {
                     if let Err(err_msg) = st
                         .daemons
-                        .sync_daemon(&self.sdk, &runner_bin, &rid, &labels, should_run, &self.daemon_tx)
+                        .sync_daemon(&self.sdk, &runner_bin, &rid, &labels, (&os, &arch), should_run, &self.daemon_tx)
                         .await
                     {
                         if let Some(rec) = st.runners.get_mut(&rid) {

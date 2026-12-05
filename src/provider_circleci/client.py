@@ -136,7 +136,8 @@ class CircleCiClient:
             try:
                 return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
             except CircleCiApiError as exc:
-                if exc.status_code == 400 and parameters and "Unexpected argument" in str(exc):
+                if (exc.status_code == 400 and parameters and "Unexpected argument" in str(exc)
+                        and "rm_bootstrap_00" not in parameters):
                     run_body.pop("parameters", None)
                     return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
                 raise

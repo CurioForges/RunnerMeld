@@ -60,6 +60,8 @@ Each directory directly under `src/` is one independently hosted domain (`web`, 
 
 ## Architecture & Contract
 
+The shared execution contract is defined in [运行器基础环境](docs/运行器基础环境.md).
+
 The authoritative design baseline is [架构设计 (v1)](docs/架构设计.md). It defines:
 
 - Single Source of Truth public read schemas on `kernel.storage` (`store_provider_<vendor>` and `store_cluster`) plus ephemeral `StateChanged` wakeup hints (`kernel.notify`);

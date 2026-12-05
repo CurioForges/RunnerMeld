@@ -127,7 +127,20 @@ class ProviderCircleCiTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         created = await self.provider.create_resource(
-            {"operation_id": "op-cci-cr1", "client_ref": "alloc-cci-1", "spec_id": "linux-arm64"}
+            {
+                "operation_id": "op-cci-cr1", "client_ref": "alloc-cci-1", "spec_id": "linux-arm64",
+                "startup_script": "#!/usr/bin/env bash\n" + "printf '%s\\n' 验证\n" * 400,
+            }
+        )
+        import base64
+
+        parameters = next(c[-1] for client in self.clients for c in client.calls if c[0] == "trigger_pipeline")
+        parts = [parameters[key] for key in sorted(parameters) if key.startswith("rm_bootstrap_")]
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(part) <= 500 for part in parts))
+        self.assertEqual(
+            base64.b64decode("".join(parts)).decode("utf-8"),
+            "#!/usr/bin/env bash\n" + "printf '%s\\n' 验证\n" * 400,
         )
         res_id = created["resource_id"]
         self.assertEqual(created["provider_instance_ref"], "pipe-uuid-001")

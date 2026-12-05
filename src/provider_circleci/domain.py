@@ -9,6 +9,7 @@ ephemeral pipelines on `create_resource`, and cancels workflows on `release_reso
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -308,6 +309,17 @@ class CircleCiComputeProvider:
         if not op_id or not client_ref or not spec_id:
             _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
 
+        script = str(data.get("startup_script") or "")
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        # CircleCI documents a limit of 512 characters per pipeline parameter.
+        chunk_size = 500
+        if len(encoded) > 24 * chunk_size:
+            _fail("invalid_request", "startup_script exceeds the CircleCI pipeline transport limit")
+        bootstrap_params = {
+            f"rm_bootstrap_{index // chunk_size:02d}": encoded[index:index + chunk_size]
+            for index in range(0, len(encoded), chunk_size)
+        }
+
         async with self.lock:
             if op_id in self.op_dedup:
                 return deepcopy(self.op_dedup[op_id]["result"])
@@ -372,6 +384,7 @@ class CircleCiComputeProvider:
             val_s = str(v)
             if key_l and len(val_s) <= 500:
                 pipe_params[key_l] = val_s
+        pipe_params.update(bootstrap_params)
 
         try:
             pipe = await client.trigger_pipeline(

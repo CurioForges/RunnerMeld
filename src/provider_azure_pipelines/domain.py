@@ -389,7 +389,7 @@ class AzurePipelinesComputeProvider:
                     template_parameters=tpl_params,
                 )
             except AzurePipelinesApiError as exc:
-                if exc.status_code == 400 and "Unexpected parameter" in str(exc):
+                if not startup_script and exc.status_code == 400 and "Unexpected parameter" in str(exc):
                     run = await client.run_pipeline(
                         project,
                         pipe_id,
