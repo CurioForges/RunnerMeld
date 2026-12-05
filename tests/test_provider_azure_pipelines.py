@@ -6,11 +6,14 @@ import sys
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from provider_azure_pipelines.domain import AzurePipelinesComputeProvider  # noqa: E402
+from provider_azure_pipelines.client import AzurePipelinesApiError  # noqa: E402
+from atelier_sdk import DomainExecutionFailed  # noqa: E402
 
 
 class FakeLogger:
@@ -92,6 +95,26 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
 
         self.provider = AzurePipelinesComputeProvider(self.sdk, client_factory=factory)
         await self.provider.bootstrap()
+
+    async def test_quota_recovers_without_external_refresh_after_network_failure(self):
+        await self.provider.set_config({
+            "values": {"organization": "curioforge", "project": "runner", "api_token": "test-token"},
+        })
+        network_error = AzurePipelinesApiError("TLS EOF", retryable=True)
+        reads = AsyncMock(side_effect=[network_error, network_error, []])
+        with patch.object(FakeAzureClient, "list_builds", reads), patch(
+            "provider_azure_pipelines.domain.asyncio.sleep", new_callable=AsyncMock
+        ) as sleep:
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.reconcile({"quota_only": True})
+            recovery = self.provider._quota_recovery
+            self.assertEqual(self.provider.quota["status"], "unknown")
+            self.assertFalse(self.provider.specs["linux-x64"]["allocatable"])
+            await recovery
+        self.assertEqual(reads.await_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10])
+        self.assertEqual(self.provider.quota["status"], "authoritative")
+        self.assertTrue(self.provider.specs["linux-x64"]["allocatable"])
 
     async def test_multi_os_quota_and_run_lifecycle(self):
         await self.provider.set_config(
