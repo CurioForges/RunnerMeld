@@ -349,6 +349,7 @@ RM_ENVIRONMENT
 #[derive(Deserialize)]
 struct RunnerEnvironment {
     path: String,
+    pythonpath: Option<String>,
     profile: String,
 }
 
@@ -484,7 +485,11 @@ impl DaemonManager {
             let config_path = ensure_runner_config_vfs(sdk, runner_id, labels).await?;
 
             let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
-            let mut child = Command::new(bin)
+            let mut command = Command::new(bin);
+            if let Some(pythonpath) = environment.pythonpath {
+                command.env("PYTHONPATH", pythonpath);
+            }
+            let mut child = command
                 .args(["daemon", "-c", &config_path])
                 .env("PATH", environment.path)
                 .env("RUNNERMELD_ENVIRONMENT", environment.profile)

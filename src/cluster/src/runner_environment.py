@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 
-PROFILE = "runnermeld-base-v1"
+PROFILE = "runnermeld-base-v2"
 RUNNER_VERSION = "0.2.13"
 NODE_VERSION = "22.23.5"
 NODE_HASHES = {
@@ -23,6 +23,20 @@ NODE_HASHES = {
     ("windows", "x64"): "4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3",
     ("windows", "arm64"): "c1856817f611738c77534efbff8a5a17990593eab24046bc8d2c23a77a160d13",
 }
+JQ_VERSION = "1.8.2"
+JQ_HASHES = {
+    ("linux", "x64"): "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f",
+    ("linux", "arm64"): "8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309",
+    ("macos", "x64"): "e94b266e3c26690550006abe63152b782280f4e14374accdf04cbde844f00bc0",
+    ("macos", "arm64"): "2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e",
+    ("windows", "x64"): "a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627",
+    ("windows", "arm64"): "083b5377392bc57cf27052b6d20a2d927770683bca844632901ff38b4b7b0ac7",
+}
+PIP_WHEEL_URL = (
+    "https://files.pythonhosted.org/packages/44/3c/"
+    "d717024885424591d5376220b5e836c2d5293ce2011523c9de23ff7bf068/pip-25.3-py3-none-any.whl"
+)
+PIP_HASH = "9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd"
 
 
 def output(command):
@@ -35,6 +49,50 @@ def download(url, destination):
          "--connect-timeout", "15", "--max-time", "90", "--output", str(destination), url],
         check=True,
     )
+
+
+def cached_download(url, target, digest, executable=False):
+    if target.is_file():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+        artifact = Path(temporary) / target.name
+        download(url, artifact)
+        if hashlib.sha256(artifact.read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"{target.name} checksum mismatch")
+        if executable:
+            artifact.chmod(0o755)
+        artifact.replace(target)
+
+
+def prepend_env(name, path):
+    existing = os.environ.get(name)
+    os.environ[name] = str(path) + (os.pathsep + existing if existing else "")
+
+
+def prepare_ci_tools(os_name, arch, work):
+    jq_command = ["jq", "--version"]
+    try:
+        jq = output(jq_command)
+    except (OSError, subprocess.CalledProcessError):
+        cpu = "amd64" if arch == "x64" else arch
+        suffix = ".exe" if os_name == "windows" else ""
+        artifact = f"jq-{os_name}-{cpu}{suffix}"
+        binary = work / f"jq-{JQ_VERSION}" / f"jq{suffix}"
+        cached_download(f"https://github.com/jqlang/jq/releases/download/jq-{JQ_VERSION}/{artifact}",
+                        binary, JQ_HASHES[(os_name, arch)], executable=True)
+        prepend_env("PATH", binary.parent)
+        jq = output(jq_command)
+
+    pip_command = [sys.executable, "-m", "pip", "--version"]
+    try:
+        pip = output(pip_command)
+    except (OSError, subprocess.CalledProcessError):
+        wheel = work / PIP_WHEEL_URL.rsplit("/", 1)[1]
+        cached_download(PIP_WHEEL_URL, wheel, PIP_HASH)
+        prepend_env("PYTHONPATH", wheel)
+        pip = output(pip_command)
+    return jq, pip.split()[1]
 
 
 def versions(windows, arch):
@@ -81,9 +139,10 @@ def prepare(os_name, arch, work):
                     raise RuntimeError("Node.js distribution checksum mismatch")
                 subprocess.run(["tar", "-xf", str(archive), "-C", temporary], check=True)
                 (Path(temporary) / distribution).rename(install)
-        os.environ["PATH"] = str(node_bin) + os.pathsep + os.environ["PATH"]
+        prepend_env("PATH", node_bin)
         node, npm = versions(windows, arch)
-    return {"profile": PROFILE, "os": os_name, "arch": arch, "node": node, "npm": npm}
+    jq, pip = prepare_ci_tools(os_name, arch, work)
+    return {"profile": PROFILE, "os": os_name, "arch": arch, "node": node, "npm": npm, "jq": jq, "pip": pip}
 
 
 def launch(os_name, arch, work):
@@ -121,7 +180,8 @@ def main():
     try:
         evidence = prepare(args.os, args.arch, work)
         if args.mode == "prepare":
-            print(json.dumps({"path": os.environ["PATH"], **evidence}), flush=True)
+            print(json.dumps({"path": os.environ["PATH"], "pythonpath": os.environ.get("PYTHONPATH"), **evidence}),
+                  flush=True)
         else:
             print(json.dumps(evidence), flush=True)
     except (RuntimeError, OSError, subprocess.CalledProcessError, ValueError) as error:
