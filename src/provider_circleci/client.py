@@ -1,26 +1,19 @@
 """Async HTTP client for CircleCI API v2 (`https://circleci.com/api/v2`).
 
-Uses Python stdlib (`urllib.request` + `asyncio.to_thread`) with `Circle-Token`
+Uses the shared Atelier HTTP package with `Circle-Token`
 header authentication.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
+from atelier_provider_http import HttpRequestError, request_json
 
-class CircleCiApiError(Exception):
+
+class CircleCiApiError(HttpRequestError):
     """Error raised when CircleCI API v2 returns a non-2xx status or network error."""
-
-    def __init__(self, message: str, *, status_code: int | None = None, retryable: bool = False) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retryable = retryable
 
 
 class CircleCiClient:
@@ -31,7 +24,7 @@ class CircleCiClient:
         self.api_token = api_token
         self.timeout = timeout
 
-    def _request_sync(
+    async def _request(
         self,
         method: str,
         path: str,
@@ -50,45 +43,11 @@ class CircleCiClient:
             "Accept": "application/json",
             "User-Agent": "RunnerMeld-ProviderCircleCI/0.1",
         }
-        data: bytes | None = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace").strip()
-                if not raw:
-                    return {}
-                parsed = json.loads(raw)
-                return parsed if isinstance(parsed, dict) else {"items": parsed}
-        except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace").strip()[:300]
-            except Exception:  # noqa: BLE001
-                pass
-            retryable = exc.code >= 500 or exc.code == 429
-            raise CircleCiApiError(
-                f"CircleCI API {method} {path} returned HTTP {exc.code}: {err_body or exc.reason}",
-                status_code=exc.code,
-                retryable=retryable,
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise CircleCiApiError(f"CircleCI API network error on {path}: {exc.reason}", retryable=True) from exc
-        except TimeoutError as exc:
-            raise CircleCiApiError(f"CircleCI API timeout on {path}", retryable=True) from exc
-
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: dict[str, Any] | None = None,
-        body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return await asyncio.to_thread(self._request_sync, method, path, params=params, body=body)
+        result = await request_json(
+            method, url, headers=headers, body=body, timeout=self.timeout,
+            operation=f"CircleCI API {method} {path}", error_type=CircleCiApiError,
+        )
+        return result if isinstance(result, dict) else {"items": result}
 
     async def list_collaborations(self) -> list[dict[str, Any]]:
         resp = await self._request("GET", "/me/collaborations")
