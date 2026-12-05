@@ -16,7 +16,7 @@ jobs:
     runs-on: linux-x64
     steps:
       - uses: actions/checkout@v4
-      - name: Install pinned internal wheel
+      - name: Fetch pinned internal wheel
         env:
           PACKAGE_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -25,6 +25,7 @@ jobs:
           printf 'header = "Authorization: token %s"\n' "$PACKAGE_TOKEN" |
             curl --config - --fail --silent --show-error --max-time 20 --output "$wheel" "https://git.curioforge.top/api/packages/Atelier/pypi/files/atelier-provider-http/0.1.0/$wheel"
           printf '%s  %s\n' d25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf "$wheel" | sha256sum -c -
-          python3 -m pip install --no-index --no-deps --target .ci-pydeps "$wheel"
+          printf 'PROVIDER_HTTP_WHEEL=%s\n' "$wheel" >> "$GITHUB_ENV"
       - name: Exercise network faults through all providers
-        run: PYTHONPATH=.ci-pydeps python3 -m unittest discover -s tests -p test_provider_http.py -v
+        # The dependency is a pure-Python wheel and can be imported directly.
+        run: PYTHONPATH="$PROVIDER_HTTP_WHEEL" python3 -m unittest discover -s tests -p test_provider_http.py -v
