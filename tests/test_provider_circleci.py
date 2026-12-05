@@ -5,11 +5,13 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
+from provider_circleci.client import CircleCiApiError  # noqa: E402
 from provider_circleci.domain import CircleCiComputeProvider  # noqa: E402
 
 
@@ -135,7 +137,15 @@ class ProviderCircleCiTests(unittest.IsolatedAsyncioTestCase):
         acc = await self.provider.acquire_access({"resource_id": res_id})
         self.assertEqual(acc["access"]["workflow_id"], "wf-uuid-001")
 
-        rel = await self.provider.release_resource({"operation_id": "op-cci-rel1", "resource_id": res_id})
+        release = {"operation_id": "op-cci-rel1", "resource_id": res_id}
+        with patch.object(FakeCircleCiClient, "cancel_workflow", side_effect=CircleCiApiError("HTTP 503", retryable=True)):
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.release_resource(release)
+        self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "releasing")
+        self.assertNotIn("op:op-cci-rel1", self.sdk.store)
+
+        del self.provider.resources[res_id]["workflow_id"]
+        rel = await self.provider.release_resource(release)
         self.assertEqual(rel["state"], "released")
         self.assertTrue(any(c[0] == "cancel_workflow" for client in self.clients for c in client.calls))
 

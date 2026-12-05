@@ -518,17 +518,27 @@ class CircleCiComputeProvider:
             if res.get("state") == "released":
                 return {"resource_id": res_id, "state": "released", "idempotent_hit": True}
             wf_id = res.get("workflow_id")
+            pipe_id = res.get("provider_instance_ref")
+            if res.get("state") == "creating" and not (wf_id or pipe_id):
+                _fail("resource_not_ready", "CircleCI 流水线尚未返回 ID，暂无法取消", retryable=True)
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
             self._ephemeral_access.pop(res_id, None)
             await self._persist_all_locked()
             client = self._make_client()
 
-        if wf_id and is_configured(self.config):
+        if wf_id or pipe_id:
+            if not is_configured(self.config):
+                _fail("provider_unavailable", "CircleCI 配置不可用，无法取消工作流", retryable=True)
             try:
+                if not wf_id:
+                    workflows = await client.list_pipeline_workflows(pipe_id)
+                    wf_id = workflows[0].get("id") if workflows else None
+                    if not wf_id:
+                        _fail("provider_unavailable", "CircleCI 工作流尚未生成，暂无法取消", retryable=True)
                 await client.cancel_workflow(wf_id)
             except CircleCiApiError as exc:
-                self.sdk.logger.warn(f"CircleCI cancel_workflow({wf_id}) error: {exc}", component=PROVIDER_ID)
+                _fail("provider_error", str(exc), retryable=exc.retryable)
 
         async with self.lock:
             res = self.resources[res_id]

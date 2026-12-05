@@ -6,12 +6,13 @@ import asyncio
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
-from provider_cnb.client import parse_ssh_command  # noqa: E402
+from provider_cnb.client import CnbApiError, parse_ssh_command  # noqa: E402
 from provider_cnb.domain import CnbComputeProvider  # noqa: E402
 
 
@@ -187,7 +188,15 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(acc["access"]["host"], "ssh.cnb.cool")
         self.assertEqual(acc["access"]["port"], 2222)
 
-        rel = await self.provider.release_resource({"operation_id": "op-rel-1", "resource_id": res_id})
+        release = {"operation_id": "op-rel-1", "resource_id": res_id}
+        with patch.object(FakeCnbClient, "delete_workspace", side_effect=CnbApiError("HTTP 503", retryable=True)):
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.release_resource(release)
+        self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "releasing")
+        self.assertEqual(self.provider.specs["linux-x64"]["active_count"], 1)
+        self.assertNotIn("op:op-rel-1", self.sdk.store)
+
+        rel = await self.provider.release_resource(release)
         self.assertEqual(rel["state"], "released")
         self.assertEqual(self.provider.specs["linux-x64"]["active_count"], 0)
         self.assertTrue(any(c[0] == "delete_workspace" for client in self.clients for c in client.calls))
@@ -196,6 +205,28 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DomainExecutionFailed) as ctx:
             await self.provider.start_resource({"resource_id": res_id})
         self.assertEqual(ctx.exception.payload["error"]["code"], "invalid_request")
+
+
+    async def test_release_build_already_ended_checks_authoritative_status(self):
+        await self.provider.set_config({
+            "operation_id": "op-cnb-build-config",
+            "values": {"org_slug": "curioforge", "workspace_repo": "curioforge/runner-env",
+                       "api_token": "fixture_token"},
+        })
+        self.provider.resources["build"] = {
+            "resource_id": "build", "spec_id": "linux-x64", "state": "ready",
+            "mode": "build", "provider_instance_ref": "fixture-sn",
+        }
+        request = {"operation_id": "op-cnb-build-release", "resource_id": "build"}
+        wrong_status = CnbApiError("STOP_FAIL_WRONG_STATUS", status_code=422)
+        with patch.object(FakeCnbClient, "stop_build", create=True, side_effect=wrong_status):
+            with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "running"}), create=True):
+                with self.assertRaises(DomainExecutionFailed):
+                    await self.provider.release_resource(request)
+            self.assertEqual(self.provider.resources["build"]["state"], "releasing")
+            with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "success"}), create=True):
+                result = await self.provider.release_resource(request)
+        self.assertEqual(result["state"], "released")
 
 
 if __name__ == "__main__":

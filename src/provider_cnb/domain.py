@@ -36,6 +36,7 @@ from .state import (
 )
 
 domain = AtelierDomain("provider_cnb")
+BUILD_TERMINAL_STATES = ("success", "failed", "error", "cancel", "canceled", "timeout")
 
 
 def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None):
@@ -643,6 +644,8 @@ class CnbComputeProvider:
             if res.get("state") == "released":
                 return {"resource_id": res_id, "state": "released", "idempotent_hit": True}
             sn = res.get("provider_instance_ref")
+            if res.get("state") == "creating" and not sn:
+                _fail("resource_not_ready", "CNB 尚未返回资源 ID，暂无法释放", retryable=True)
             mode = res.get("mode", "workspace")
             repo = self.config["workspace_repo"]
             res["state"] = "releasing"
@@ -651,21 +654,27 @@ class CnbComputeProvider:
             await self._persist_all_locked()
             client = self._make_client()
 
-        if sn and is_configured(self.config):
-            if mode == "build":
-                try:
-                    await client.stop_build(repo, sn)
-                except CnbApiError as exc:
-                    self.sdk.logger.warn(f"CNB stop_build({sn}) error: {exc}", component=PROVIDER_ID)
-            else:
-                try:
-                    await client.stop_workspace(sn)
-                except CnbApiError:
-                    pass
-                try:
+        if sn:
+            if not is_configured(self.config):
+                _fail("provider_unavailable", "CNB 配置不可用，无法释放计算资源", retryable=True)
+            try:
+                if mode == "build":
+                    try:
+                        await client.stop_build(repo, sn)
+                    except CnbApiError as exc:
+                        if exc.status_code != 422 or "STOP_FAIL_WRONG_STATUS" not in str(exc):
+                            raise
+                        info = await client.get_build_status(repo, sn)
+                        if str(info.get("status") or "").lower() not in BUILD_TERMINAL_STATES:
+                            raise exc
+                else:
+                    try:
+                        await client.stop_workspace(sn)
+                    except CnbApiError:
+                        pass  # Deletion is the authoritative release operation.
                     await client.delete_workspace(sn)
-                except CnbApiError as exc:
-                    self.sdk.logger.warn(f"CNB delete_workspace({sn}) error: {exc}", component=PROVIDER_ID)
+            except CnbApiError as exc:
+                _fail("provider_error", str(exc), retryable=exc.retryable)
 
         async with self.lock:
             res = self.resources[res_id]
@@ -757,7 +766,7 @@ class CnbComputeProvider:
                 for rid, bst in build_status_map.items():
                     res = self.resources.get(rid)
                     if res and res.get("state") in ("creating", "ready", "uncertain"):
-                        if bst in ("success", "failed", "error", "cancel", "canceled", "timeout"):
+                        if bst in BUILD_TERMINAL_STATES:
                             res["state"] = "released" if bst == "success" else "failed"
                             res["updated_at"] = utc_now()
                             res_changed = True

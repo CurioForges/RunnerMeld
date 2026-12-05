@@ -44,9 +44,12 @@ Core principles:
 
 ```text
 src/
-├── web/              # Single-page UI, unified settings renderer & command issuer (2 handlers)
-├── cluster/          # Runner daemon supervision & availability reconciler (8 handlers)
-└── provider_mock/    # Development generic compute provider skeleton (10 handlers)
+├── web/                         # Web console and settings
+├── cluster/                     # Runner supervision and availability
+├── provider_cnb/                # CNB Cloud
+├── provider_azure_pipelines/    # Azure Pipelines
+├── provider_circleci/           # CircleCI
+└── provider_local/              # Local Host source, excluded from development startup
 
 docs/                 # Architecture design, storage schemas, and handler contracts
 tests/                # Static contract, single-source-of-truth, and assembly tests
@@ -70,6 +73,7 @@ The authoritative design baseline is [架构设计 (v1)](docs/架构设计.md). 
 Prerequisites:
 
 - Python 3.11+
+- Rust and Cargo to run the Cluster domain from source
 - A compatible prebuilt Atelier Kernel runtime
 - The matching Atelier Python SDK Wheel, or Node.js SDK Tarball for Node domains
 
@@ -80,6 +84,7 @@ RunnerMeld does not build Atelier Kernel or its SDKs from source. Place download
 ├── kernel/           # Prebuilt atelier-kernel for the current OS/architecture
 └── sdk/
     ├── python/       # atelier_sdk-<version>-py3-none-any.whl
+    ├── rust/         # Extracted atelier-sdk matching src/cluster/Cargo.toml
     └── nodejs/       # atelier-sdk-<version>.tgz
 ```
 
@@ -98,7 +103,7 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q src
 ```
 
-The mock domain is intentionally not connected to a real provider. Secret values must never be placed in `kernel_boot.json`, `store_<domain_id>` records, messages, logs, or commits.
+Secret values must never be placed in `kernel_boot.json`, `store_<domain_id>` records, messages, logs, or commits.
 
 ## Contributing
 
