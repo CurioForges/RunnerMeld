@@ -628,7 +628,7 @@ function renderObserve() {
 
     \${clusterOnline ? \`
     <div class="sec-head">
-      <h2>运行器状态矩阵（按平台分组）</h2>
+      <h2>Cluster 运行器槽位（按平台分组）</h2>
       <div class="filters">
         <div class="matrix-legend">
           <span class="legend-item"><i class="legend-swatch st-idle"></i>空闲待命</span>
@@ -693,7 +693,7 @@ function renderObserve() {
         <div class="panel-head"><h3>底层计算资源实例（Provider）</h3><small class="sec-meta">\${resources.length} 条记录</small></div>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>Resource ID</th><th>厂商 / 规格</th><th>模式</th><th>状态</th><th>关联分配</th></tr></thead>
+            <thead><tr><th>Resource ID</th><th>厂商 / 规格</th><th>模式</th><th>厂商状态</th><th title="也包含直接向厂商申请的资源">申请引用</th></tr></thead>
             <tbody>
               \${resources.length ? resources.slice(0, 30).map((r) => {
                 const [lbl, cls] = RES_LABELS[r.state] || [r.state || "unknown", "muted"];
