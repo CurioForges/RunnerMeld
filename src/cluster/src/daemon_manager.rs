@@ -93,6 +93,39 @@ pub async fn ensure_runner_config_vfs(
         .ok_or_else(|| "内核未返回配置文件 physical_path".to_string())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalRunnerIdentity {
+    pub id: u64,
+    pub name: String,
+    pub address: String,
+}
+
+/// Inspects local `.runner` identity file inside a specific work directory for verifiable
+/// external registration identity (id, runner name, Gitea URL) (R11/R12).
+pub fn inspect_local_runner_identity_in_dir(dir: &Path) -> Option<LocalRunnerIdentity> {
+    let raw = std::fs::read_to_string(dir.join(".runner")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let id = val.get("id").and_then(|v| v.as_u64()).filter(|id| *id > 0)?;
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let address = val
+        .get("address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    Some(LocalRunnerIdentity { id, name, address })
+}
+
+pub fn inspect_local_runner_identity(runner_id: &str) -> Option<LocalRunnerIdentity> {
+    inspect_local_runner_identity_in_dir(&runner_work_dir(runner_id))
+}
+
 /// Read numeric Gitea runner ID from `.runner` identity file if present.
 pub fn read_gitea_runner_numeric_id(runner_id: &str) -> Option<u64> {
     read_gitea_runner_numeric_id_in_dir(&runner_work_dir(runner_id))
@@ -100,9 +133,7 @@ pub fn read_gitea_runner_numeric_id(runner_id: &str) -> Option<u64> {
 
 /// Read numeric Gitea runner ID from `.runner` inside a specific work directory.
 pub fn read_gitea_runner_numeric_id_in_dir(dir: &Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(dir.join(".runner")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("id").and_then(|v| v.as_u64()).filter(|id| *id > 0)
+    inspect_local_runner_identity_in_dir(dir).map(|ident| ident.id)
 }
 
 #[derive(Deserialize)]
@@ -365,5 +396,28 @@ mod tests {
             classify_daemon_line(r#"level=info msg="🏁  Job succeeded""#),
             Some("finished")
         );
+    }
+
+    #[test]
+    fn fi15_local_runner_identity_verifies_id_name_and_normalized_url() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("runnermeld-fi15-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".runner"),
+            r#"{"id":777,"name":"rm-runner-cnb-01","address":"https://git.curioforge.top/"}"#,
+        )
+        .unwrap();
+        let ident = inspect_local_runner_identity_in_dir(&dir).unwrap();
+        assert_eq!(ident.id, 777);
+        assert_eq!(ident.name, "rm-runner-cnb-01");
+        assert_eq!(ident.address, "https://git.curioforge.top");
+
+        // Zero ID is rejected as invalid
+        std::fs::write(dir.join(".runner"), r#"{"id":0,"name":"rm-bad"}"#).unwrap();
+        assert!(inspect_local_runner_identity_in_dir(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

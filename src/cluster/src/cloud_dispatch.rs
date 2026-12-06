@@ -121,7 +121,7 @@ impl ClusterService {
                     rec.daemon_state = "online_busy".to_string();
                     rec.matrix_state = "busy".to_string();
                     rec.updated_at = now_iso();
-                    self.persist_runner_best_effort(&rec).await;
+                    let _ = self.persist_runner_checked(&rec).await;
                 }
                 continue;
             }
@@ -522,10 +522,20 @@ impl ClusterService {
             if rec.active_allocation_id.is_some() || rec.matrix_state != "idle" {
                 return;
             }
+            if let Ok(open_allocs) = self.load_open_allocations().await {
+                if open_allocs.iter().any(|a| {
+                    a.runner_id == runner_id
+                        && !matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "unresolved_uncertain" | "closed")
+                }) {
+                    return;
+                }
+            } else {
+                return;
+            }
             let alloc_id = format!("alloc-{}", &Uuid::new_v4().to_string()[..8]);
             let create_op_id = format!("op-cr-{alloc_id}");
             let gname = format!("{}-j{}-{alloc_id}", rec.gitea_runner_name, job.id);
-            let alloc = AllocationRecord {
+            let mut alloc = AllocationRecord {
                 allocation_id: alloc_id.clone(),
                 runner_id: runner_id.to_string(),
                 provider_id: rec.provider_id.clone(),
@@ -564,9 +574,25 @@ impl ClusterService {
             rec.daemon_state = "online_busy".to_string();
             rec.matrix_state = "busy".to_string();
             rec.constrained_reason = None;
-            rec.active_allocation_id = Some(alloc_id);
+            rec.active_allocation_id = Some(alloc_id.clone());
             rec.updated_at = now_iso();
-            self.persist_runner_best_effort(&rec).await;
+            if !self.persist_runner_checked(&rec).await {
+                alloc.session_phase = "closed".to_string();
+                alloc.finished_at = Some(now_iso());
+                let _ = self.persist_allocation(&alloc).await;
+                let _ = self
+                    .sdk
+                    .log(
+                        "ERROR",
+                        &format!(
+                            "[{runner_id}] Aborting cloud create_resource for job #{}: failed to bind runner to allocation {alloc_id}",
+                            job.id
+                        ),
+                        json!({}),
+                    )
+                    .await;
+                return;
+            }
             (
                 alloc,
                 pid,

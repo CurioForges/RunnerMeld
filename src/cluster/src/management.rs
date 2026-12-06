@@ -241,19 +241,60 @@ impl ClusterService {
 
             for rec in to_insert {
                 if native_mode {
-                    let rt = self.runtime.lock().await;
-                    rt.daemons
-                        .register_native(
-                            &self.sdk,
-                            &cfg.runner_binary,
-                            &cfg.gitea_url,
-                            &rec.runner_id,
-                            &rec.gitea_runner_name,
-                            &rec.labels,
-                            &effective_token,
-                        )
-                        .await
-                        .map_err(|e| fail("provider_error", e, false))?;
+                    let mut already_registered = false;
+                    if resuming_in_progress {
+                        // R11: Before re-executing external `register_native`, verify local `.runner`
+                        // identity (name + Gitea URL) and, if absent, check remote Gitea for an
+                        // already-created runner with the same name so we never blindly duplicate.
+                        let target_url = crate::reconcile_service::normalize_gitea_url(&cfg.gitea_url);
+                        if let Some(local_id) = crate::daemon_manager::inspect_local_runner_identity(&rec.runner_id) {
+                            let local_url = crate::reconcile_service::normalize_gitea_url(&local_id.address);
+                            if local_id.name == rec.gitea_runner_name
+                                && (local_url.is_empty() || local_url == target_url)
+                            {
+                                already_registered = true;
+                            } else {
+                                return Err(fail(
+                                    "conflict",
+                                    format!(
+                                        "恢复注册 '{}' 时发现本地 .runner 身份不匹配 (name='{}', address='{}')，拒绝盲目覆盖",
+                                        rec.runner_id, local_id.name, local_id.address
+                                    ),
+                                    false,
+                                ));
+                            }
+                        } else if !cfg.gitea_url.trim().is_empty() && !cfg.admin_api_token.trim().is_empty() {
+                            if let Ok(remote_runners) =
+                                crate::gitea_client::list_gitea_runners(&cfg.gitea_url, &cfg.admin_api_token).await
+                            {
+                                if remote_runners.iter().any(|r| r.name == rec.gitea_runner_name) {
+                                    return Err(fail(
+                                        "conflict",
+                                        format!(
+                                            "恢复注册 '{}' 时远端 Gitea 已存在同名运行器 '{}' 但本地缺少 .runner，状态不确定，请核查后清理再重试",
+                                            rec.runner_id, rec.gitea_runner_name
+                                        ),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !already_registered {
+                        let rt = self.runtime.lock().await;
+                        rt.daemons
+                            .register_native(
+                                &self.sdk,
+                                &cfg.runner_binary,
+                                &cfg.gitea_url,
+                                &rec.runner_id,
+                                &rec.gitea_runner_name,
+                                &rec.labels,
+                                &effective_token,
+                            )
+                            .await
+                            .map_err(|e| fail("provider_error", e, false))?;
+                    }
                 }
                 self.persist_runner_strict(&rec).await?;
             }
@@ -323,8 +364,9 @@ impl ClusterService {
             return Err(fail("invalid_request", "remove_runner 必须提供 runner_id", false));
         }
 
-        {
+        let cleanup_cfg = {
             let _guard = self.state_lock.lock().await;
+            let cfg = self.load_config().await?;
             let rec = self
                 .load_runner(&rid)
                 .await?
@@ -338,10 +380,13 @@ impl ClusterService {
                     false,
                 ));
             }
-            self.runtime.lock().await.daemons.stop_daemon(&rid).await;
-            self.delete_runner_record_strict(&rid).await?;
-        }
+            // R17: Reuse the exact same durable external cleanup obligation path as auto scale-down.
+            self.retire_and_delete_runner_locked(&cfg.gitea_url, &rid, &rec.gitea_runner_name)
+                .await?;
+            (cfg.gitea_url, cfg.admin_api_token)
+        };
 
+        self.retry_pending_runner_cleanups(&cleanup_cfg.0, &cleanup_cfg.1).await;
         self.notify_changed("runner", Some(&format!("runner:{rid}"))).await;
         Ok(json!({ "removed": true, "runner_id": rid }))
     }

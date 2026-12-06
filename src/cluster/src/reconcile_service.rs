@@ -132,15 +132,31 @@ pub(crate) fn parse_provider_specs(
 }
 
 /// Removes local `.runner` file inside `dir` ONLY if its numeric ID still matches `expected_gid`,
-/// preventing a delayed cleanup from deleting a newly re-created runner's identity (R06).
-pub(crate) async fn remove_local_runner_identity_in_dir_if_matches(dir: &std::path::Path, expected_gid: u64) {
-    if crate::daemon_manager::read_gitea_runner_numeric_id_in_dir(dir) == Some(expected_gid) {
-        let _ = tokio::fs::remove_file(dir.join(".runner")).await;
+/// preventing a delayed cleanup from deleting a newly re-created runner's identity (R06/R12).
+/// Propagates non-NotFound I/O errors so callers retain the durable cleanup obligation.
+pub(crate) async fn remove_local_runner_identity_in_dir_if_matches(
+    dir: &std::path::Path,
+    expected_gid: u64,
+) -> Result<bool, String> {
+    if crate::daemon_manager::read_gitea_runner_numeric_id_in_dir(dir) != Some(expected_gid) {
+        return Ok(false);
+    }
+    match tokio::fs::remove_file(dir.join(".runner")).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("删除本地 .runner 失败: {err}")),
     }
 }
 
-pub(crate) async fn remove_local_runner_identity_if_matches(runner_id: &str, expected_gid: u64) {
-    remove_local_runner_identity_in_dir_if_matches(&runner_work_dir(runner_id), expected_gid).await;
+pub(crate) async fn remove_local_runner_identity_if_matches(
+    runner_id: &str,
+    expected_gid: u64,
+) -> Result<bool, String> {
+    remove_local_runner_identity_in_dir_if_matches(&runner_work_dir(runner_id), expected_gid).await
+}
+
+pub(crate) fn normalize_gitea_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 impl ClusterService {
@@ -325,49 +341,15 @@ impl ClusterService {
                     if r.active_allocation_id.is_some() || r.daemon_state == "online_busy" {
                         continue;
                     }
-                    self.runtime.lock().await.daemons.stop_daemon(rid).await;
-
-                    // R06: Persist external Gitea cleanup obligation bound to specific `gitea_runner_id`
-                    // BEFORE deleting `runner:{rid}` so a crash at any point remains recoverable and
-                    // can never delete a newly re-created runner of the same logical ID.
-                    if let Some(gid) = read_gitea_runner_numeric_id(rid) {
-                        if let Err(err) = self
-                            .sdk
-                            .storage_insert(
-                                &format!("cleanup:{gid}"),
-                                "pending_cleanup",
-                                json!({
-                                    "gitea_runner_id": gid,
-                                    "runner_id": rid,
-                                    "gitea_runner_name": r.gitea_runner_name,
-                                    "updated_at": now_iso(),
-                                }),
-                                true,
-                            )
-                            .await
-                        {
-                            let _ = self
-                                .sdk
-                                .log(
-                                    "WARN",
-                                    &format!("Failed to persist cleanup obligation cleanup:{gid} for {rid}: {err}; deferring scale-down"),
-                                    json!({}),
-                                )
-                                .await;
-                            continue;
-                        }
-                    }
-
                     if let Err(err) = self
-                        .sdk
-                        .storage_delete(json!({ "record_id": format!("runner:{rid}") }))
+                        .retire_and_delete_runner_locked(&cfg_snap.gitea_url, rid, &r.gitea_runner_name)
                         .await
                     {
                         let _ = self
                             .sdk
                             .log(
                                 "WARN",
-                                &format!("Failed to delete scaled-down runner {rid} from store_cluster: {err}; keeping record for retry"),
+                                &format!("Failed to retire/delete scaled-down runner {rid}: {}; deferring scale-down", err.0),
                                 json!({}),
                             )
                             .await;
@@ -472,9 +454,42 @@ impl ClusterService {
         }))
     }
 
-    /// Executes durable `pending_cleanup` obligations bound to specific external `gitea_runner_id`s.
-    /// Never deletes a runner record that still exists in `store_cluster` with the same `gid` (crash
-    /// between persisting `cleanup:{gid}` and `storage_delete(runner:{rid})` is safely resolved).
+    /// Unified permanent runner retirement path used by BOTH auto scale-down and manual
+    /// `remove_runner` (R06/R12/R17). Caller MUST hold `self.state_lock`.
+    pub async fn retire_and_delete_runner_locked(
+        &self,
+        gitea_url: &str,
+        rid: &str,
+        gitea_runner_name: &str,
+    ) -> Result<Option<u64>, DomainExecutionFailed> {
+        self.runtime.lock().await.daemons.stop_daemon(rid).await;
+        let gid = read_gitea_runner_numeric_id(rid);
+        if let Some(gid) = gid {
+            let norm_url = normalize_gitea_url(gitea_url);
+            self.sdk
+                .storage_insert(
+                    &format!("cleanup:{gid}"),
+                    "pending_cleanup",
+                    json!({
+                        "gitea_runner_id": gid,
+                        "runner_id": rid,
+                        "gitea_runner_name": gitea_runner_name,
+                        "gitea_url": norm_url,
+                        "remote_deleted": false,
+                        "updated_at": now_iso(),
+                    }),
+                    true,
+                )
+                .await
+                .map_err(|e| fail("storage_error", format!("持久化清理义务 cleanup:{gid} 失败: {e}"), true))?;
+        }
+        self.delete_runner_record_strict(rid).await?;
+        Ok(gid)
+    }
+
+    /// Executes durable `pending_cleanup` obligations bound to specific `(gitea_url, gitea_runner_id)`.
+    /// Retains the obligation on missing credentials, URL mismatch, remote failure, or local `.runner`
+    /// removal error; serializes local identity verification/deletion under `state_lock` (R12/FI-16/FI-17).
     pub async fn retry_pending_runner_cleanups(&self, gitea_url: &str, admin_token: &str) {
         let Ok(res) = self
             .sdk
@@ -489,23 +504,61 @@ impl ClusterService {
         if rows.is_empty() {
             return;
         }
-        let Ok(existing_runners) = self.load_all_runners().await else {
-            return;
-        };
-        for row in rows {
+        let current_url = normalize_gitea_url(gitea_url);
+        for mut row in rows {
             let Some(gid) = row.get("gitea_runner_id").and_then(Value::as_u64) else {
                 continue;
             };
-            let rid = row.get("runner_id").and_then(Value::as_str).unwrap_or("");
-            // If the logical runner still exists AND still holds this exact `gid`, storage_delete
-            // hadn't completed yet -> skip remote deletion until scale-down deletes the runner.
-            if !rid.is_empty()
-                && existing_runners.contains_key(rid)
-                && read_gitea_runner_numeric_id(rid) == Some(gid)
+            let rid = row.get("runner_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let expected_url = row
+                .get("gitea_url")
+                .and_then(Value::as_str)
+                .map(normalize_gitea_url)
+                .unwrap_or_default();
+            let mut remote_deleted = row.get("remote_deleted").and_then(Value::as_bool).unwrap_or(false);
+
+            // Check under `state_lock` whether `runner:{rid}` still owns this exact `gid`
+            // (e.g., crash between persisting `cleanup:{gid}` and `storage_delete(runner:{rid})`).
             {
-                continue;
+                let _guard = self.state_lock.lock().await;
+                let Ok(existing_runners) = self.load_all_runners().await else {
+                    return;
+                };
+                if !rid.is_empty()
+                    && existing_runners.contains_key(&rid)
+                    && read_gitea_runner_numeric_id(&rid) == Some(gid)
+                {
+                    continue;
+                }
             }
-            if !gitea_url.trim().is_empty() && !admin_token.trim().is_empty() {
+
+            if !remote_deleted {
+                if current_url.is_empty() || admin_token.trim().is_empty() {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!(
+                                "Retaining pending cleanup #{gid} ({rid}): missing Gitea URL or admin_api_token"
+                            ),
+                            json!({}),
+                        )
+                        .await;
+                    continue;
+                }
+                if !expected_url.is_empty() && expected_url != current_url {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!(
+                                "Retaining pending cleanup #{gid} ({rid}): configured Gitea URL '{current_url}' does not match obligation target '{expected_url}'"
+                            ),
+                            json!({}),
+                        )
+                        .await;
+                    continue;
+                }
                 if let Err(err) = delete_gitea_runner_if_exists(gitea_url, admin_token, gid).await {
                     let _ = self
                         .sdk
@@ -517,18 +570,47 @@ impl ClusterService {
                         .await;
                     continue;
                 }
+                remote_deleted = true;
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("remote_deleted".to_string(), json!(true));
+                    obj.insert("updated_at".to_string(), json!(now_iso()));
+                }
+                let _ = self
+                    .sdk
+                    .storage_insert(&format!("cleanup:{gid}"), "pending_cleanup", row.clone(), true)
+                    .await;
             }
+
+            // Serialize local `.runner` check+delete under `state_lock` so concurrent same-name
+            // runner recreation cannot race with delayed cleanup (FI-17).
             if !rid.is_empty() {
-                remove_local_runner_identity_if_matches(rid, gid).await;
+                let local_res = {
+                    let _guard = self.state_lock.lock().await;
+                    remove_local_runner_identity_if_matches(&rid, gid).await
+                };
+                if let Err(err) = local_res {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!("Local identity cleanup for #{gid} ({rid}) failed: {err}; retaining obligation"),
+                            json!({}),
+                        )
+                        .await;
+                    continue;
+                }
             }
-            let _ = self
-                .sdk
-                .storage_delete(json!({ "record_id": format!("cleanup:{gid}") }))
-                .await;
-            let _ = self
-                .sdk
-                .log("INFO", &format!("Completed durable Gitea runner cleanup #{gid} ({rid})"), json!({}))
-                .await;
+
+            if remote_deleted {
+                let _ = self
+                    .sdk
+                    .storage_delete(json!({ "record_id": format!("cleanup:{gid}") }))
+                    .await;
+                let _ = self
+                    .sdk
+                    .log("INFO", &format!("Completed durable Gitea runner cleanup #{gid} ({rid})"), json!({}))
+                    .await;
+            }
         }
     }
 }
@@ -589,7 +671,7 @@ mod tests {
             .unwrap();
 
         // Delayed cleanup for old gid = 1001 MUST NOT delete the recreated `.runner` file
-        remove_local_runner_identity_in_dir_if_matches(&dir, 1001).await;
+        assert_eq!(remove_local_runner_identity_in_dir_if_matches(&dir, 1001).await.unwrap(), false);
         assert!(dot_runner.exists());
         assert_eq!(
             crate::daemon_manager::read_gitea_runner_numeric_id_in_dir(&dir),
@@ -597,8 +679,10 @@ mod tests {
         );
 
         // Cleanup for matching gid = 2002 deletes it
-        remove_local_runner_identity_in_dir_if_matches(&dir, 2002).await;
+        assert_eq!(remove_local_runner_identity_in_dir_if_matches(&dir, 2002).await.unwrap(), true);
         assert!(!dot_runner.exists());
+        // Idempotent when already removed
+        assert_eq!(remove_local_runner_identity_in_dir_if_matches(&dir, 2002).await.unwrap(), false);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

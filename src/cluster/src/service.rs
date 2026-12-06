@@ -392,20 +392,24 @@ impl ClusterService {
         Ok(())
     }
 
-    pub async fn persist_runner_best_effort(&self, runner: &RunnerRecord) {
-        if let Err(err) = self
+    pub async fn persist_runner_checked(&self, runner: &RunnerRecord) -> bool {
+        match self
             .sdk
             .storage_insert(&format!("runner:{}", runner.runner_id), "runner", json!(runner), true)
             .await
         {
-            let _ = self
-                .sdk
-                .log(
-                    "WARN",
-                    &format!("Could not persist runner {}: {err}", runner.runner_id),
-                    json!({}),
-                )
-                .await;
+            Ok(_) => true,
+            Err(err) => {
+                let _ = self
+                    .sdk
+                    .log(
+                        "WARN",
+                        &format!("Failed to persist runner {}: {err}", runner.runner_id),
+                        json!({}),
+                    )
+                    .await;
+                false
+            }
         }
     }
 
