@@ -598,4 +598,136 @@ mod tests {
             Some("finished")
         );
     }
+
+    async fn spawn_mock_gitea_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = std::sync::Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, body) = h(method, path);
+                    let reason = match status {
+                        200 => "OK",
+                        204 => "No Content",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[tokio::test]
+    async fn live_http_gitea_pagination_reads_all_pages_and_rejects_duplicate_ids() {
+        let (url, server) = spawn_mock_gitea_server(|_method, path| {
+            if path.contains("status=in_progress") && path.contains("page=1") {
+                let jobs: Vec<_> = (1..=50)
+                    .map(|id| serde_json::json!({"id": id, "name": format!("j{id}"), "status": "in_progress", "runner_name": format!("rm-r-{id}"), "labels": ["linux"]}))
+                    .collect();
+                (200, serde_json::json!({"jobs": jobs}).to_string())
+            } else if path.contains("status=in_progress") && path.contains("page=2") {
+                let jobs: Vec<_> = (51..=75)
+                    .map(|id| serde_json::json!({"id": id, "name": format!("j{id}"), "status": "in_progress", "runner_name": format!("rm-r-{id}"), "labels": ["linux"]}))
+                    .collect();
+                (200, serde_json::json!({"jobs": jobs}).to_string())
+            } else if path.contains("status=queued") && path.contains("page=1") {
+                let jobs: Vec<_> = (1..=50)
+                    .map(|id| serde_json::json!({"id": id, "name": format!("q{id}"), "status": "queued", "labels": ["linux"]}))
+                    .collect();
+                (200, serde_json::json!({"jobs": jobs}).to_string())
+            } else if path.contains("status=queued") && path.contains("page=2") {
+                // Inject duplicate ID=50 to simulate pagination drift
+                (200, serde_json::json!({"jobs": [{"id": 50, "name": "dup", "status": "queued", "labels": ["linux"]}]}).to_string())
+            } else {
+                (200, r#"{"jobs":[]}"#.to_string())
+            }
+        })
+        .await;
+
+        let jobs = list_gitea_actions_jobs(&url, "test-token", Some("in_progress"))
+            .await
+            .expect("should paginate 75 jobs across 2 pages");
+        assert_eq!(jobs.len(), 75);
+        assert_eq!(jobs.first().unwrap().id, 1);
+        assert_eq!(jobs.last().unwrap().id, 75);
+
+        let dup_err = list_gitea_actions_jobs(&url, "test-token", Some("queued"))
+            .await
+            .expect_err("duplicate ID across pages must fail instead of returning corrupted snapshot");
+        assert!(dup_err.contains("重复"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_http_gitea_runner_list_pause_and_delete_roundtrip() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let patch_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let delete_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let p_clone = patch_hits.clone();
+        let d_clone = delete_hits.clone();
+
+        let (url, server) = spawn_mock_gitea_server(move |method, path| match (method, path) {
+            ("GET", p) if p.contains("/admin/actions/runners") => (
+                200,
+                serde_json::json!({
+                    "runners": [
+                        {"id": 101, "name": "rm-runner-cnb-linux-x64-01-j1-alloc-a", "busy": false, "status": "offline", "disabled": false},
+                        {"id": 102, "name": "rm-runner-cnb-linux-x64-01-j2-alloc-b", "busy": true, "status": "online", "disabled": true}
+                    ]
+                })
+                .to_string(),
+            ),
+            ("PATCH", "/api/v1/admin/actions/runners/101") => {
+                p_clone.fetch_add(1, Ordering::SeqCst);
+                (200, r#"{"id":101,"disabled":true}"#.to_string())
+            }
+            ("DELETE", "/api/v1/admin/actions/runners/101") => {
+                d_clone.fetch_add(1, Ordering::SeqCst);
+                (204, String::new())
+            }
+            _ => (404, "{}".to_string()),
+        })
+        .await;
+
+        let runners = list_gitea_runners(&url, "test-token").await.unwrap();
+        assert_eq!(runners.len(), 2);
+
+        // Pausing an enabled runner sends PATCH
+        pause_gitea_runner(&url, "test-token", &runners[0]).await.unwrap();
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 1);
+
+        // Pausing an already-disabled runner is a no-op
+        pause_gitea_runner(&url, "test-token", &runners[1]).await.unwrap();
+        assert_eq!(patch_hits.load(Ordering::SeqCst), 1);
+
+        // Deleting a retired runner sends DELETE
+        delete_gitea_runner(&url, "test-token", 101).await.unwrap();
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
 }
