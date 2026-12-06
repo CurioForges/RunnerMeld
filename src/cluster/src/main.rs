@@ -654,7 +654,7 @@ impl ClusterService {
         }
 
         // Phase 3: Commit created/removed runners, evaluate final states, and sync daemons
-        let (changed_vec, removed_ids, total, online, admin_token_for_cleanup) = {
+        let (changed_vec, removed_ids, hard_stop_allocations, total, online, admin_token_for_cleanup) = {
             let mut st = self.state.lock().await;
             let mut changed_ids: HashSet<String> = initial_changed.into_iter().collect();
             let mut removed_ids: Vec<String> = Vec::new();
@@ -696,6 +696,7 @@ impl ClusterService {
             for rid in pass2.changed {
                 changed_ids.insert(rid);
             }
+            let hard_stop_allocations = pass2.hard_stop_allocations;
 
             if native_mode {
                 let runner_list: Vec<(String, Vec<String>, bool)> = st
@@ -746,8 +747,13 @@ impl ClusterService {
                 .count();
             let mut changed_vec: Vec<String> = changed_ids.into_iter().collect();
             changed_vec.sort();
-            (changed_vec, removed_ids, total, online, admin_tok)
+            (changed_vec, removed_ids, hard_stop_allocations, total, online, admin_tok)
         };
+
+        // Immediately release in-flight compute allocations for runners that hit a provider `hard_limit`.
+        for (rid, alloc_id) in &hard_stop_allocations {
+            self.force_release_hard_stop_allocation(rid, alloc_id).await;
+        }
 
         // Clean up remote Gitea runner records & local `.runner` files for permanently scaled-down runners
         for rid in &removed_ids {
@@ -1742,6 +1748,98 @@ impl ClusterService {
         }
 
         let _ = self.run_reconcile().await;
+        self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
+    }
+
+    /// Immediately detaches and releases an active allocation when its provider/spec reaches `hard_limit`.
+    /// Preserves the runner's `offline_supply`/`offline` state and does NOT re-enter `run_reconcile`.
+    async fn force_release_hard_stop_allocation(&self, runner_id: &str, allocation_id: &str) {
+        let pending_release = {
+            let mut st = self.state.lock().await;
+            if let Some(runner) = st.runners.get_mut(runner_id) {
+                if runner.active_allocation_id.as_deref() == Some(allocation_id) {
+                    runner.active_allocation_id = None;
+                    runner.updated_at = now_iso();
+                    let snap = runner.clone();
+                    let _ = self
+                        .sdk
+                        .storage_insert(&format!("runner:{runner_id}"), "runner", json!(snap), true)
+                        .await;
+                }
+            }
+            let Some(allocation) = st.allocations.get_mut(allocation_id) else {
+                return;
+            };
+            if matches!(allocation.session_phase.as_str(), "releasing" | "closed") {
+                return;
+            }
+            if allocation.resource_id.is_some() {
+                self.prepare_allocation_release(allocation, None).await
+            } else {
+                match self.find_created_resource(allocation).await {
+                    Ok(Some(resource)) => {
+                        let recovered_id = resource.get("resource_id").and_then(Value::as_str);
+                        if let Some(rid) = recovered_id {
+                            self.prepare_allocation_release(allocation, Some(rid)).await
+                        } else {
+                            let mut next = allocation.clone();
+                            next.session_phase = "uncertain".to_string();
+                            next.finished_at = None;
+                            if self.persist_allocation(&next).await {
+                                *allocation = next;
+                            }
+                            None
+                        }
+                    }
+                    Ok(None) if matches!(allocation.session_phase.as_str(), "requesting" | "waiting_capacity") => {
+                        let mut next = allocation.clone();
+                        next.session_phase = "uncertain".to_string();
+                        next.finished_at = None;
+                        if self.persist_allocation(&next).await {
+                            *allocation = next;
+                        }
+                        None
+                    }
+                    Ok(None) => self.prepare_allocation_release(allocation, None).await,
+                    Err(_) => {
+                        let mut next = allocation.clone();
+                        next.session_phase = "uncertain".to_string();
+                        next.finished_at = None;
+                        if self.persist_allocation(&next).await {
+                            *allocation = next;
+                        }
+                        None
+                    }
+                }
+            }
+        };
+
+        if let Some(allocation) = pending_release {
+            let _ = self
+                .sdk
+                .log(
+                    "WARN",
+                    &format!(
+                        "[{runner_id}] Provider reached hard_limit; immediately releasing allocation {} (resource={:?})",
+                        allocation.allocation_id, allocation.resource_id
+                    ),
+                    json!({}),
+                )
+                .await;
+            self.release_allocation_resource(allocation).await;
+        } else {
+            let _ = self
+                .sdk
+                .log(
+                    "WARN",
+                    &format!(
+                        "[{runner_id}] Provider reached hard_limit; detached allocation {allocation_id} (marked uncertain/closed pending recovery)"
+                    ),
+                    json!({}),
+                )
+                .await;
+            self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
+        }
         self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
     }
 
