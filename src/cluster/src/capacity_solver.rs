@@ -3,13 +3,15 @@
 //! Pure computation module — NEVER calls Gitea API, Kernel SDK, or provider handlers,
 //! NEVER mutates storage, and NEVER outputs job-to-runner bindings.
 //!
-//! Uses stratified 4-tier lexicographic Min-Cost Max-Flow (Successive Shortest Path):
+//! Uses stratified 4-tier lexicographic Min-Cost Max-Flow backed by `ac_library::MinCostFlowGraph`
+//! (AtCoder Library Primal-Dual with Johnson potentials + binary-heap Dijkstra):
 //!   1. Maximize fulfilled queued jobs under all hard constraints (spec & shared pool limits).
 //!   2. Maximize standardized quota utilization value (expiring free cloud quotas prioritized).
 //!   3. Minimize unnecessary start/stop churn (prefer keeping idle/starting capacity).
 //!   4. Deterministic tie-breaking by `(provider_id, spec_id)`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use ac_library::MinCostFlowGraph;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedJobDemand {
@@ -132,109 +134,6 @@ pub fn compute_quota_priority_score(spec: &SpecCapacityInput) -> i64 {
     1000 + ((ratio * urgency / 4.0) * 3000.0).round() as i64
 }
 
-#[derive(Clone)]
-struct Edge {
-    to: usize,
-    cap: i64,
-    cost: i64,
-    rev: usize,
-}
-
-struct MinCostMaxFlow {
-    adj: Vec<Vec<Edge>>,
-}
-
-impl MinCostMaxFlow {
-    fn new(n: usize) -> Self {
-        Self {
-            adj: vec![Vec::new(); n],
-        }
-    }
-
-    fn add_edge(&mut self, u: usize, v: usize, cap: i64, cost: i64) -> Option<(usize, usize)> {
-        if cap <= 0 {
-            return None;
-        }
-        let fwd_idx = self.adj[u].len();
-        let rev_idx = self.adj[v].len();
-        self.adj[u].push(Edge {
-            to: v,
-            cap,
-            cost,
-            rev: rev_idx,
-        });
-        self.adj[v].push(Edge {
-            to: u,
-            cap: 0,
-            cost: -cost,
-            rev: fwd_idx,
-        });
-        Some((u, fwd_idx))
-    }
-
-    fn solve(&mut self, s: usize, t: usize) -> (i64, i64) {
-        let n = self.adj.len();
-        let mut total_flow = 0i64;
-        let mut total_cost = 0i64;
-        const INF: i64 = i64::MAX / 4;
-
-        loop {
-            let mut dist = vec![INF; n];
-            let mut in_q = vec![false; n];
-            let mut parent_v = vec![usize::MAX; n];
-            let mut parent_e = vec![usize::MAX; n];
-            let mut q = VecDeque::new();
-
-            dist[s] = 0;
-            q.push_back(s);
-            in_q[s] = true;
-
-            while let Some(u) = q.pop_front() {
-                in_q[u] = false;
-                for (ei, e) in self.adj[u].iter().enumerate() {
-                    if e.cap > 0 && dist[u] + e.cost < dist[e.to] {
-                        dist[e.to] = dist[u] + e.cost;
-                        parent_v[e.to] = u;
-                        parent_e[e.to] = ei;
-                        if !in_q[e.to] {
-                            q.push_back(e.to);
-                            in_q[e.to] = true;
-                        }
-                    }
-                }
-            }
-
-            if dist[t] == INF {
-                break;
-            }
-
-            let mut aug = INF;
-            let mut v = t;
-            while v != s {
-                let u = parent_v[v];
-                let ei = parent_e[v];
-                aug = aug.min(self.adj[u][ei].cap);
-                v = u;
-            }
-
-            v = t;
-            while v != s {
-                let u = parent_v[v];
-                let ei = parent_e[v];
-                let rev = self.adj[u][ei].rev;
-                self.adj[u][ei].cap -= aug;
-                self.adj[v][rev].cap += aug;
-                v = u;
-            }
-
-            total_flow += aug;
-            total_cost += aug * dist[t];
-        }
-
-        (total_flow, total_cost)
-    }
-}
-
 /// Solve global spec-level capacity targets from authoritative queued jobs, provider supply,
 /// shared concurrency pools, and current runner/allocation lifecycle states.
 pub fn solve_capacity(
@@ -279,7 +178,7 @@ pub fn solve_capacity(
         .map(|(i, k)| (k.clone(), i))
         .collect();
 
-    // Exact 4-tier lexicographic integer weights:
+    // Exact 4-tier lexicographic integer weights (strictly non-negative for Johnson-potential Dijkstra):
     // Tier 1: Max flow (1 per matched job)
     // Tier 2: Quota utilization priority `(4000 - score) * quota_weight`
     // Tier 3: Minimize new starts (`churn_weight`)
@@ -294,7 +193,7 @@ pub fn solve_capacity(
     let pool_base = spec_base + n_specs;
     let sink = pool_base + pool_keys.len();
 
-    let mut mcmf = MinCostMaxFlow::new(sink + 1);
+    let mut mcmf = MinCostFlowGraph::<i64>::new(sink + 1);
 
     for (ji, job) in sorted_jobs.iter().enumerate() {
         mcmf.add_edge(src, job_base + ji, 1, 0);
@@ -305,7 +204,7 @@ pub fn solve_capacity(
         }
     }
 
-    let mut tracked_edges: Vec<(usize, usize, usize, i64)> = Vec::new();
+    let mut tracked_edges: Vec<(usize, usize)> = Vec::new();
 
     for (si, sp) in sorted_specs.iter().enumerate() {
         let fixed_occ = sp.executing + sp.releasing + sp.uncertain;
@@ -317,7 +216,7 @@ pub fn solve_capacity(
         let keep_cap = avail_total.min(sp.idle + sp.starting);
         let scale_cap = avail_total.saturating_sub(keep_cap);
 
-        let score = compute_quota_priority_score(sp);
+        let score = compute_quota_priority_score(sp).clamp(0, 4000);
         let base_cost = (4000 - score) * quota_weight + (si as i64) * tie_weight;
         let target_node = sp
             .pool_id
@@ -326,16 +225,18 @@ pub fn solve_capacity(
             .map(|&pi| pool_base + pi)
             .unwrap_or(sink);
 
-        if let Some((u, ei)) = mcmf.add_edge(spec_base + si, target_node, keep_cap as i64, base_cost) {
-            tracked_edges.push((si, u, ei, keep_cap as i64));
+        if keep_cap > 0 {
+            let eid = mcmf.add_edge(spec_base + si, target_node, keep_cap as i64, base_cost);
+            tracked_edges.push((si, eid));
         }
-        if let Some((u, ei)) = mcmf.add_edge(
-            spec_base + si,
-            target_node,
-            scale_cap as i64,
-            base_cost + churn_weight,
-        ) {
-            tracked_edges.push((si, u, ei, scale_cap as i64));
+        if scale_cap > 0 {
+            let eid = mcmf.add_edge(
+                spec_base + si,
+                target_node,
+                scale_cap as i64,
+                base_cost + churn_weight,
+            );
+            tracked_edges.push((si, eid));
         }
     }
 
@@ -348,12 +249,12 @@ pub fn solve_capacity(
         }
     }
 
-    let (matched_i64, _) = mcmf.solve(src, sink);
+    let (matched_i64, _) = mcmf.flow(src, sink, n_jobs as i64);
     let matched_jobs = matched_i64.max(0) as usize;
 
     let mut spec_matched = vec![0usize; n_specs];
-    for (si, u, ei, orig_cap) in tracked_edges {
-        let used = (orig_cap - mcmf.adj[u][ei].cap).max(0) as usize;
+    for (si, eid) in tracked_edges {
+        let used = mcmf.get_edge(eid).flow.max(0) as usize;
         spec_matched[si] += used;
     }
 

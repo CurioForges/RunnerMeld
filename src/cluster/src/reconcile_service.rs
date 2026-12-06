@@ -206,13 +206,11 @@ where
 
 /// Stable 64-bit FNV-1a hash used to namespace cleanup obligations by Gitea instance URL (R12).
 fn url_namespace_hash(gitea_url: &str) -> String {
+    use std::hash::Hasher;
     let norm = normalize_gitea_url(gitea_url);
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in norm.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
+    let mut hasher = fnv::FnvHasher::default();
+    hasher.write(norm.as_bytes());
+    format!("{:016x}", hasher.finish())
 }
 
 /// Globally unique `store_cluster` record key for an external Gitea runner cleanup obligation (R12).

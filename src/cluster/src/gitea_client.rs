@@ -1,11 +1,97 @@
 //! Gitea Actions Admin API client and ephemeral cloud runner bootstrap builder.
 //!
-//! All admin tokens are passed strictly via stdin (`curl -K -`), never on the
-//! command line, in environment variables, or in kernel logs.
+//! Uses `reqwest` (connection-pooled HTTPS/HTTP with rustls + OS native roots) and `url::Url`
+//! for all Gitea Admin API requests. Admin tokens are sent strictly via HTTP headers in memory,
+//! never on command lines, in environment variables, or in kernel logs.
 
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
-use std::{collections::HashSet, process::Stdio};
-use tokio::{io::AsyncWriteExt, process::Command};
+use std::{collections::HashSet, sync::OnceLock, time::Duration};
+use url::Url;
+
+fn gitea_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .expect("failed to build reqwest HTTP client")
+    })
+}
+
+fn build_gitea_api_url(
+    base: &str,
+    segments: &[&str],
+    query: &[(&str, String)],
+) -> Result<Url, String> {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return Err("Gitea 地址或管理令牌未配置".to_string());
+    }
+    let mut url = Url::parse(trimmed).map_err(|e| format!("无效的 Gitea 地址: {e}"))?;
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|_| "Gitea 地址不支持路径拼接".to_string())?;
+        path_segments.pop_if_empty();
+        for seg in segments {
+            path_segments.push(seg);
+        }
+    }
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in query {
+            pairs.append_pair(k, v);
+        }
+    }
+    Ok(url)
+}
+
+async fn send_gitea_request(
+    method: Method,
+    url: Url,
+    token: &str,
+    json_body: Option<&serde_json::Value>,
+) -> Result<reqwest::Response, String> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return Err("Gitea 地址或管理令牌未配置".to_string());
+    }
+    let mut req = gitea_http_client()
+        .request(method, url)
+        .header(reqwest::header::AUTHORIZATION, format!("token {tok}"))
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(body) = json_body {
+        req = req.json(body);
+    }
+    req.send()
+        .await
+        .map_err(|e| format!("Gitea Actions 请求失败: {e}"))
+}
+
+async fn gitea_request_bytes(
+    method: Method,
+    url: Url,
+    token: &str,
+    json_body: Option<&serde_json::Value>,
+) -> Result<Vec<u8>, String> {
+    let resp = send_gitea_request(method, url, token, json_body).await?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取 Gitea Actions 响应失败: {e}"))?;
+    if !status.is_success() {
+        let detail = String::from_utf8_lossy(&bytes);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("Gitea Actions 请求返回 HTTP {status}")
+        } else {
+            format!("Gitea Actions 请求返回 HTTP {status}: {detail}")
+        });
+    }
+    Ok(bytes.to_vec())
+}
 
 /// Minimal Gitea Actions job summary from `GET /api/v1/admin/actions/jobs`.
 #[derive(Clone, Debug)]
@@ -49,22 +135,29 @@ pub async fn list_gitea_actions_jobs(
     admin_api_token: &str,
     status_filter: Option<&str>,
 ) -> Result<Vec<GiteaActionJob>, String> {
-    let base = gitea_url.trim().trim_end_matches('/');
     let token = admin_api_token.trim();
-    if base.is_empty() || token.is_empty() {
+    if gitea_url.trim().is_empty() || token.is_empty() {
         return Err("Gitea 地址或管理令牌未配置".to_string());
     }
-    let status = match status_filter {
-        Some(st) if !st.is_empty() => format!("&status={st}"),
-        _ => String::new(),
-    };
     const PAGE_SIZE: usize = 50;
     let mut jobs = Vec::new();
     let mut ids = HashSet::new();
     let mut page = 1;
     loop {
-        let url = format!("{base}/api/v1/admin/actions/jobs?limit={PAGE_SIZE}&page={page}{status}");
-        let page_jobs = list_gitea_actions_page(&url, token).await?;
+        let mut query = vec![
+            ("limit", PAGE_SIZE.to_string()),
+            ("page", page.to_string()),
+        ];
+        if let Some(st) = status_filter.filter(|s| !s.is_empty()) {
+            query.push(("status", st.to_string()));
+        }
+        let url = build_gitea_api_url(
+            gitea_url,
+            &["api", "v1", "admin", "actions", "jobs"],
+            &query,
+        )?;
+        let body = gitea_request_bytes(Method::GET, url, token, None).await?;
+        let page_jobs = parse_gitea_actions_page(&body)?;
         let complete = page_jobs.len() < PAGE_SIZE;
         for job in page_jobs {
             if !ids.insert(job.id) {
@@ -79,71 +172,35 @@ pub async fn list_gitea_actions_jobs(
     }
 }
 
-async fn list_gitea_actions_page(url: &str, token: &str) -> Result<Vec<GiteaActionJob>, String> {
-    let body = gitea_actions_request(url, token, &[]).await?;
-    parse_gitea_actions_page(&body)
-}
-
-async fn gitea_actions_request(url: &str, token: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new("curl")
-        .args(["-sS", "--fail", "--max-time", "12", "-K", "-"])
-        .args(args)
-        .arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动 Gitea Actions 请求失败: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let cfg = format!("header = \"Authorization: token {token}\"\nheader = \"Accept: application/json\"\n");
-        let _ = stdin.write_all(cfg.as_bytes()).await;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("等待 Gitea Actions 请求失败: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("Gitea Actions 请求失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(out.stdout)
-}
-
 pub async fn delete_gitea_runner(url: &str, token: &str, id: u64) -> Result<(), String> {
-    let url = format!("{}/api/v1/admin/actions/runners/{id}", url.trim().trim_end_matches('/'));
-    gitea_actions_request(&url, token.trim(), &["--request", "DELETE"]).await?;
+    let id_seg = id.to_string();
+    let endpoint = build_gitea_api_url(
+        url,
+        &["api", "v1", "admin", "actions", "runners", &id_seg],
+        &[],
+    )?;
+    gitea_request_bytes(Method::DELETE, endpoint, token, None).await?;
     Ok(())
 }
 
 /// Delete a Gitea runner treating HTTP 404 as already deleted (idempotent scale-down cleanup).
 pub async fn delete_gitea_runner_if_exists(url: &str, token: &str, id: u64) -> Result<bool, String> {
-    let base = url.trim().trim_end_matches('/');
-    let tok = token.trim();
-    if base.is_empty() || tok.is_empty() {
+    if url.trim().is_empty() || token.trim().is_empty() {
         return Ok(false);
     }
-    let endpoint = format!("{base}/api/v1/admin/actions/runners/{id}");
-    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut child = Command::new("curl")
-        .args(["-sS", "-o", null_sink, "-w", "%{http_code}", "-X", "DELETE", "-K", "-", &endpoint])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("启动 curl 清理远端 Runner 失败: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let cfg_line = format!("header = \"Authorization: token {tok}\"\n");
-        let _ = stdin.write_all(cfg_line.as_bytes()).await;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("等待 curl 清理远端 Runner 失败: {e}"))?;
-    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if code.starts_with('2') || code == "404" {
+    let id_seg = id.to_string();
+    let endpoint = build_gitea_api_url(
+        url,
+        &["api", "v1", "admin", "actions", "runners", &id_seg],
+        &[],
+    )?;
+    let resp = send_gitea_request(Method::DELETE, endpoint, token, None).await?;
+    let status = resp.status();
+    if status.is_success() || status == StatusCode::NOT_FOUND {
         Ok(true)
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(format!("Gitea 删除 Runner #{id} 返回 HTTP {code} {stderr}"))
+        let detail = resp.text().await.unwrap_or_default();
+        Err(format!("Gitea 删除 Runner #{id} 返回 HTTP {status} {}", detail.trim()))
     }
 }
 
@@ -154,12 +211,19 @@ pub async fn list_gitea_runners(url: &str, token: &str) -> Result<Vec<GiteaRunne
     }
 
     const PAGE_SIZE: usize = 50;
-    let base = url.trim().trim_end_matches('/');
     let mut runners = Vec::new();
     let mut ids = HashSet::new();
     for page in 1.. {
-        let url = format!("{base}/api/v1/admin/actions/runners?limit={PAGE_SIZE}&page={page}");
-        let body = gitea_actions_request(&url, token.trim(), &[]).await?;
+        let query = vec![
+            ("limit", PAGE_SIZE.to_string()),
+            ("page", page.to_string()),
+        ];
+        let endpoint = build_gitea_api_url(
+            url,
+            &["api", "v1", "admin", "actions", "runners"],
+            &query,
+        )?;
+        let body = gitea_request_bytes(Method::GET, endpoint, token, None).await?;
         let response: Runners = serde_json::from_slice(&body)
             .map_err(|error| format!("解析 Gitea runner 列表失败: {error}"))?;
         let complete = response.runners.len() < PAGE_SIZE;
@@ -198,18 +262,14 @@ pub async fn set_gitea_runner_disabled(
     runner_id: u64,
     disabled: bool,
 ) -> Result<(), String> {
-    let url = format!("{}/api/v1/admin/actions/runners/{runner_id}", url.trim().trim_end_matches('/'));
-    let payload = if disabled {
-        r#"{"disabled":true}"#
-    } else {
-        r#"{"disabled":false}"#
-    };
-    gitea_actions_request(
-        &url,
-        token.trim(),
-        &["--request", "PATCH", "--header", "Content-Type: application/json", "--data", payload],
-    )
-    .await?;
+    let id_seg = runner_id.to_string();
+    let endpoint = build_gitea_api_url(
+        url,
+        &["api", "v1", "admin", "actions", "runners", &id_seg],
+        &[],
+    )?;
+    let payload = serde_json::json!({ "disabled": disabled });
+    gitea_request_bytes(Method::PATCH, endpoint, token, Some(&payload)).await?;
     Ok(())
 }
 
@@ -225,21 +285,22 @@ fn extract_job_repo_scope(item: &serde_json::Value) -> (String, String) {
         let owner = full.split('/').next().unwrap_or("").to_string();
         return (owner, full.to_string());
     }
-    if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
-        if let Some((_, rest)) = url.split_once("/api/v1/repos/") {
-            let mut parts = rest.split('/');
-            if let (Some(owner), Some(repo)) = (parts.next(), parts.next()) {
-                if !owner.is_empty() && !repo.is_empty() {
-                    return (owner.to_string(), format!("{owner}/{repo}"));
+    if let Some(raw_url) = item.get("url").and_then(|v| v.as_str()) {
+        if let Ok(parsed) = Url::parse(raw_url) {
+            if let Some(segs) = parsed.path_segments() {
+                let segs: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+                if let Some(pos) = segs.windows(3).position(|w| w == ["api", "v1", "repos"]) {
+                    if let (Some(&owner), Some(&repo)) = (segs.get(pos + 3), segs.get(pos + 4)) {
+                        return (owner.to_string(), format!("{owner}/{repo}"));
+                    }
                 }
             }
         }
     }
     if let Some(html) = item.get("html_url").and_then(|v| v.as_str()) {
-        if let Some((_, rest)) = html.split_once("://") {
-            let mut parts = rest.split('/').skip(1);
-            if let (Some(owner), Some(repo)) = (parts.next(), parts.next()) {
-                if !owner.is_empty() && !repo.is_empty() {
+        if let Ok(parsed) = Url::parse(html) {
+            if let Some(mut segs) = parsed.path_segments().map(|it| it.filter(|s| !s.is_empty())) {
+                if let (Some(owner), Some(repo)) = (segs.next(), segs.next()) {
                     return (owner.to_string(), format!("{owner}/{repo}"));
                 }
             }

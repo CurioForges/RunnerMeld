@@ -93,10 +93,22 @@ pub async fn ensure_runner_config_vfs(
         .ok_or_else(|| "内核未返回配置文件 physical_path".to_string())
 }
 
-/// Canonical normalized Gitea instance URL used consistently across registration, adoption,
-/// ownership verification, and cleanup obligation namespacing (R11/R12).
-pub fn normalize_gitea_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+/// Canonical normalized Gitea instance URL via `url::Url` (RFC 3986 scheme/host lowercasing,
+/// default port stripping, trailing slash normalization) used consistently across registration,
+/// adoption, ownership verification, and cleanup obligation namespacing (R11/R12/A01).
+pub fn normalize_gitea_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&path);
+        return parsed.to_string().trim_end_matches('/').to_string();
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
