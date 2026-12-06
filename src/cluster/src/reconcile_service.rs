@@ -4,7 +4,10 @@
 //! with zero resident business replicas. Persists remote Gitea cleanup obligations bound
 //! to the specific external `gitea_runner_id` BEFORE deleting logical runner records (R06).
 
-use crate::daemon_manager::{read_gitea_runner_numeric_id, runner_work_dir, DaemonManager};
+use crate::daemon_manager::{
+    inspect_local_runner_identity, inspect_local_runner_identity_in_dir, normalize_gitea_url,
+    runner_work_dir, DaemonManager,
+};
 use crate::gitea_client::delete_gitea_runner_if_exists;
 use crate::reconciler::{
     normalize_arch, normalize_os, reconcile_runners, RunnerRecord, SharedPoolSnapshot, SpecSupply,
@@ -131,14 +134,21 @@ pub(crate) fn parse_provider_specs(
     Ok(out)
 }
 
-/// Removes local `.runner` file inside `dir` ONLY if its numeric ID still matches `expected_gid`,
-/// preventing a delayed cleanup from deleting a newly re-created runner's identity (R06/R12).
+/// Removes local `.runner` file inside `dir` ONLY if its full external identity
+/// `(gitea_runner_id, normalized_gitea_url, gitea_runner_name)` still matches the cleanup target,
+/// preventing a delayed cleanup from deleting a newly re-created or cross-instance runner's
+/// identity even when numeric IDs and logical `runner_id`s collide (R06/R12).
 /// Propagates non-NotFound I/O errors so callers retain the durable cleanup obligation.
 pub(crate) async fn remove_local_runner_identity_in_dir_if_matches(
     dir: &std::path::Path,
     expected_gid: u64,
+    expected_url: &str,
+    expected_name: &str,
 ) -> Result<bool, String> {
-    if crate::daemon_manager::read_gitea_runner_numeric_id_in_dir(dir) != Some(expected_gid) {
+    let Some(ident) = inspect_local_runner_identity_in_dir(dir) else {
+        return Ok(false);
+    };
+    if !ident.matches_cleanup(expected_gid, expected_url, expected_name) {
         return Ok(false);
     }
     match tokio::fs::remove_file(dir.join(".runner")).await {
@@ -151,12 +161,16 @@ pub(crate) async fn remove_local_runner_identity_in_dir_if_matches(
 pub(crate) async fn remove_local_runner_identity_if_matches(
     runner_id: &str,
     expected_gid: u64,
+    expected_url: &str,
+    expected_name: &str,
 ) -> Result<bool, String> {
-    remove_local_runner_identity_in_dir_if_matches(&runner_work_dir(runner_id), expected_gid).await
-}
-
-pub(crate) fn normalize_gitea_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+    remove_local_runner_identity_in_dir_if_matches(
+        &runner_work_dir(runner_id),
+        expected_gid,
+        expected_url,
+        expected_name,
+    )
+    .await
 }
 
 /// Stable 64-bit FNV-1a hash used to namespace cleanup obligations by Gitea instance URL (R12).
@@ -300,8 +314,18 @@ impl ClusterService {
             let shared_pools = snapshot.shared_pools;
             let now = now_iso();
 
-            // Phase 1: Plan auto-creates, scale-downs, and state transitions on a fresh SSOT snapshot
-            let (to_create, to_remove, initial_changed, native_mode, runner_bin, gitea_url, default_token) = {
+            // Phase 1: Plan auto-creates, unfinished local registrations, scale-downs, and state transitions
+            // on a fresh SSOT snapshot (R13)
+            let (
+                to_create,
+                to_register_records,
+                to_remove,
+                initial_changed,
+                native_mode,
+                runner_bin,
+                gitea_url,
+                default_token,
+            ) = {
                 let _guard = self.state_lock.lock().await;
                 let cfg_snap = self.load_config().await?;
                 let mut runners_snap = self.load_all_runners().await?;
@@ -313,8 +337,14 @@ impl ClusterService {
                     &cfg_snap,
                     &now,
                 );
+                let to_register_records: Vec<RunnerRecord> = outcome
+                    .to_register
+                    .iter()
+                    .filter_map(|rid| runners_snap.get(rid).cloned())
+                    .collect();
                 (
                     outcome.to_create,
+                    to_register_records,
                     outcome.to_remove,
                     outcome.changed,
                     cfg_snap.runner_mode == "native",
@@ -324,21 +354,12 @@ impl ClusterService {
                 )
             };
 
-            // Phase 2: Register newly derived local runners with lifecycle mutex protection (R12/R13)
+            // Phase 2: Register newly derived AND existing unfinished local runners with strict
+            // `pending_cleanup` gating and unified external identity verification (R12/R13)
             let mut created_records: Vec<RunnerRecord> = Vec::new();
+            let mut reregistered_records: Vec<RunnerRecord> = Vec::new();
             let mut incomplete_actions: Vec<String> = Vec::new();
-            let pending_cleanup_rids: HashSet<String> = self
-                .sdk
-                .storage_query(json!({ "category": "pending_cleanup", "limit": u32::MAX }))
-                .await
-                .ok()
-                .and_then(|res| extract_rows_strict(&res, "phase2_pending_cleanup", true).ok())
-                .map(|rows| {
-                    rows.into_iter()
-                        .filter_map(|row| row.get("runner_id").and_then(Value::as_str).map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
 
             for mut rec in to_create {
                 let is_local = rec.provider_id == "provider_local";
@@ -351,16 +372,12 @@ impl ClusterService {
                     }
                     let verified_local_identity = {
                         let _guard = self.state_lock.lock().await;
-                        crate::daemon_manager::inspect_local_runner_identity(&rec.runner_id).is_some_and(|local| {
-                            let target_url = normalize_gitea_url(&gitea_url);
-                            let local_url = normalize_gitea_url(&local.address);
-                            local.name == rec.gitea_runner_name
-                                && !target_url.is_empty()
-                                && local_url == target_url
-                        })
+                        inspect_local_runner_identity(&rec.runner_id)
+                            .is_some_and(|local| local.matches_target(&gitea_url, &rec.gitea_runner_name))
                     };
                     if verified_local_identity {
                         rec.registration_state = "registered".to_string();
+                        rec.constrained_reason = None;
                         rec.last_error = None;
                     } else if default_token.trim().is_empty() {
                         rec.registration_state = "unregistered".to_string();
@@ -368,6 +385,7 @@ impl ClusterService {
                         rec.matrix_state = "offline".to_string();
                         rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
                         rec.last_error = Some("请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string());
+                        incomplete_actions.push(format!("missing_registration_token:{}", rec.runner_id));
                     } else {
                         let tmp_mgr = DaemonManager::new();
                         match tmp_mgr
@@ -384,6 +402,7 @@ impl ClusterService {
                         {
                             Ok(()) => {
                                 rec.registration_state = "registered".to_string();
+                                rec.constrained_reason = None;
                                 rec.last_error = None;
                                 let _ = self
                                     .sdk
@@ -414,7 +433,76 @@ impl ClusterService {
                 created_records.push(rec);
             }
 
-            // Phase 3: Re-read authoritative `store_cluster`, commit creations/deletions/states, sync daemons
+            // R13: Continue registration lifecycle for existing enabled local runners whose
+            // previous registration attempt failed or was not yet completed (no false convergence).
+            if native_mode {
+                for mut rec in to_register_records {
+                    if pending_cleanup_rids.contains(&rec.runner_id) {
+                        incomplete_actions.push(format!("defer_register_pending_cleanup:{}", rec.runner_id));
+                        continue;
+                    }
+                    let verified_local_identity = {
+                        let _guard = self.state_lock.lock().await;
+                        inspect_local_runner_identity(&rec.runner_id)
+                            .is_some_and(|local| local.matches_target(&gitea_url, &rec.gitea_runner_name))
+                    };
+                    if verified_local_identity {
+                        rec.registration_state = "registered".to_string();
+                        rec.constrained_reason = None;
+                        rec.last_error = None;
+                    } else if default_token.trim().is_empty() {
+                        rec.registration_state = "unregistered".to_string();
+                        rec.daemon_state = "offline".to_string();
+                        rec.matrix_state = "offline".to_string();
+                        rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
+                        rec.last_error = Some("请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string());
+                        incomplete_actions.push(format!("missing_registration_token:{}", rec.runner_id));
+                    } else {
+                        let tmp_mgr = DaemonManager::new();
+                        match tmp_mgr
+                            .register_native(
+                                &self.sdk,
+                                &runner_bin,
+                                &gitea_url,
+                                &rec.runner_id,
+                                &rec.gitea_runner_name,
+                                &rec.labels,
+                                &default_token,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                rec.registration_state = "registered".to_string();
+                                rec.constrained_reason = None;
+                                rec.last_error = None;
+                                let _ = self
+                                    .sdk
+                                    .log(
+                                        "INFO",
+                                        &format!("Completed deferred registration for local runner {}", rec.runner_id),
+                                        json!({}),
+                                    )
+                                    .await;
+                            }
+                            Err(err_msg) => {
+                                rec.registration_state = "failed".to_string();
+                                rec.daemon_state = "error".to_string();
+                                rec.matrix_state = "offline".to_string();
+                                rec.constrained_reason = Some("自动注册失败".to_string());
+                                rec.last_error = Some(err_msg.clone());
+                                incomplete_actions.push(format!("auto_register_failed:{}", rec.runner_id));
+                                let _ = self
+                                    .sdk
+                                    .log("WARN", &format!("Retry register {} failed: {err_msg}", rec.runner_id), json!({}))
+                                    .await;
+                            }
+                        }
+                    }
+                    reregistered_records.push(rec);
+                }
+            }
+
+            // Phase 3: Re-read authoritative `store_cluster`, commit creations/registrations/deletions/states, sync daemons
             let (changed_vec, removed_count, hard_stop_allocations, total, online, admin_token_for_cleanup) = {
                 let _guard = self.state_lock.lock().await;
                 let cfg_snap = self.load_config().await?;
@@ -426,6 +514,28 @@ impl ClusterService {
                     if !runners.contains_key(&rec.runner_id) {
                         changed_ids.insert(rec.runner_id.clone());
                         runners.insert(rec.runner_id.clone(), rec);
+                    }
+                }
+
+                for rec in reregistered_records {
+                    if to_remove.contains(&rec.runner_id) {
+                        continue;
+                    }
+                    if let Some(existing) = runners.get_mut(&rec.runner_id) {
+                        if existing.registration_state != rec.registration_state
+                            || existing.last_error != rec.last_error
+                            || existing.constrained_reason != rec.constrained_reason
+                            || existing.daemon_state != rec.daemon_state
+                            || existing.matrix_state != rec.matrix_state
+                        {
+                            existing.registration_state = rec.registration_state;
+                            existing.last_error = rec.last_error;
+                            existing.constrained_reason = rec.constrained_reason;
+                            existing.daemon_state = rec.daemon_state;
+                            existing.matrix_state = rec.matrix_state;
+                            existing.updated_at = now.clone();
+                            changed_ids.insert(rec.runner_id.clone());
+                        }
                     }
                 }
 
@@ -467,6 +577,19 @@ impl ClusterService {
                 );
                 for rid in pass2.changed {
                     changed_ids.insert(rid);
+                }
+                // R13: Authoritative convergence check based on current runner state (not only
+                // errors produced in this pass): any remaining uncreated or unregistered enabled
+                // local runner in `native` mode keeps the pass unconverged.
+                for rec in &pass2.to_create {
+                    if !incomplete_actions.iter().any(|a| a.ends_with(&format!(":{}", rec.runner_id))) {
+                        incomplete_actions.push(format!("uncreated_runner:{}", rec.runner_id));
+                    }
+                }
+                for rid in &pass2.to_register {
+                    if !incomplete_actions.iter().any(|a| a.ends_with(&format!(":{rid}"))) {
+                        incomplete_actions.push(format!("unregistered_runner:{rid}"));
+                    }
                 }
                 let hard_stop_allocations = pass2.hard_stop_allocations;
 
@@ -551,7 +674,15 @@ impl ClusterService {
         }
 
         // Process all durable `pending_cleanup` obligations (both newly scaled-down and crash-recovered; R06/R12).
-        self.retry_pending_runner_cleanups(&gitea_url, &admin_token_for_cleanup).await;
+        // R13: Any remaining actionable cleanup obligation for the current Gitea instance keeps
+        // `reconciled: false` so `reconcile_worker` continues driving cleanup retry convergence.
+        let mut incomplete_actions = incomplete_actions;
+        let remaining_cleanups = self
+            .retry_pending_runner_cleanups(&gitea_url, &admin_token_for_cleanup)
+            .await;
+        incomplete_actions.extend(remaining_cleanups);
+        incomplete_actions.sort();
+        incomplete_actions.dedup();
 
         if !changed_vec.is_empty() || removed_count > 0 {
             self.notify_changed("runner", None).await;
@@ -569,6 +700,23 @@ impl ClusterService {
         }))
     }
 
+    /// Strictly reads all logical `runner_id`s that currently have an unfinished `pending_cleanup`
+    /// obligation. Never treats a storage/parse failure as an empty set (R12).
+    pub(crate) async fn load_pending_cleanup_runner_ids(&self) -> Result<HashSet<String>, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "category": "pending_cleanup", "limit": u32::MAX }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取 pending_cleanup 失败: {e}"), true))?;
+        let rows = extract_rows_strict(&res, "load_pending_cleanup", true)
+            .map_err(|e| fail("storage_error", e, true))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.get("runner_id").and_then(Value::as_str).map(ToString::to_string))
+            .filter(|rid| !rid.trim().is_empty())
+            .collect())
+    }
+
     /// Unified permanent runner retirement path used by BOTH auto scale-down and manual
     /// `remove_runner` (R06/R12/R17). Caller MUST hold `self.state_lock`.
     pub async fn retire_and_delete_runner_locked(
@@ -578,19 +726,29 @@ impl ClusterService {
         gitea_runner_name: &str,
     ) -> Result<Option<u64>, DomainExecutionFailed> {
         self.runtime.lock().await.daemons.stop_daemon(rid).await;
-        let gid = read_gitea_runner_numeric_id(rid);
-        if let Some(gid) = gid {
-            let norm_url = normalize_gitea_url(gitea_url);
-            let rec_id = cleanup_record_id(&norm_url, gid);
+        let local_ident = inspect_local_runner_identity(rid);
+        let gid = if let Some(ident) = local_ident {
+            let effective_url = if !ident.address.trim().is_empty() {
+                ident.address.as_str()
+            } else {
+                gitea_url
+            };
+            let effective_name = if !ident.name.trim().is_empty() {
+                ident.name.as_str()
+            } else {
+                gitea_runner_name
+            };
+            let norm_url = normalize_gitea_url(effective_url);
+            let rec_id = cleanup_record_id(&norm_url, ident.id);
             self.sdk
                 .storage_insert(
                     &rec_id,
                     "pending_cleanup",
                     json!({
                         "record_id": rec_id,
-                        "gitea_runner_id": gid,
+                        "gitea_runner_id": ident.id,
                         "runner_id": rid,
-                        "gitea_runner_name": gitea_runner_name,
+                        "gitea_runner_name": effective_name,
                         "gitea_url": norm_url,
                         "remote_deleted": false,
                         "updated_at": now_iso(),
@@ -599,53 +757,79 @@ impl ClusterService {
                 )
                 .await
                 .map_err(|e| fail("storage_error", format!("持久化清理义务 {rec_id} 失败: {e}"), true))?;
-        }
+            Some(ident.id)
+        } else {
+            None
+        };
         self.delete_runner_record_strict(rid).await?;
         Ok(gid)
     }
 
-    /// Executes durable `pending_cleanup` obligations bound to specific `(gitea_url, gitea_runner_id)`.
+    /// Executes durable `pending_cleanup` obligations bound to full external identity
+    /// `(normalized_gitea_url, gitea_runner_name, gitea_runner_id)`.
     /// Retains the obligation on missing credentials, URL mismatch, remote failure, or local `.runner`
     /// removal error; serializes local identity verification/deletion under `state_lock` (R12/FI-16/FI-17).
-    pub async fn retry_pending_runner_cleanups(&self, gitea_url: &str, admin_token: &str) {
+    /// Returns any remaining actionable obligations for the current Gitea instance so callers
+    /// keep `reconciled: false` and continue retry convergence (R13).
+    pub async fn retry_pending_runner_cleanups(&self, gitea_url: &str, admin_token: &str) -> Vec<String> {
         let Ok(res) = self
             .sdk
             .storage_query(json!({ "category": "pending_cleanup", "limit": u32::MAX }))
             .await
         else {
-            return;
+            return vec!["pending_cleanup_query_failed".to_string()];
         };
         let Ok(rows) = extract_rows_strict(&res, "retry_pending_runner_cleanups", true) else {
-            return;
+            return vec!["pending_cleanup_query_failed".to_string()];
         };
         if rows.is_empty() {
-            return;
+            return Vec::new();
         }
         let current_url = normalize_gitea_url(gitea_url);
+        let mut remaining = Vec::new();
         for mut row in rows {
             let Some(gid) = row.get("gitea_runner_id").and_then(Value::as_u64) else {
                 continue;
             };
             let rec_id = resolve_cleanup_record_id(&row, gid);
             let rid = row.get("runner_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let expected_name = row
+                .get("gitea_runner_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let expected_url = row
                 .get("gitea_url")
                 .and_then(Value::as_str)
                 .map(normalize_gitea_url)
                 .unwrap_or_default();
             let mut remote_deleted = row.get("remote_deleted").and_then(Value::as_bool).unwrap_or(false);
+            let belongs_to_other_instance =
+                !expected_url.is_empty() && !current_url.is_empty() && expected_url != current_url;
 
-            // Check under `state_lock` whether `runner:{rid}` still owns this exact `gid`
-            // (e.g., crash between persisting `cleanup:{gid}` and `storage_delete(runner:{rid})`).
+            // Check under `state_lock` whether `runner:{rid}` still owns this exact full external
+            // identity `(gid, expected_url, expected_name)` (crash between persisting cleanup and
+            // deleting `runner:{rid}`; R12).
             {
                 let _guard = self.state_lock.lock().await;
                 let Ok(existing_runners) = self.load_all_runners().await else {
-                    return;
+                    remaining.push(format!("pending_cleanup_ownership_check_failed:{rec_id}"));
+                    continue;
+                };
+                let effective_url_for_check = if expected_url.is_empty() {
+                    current_url.as_str()
+                } else {
+                    expected_url.as_str()
                 };
                 if !rid.is_empty()
                     && existing_runners.contains_key(&rid)
-                    && read_gitea_runner_numeric_id(&rid) == Some(gid)
+                    && inspect_local_runner_identity(&rid)
+                        .is_some_and(|local| local.matches_cleanup(gid, effective_url_for_check, &expected_name))
                 {
+                    if !belongs_to_other_instance {
+                        remaining.push(format!("pending_cleanup_owned:{rec_id}"));
+                    }
                     continue;
                 }
             }
@@ -663,6 +847,9 @@ impl ClusterService {
                         json!({}),
                     )
                     .await;
+                if !belongs_to_other_instance {
+                    remaining.push(format!("pending_cleanup_{reason}:{rec_id}"));
+                }
                 continue;
             }
             if !remote_deleted {
@@ -675,6 +862,7 @@ impl ClusterService {
                             json!({}),
                         )
                         .await;
+                    remaining.push(format!("pending_cleanup_remote_failed:{rec_id}"));
                     continue;
                 }
                 remote_deleted = true;
@@ -688,12 +876,17 @@ impl ClusterService {
                     .await;
             }
 
-            // Serialize local `.runner` check+delete under `state_lock` so concurrent same-name
-            // runner recreation cannot race with delayed cleanup (FI-17).
+            // Serialize full-identity local `.runner` check+delete under `state_lock` so concurrent
+            // same-name or cross-instance runner recreation cannot race with delayed cleanup (R12/FI-17).
             if !rid.is_empty() {
+                let effective_url_for_local = if expected_url.is_empty() {
+                    current_url.as_str()
+                } else {
+                    expected_url.as_str()
+                };
                 let local_res = {
                     let _guard = self.state_lock.lock().await;
-                    remove_local_runner_identity_if_matches(&rid, gid).await
+                    remove_local_runner_identity_if_matches(&rid, gid, effective_url_for_local, &expected_name).await
                 };
                 if let Err(err) = local_res {
                     let _ = self
@@ -704,21 +897,31 @@ impl ClusterService {
                             json!({}),
                         )
                         .await;
+                    remaining.push(format!("pending_cleanup_local_failed:{rec_id}"));
                     continue;
                 }
             }
 
             if remote_deleted {
-                let _ = self
-                    .sdk
-                    .storage_delete(json!({ "record_id": rec_id }))
-                    .await;
+                if let Err(err) = self.sdk.storage_delete(json!({ "record_id": rec_id })).await {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!("Failed to delete completed cleanup record {rec_id}: {err}"),
+                            json!({}),
+                        )
+                        .await;
+                    remaining.push(format!("pending_cleanup_delete_failed:{rec_id}"));
+                    continue;
+                }
                 let _ = self
                     .sdk
                     .log("INFO", &format!("Completed durable Gitea runner cleanup #{gid} ({rid})"), json!({}))
                     .await;
             }
         }
+        remaining
     }
 }
 
@@ -772,24 +975,83 @@ mod tests {
             .join(format!("runnermeld-fi08-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let dot_runner = dir.join(".runner");
-        // Newly recreated runner has gid = 2002
-        tokio::fs::write(&dot_runner, r#"{"id":2002,"name":"rm-recreated"}"#)
-            .await
-            .unwrap();
+        // Newly recreated runner has gid = 2002 on instance B
+        tokio::fs::write(
+            &dot_runner,
+            r#"{"id":2002,"name":"rm-runner-local-01","address":"https://git.b.test/"}"#,
+        )
+        .await
+        .unwrap();
 
-        // Delayed cleanup for old gid = 1001 MUST NOT delete the recreated `.runner` file
-        assert_eq!(remove_local_runner_identity_in_dir_if_matches(&dir, 1001).await.unwrap(), false);
-        assert!(dot_runner.exists());
+        // 1. Delayed cleanup for old gid = 1001 MUST NOT delete the recreated `.runner` file
         assert_eq!(
-            crate::daemon_manager::read_gitea_runner_numeric_id_in_dir(&dir),
-            Some(2002)
+            remove_local_runner_identity_in_dir_if_matches(
+                &dir,
+                1001,
+                "https://git.b.test",
+                "rm-runner-local-01",
+            )
+            .await
+            .unwrap(),
+            false
         );
+        assert!(dot_runner.exists());
 
-        // Cleanup for matching gid = 2002 deletes it
-        assert_eq!(remove_local_runner_identity_in_dir_if_matches(&dir, 2002).await.unwrap(), true);
+        // 2. R12: Cross-Gitea-instance cleanup with SAME numeric gid = 2002 and SAME name
+        //    on different URL (git.a.test vs git.b.test) MUST NOT delete git.b.test's `.runner`!
+        assert_eq!(
+            remove_local_runner_identity_in_dir_if_matches(
+                &dir,
+                2002,
+                "https://git.a.test",
+                "rm-runner-local-01",
+            )
+            .await
+            .unwrap(),
+            false
+        );
+        assert!(dot_runner.exists());
+
+        // 3. Same gid & URL but different runner name MUST NOT delete
+        assert_eq!(
+            remove_local_runner_identity_in_dir_if_matches(
+                &dir,
+                2002,
+                "https://git.b.test",
+                "rm-runner-other",
+            )
+            .await
+            .unwrap(),
+            false
+        );
+        assert!(dot_runner.exists());
+
+        // 4. Exact full identity match (gid + normalized URL + name) deletes it
+        assert_eq!(
+            remove_local_runner_identity_in_dir_if_matches(
+                &dir,
+                2002,
+                "HTTPS://GIT.B.TEST/",
+                "rm-runner-local-01",
+            )
+            .await
+            .unwrap(),
+            true
+        );
         assert!(!dot_runner.exists());
-        // Idempotent when already removed
-        assert_eq!(remove_local_runner_identity_in_dir_if_matches(&dir, 2002).await.unwrap(), false);
+
+        // 5. Idempotent when already removed
+        assert_eq!(
+            remove_local_runner_identity_in_dir_if_matches(
+                &dir,
+                2002,
+                "https://git.b.test",
+                "rm-runner-local-01",
+            )
+            .await
+            .unwrap(),
+            false
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

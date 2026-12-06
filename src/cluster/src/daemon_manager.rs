@@ -93,11 +93,48 @@ pub async fn ensure_runner_config_vfs(
         .ok_or_else(|| "内核未返回配置文件 physical_path".to_string())
 }
 
+/// Canonical normalized Gitea instance URL used consistently across registration, adoption,
+/// ownership verification, and cleanup obligation namespacing (R11/R12).
+pub fn normalize_gitea_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalRunnerIdentity {
     pub id: u64,
     pub name: String,
     pub address: String,
+}
+
+impl LocalRunnerIdentity {
+    /// Returns true iff this local `.runner` identity belongs to the target Gitea instance URL
+    /// and expected runner name (R11/R12 adoption & registration verification).
+    pub fn matches_target(&self, expected_url: &str, expected_name: &str) -> bool {
+        let target_url = normalize_gitea_url(expected_url);
+        let local_url = normalize_gitea_url(&self.address);
+        !target_url.is_empty()
+            && !expected_name.trim().is_empty()
+            && local_url == target_url
+            && self.name == expected_name
+    }
+
+    /// Returns true iff this local `.runner` identity matches the exact external cleanup target
+    /// `(gitea_runner_id, normalized_gitea_url, gitea_runner_name)` (R12).
+    /// Fails closed when URL does not match so cross-instance same numeric IDs never collide.
+    pub fn matches_cleanup(&self, expected_gid: u64, expected_url: &str, expected_name: &str) -> bool {
+        if self.id != expected_gid {
+            return false;
+        }
+        let target_url = normalize_gitea_url(expected_url);
+        let local_url = normalize_gitea_url(&self.address);
+        if target_url.is_empty() || local_url != target_url {
+            return false;
+        }
+        if !expected_name.trim().is_empty() && self.name != expected_name.trim() {
+            return false;
+        }
+        true
+    }
 }
 
 /// Inspects local `.runner` identity file inside a specific work directory for verifiable
@@ -124,16 +161,6 @@ pub fn inspect_local_runner_identity_in_dir(dir: &Path) -> Option<LocalRunnerIde
 
 pub fn inspect_local_runner_identity(runner_id: &str) -> Option<LocalRunnerIdentity> {
     inspect_local_runner_identity_in_dir(&runner_work_dir(runner_id))
-}
-
-/// Read numeric Gitea runner ID from `.runner` identity file if present.
-pub fn read_gitea_runner_numeric_id(runner_id: &str) -> Option<u64> {
-    read_gitea_runner_numeric_id_in_dir(&runner_work_dir(runner_id))
-}
-
-/// Read numeric Gitea runner ID from `.runner` inside a specific work directory.
-pub fn read_gitea_runner_numeric_id_in_dir(dir: &Path) -> Option<u64> {
-    inspect_local_runner_identity_in_dir(dir).map(|ident| ident.id)
 }
 
 #[derive(Deserialize)]

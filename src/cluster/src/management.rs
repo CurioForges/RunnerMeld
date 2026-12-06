@@ -32,11 +32,8 @@ pub(crate) fn decide_external_registration(
     local_identity: Option<&LocalRunnerIdentity>,
     remote_lookup: Option<Result<&[String], &str>>,
 ) -> ExternalRegistrationDecision {
-    let target_url = crate::reconcile_service::normalize_gitea_url(expected_gitea_url);
     if let Some(local) = local_identity {
-        let local_url = crate::reconcile_service::normalize_gitea_url(&local.address);
-        let url_matches = !target_url.is_empty() && !local_url.is_empty() && local_url == target_url;
-        if resuming_in_progress && local.name == expected_name && url_matches {
+        if resuming_in_progress && local.matches_target(expected_gitea_url, expected_name) {
             return ExternalRegistrationDecision::ConfirmedLocalMatch;
         }
         return ExternalRegistrationDecision::Conflict(format!(
@@ -288,6 +285,24 @@ impl ClusterService {
                     "native 模式需要提供 Gitea Runner 注册令牌（可在注册弹窗填写，或在 cluster 设置中配置默认注册令牌）",
                     false,
                 ));
+            }
+
+            // R12: Enforce the exact same `pending_cleanup` lifecycle mutex for manual registration
+            // as auto-reconciliation, and never treat a storage query failure as an empty set.
+            if native_mode {
+                let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
+                for rec in &to_insert {
+                    if pending_cleanup_rids.contains(&rec.runner_id) {
+                        return Err(fail(
+                            "cleanup_pending",
+                            format!(
+                                "逻辑 Runner '{}' 存在未完成的远端/本地清理义务，拒绝在清理完成前注册或复用",
+                                rec.runner_id
+                            ),
+                            true,
+                        ));
+                    }
+                }
             }
 
             // Write `in_progress` marker BEFORE external registration side effects (R08).

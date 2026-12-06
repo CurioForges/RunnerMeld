@@ -155,6 +155,9 @@ pub struct SpecSupply {
 #[derive(Clone, Debug, Default)]
 pub struct ReconcileOutcome {
     pub to_create: Vec<RunnerRecord>,
+    /// Existing enabled local runners in `native` mode whose registration lifecycle is
+    /// still incomplete (`registration_state != "registered"`) and must continue registration (R13).
+    pub to_register: Vec<String>,
     pub to_remove: Vec<String>,
     pub changed: Vec<String>,
     /// Active `(runner_id, allocation_id)` pairs whose provider/spec hit `hard_limit`
@@ -678,6 +681,9 @@ pub fn reconcile_runners(
                     continue;
                 }
                 if r.registration_state != "registered" {
+                    if cfg.runner_mode == "native" && r.provider_id == "provider_local" {
+                        outcome.to_register.push(rid.clone());
+                    }
                     let rs = r.last_error.clone().or_else(|| Some("等待 Gitea 注册".to_string()));
                     if apply_state(r, "offline", "offline", rs, now) {
                         outcome.changed.push(rid);
@@ -1017,5 +1023,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn r13_reconcile_plans_to_register_for_existing_unfinished_local_runners() {
+        let mut cfg = ClusterConfig::default();
+        cfg.runner_mode = "native".into();
+        let active: HashSet<String> = ["provider_local".into()].into_iter().collect();
+        let mut supply = HashMap::new();
+        supply.insert(
+            ("provider_local".into(), "linux-arm64".into()),
+            SpecSupply {
+                provider_id: "provider_local".into(),
+                provider_display_name: "Local".into(),
+                spec_id: "linux-arm64".into(),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                gpu: None,
+                provider_enabled: true,
+                spec_enabled: true,
+                allocatable: true,
+                supply_stage: "healthy".into(),
+                allocatable_reason: None,
+                capacity: 1,
+                active_count: 0,
+                pool_id: None,
+            },
+        );
+        let pools = HashMap::new();
+        let mut runners = HashMap::new();
+        runners.insert(
+            "runner-local-linux-arm64-01".into(),
+            RunnerRecord {
+                runner_id: "runner-local-linux-arm64-01".into(),
+                provider_id: "provider_local".into(),
+                spec_id: "linux-arm64".into(),
+                display_name: "LOCAL #01".into(),
+                gitea_runner_name: "rm-runner-local-linux-arm64-01".into(),
+                labels: vec!["linux".into(), "linux-arm64".into()],
+                admin_enabled: true,
+                registration_state: "failed".into(),
+                daemon_state: "error".into(),
+                matrix_state: "offline".into(),
+                constrained_reason: Some("自动注册失败".into()),
+                os: "linux".into(),
+                arch: "arm64".into(),
+                index: 1,
+                pool_id: None,
+                managed: true,
+                acquire_timeout_seconds: 300,
+                max_exec_seconds: 7200,
+                active_allocation_id: None,
+                last_error: Some("bad binary".into()),
+                updated_at: "2026-12-06T00:00:00Z".into(),
+            },
+        );
+
+        // Round 1 & Round 2: while registration_state != "registered", to_register MUST keep firing
+        for _ in 0..2 {
+            let out = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-06T02:00:00Z");
+            assert!(out.to_create.is_empty());
+            assert_eq!(out.to_register, vec!["runner-local-linux-arm64-01".to_string()]);
+        }
+
+        // Once registered, to_register becomes empty and runner converges to online_idle
+        runners.get_mut("runner-local-linux-arm64-01").unwrap().registration_state = "registered".into();
+        let out_done = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-06T02:01:00Z");
+        assert!(out_done.to_register.is_empty());
+        assert_eq!(runners["runner-local-linux-arm64-01"].daemon_state, "online_idle");
     }
 }
