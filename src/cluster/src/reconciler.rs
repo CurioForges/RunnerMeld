@@ -410,7 +410,7 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
     Ok(next)
 }
 
-fn is_busy_runner(r: &RunnerRecord) -> bool {
+pub(crate) fn is_busy_runner(r: &RunnerRecord) -> bool {
     r.daemon_state == "online_busy" || r.daemon_state == "draining" || r.active_allocation_id.is_some()
 }
 

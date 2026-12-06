@@ -17,7 +17,7 @@ async function readRawBody(req, maxBytes = MAX_WEBHOOK_BODY_BYTES) {
   for await (const chunk of req) {
     total += chunk.length;
     if (total > maxBytes) {
-      const err = new Error(`Webhook 请求体超过 ${Math.floor(maxBytes / 1024)} KiB 限制`);
+      const err = new Error(`请求体超过 ${Math.floor(maxBytes / 1024)} KiB 限制`);
       err.httpStatus = 413;
       throw err;
     }
@@ -52,18 +52,7 @@ async function readJsonBody(req) {
     err.httpStatus = 415;
     throw err;
   }
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    if (total > MAX_BODY_BYTES) {
-      const err = new Error("请求体超过 64 KiB 限制");
-      err.httpStatus = 413;
-      throw err;
-    }
-    chunks.push(chunk);
-  }
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+  const text = (await readRawBody(req, MAX_BODY_BYTES)).trim();
   if (!text) return {};
   try {
     const parsed = JSON.parse(text);

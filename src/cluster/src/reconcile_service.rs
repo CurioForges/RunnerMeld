@@ -18,8 +18,8 @@ use crate::gitea_client::{
 };
 use crate::management::{ExternalRegistrationMode, ExternalRegistrationOutcome};
 use crate::reconciler::{
-    derive_runner_labels, normalize_arch, normalize_os, reconcile_runners, ClusterConfig,
-    RunnerRecord, SharedPoolSnapshot, SpecSupply,
+    derive_runner_labels, is_busy_runner, normalize_arch, normalize_os, reconcile_runners,
+    ClusterConfig, RunnerRecord, SharedPoolSnapshot, SpecSupply,
 };
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
@@ -715,11 +715,7 @@ impl ClusterService {
                                 let gitea_busy = gitea_by_name
                                     .get(r.gitea_runner_name.as_str())
                                     .is_some_and(|gr| gr.busy);
-                                if r.active_allocation_id.is_some()
-                                    || r.daemon_state == "online_busy"
-                                    || r.daemon_state == "draining"
-                                    || gitea_busy
-                                {
+                                if is_busy_runner(r) || gitea_busy {
                                     executing += 1;
                                 } else if running_local_set.contains(&r.runner_id)
                                     && r.registration_state == "registered"
@@ -818,11 +814,7 @@ impl ClusterService {
                             let gitea_busy = gitea_by_name
                                 .get(r.gitea_runner_name.as_str())
                                 .is_some_and(|gr| gr.busy);
-                            let is_busy = r.active_allocation_id.is_some()
-                                || r.daemon_state == "online_busy"
-                                || r.daemon_state == "draining"
-                                || gitea_busy;
-                            if is_busy {
+                            if is_busy_runner(r) || gitea_busy {
                                 busy_ids.push(r.runner_id.clone());
                             } else if r.admin_enabled && r.registration_state == "registered" {
                                 if running_local_set.contains(&r.runner_id) {

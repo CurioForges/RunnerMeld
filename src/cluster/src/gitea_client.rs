@@ -110,11 +110,7 @@ pub struct GiteaActionJob {
 impl GiteaActionJob {
     #[allow(dead_code)]
     pub fn matches_runner(&self, labels: &[String]) -> bool {
-        !self.labels.is_empty()
-            && self
-                .labels
-                .iter()
-                .all(|label| labels.iter().any(|candidate| candidate.eq_ignore_ascii_case(label)))
+        crate::capacity_solver::matches_labels(labels, &self.labels)
     }
 }
 
