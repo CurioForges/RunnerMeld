@@ -1,23 +1,22 @@
-"""CNB Cloud (cnb.cool) generic compute Provider domain implementing the 10-handler contract.
+"""CNB Cloud Compute Provider Domain (`provider_cnb`).
 
-Stores authoritative state in `store_provider_cnb` via `kernel.storage`, queries
-authoritative monthly core-hour quotas from `/{org_slug}/-/charge/quota` and
-`/{org_slug}/-/charge/volume`, provisions on-demand Cloud-Native Dev workspaces
-via `/{repo}/-/workspace/start`, issues SSH access descriptors solely via
-`acquire_access`, and stops/deletes workspaces on `stop_resource`/`release_resource`.
+Independent, consumer-agnostic compute provider implementing the aligned
+10-handler compute contract backed directly by `store_provider_cnb` as sole SSOT
+(zero resident mutable business replicas) and CNB's real Open API.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import uuid
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from provider_peer_link import create_provider_peer_link
+from provider_store import ProviderStore, StorageReadError
 
 from .client import CnbApiError, CnbClient, parse_ssh_command
 from .state import (
@@ -37,10 +36,10 @@ from .state import (
 )
 
 domain = AtelierDomain("provider_cnb")
-BUILD_TERMINAL_STATES = ("success", "failed", "error", "cancel", "canceled", "timeout")
+BUILD_TERMINAL_STATES = {"success", "failed", "error", "cancel", "canceled", "timeout"}
 
 
-def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None):
+def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
     raise DomainExecutionFailed(
         {
             "error": {
@@ -53,45 +52,49 @@ def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str
     )
 
 
-def _extract_rows(result: Any) -> list[dict[str, Any]]:
-    if not isinstance(result, dict):
-        return []
-    raw = result.get("records")
-    if raw is None:
-        raw = result.get("rows")
-    if raw is None:
-        raw = result.get("items")
-    if not isinstance(raw, list):
-        return []
-    rows: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        data = item.get("data")
-        rows.append(data if isinstance(data, dict) else item)
-    return rows
+def _sync_quota_thresholds(config: dict[str, Any], quota: dict[str, Any]) -> None:
+    for dim in quota.get("dimensions") or []:
+        if dim.get("name") == "dev_cpu_core_hours":
+            dim["soft_limit_remaining"] = int(config["cpu_soft_remaining_hours"])
+            dim["hard_limit_remaining"] = int(config["cpu_hard_remaining_hours"])
+        elif dim.get("name") == "dev_gpu_core_hours":
+            dim["soft_limit_remaining"] = int(config["gpu_soft_remaining_hours"])
+            dim["hard_limit_remaining"] = int(config["gpu_hard_remaining_hours"])
+
+
+def _format_redacted_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    values = deepcopy(config)
+    raw_token = str(values.get("api_token") or "")
+    values["api_token"] = ""
+    values["api_token_configured"] = bool(raw_token)
+    values["api_token_hint"] = mask_secret_hint(raw_token)
+    values["spec_capacities"] = [
+        {
+            "spec_id": spec["spec_id"],
+            "branch": spec.get("branch", "main"),
+            "capacity": int(spec["capacity"]),
+            "enabled": bool(spec["enabled"]),
+        }
+        for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
+    ]
+    return {"values": values}
 
 
 class CnbComputeProvider:
-    """Real CNB Cloud compute provider backed by `store_provider_cnb`."""
+    """Real CNB Cloud compute provider backed directly by `store_provider_cnb`."""
 
     def __init__(self, sdk_domain: Any, client_factory=CnbClient) -> None:
         self.sdk = sdk_domain
+        self.store = ProviderStore(sdk_domain, PROVIDER_ID)
         self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self._client_factory = client_factory
         self.lock = asyncio.Lock()
-        self.config: dict[str, Any] = default_config()
-        self.specs: dict[str, dict[str, Any]] = default_specs()
-        self.quota: dict[str, Any] = default_quota()
-        self.resources: dict[str, dict[str, Any]] = {}
-        self.op_dedup: dict[str, dict[str, Any]] = {}
-        self.meta: dict[str, Any] = {}
         # Ephemeral SSH access descriptors live ONLY in memory while state == "ready"
         self._ephemeral_access: dict[str, dict[str, Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
-    def _make_client(self) -> CnbClient:
-        return self._client_factory(self.config["api_base"], self.config["api_token"])
+    def _make_client(self, config: dict[str, Any]) -> CnbClient:
+        return self._client_factory(config["api_base"], config["api_token"])
 
     def _spawn(self, coro) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -99,55 +102,64 @@ class CnbComputeProvider:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    async def _load_state_locked(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
+        try:
+            config, _ = await self.store.load_config(default_config)
+            specs, _ = await self.store.load_specs(default_specs)
+            quota, _ = await self.store.load_quota(default_quota)
+            resources = await self.store.load_resources()
+            return config, specs, quota, resources
+        except StorageReadError as exc:
+            _fail("storage_error", str(exc), retryable=True)
+            raise  # unreachable
+
+    async def _check_op_dedup_locked(
+        self,
+        op_id: str,
+        action: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        try:
+            status, cached = await self.store.lookup_op_dedup(op_id, action, payload)
+        except StorageReadError as exc:
+            _fail("storage_error", str(exc), retryable=True)
+            return None
+        if status == "hit" and cached is not None:
+            return deepcopy(cached)
+        if status == "conflict":
+            _fail("conflict", f"operation_id '{op_id}' 已被用于不同的操作或参数载荷")
+        return None
+
+    async def _publish_locked(
+        self,
+        config: dict[str, Any],
+        quota: dict[str, Any],
+        specs: dict[str, dict[str, Any]],
+        resources: dict[str, dict[str, Any]],
+        *,
+        write_config: bool = False,
+        changed_resources: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        _sync_quota_thresholds(config, quota)
+        meta = recompute_spec_admission(config, quota, specs, resources)
+        await self.store.publish_supply(
+            config=config if write_config else None,
+            meta=meta,
+            quota=quota,
+            specs=specs,
+            changed_resources=changed_resources,
+        )
+        return meta
+
     async def bootstrap(self) -> None:
         async with self.lock:
-            cfg_rows = _extract_rows(await self.sdk.storage_query(record_id="global"))
-            if cfg_rows:
-                self.config = {**default_config(), **cfg_rows[0]}
-
-            spec_rows = _extract_rows(await self.sdk.storage_query(category="spec"))
-            if spec_rows:
-                self.specs = {str(s["spec_id"]): s for s in spec_rows if isinstance(s.get("spec_id"), str)}
-            else:
-                self.specs = default_specs()
-
-            quota_rows = _extract_rows(await self.sdk.storage_query(record_id="current"))
-            if quota_rows:
-                self.quota = quota_rows[0]
-            else:
-                self.quota = default_quota()
-
-            res_rows = _extract_rows(await self.sdk.storage_query(category="resource"))
-            self.resources = {
-                str(r["resource_id"]): r for r in res_rows if isinstance(r.get("resource_id"), str)
-            }
-
-            op_rows = _extract_rows(await self.sdk.storage_query(category="op_dedup"))
-            self.op_dedup = {
-                str(o["operation_id"]): o for o in op_rows if isinstance(o.get("operation_id"), str)
-            }
-
-            await self._persist_all_locked()
-
-    async def _persist_all_locked(self) -> None:
-        self._sync_quota_thresholds_locked()
-        self.meta = recompute_spec_admission(self.config, self.quota, self.specs, self.resources)
-        await self.sdk.storage_insert("global", "config", self.config, upsert=True)
-        await self.sdk.storage_insert("state", "provider_meta", self.meta, upsert=True)
-        await self.sdk.storage_insert("current", "quota", self.quota, upsert=True)
-        for sid, spec in self.specs.items():
-            await self.sdk.storage_insert(f"spec:{sid}", "spec", spec, upsert=True)
-        for rid, res in self.resources.items():
-            await self.sdk.storage_insert(f"res:{rid}", "resource", res, upsert=True)
-
-    def _sync_quota_thresholds_locked(self) -> None:
-        for dim in self.quota.get("dimensions") or []:
-            if dim.get("name") == "dev_cpu_core_hours":
-                dim["soft_limit_remaining"] = int(self.config["cpu_soft_remaining_hours"])
-                dim["hard_limit_remaining"] = int(self.config["cpu_hard_remaining_hours"])
-            elif dim.get("name") == "dev_gpu_core_hours":
-                dim["soft_limit_remaining"] = int(self.config["gpu_soft_remaining_hours"])
-                dim["hard_limit_remaining"] = int(self.config["gpu_hard_remaining_hours"])
+            config, has_cfg = await self.store.load_config(default_config)
+            specs, _ = await self.store.load_specs(default_specs)
+            quota, _ = await self.store.load_quota(default_quota)
+            resources = await self.store.load_resources()
+            await self._publish_locked(config, quota, specs, resources, write_config=not has_cfg)
 
     async def _notify_changed(self, category: str, record_id: str | None = None) -> None:
         try:
@@ -172,22 +184,14 @@ class CnbComputeProvider:
     def get_config_schema(self) -> dict[str, Any]:
         return build_settings_schema()
 
-    def get_redacted_config(self) -> dict[str, Any]:
-        values = deepcopy(self.config)
-        raw_token = str(values.get("api_token") or "")
-        values["api_token"] = ""
-        values["api_token_configured"] = bool(raw_token)
-        values["api_token_hint"] = mask_secret_hint(raw_token)
-        values["spec_capacities"] = [
-            {
-                "spec_id": spec["spec_id"],
-                "branch": spec.get("branch", "main"),
-                "capacity": int(spec["capacity"]),
-                "enabled": bool(spec["enabled"]),
-            }
-            for spec in sorted(self.specs.values(), key=lambda s: s["spec_id"])
-        ]
-        return {"values": values}
+    async def get_redacted_config(self) -> dict[str, Any]:
+        async with self.lock:
+            try:
+                config, _ = await self.store.load_config(default_config)
+                specs, _ = await self.store.load_specs(default_specs)
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
+            return _format_redacted_config(config, specs)
 
     async def set_config(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
@@ -197,34 +201,36 @@ class CnbComputeProvider:
 
         should_reconcile = False
         async with self.lock:
-            if op_id and op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+            cached = await self._check_op_dedup_locked(op_id, "set_config", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
 
             try:
-                next_cfg, spec_updates = validate_config_update(self.config, values)
+                next_cfg, spec_updates = validate_config_update(config, values)
             except ValueError as exc:
                 _fail("invalid_request", str(exc))
 
+            removed_ids: list[str] = []
             if spec_updates is not None:
                 incoming_ids = {item["spec_id"] for item in spec_updates}
-                removed_ids = [sid for sid in list(self.specs.keys()) if sid not in incoming_ids]
+                removed_ids = [sid for sid in list(specs.keys()) if sid not in incoming_ids]
                 for sid in removed_ids:
-                    if int(self.specs[sid].get("active_count", 0)) > 0:
+                    if int(specs[sid].get("active_count", 0)) > 0:
                         _fail("conflict", f"规格 '{sid}' 仍有活跃资源，无法删除")
                 for sid in removed_ids:
-                    self.specs.pop(sid, None)
-                    await self.sdk.storage_delete(record_id=f"spec:{sid}")
+                    specs.pop(sid, None)
                 now = utc_now()
                 for item in spec_updates:
                     sid = item["spec_id"]
-                    if sid in self.specs:
-                        self.specs[sid]["branch"] = item["branch"]
-                        self.specs[sid]["capacity"] = item["capacity"]
-                        self.specs[sid]["enabled"] = item["enabled"]
+                    if sid in specs:
+                        specs[sid]["branch"] = item["branch"]
+                        specs[sid]["capacity"] = item["capacity"]
+                        specs[sid]["enabled"] = item["enabled"]
                     else:
                         is_gpu = "gpu" in sid.lower()
                         arch = "arm64" if "arm64" in sid.lower() else "x64"
-                        self.specs[sid] = {
+                        specs[sid] = {
                             "spec_id": sid,
                             "display_name": f"CNB {sid}",
                             "branch": item["branch"],
@@ -249,18 +255,16 @@ class CnbComputeProvider:
                             "updated_at": now,
                         }
 
-            self.config = next_cfg
-            should_reconcile = is_configured(self.config) and bool(self.config.get("enabled", True))
-            await self._persist_all_locked()
+            should_reconcile = is_configured(next_cfg) and bool(next_cfg.get("enabled", True))
+            for sid in removed_ids:
+                await self.sdk.storage_delete(record_id=f"spec:{sid}")
+            meta = await self._publish_locked(next_cfg, quota, specs, resources, write_config=True)
             result = {
                 "updated": True,
-                "provider_status": self.meta["status"],
-                "values": self.get_redacted_config()["values"],
+                "provider_status": meta["status"],
+                "values": _format_redacted_config(next_cfg, specs)["values"],
             }
-            if op_id:
-                rec = {"operation_id": op_id, "action": "set_config", "result": result, "updated_at": utc_now()}
-                self.op_dedup[op_id] = rec
-                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "set_config", data, result)
 
         if should_reconcile:
             try:
@@ -282,28 +286,29 @@ class CnbComputeProvider:
         op_id = str(data.get("operation_id") or "")
 
         async with self.lock:
-            if op_id and op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+            cached = await self._check_op_dedup_locked(op_id, "set_enabled", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
 
             if spec_id is not None:
                 sid = str(spec_id)
-                if sid not in self.specs:
+                if sid not in specs:
                     _fail("not_found", f"未知算力规格 '{sid}'")
-                self.specs[sid]["enabled"] = enabled
+                specs[sid]["enabled"] = enabled
+                write_cfg = False
             else:
-                self.config["enabled"] = enabled
+                config["enabled"] = enabled
+                write_cfg = True
 
-            await self._persist_all_locked()
+            meta = await self._publish_locked(config, quota, specs, resources, write_config=write_cfg)
             result = {
                 "provider_id": PROVIDER_ID,
                 "spec_id": spec_id,
                 "enabled": enabled,
-                "provider_status": self.meta["status"],
+                "provider_status": meta["status"],
             }
-            if op_id:
-                rec = {"operation_id": op_id, "action": "set_enabled", "result": result, "updated_at": utc_now()}
-                self.op_dedup[op_id] = rec
-                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "set_enabled", data, result)
 
         await self._notify_changed("spec", f"spec:{spec_id}" if spec_id else "state")
         return result
@@ -318,10 +323,12 @@ class CnbComputeProvider:
             _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
 
         async with self.lock:
-            if op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+            cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
 
-            for existing in self.resources.values():
+            for existing in resources.values():
                 if existing.get("client_ref") == client_ref and existing.get("state") in ACTIVE_RESOURCE_STATES:
                     return {
                         "resource_id": existing["resource_id"],
@@ -330,14 +337,14 @@ class CnbComputeProvider:
                         "idempotent_hit": True,
                     }
 
-            if spec_id not in self.specs:
+            if spec_id not in specs:
                 _fail("not_found", f"未知算力规格 '{spec_id}'")
 
-            self.meta = recompute_spec_admission(self.config, self.quota, self.specs, self.resources)
-            spec = self.specs[spec_id]
-            if not self.config.get("enabled", True) or not spec.get("enabled", True):
+            recompute_spec_admission(config, quota, specs, resources)
+            spec = specs[spec_id]
+            if not config.get("enabled", True) or not spec.get("enabled", True):
                 _fail("disabled", f"厂商或规格 '{spec_id}' 已停用")
-            if not is_configured(self.config):
+            if not is_configured(config):
                 _fail("disabled", "CNB 厂商尚未配置组织路径、宿主仓库或访问令牌")
             if not spec.get("allocatable", False):
                 reason = spec.get("allocatable_reason") or spec.get("supply_stage")
@@ -350,11 +357,13 @@ class CnbComputeProvider:
                     retryable=True,
                 )
 
-            repo = self.config["workspace_repo"]
+            repo = config["workspace_repo"]
             branch = str(spec.get("branch") or "main")
-            client = self._make_client()
+            spec_arch = str(spec.get("arch") or "x64").lower()
+            spec_cpus = int((spec.get("hardware") or {}).get("cpu_cores") or 8)
+            client = self._make_client(config)
 
-            # Reserve slot before calling CNB API
+            # Reserve slot in authoritative storage before calling CNB API
             res_id = f"cnb-{uuid.uuid4().hex[:8]}"
             now = utc_now()
             resource = {
@@ -370,8 +379,8 @@ class CnbComputeProvider:
                 "updated_at": now,
                 "last_error": None,
             }
-            self.resources[res_id] = resource
-            await self._persist_all_locked()
+            resources[res_id] = resource
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[resource])
 
         startup_script = str(data.get("startup_script") or "").strip()
         raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
@@ -380,9 +389,7 @@ class CnbComputeProvider:
         # Call CNB Open API outside lock
         try:
             if is_build_mode:
-                arch = str(spec.get("arch") or "x64").lower()
-                cnb_tag = "cnb:arch:arm64:v8" if arch == "arm64" else "cnb:arch:amd64"
-                cpus = int((spec.get("hardware") or {}).get("cpu_cores") or 8)
+                cnb_tag = "cnb:arch:arm64:v8" if spec_arch == "arm64" else "cnb:arch:amd64"
                 event_name = "api_trigger_compute"
                 build_branch = "main"
                 inline_yaml = (
@@ -390,7 +397,7 @@ class CnbComputeProvider:
                     f"  {event_name}:\n"
                     f"    - runner:\n"
                     f"        tags: {cnb_tag}\n"
-                    f"        cpus: {cpus}\n"
+                    f"        cpus: {spec_cpus}\n"
                     f"      docker:\n"
                     f"        image: rust:bookworm\n"
                     f"      stages:\n"
@@ -416,22 +423,26 @@ class CnbComputeProvider:
             sn = str(start_resp.get("sn") or "").strip()
         except CnbApiError as exc:
             async with self.lock:
-                if res_id in self.resources:
-                    self.resources[res_id]["state"] = "failed"
-                    self.resources[res_id]["last_error"] = str(exc)
-                    self.resources[res_id]["updated_at"] = utc_now()
-                    await self._persist_all_locked()
+                config, specs, quota, resources = await self._load_state_locked()
+                if res_id in resources:
+                    resources[res_id]["state"] = "failed"
+                    resources[res_id]["last_error"] = str(exc)
+                    resources[res_id]["updated_at"] = utc_now()
+                    await self._publish_locked(
+                        config, quota, specs, resources, changed_resources=[resources[res_id]]
+                    )
             await self._notify_changed("resource", f"res:{res_id}")
             _fail("provider_error", str(exc), retryable=exc.retryable)
 
         initial_state = "ready" if is_build_mode else "creating"
         async with self.lock:
-            res = self.resources[res_id]
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources[res_id]
             res["mode"] = "build" if is_build_mode else "workspace"
             res["state"] = initial_state
             res["provider_instance_ref"] = sn or None
             res["updated_at"] = utc_now()
-            await self._persist_all_locked()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             result = {
                 "resource_id": res_id,
                 "spec_id": spec_id,
@@ -439,9 +450,7 @@ class CnbComputeProvider:
                 "provider_instance_ref": sn or None,
                 "build_log_url": start_resp.get("buildLogUrl"),
             }
-            rec = {"operation_id": op_id, "action": "create_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "create_resource", data, result)
 
         await self._notify_changed("resource", f"res:{res_id}")
         self.sdk.logger.info(
@@ -457,27 +466,30 @@ class CnbComputeProvider:
 
     async def _poll_build_lifecycle(self, res_id: str, repo: str, sn: str) -> None:
         """Track CNB cloud-native build until terminal state so failures/completions free slots."""
-        client = self._make_client()
+        async with self.lock:
+            config, _ = await self.store.load_config(default_config)
+            client = self._make_client(config)
         for _ in range(360):
             await asyncio.sleep(10.0)
             async with self.lock:
-                res = self.resources.get(res_id)
+                res = await self.store.load_resource(res_id)
                 if not res or res.get("state") not in ("creating", "ready"):
                     return
             try:
                 info = await client.get_build_status(repo, sn)
                 st = str(info.get("status") or "").lower()
-                if st in ("success", "failed", "error", "cancel", "canceled", "timeout"):
+                if st in BUILD_TERMINAL_STATES:
                     new_state = "released" if st == "success" else "failed"
                     async with self.lock:
-                        res = self.resources.get(res_id)
+                        config, specs, quota, resources = await self._load_state_locked()
+                        res = resources.get(res_id)
                         if not res or res.get("state") not in ("creating", "ready"):
                             return
                         res["state"] = new_state
                         if new_state == "failed":
                             res["last_error"] = f"CNB build {sn} ended with status '{st}'"
                         res["updated_at"] = utc_now()
-                        await self._persist_all_locked()
+                        await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                     await self._notify_changed("resource", f"res:{res_id}")
                     if new_state == "failed":
                         self.sdk.logger.warn(f"CNB build {sn} ({res_id}) failed: {st}", component=PROVIDER_ID)
@@ -490,11 +502,13 @@ class CnbComputeProvider:
 
     async def _poll_workspace_ready(self, res_id: str, repo: str, sn: str) -> None:
         """Poll CNB workspace detail until SSH access becomes available."""
-        client = self._make_client()
+        async with self.lock:
+            config, _ = await self.store.load_config(default_config)
+            client = self._make_client(config)
         for _ in range(60):
             await asyncio.sleep(3.0)
             async with self.lock:
-                res = self.resources.get(res_id)
+                res = await self.store.load_resource(res_id)
                 if not res or res.get("state") != "creating":
                     return
             try:
@@ -505,13 +519,14 @@ class CnbComputeProvider:
                     if ssh_cmd or remote_ssh:
                         access = parse_ssh_command(ssh_cmd, remote_ssh)
                         async with self.lock:
-                            res = self.resources.get(res_id)
+                            config, specs, quota, resources = await self._load_state_locked()
+                            res = resources.get(res_id)
                             if not res or res.get("state") != "creating":
                                 return
                             res["state"] = "ready"
                             res["updated_at"] = utc_now()
                             self._ephemeral_access[res_id] = access
-                            await self._persist_all_locked()
+                            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                         await self._notify_changed("resource", f"res:{res_id}")
                         self.sdk.logger.info(
                             f"CNB workspace {sn} ({res_id}) is ready",
@@ -519,16 +534,16 @@ class CnbComputeProvider:
                         )
                         return
             except CnbApiError:
-                # Workspace still provisioning; keep polling
                 pass
 
         async with self.lock:
-            res = self.resources.get(res_id)
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources.get(res_id)
             if res and res.get("state") == "creating":
                 res["state"] = "uncertain"
                 res["last_error"] = "等待 CNB 工作空间就绪超时，请触发对账确认状态"
                 res["updated_at"] = utc_now()
-                await self._persist_all_locked()
+                await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
         await self._notify_changed("resource", f"res:{res_id}")
 
     async def acquire_access(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -537,18 +552,23 @@ class CnbComputeProvider:
         res_id = str(data["resource_id"]).strip()
 
         async with self.lock:
-            res = self.resources.get(res_id)
+            try:
+                res = await self.store.load_resource(res_id)
+                config, _ = await self.store.load_config(default_config)
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("state") != "ready":
                 _fail("conflict", f"计算资源 '{res_id}' 当前处于 {res.get('state')}，仅 ready 状态可签发接入凭据")
             access = deepcopy(self._ephemeral_access.get(res_id))
             sn = res.get("provider_instance_ref")
-            repo = self.config["workspace_repo"]
+            repo = config["workspace_repo"]
+            client = self._make_client(config)
 
         if not access and sn:
             try:
-                detail = await self._make_client().get_workspace_detail(repo, sn)
+                detail = await client.get_workspace_detail(repo, sn)
                 access = parse_ssh_command(str(detail.get("ssh") or ""), str(detail.get("remoteSsh") or ""))
                 async with self.lock:
                     self._ephemeral_access[res_id] = deepcopy(access)
@@ -573,7 +593,10 @@ class CnbComputeProvider:
         if not res_id:
             _fail("invalid_request", "start_resource 必须提供 resource_id")
         async with self.lock:
-            res = self.resources.get(res_id)
+            try:
+                res = await self.store.load_resource(res_id)
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("lifecycle_mode") != "reusable":
@@ -589,36 +612,39 @@ class CnbComputeProvider:
             _fail("invalid_request", "stop_resource 必须提供 operation_id 与 resource_id")
 
         async with self.lock:
-            if op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
-            res = self.resources.get(res_id)
+            cached = await self._check_op_dedup_locked(op_id, "stop_resource", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources.get(res_id)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             sn = res.get("provider_instance_ref")
             res["state"] = "stopping"
             res["updated_at"] = utc_now()
             self._ephemeral_access.pop(res_id, None)
-            await self._persist_all_locked()
-            client = self._make_client()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
+            configured = is_configured(config)
+            client = self._make_client(config)
 
-        if sn and is_configured(self.config):
+        if sn and configured:
             try:
                 await client.stop_workspace(sn)
             except CnbApiError as exc:
                 self.sdk.logger.warn(f"CNB stop_workspace({sn}) error: {exc}", component=PROVIDER_ID)
 
         async with self.lock:
-            res = self.resources[res_id]
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources[res_id]
             res["state"] = "stopped"
             res["updated_at"] = utc_now()
-            await self._persist_all_locked()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             result = {"resource_id": res_id, "state": "stopped"}
-            rec = {"operation_id": op_id, "action": "stop_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "stop_resource", data, result)
+            configured = is_configured(config)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if is_configured(self.config):
+        if configured:
             self._spawn(self._post_release_quota_refresh())
         return result
 
@@ -631,9 +657,11 @@ class CnbComputeProvider:
             _fail("invalid_request", "release_resource 必须提供 operation_id 与 resource_id")
 
         async with self.lock:
-            if op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
-            res = self.resources.get(res_id)
+            cached = await self._check_op_dedup_locked(op_id, "release_resource", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources.get(res_id)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("state") == "released":
@@ -642,15 +670,16 @@ class CnbComputeProvider:
             if res.get("state") == "creating" and not sn:
                 _fail("resource_not_ready", "CNB 尚未返回资源 ID，暂无法释放", retryable=True)
             mode = res.get("mode", "workspace")
-            repo = self.config["workspace_repo"]
+            repo = config["workspace_repo"]
+            configured = is_configured(config)
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
             self._ephemeral_access.pop(res_id, None)
-            await self._persist_all_locked()
-            client = self._make_client()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
+            client = self._make_client(config)
 
         if sn:
-            if not is_configured(self.config):
+            if not configured:
                 _fail("provider_unavailable", "CNB 配置不可用，无法释放计算资源", retryable=True)
             try:
                 if mode == "build":
@@ -672,17 +701,17 @@ class CnbComputeProvider:
                 _fail("provider_error", str(exc), retryable=exc.retryable)
 
         async with self.lock:
-            res = self.resources[res_id]
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources[res_id]
             res["state"] = "released"
             res["updated_at"] = utc_now()
-            await self._persist_all_locked()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             result = {"resource_id": res_id, "state": "released"}
-            rec = {"operation_id": op_id, "action": "release_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "release_resource", data, result)
+            configured = is_configured(config)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if is_configured(self.config):
+        if configured:
             self._spawn(self._post_release_quota_refresh())
         return result
 
@@ -697,19 +726,20 @@ class CnbComputeProvider:
         quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
 
         async with self.lock:
-            if not is_configured(self.config):
-                self.quota = default_quota()
-                await self._persist_all_locked()
+            config, specs, quota, resources = await self._load_state_locked()
+            if not is_configured(config):
+                quota = default_quota()
+                meta = await self._publish_locked(config, quota, specs, resources)
                 return {
                     "provider_id": PROVIDER_ID,
                     "reconciled": False,
-                    "provider_status": self.meta["status"],
+                    "provider_status": meta["status"],
                     "reason": "unconfigured",
                     "observed_at": utc_now(),
                 }
-            org_slug = self.config["org_slug"]
-            repo = self.config["workspace_repo"]
-            client = self._make_client()
+            org_slug = config["org_slug"]
+            repo = config["workspace_repo"]
+            client = self._make_client(config)
 
         # 1. Fetch authoritative monthly quota & usage from CNB Open API
         try:
@@ -719,9 +749,10 @@ class CnbComputeProvider:
             )
         except CnbApiError as exc:
             async with self.lock:
-                self.quota["status"] = "unknown"
-                self.quota["observed_at"] = utc_now()
-                await self._persist_all_locked()
+                config, specs, quota, resources = await self._load_state_locked()
+                quota["status"] = "unknown"
+                quota["observed_at"] = utc_now()
+                await self._publish_locked(config, quota, specs, resources)
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 CNB 月度额度失败: {exc}", retryable=exc.retryable)
 
@@ -737,7 +768,8 @@ class CnbComputeProvider:
             except CnbApiError as exc:
                 self.sdk.logger.warn(f"CNB list_workspaces error: {exc}", component=PROVIDER_ID)
             async with self.lock:
-                for rid, res in self.resources.items():
+                resources = await self.store.load_resources()
+                for rid, res in resources.items():
                     if res.get("mode") == "build" and res.get("state") in ("creating", "ready", "uncertain") and res.get("provider_instance_ref"):
                         active_builds.append((rid, str(res["provider_instance_ref"])))
 
@@ -751,22 +783,23 @@ class CnbComputeProvider:
             except CnbApiError:
                 pass
 
-        res_changed = False
+        changed_resources: list[dict[str, Any]] = []
         async with self.lock:
-            removed_specs = sync_specs_from_cnb_quota(self.specs, quota_resp)
+            config, specs, _quota, resources = await self._load_state_locked()
+            removed_specs = sync_specs_from_cnb_quota(specs, quota_resp)
             for sid in removed_specs:
                 await self.sdk.storage_delete(record_id=f"spec:{sid}")
-            self.quota = build_quota_from_cnb(quota_resp, volume_resp, self.config, self.specs)
+            quota = build_quota_from_cnb(quota_resp, volume_resp, config, specs)
             if not quota_only:
                 for rid, bst in build_status_map.items():
-                    res = self.resources.get(rid)
+                    res = resources.get(rid)
                     if res and res.get("state") in ("creating", "ready", "uncertain"):
                         if bst in BUILD_TERMINAL_STATES:
                             res["state"] = "released" if bst == "success" else "failed"
                             res["updated_at"] = utc_now()
-                            res_changed = True
+                            changed_resources.append(res)
                 if ws_fetched:
-                    for res in self.resources.values():
+                    for res in resources.values():
                         sn = res.get("provider_instance_ref")
                         if not sn or res.get("mode") == "build":
                             continue
@@ -776,29 +809,31 @@ class CnbComputeProvider:
                             if remote_status == "running" and res.get("state") in ("creating", "uncertain"):
                                 res["state"] = "ready"
                                 res["updated_at"] = utc_now()
-                                res_changed = True
+                                changed_resources.append(res)
                             elif remote_status == "closed" and res.get("state") in ("ready", "creating", "uncertain"):
                                 res["state"] = "released"
                                 res["updated_at"] = utc_now()
                                 self._ephemeral_access.pop(res["resource_id"], None)
-                                res_changed = True
+                                changed_resources.append(res)
                         elif res.get("state") in ("uncertain", "ready", "creating"):
                             res["state"] = "released"
                             res["updated_at"] = utc_now()
                             self._ephemeral_access.pop(res["resource_id"], None)
-                            res_changed = True
-            await self._persist_all_locked()
+                            changed_resources.append(res)
+            meta = await self._publish_locked(
+                config, quota, specs, resources, changed_resources=changed_resources
+            )
             out = {
                 "provider_id": PROVIDER_ID,
                 "reconciled": True,
                 "quota_only": quota_only,
-                "provider_status": self.meta["status"],
-                "quota_status": self.quota["status"],
-                "dimensions": len(self.quota.get("dimensions") or []),
-                "observed_at": self.quota["observed_at"],
+                "provider_status": meta["status"],
+                "quota_status": quota["status"],
+                "dimensions": len(quota.get("dimensions") or []),
+                "observed_at": quota["observed_at"],
             }
 
-        if res_changed:
+        if changed_resources:
             await self._notify_changed("resource")
         await self._notify_changed("quota", "current")
         return out
@@ -814,7 +849,7 @@ async def get_config_schema(_msg: Any) -> dict[str, Any]:
 
 @domain.handler("get_config")
 async def get_config(_msg: Any) -> dict[str, Any]:
-    return provider.get_redacted_config()
+    return await provider.get_redacted_config()
 
 
 @domain.handler("set_config")
@@ -857,23 +892,16 @@ async def reconcile(msg: Any) -> dict[str, Any]:
     return await provider.reconcile(msg.data)
 
 
-@domain.on_observation
-def _on_observation(payload: Any) -> None:
-    if isinstance(payload, dict) and (payload.get("domain") == "web" or payload.get("domain_id") == "web"):
-        if str(payload.get("status") or payload.get("state") or "").lower() == "active":
-            provider._spawn(provider.register_settings_with_ui())
-
-
 async def _on_start() -> None:
     await provider.bootstrap()
 
     async def _post_start() -> None:
-        try:
-            await domain.subscribe_observer()
-        except Exception:  # noqa: BLE001
-            pass
         await provider.register_settings_with_ui()
-        if is_configured(provider.config) and provider.config.get("enabled", True):
+        try:
+            config, _ = await provider.store.load_config(default_config)
+        except StorageReadError:
+            return
+        if is_configured(config) and config.get("enabled", True):
             try:
                 await provider.reconcile({"quota_only": False})
             except DomainExecutionFailed:

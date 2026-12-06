@@ -106,15 +106,15 @@ class ProviderCircleCiTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(self.provider.config["org_slug"], "gh/CurioForges")
-        dim = self.provider.quota["dimensions"][0]
+        self.assertEqual(self.sdk.store["global"]["data"]["org_slug"], "gh/CurioForges")
+        dim = self.sdk.store["current"]["data"]["dimensions"][0]
         self.assertEqual(dim["name"], "circleci_credits")
         self.assertEqual(dim["limit"], 30000.0)
         self.assertEqual(dim["used"], 1250.0)
         self.assertEqual(dim["remaining"], 28750.0)
         self.assertEqual(dim["spec_ids"], ["linux-arm64", "linux-x64", "windows-x64"])
-        self.assertTrue(self.provider.specs["linux-arm64"]["allocatable"])
-        self.assertTrue(self.provider.specs["windows-x64"]["allocatable"])
+        self.assertTrue(self.sdk.store["spec:linux-arm64"]["data"]["allocatable"])
+        self.assertTrue(self.sdk.store["spec:windows-x64"]["data"]["allocatable"])
 
     async def test_trigger_and_cancel_workflow(self):
         await self.provider.set_config(
@@ -144,8 +144,8 @@ class ProviderCircleCiTests(unittest.IsolatedAsyncioTestCase):
         )
         res_id = created["resource_id"]
         self.assertEqual(created["provider_instance_ref"], "pipe-uuid-001")
-        self.provider.resources[res_id]["workflow_id"] = "wf-uuid-001"
-        self.provider.resources[res_id]["state"] = "ready"
+        self.sdk.store[f"res:{res_id}"]["data"]["workflow_id"] = "wf-uuid-001"
+        self.sdk.store[f"res:{res_id}"]["data"]["state"] = "ready"
 
         acc = await self.provider.acquire_access({"resource_id": res_id})
         self.assertEqual(acc["access"]["workflow_id"], "wf-uuid-001")
@@ -157,7 +157,7 @@ class ProviderCircleCiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "releasing")
         self.assertNotIn("op:op-cci-rel1", self.sdk.store)
 
-        del self.provider.resources[res_id]["workflow_id"]
+        del self.sdk.store[f"res:{res_id}"]["data"]["workflow_id"]
         rel = await self.provider.release_resource(release)
         self.assertEqual(rel["state"], "released")
         self.assertTrue(any(c[0] == "cancel_workflow" for client in self.clients for c in client.calls))

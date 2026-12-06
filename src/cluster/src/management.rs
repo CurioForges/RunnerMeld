@@ -8,7 +8,7 @@ use crate::reconciler::{
     normalize_arch, normalize_os, parse_runner_index, redacted_config_json, validate_config_update,
     RunnerRecord,
 };
-use crate::service::{extract_rows, fail, now_iso, ClusterService, OpDedupLookup};
+use crate::service::{extract_rows_strict, fail, now_iso, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
 
@@ -100,7 +100,9 @@ impl ClusterService {
             .storage_query(json!({ "domain": provider_id, "record_id": format!("spec:{spec_id}"), "limit": 1 }))
             .await
             .map_err(|e| fail("provider_unavailable", e.to_string(), true))?;
-        if extract_rows(&spec_check).is_empty() {
+        let spec_rows = extract_rows_strict(&spec_check, &format!("register_runner spec check({provider_id}/{spec_id})"), false)
+            .map_err(|e| fail("storage_error", e, true))?;
+        if spec_rows.is_empty() {
             return Err(fail(
                 "not_found",
                 format!("厂商 '{provider_id}' 中不存在规格 '{spec_id}'"),

@@ -6,7 +6,7 @@
 
 use crate::gitea_client::GiteaRunner;
 use crate::reconciler::RunnerRecord;
-use crate::service::{extract_rows, now_iso, ClusterService};
+use crate::service::{extract_rows_strict, now_iso, ClusterService};
 use atelier_sdk::DomainRequestError;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -262,12 +262,11 @@ impl ClusterService {
                 .storage_query(json!({ "domain": provider_id, "record_id": format!("res:{res_id}"), "limit": 1 }))
                 .await
             {
-                let state = extract_rows(&q)
-                    .first()
-                    .and_then(|r| r.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let state = extract_rows_strict(&q, &format!("poll_res({provider_id}/{res_id})"), false)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|r| r.get("state").and_then(Value::as_str).map(ToString::to_string))
+                    .unwrap_or_default();
                 if state == "ready" {
                     let _ = self
                         .sdk

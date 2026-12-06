@@ -13,7 +13,7 @@ use crate::gitea_client::{
     list_gitea_runners, pause_gitea_runner, GiteaActionJob,
 };
 use crate::reconciler::RunnerRecord;
-use crate::service::{extract_rows, now_iso, ClusterService};
+use crate::service::{extract_rows_strict, now_iso, ClusterService};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::{
@@ -170,7 +170,8 @@ impl ClusterService {
                 }))
                 .await
                 .map_err(|error| error.to_string())?;
-            let Some(row) = extract_rows(&result).pop() else {
+            let rows = extract_rows_strict(&result, &format!("retired_alloc(alloc-{suffix})"), false)?;
+            let Some(row) = rows.into_iter().next() else {
                 continue;
             };
             let allocation: AllocationRecord =

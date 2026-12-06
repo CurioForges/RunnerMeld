@@ -51,24 +51,62 @@ pub fn fail(code: &str, message: impl Into<String>, retryable: bool) -> DomainEx
     }))
 }
 
-pub fn extract_rows(val: &Value) -> Vec<Value> {
-    let raw = val
+/// Strictly extracts JSON object rows from a kernel `storage_query` response (R14).
+/// Distinguishes a valid empty list from malformed payloads, non-object rows, and
+/// (when `require_complete` is true) truncated/paginated collections.
+pub fn extract_rows_strict(val: &Value, context: &str, require_complete: bool) -> Result<Vec<Value>, String> {
+    let arr = val
         .get("records")
         .or_else(|| val.get("rows"))
         .or_else(|| val.get("items"))
-        .and_then(Value::as_array);
-    let Some(arr) = raw else { return Vec::new() };
-    arr.iter()
-        .filter_map(|item| {
-            if let Some(d) = item.get("data").filter(|d| d.is_object()) {
-                Some(d.clone())
-            } else if item.is_object() {
-                Some(item.clone())
-            } else {
-                None
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{context}: 存储查询响应缺少记录数组"))?;
+    if require_complete {
+        if val.get("truncated").and_then(Value::as_bool) == Some(true)
+            || val.get("has_more").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(format!("{context}: 存储查询响应被截断，拒绝按不完整快照决策"));
+        }
+        if let Some(total) = val.get("total").and_then(Value::as_u64) {
+            if (arr.len() as u64) < total {
+                return Err(format!(
+                    "{context}: 存储查询仅返回 {}/{} 条记录，拒绝按不完整快照决策",
+                    arr.len(),
+                    total
+                ));
             }
-        })
-        .collect()
+        }
+    }
+    let mut rows = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = if let Some(data) = item.get("data") {
+            if !data.is_object() {
+                return Err(format!("{context}: 第 {idx} 条记录的 data 字段不是 JSON 对象"));
+            }
+            data.clone()
+        } else if item.is_object() {
+            item.clone()
+        } else {
+            return Err(format!("{context}: 第 {idx} 条记录不是 JSON 对象"));
+        };
+        rows.push(obj);
+    }
+    Ok(rows)
+}
+
+pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
+    val: &Value,
+    context: &str,
+    require_complete: bool,
+) -> Result<Vec<T>, String> {
+    let rows = extract_rows_strict(val, context, require_complete)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.into_iter().enumerate() {
+        let parsed = serde_json::from_value::<T>(row)
+            .map_err(|e| format!("{context}: 第 {idx} 条记录反序列化失败: {e}"))?;
+        out.push(parsed);
+    }
+    Ok(out)
 }
 
 /// Pure non-persistable runtime objects (never a second copy of business state).
@@ -166,16 +204,20 @@ impl ClusterService {
     ///   directly in `store_cluster`.
     pub async fn bootstrap(&self) -> Result<(), DomainRequestError> {
         let _guard = self.state_lock.lock().await;
+        let to_err = |e: String| DomainRequestError {
+            status: "storage_error".into(),
+            data: json!({ "error": e }),
+            message_id: None,
+        };
 
         let cfg_res = self
             .sdk
             .storage_query(json!({ "record_id": "global", "limit": 1 }))
             .await?;
-        let (cfg, has_saved_config) = if let Some(first) = extract_rows(&cfg_res).into_iter().next() {
-            match serde_json::from_value::<ClusterConfig>(first) {
-                Ok(c) => (c, true),
-                Err(_) => (ClusterConfig::default(), false),
-            }
+        let cfg_rows = parse_rows_strict::<ClusterConfig>(&cfg_res, "bootstrap global config", false)
+            .map_err(to_err)?;
+        let (cfg, has_saved_config) = if let Some(saved) = cfg_rows.into_iter().next() {
+            (saved, true)
         } else {
             (ClusterConfig::default(), false)
         };
@@ -190,10 +232,10 @@ impl ClusterService {
                     "limit": u32::MAX,
                 }))
                 .await?;
-            for row in extract_rows(&res) {
-                if let Ok(alloc) = serde_json::from_value::<AllocationRecord>(row) {
-                    open_allocs.insert(alloc.allocation_id.clone(), alloc);
-                }
+            let parsed = parse_rows_strict::<AllocationRecord>(&res, &format!("bootstrap alloc phase={phase}"), true)
+                .map_err(to_err)?;
+            for alloc in parsed {
+                open_allocs.insert(alloc.allocation_id.clone(), alloc);
             }
         }
 
@@ -201,31 +243,31 @@ impl ClusterService {
             .sdk
             .storage_query(json!({ "category": "runner", "limit": u32::MAX }))
             .await?;
-        for row in extract_rows(&runners_res) {
-            if let Ok(mut rec) = serde_json::from_value::<RunnerRecord>(row) {
-                let active_cloud_job = rec.provider_id != "provider_local"
-                    && rec
-                        .active_allocation_id
-                        .as_ref()
-                        .and_then(|id| open_allocs.get(id))
-                        .is_some_and(|allocation| {
-                            allocation.gitea_job_id.is_some()
-                                && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
-                        });
-                if !active_cloud_job
-                    && matches!(
-                        rec.daemon_state.as_str(),
-                        "online_idle" | "online_busy" | "starting" | "draining"
-                    )
-                {
-                    rec.daemon_state = "offline".to_string();
-                    rec.active_allocation_id = None;
-                    rec.updated_at = now_iso();
-                    let _ = self
-                        .sdk
-                        .storage_insert(&format!("runner:{}", rec.runner_id), "runner", json!(rec), true)
-                        .await;
-                }
+        let runners = parse_rows_strict::<RunnerRecord>(&runners_res, "bootstrap runners", true)
+            .map_err(to_err)?;
+        for mut rec in runners {
+            let active_cloud_job = rec.provider_id != "provider_local"
+                && rec
+                    .active_allocation_id
+                    .as_ref()
+                    .and_then(|id| open_allocs.get(id))
+                    .is_some_and(|allocation| {
+                        allocation.gitea_job_id.is_some()
+                            && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
+                    });
+            if !active_cloud_job
+                && matches!(
+                    rec.daemon_state.as_str(),
+                    "online_idle" | "online_busy" | "starting" | "draining"
+                )
+            {
+                rec.daemon_state = "offline".to_string();
+                rec.active_allocation_id = None;
+                rec.updated_at = now_iso();
+                let _ = self
+                    .sdk
+                    .storage_insert(&format!("runner:{}", rec.runner_id), "runner", json!(rec), true)
+                    .await;
             }
         }
 
@@ -249,12 +291,9 @@ impl ClusterService {
             .storage_query(json!({ "record_id": "global", "limit": 1 }))
             .await
             .map_err(|e| fail("storage_error", format!("读取集群配置失败: {e}"), true))?;
-        if let Some(row) = extract_rows(&res).into_iter().next() {
-            serde_json::from_value::<ClusterConfig>(row)
-                .map_err(|e| fail("storage_error", format!("解析集群配置失败: {e}"), false))
-        } else {
-            Ok(ClusterConfig::default())
-        }
+        let mut rows = parse_rows_strict::<ClusterConfig>(&res, "load_config", false)
+            .map_err(|e| fail("storage_error", e, false))?;
+        Ok(rows.pop().unwrap_or_default())
     }
 
     pub async fn load_runner(&self, runner_id: &str) -> Result<Option<RunnerRecord>, DomainExecutionFailed> {
@@ -263,12 +302,9 @@ impl ClusterService {
             .storage_query(json!({ "record_id": format!("runner:{runner_id}"), "limit": 1 }))
             .await
             .map_err(|e| fail("storage_error", format!("读取运行器 {runner_id} 失败: {e}"), true))?;
-        let Some(row) = extract_rows(&res).into_iter().next() else {
-            return Ok(None);
-        };
-        serde_json::from_value::<RunnerRecord>(row)
-            .map(Some)
-            .map_err(|e| fail("storage_error", format!("解析运行器 {runner_id} 失败: {e}"), false))
+        let mut rows = parse_rows_strict::<RunnerRecord>(&res, &format!("load_runner({runner_id})"), false)
+            .map_err(|e| fail("storage_error", e, false))?;
+        Ok(rows.pop())
     }
 
     pub async fn load_all_runners(&self) -> Result<HashMap<String, RunnerRecord>, DomainExecutionFailed> {
@@ -277,11 +313,11 @@ impl ClusterService {
             .storage_query(json!({ "category": "runner", "limit": u32::MAX }))
             .await
             .map_err(|e| fail("storage_error", format!("读取运行器列表失败: {e}"), true))?;
-        let mut map = HashMap::new();
-        for row in extract_rows(&res) {
-            if let Ok(rec) = serde_json::from_value::<RunnerRecord>(row) {
-                map.insert(rec.runner_id.clone(), rec);
-            }
+        let records = parse_rows_strict::<RunnerRecord>(&res, "load_all_runners", true)
+            .map_err(|e| fail("storage_error", e, false))?;
+        let mut map = HashMap::with_capacity(records.len());
+        for rec in records {
+            map.insert(rec.runner_id.clone(), rec);
         }
         Ok(map)
     }
@@ -292,12 +328,9 @@ impl ClusterService {
             .storage_query(json!({ "record_id": format!("alloc:{allocation_id}"), "limit": 1 }))
             .await
             .map_err(|e| fail("storage_error", format!("读取分配记录 {allocation_id} 失败: {e}"), true))?;
-        let Some(row) = extract_rows(&res).into_iter().next() else {
-            return Ok(None);
-        };
-        serde_json::from_value::<AllocationRecord>(row)
-            .map(Some)
-            .map_err(|e| fail("storage_error", format!("解析分配记录 {allocation_id} 失败: {e}"), false))
+        let mut rows = parse_rows_strict::<AllocationRecord>(&res, &format!("load_allocation({allocation_id})"), false)
+            .map_err(|e| fail("storage_error", e, false))?;
+        Ok(rows.pop())
     }
 
     pub async fn load_allocations_by_phases(
@@ -315,11 +348,13 @@ impl ClusterService {
                 }))
                 .await
                 .map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
-            for row in extract_rows(&res) {
-                if let Ok(alloc) = serde_json::from_value::<AllocationRecord>(row) {
-                    out.push(alloc);
-                }
-            }
+            let records = parse_rows_strict::<AllocationRecord>(
+                &res,
+                &format!("load_allocations_by_phases({phase})"),
+                true,
+            )
+            .map_err(|e| fail("storage_error", e, false))?;
+            out.extend(records);
         }
         Ok(out)
     }
@@ -430,7 +465,9 @@ impl ClusterService {
                     true,
                 )
             })?;
-        let Some(row) = extract_rows(&res).into_iter().next() else {
+        let rows = extract_rows_strict(&res, &format!("lookup_op_dedup({op_id})"), false)
+            .map_err(|e| fail("storage_error", e, true))?;
+        let Some(row) = rows.into_iter().next() else {
             return Ok(OpDedupLookup::Miss);
         };
         let stored_action = row.get("action").and_then(Value::as_str).unwrap_or("");
@@ -521,7 +558,10 @@ impl ClusterService {
             }))
             .await
             .ok()?;
-        let row = extract_rows(&res).into_iter().next()?;
+        let row = extract_rows_strict(&res, &format!("read_provider_resource_state({provider_id}/{resource_id})"), false)
+            .ok()?
+            .into_iter()
+            .next()?;
         row.get("state")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
@@ -530,7 +570,7 @@ impl ClusterService {
     pub async fn find_created_resource(
         &self,
         allocation: &AllocationRecord,
-    ) -> Result<Option<Value>, DomainRequestError> {
+    ) -> Result<Option<Value>, String> {
         let result = self
             .sdk
             .storage_query(json!({
@@ -541,7 +581,8 @@ impl ClusterService {
             }))
             .await;
         match result {
-            Ok(rows) => Ok(extract_rows(&rows).pop()),
+            Ok(rows) => extract_rows_strict(&rows, &format!("find_created_resource({})", allocation.allocation_id), false)
+                .map(|mut r| r.pop()),
             Err(err) => {
                 let _ = self
                     .sdk
@@ -551,7 +592,7 @@ impl ClusterService {
                         json!({}),
                     )
                     .await;
-                Err(err)
+                Err(err.to_string())
             }
         }
     }
@@ -731,5 +772,37 @@ impl ClusterService {
             "reconcile_queued": true,
             "provider_id": provider_id,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fi19_strict_storage_readers_reject_malformed_non_object_truncated_and_corrupt_records() {
+        // 1. Valid empty collection succeeds
+        assert!(extract_rows_strict(&json!({"records": []}), "empty", true).unwrap().is_empty());
+
+        // 2. Missing records array fails (never silently treated as empty)
+        assert!(extract_rows_strict(&json!({}), "missing", false).is_err());
+        assert!(extract_rows_strict(&json!({"records": "bad"}), "non_array", false).is_err());
+
+        // 3. Non-object rows fail
+        assert!(extract_rows_strict(&json!({"records": [123]}), "primitive", false).is_err());
+        assert!(extract_rows_strict(&json!({"records": [{"data": "not_obj"}]}), "bad_data", false).is_err());
+
+        // 4. Truncated/paginated full-collection reads fail
+        assert!(extract_rows_strict(&json!({"records": [], "truncated": true}), "trunc", true).is_err());
+        assert!(extract_rows_strict(&json!({"records": [], "has_more": true}), "more", true).is_err());
+        assert!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "short", true).is_err());
+        // Single-record lookup (require_complete = false) allows total > 1
+        assert_eq!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "one", false).unwrap().len(), 1);
+
+        // 5. Corrupt RunnerRecord / ClusterConfig deserialization fails instead of skipping or defaulting
+        let bad_runner = json!({"records": [{"data": {"runner_id": "r1"}}]});
+        assert!(parse_rows_strict::<RunnerRecord>(&bad_runner, "runners", true).is_err());
+        let bad_cfg = json!({"records": [{"data": {"reconcile_interval_seconds": "not_a_number"}}]});
+        assert!(parse_rows_strict::<ClusterConfig>(&bad_cfg, "config", false).is_err());
     }
 }

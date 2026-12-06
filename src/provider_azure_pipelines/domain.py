@@ -1,16 +1,23 @@
-"""Azure Pipelines (Windows / macOS / Linux) compute Provider domain implementing the 10-handler contract."""
+"""Azure Pipelines Multi-OS Compute Provider Domain (`provider_azure_pipelines`).
+
+Exposes Microsoft-hosted Windows (`windows-latest`), Linux (`ubuntu-latest`), and
+macOS (`macOS-latest`) agents via Azure DevOps REST API 7.1, implementing the
+aligned 10-handler compute contract backed directly by `store_provider_azure_pipelines`
+as sole SSOT (zero resident mutable business replicas).
+"""
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import uuid
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from provider_peer_link import create_provider_peer_link
+from provider_store import ProviderStore, StorageReadError
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient
 from .state import (
@@ -31,7 +38,7 @@ from .state import (
 domain = AtelierDomain("provider_azure_pipelines")
 
 
-def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None):
+def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
     raise DomainExecutionFailed(
         {
             "error": {
@@ -44,48 +51,49 @@ def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str
     )
 
 
-def _extract_rows(result: Any) -> list[dict[str, Any]]:
-    if not isinstance(result, dict):
-        return []
-    raw = result.get("records")
-    if raw is None:
-        raw = result.get("rows")
-    if raw is None:
-        raw = result.get("items")
-    if not isinstance(raw, list):
-        return []
-    rows: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        data = item.get("data")
-        rows.append(data if isinstance(data, dict) else item)
-    return rows
+def _sync_quota_thresholds(config: dict[str, Any], quota: dict[str, Any]) -> None:
+    for dim in quota.get("dimensions") or []:
+        if dim.get("name") == "azure_hosted_minutes":
+            dim["soft_limit_remaining"] = int(config["minutes_soft_remaining"])
+            dim["hard_limit_remaining"] = int(config["minutes_hard_remaining"])
+
+
+def _format_redacted_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    values = deepcopy(config)
+    raw_token = str(values.get("api_token") or "")
+    values["api_token"] = ""
+    values["api_token_configured"] = bool(raw_token)
+    values["api_token_hint"] = mask_secret_hint(raw_token)
+    values["spec_capacities"] = [
+        {
+            "spec_id": spec["spec_id"],
+            "vm_image": spec.get("vm_image", "windows-latest"),
+            "capacity": int(spec["capacity"]),
+            "enabled": bool(spec["enabled"]),
+        }
+        for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
+    ]
+    return {"values": values}
 
 
 class AzurePipelinesComputeProvider:
-    """Azure Pipelines multi-OS compute provider backed by `store_provider_azure_pipelines`."""
+    """Azure Pipelines multi-OS compute provider backed directly by `store_provider_azure_pipelines`."""
 
     def __init__(self, sdk_domain: Any, client_factory=AzurePipelinesClient) -> None:
         self.sdk = sdk_domain
+        self.store = ProviderStore(sdk_domain, PROVIDER_ID)
         self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self._client_factory = client_factory
         self.lock = asyncio.Lock()
-        self.config: dict[str, Any] = default_config()
-        self.specs: dict[str, dict[str, Any]] = default_specs()
-        self.quota: dict[str, Any] = default_quota()
-        self.resources: dict[str, dict[str, Any]] = {}
-        self.op_dedup: dict[str, dict[str, Any]] = {}
-        self.meta: dict[str, Any] = {}
         self._ephemeral_access: dict[str, dict[str, Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._quota_recovery: asyncio.Task[Any] | None = None
 
-    def _make_client(self) -> AzurePipelinesClient:
+    def _make_client(self, config: dict[str, Any]) -> AzurePipelinesClient:
         return self._client_factory(
-            self.config["api_base"],
-            self.config["organization"],
-            self.config["api_token"],
+            config["api_base"],
+            config["organization"],
+            config["api_token"],
         )
 
     def _spawn(self, coro) -> asyncio.Task[Any]:
@@ -94,49 +102,64 @@ class AzurePipelinesComputeProvider:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    async def _load_state_locked(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
+        try:
+            config, _ = await self.store.load_config(default_config)
+            specs, _ = await self.store.load_specs(default_specs)
+            quota, _ = await self.store.load_quota(default_quota)
+            resources = await self.store.load_resources()
+            return config, specs, quota, resources
+        except StorageReadError as exc:
+            _fail("storage_error", str(exc), retryable=True)
+            raise  # unreachable
+
+    async def _check_op_dedup_locked(
+        self,
+        op_id: str,
+        action: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        try:
+            status, cached = await self.store.lookup_op_dedup(op_id, action, payload)
+        except StorageReadError as exc:
+            _fail("storage_error", str(exc), retryable=True)
+            return None
+        if status == "hit" and cached is not None:
+            return deepcopy(cached)
+        if status == "conflict":
+            _fail("conflict", f"operation_id '{op_id}' 已被用于不同的操作或参数载荷")
+        return None
+
+    async def _publish_locked(
+        self,
+        config: dict[str, Any],
+        quota: dict[str, Any],
+        specs: dict[str, dict[str, Any]],
+        resources: dict[str, dict[str, Any]],
+        *,
+        write_config: bool = False,
+        changed_resources: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        _sync_quota_thresholds(config, quota)
+        meta = recompute_spec_admission(config, quota, specs, resources)
+        await self.store.publish_supply(
+            config=config if write_config else None,
+            meta=meta,
+            quota=quota,
+            specs=specs,
+            changed_resources=changed_resources,
+        )
+        return meta
+
     async def bootstrap(self) -> None:
         async with self.lock:
-            cfg_rows = _extract_rows(await self.sdk.storage_query(record_id="global"))
-            if cfg_rows:
-                self.config = {**default_config(), **cfg_rows[0]}
-
-            spec_rows = _extract_rows(await self.sdk.storage_query(category="spec"))
-            if spec_rows:
-                self.specs = {str(s["spec_id"]): s for s in spec_rows if isinstance(s.get("spec_id"), str)}
-            else:
-                self.specs = default_specs()
-
-            quota_rows = _extract_rows(await self.sdk.storage_query(record_id="current"))
-            if quota_rows:
-                self.quota = quota_rows[0]
-            else:
-                self.quota = default_quota()
-
-            res_rows = _extract_rows(await self.sdk.storage_query(category="resource"))
-            self.resources = {
-                str(r["resource_id"]): r for r in res_rows if isinstance(r.get("resource_id"), str)
-            }
-
-            op_rows = _extract_rows(await self.sdk.storage_query(category="op_dedup"))
-            self.op_dedup = {
-                str(o["operation_id"]): o for o in op_rows if isinstance(o.get("operation_id"), str)
-            }
-
-            await self._persist_all_locked()
-
-    async def _persist_all_locked(self) -> None:
-        for dim in self.quota.get("dimensions") or []:
-            if dim.get("name") == "azure_hosted_minutes":
-                dim["soft_limit_remaining"] = int(self.config["minutes_soft_remaining"])
-                dim["hard_limit_remaining"] = int(self.config["minutes_hard_remaining"])
-        self.meta = recompute_spec_admission(self.config, self.quota, self.specs, self.resources)
-        await self.sdk.storage_insert("global", "config", self.config, upsert=True)
-        await self.sdk.storage_insert("state", "provider_meta", self.meta, upsert=True)
-        await self.sdk.storage_insert("current", "quota", self.quota, upsert=True)
-        for sid, spec in self.specs.items():
-            await self.sdk.storage_insert(f"spec:{sid}", "spec", spec, upsert=True)
-        for rid, res in self.resources.items():
-            await self.sdk.storage_insert(f"res:{rid}", "resource", res, upsert=True)
+            config, has_cfg = await self.store.load_config(default_config)
+            specs, _ = await self.store.load_specs(default_specs)
+            quota, _ = await self.store.load_quota(default_quota)
+            resources = await self.store.load_resources()
+            await self._publish_locked(config, quota, specs, resources, write_config=not has_cfg)
 
     async def _notify_changed(self, category: str, record_id: str | None = None) -> None:
         try:
@@ -161,22 +184,14 @@ class AzurePipelinesComputeProvider:
     def get_config_schema(self) -> dict[str, Any]:
         return build_settings_schema()
 
-    def get_redacted_config(self) -> dict[str, Any]:
-        values = deepcopy(self.config)
-        raw_token = str(values.get("api_token") or "")
-        values["api_token"] = ""
-        values["api_token_configured"] = bool(raw_token)
-        values["api_token_hint"] = mask_secret_hint(raw_token)
-        values["spec_capacities"] = [
-            {
-                "spec_id": spec["spec_id"],
-                "vm_image": spec.get("vm_image", "windows-latest"),
-                "capacity": int(spec["capacity"]),
-                "enabled": bool(spec["enabled"]),
-            }
-            for spec in sorted(self.specs.values(), key=lambda s: s["spec_id"])
-        ]
-        return {"values": values}
+    async def get_redacted_config(self) -> dict[str, Any]:
+        async with self.lock:
+            try:
+                config, _ = await self.store.load_config(default_config)
+                specs, _ = await self.store.load_specs(default_specs)
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
+            return _format_redacted_config(config, specs)
 
     async def set_config(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
@@ -186,34 +201,36 @@ class AzurePipelinesComputeProvider:
 
         should_reconcile = False
         async with self.lock:
-            if op_id and op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+            cached = await self._check_op_dedup_locked(op_id, "set_config", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
             try:
-                next_cfg, spec_updates = validate_config_update(self.config, values)
+                next_cfg, spec_updates = validate_config_update(config, values)
             except ValueError as exc:
                 _fail("invalid_request", str(exc))
 
+            removed_ids: list[str] = []
             if spec_updates is not None:
                 incoming_ids = {item["spec_id"] for item in spec_updates}
-                removed_ids = [sid for sid in list(self.specs.keys()) if sid not in incoming_ids]
+                removed_ids = [sid for sid in list(specs.keys()) if sid not in incoming_ids]
                 for sid in removed_ids:
-                    if int(self.specs[sid].get("active_count", 0)) > 0:
+                    if int(specs[sid].get("active_count", 0)) > 0:
                         _fail("conflict", f"规格 '{sid}' 仍有活跃资源，无法删除")
                 for sid in removed_ids:
-                    self.specs.pop(sid, None)
-                    await self.sdk.storage_delete(record_id=f"spec:{sid}")
+                    specs.pop(sid, None)
                 now = utc_now()
                 for item in spec_updates:
                     sid = item["spec_id"]
-                    if sid in self.specs:
-                        self.specs[sid]["vm_image"] = item["vm_image"]
-                        self.specs[sid]["capacity"] = item["capacity"]
-                        self.specs[sid]["enabled"] = item["enabled"]
+                    if sid in specs:
+                        specs[sid]["vm_image"] = item["vm_image"]
+                        specs[sid]["capacity"] = item["capacity"]
+                        specs[sid]["enabled"] = item["enabled"]
                     else:
                         sl = sid.lower()
                         os_name = "macos" if "mac" in sl else "windows" if "win" in sl else "linux"
                         arch = "arm64" if "arm" in sl or os_name == "macos" else "x64"
-                        self.specs[sid] = {
+                        specs[sid] = {
                             "spec_id": sid,
                             "display_name": f"Azure Hosted {sid} ({item['vm_image']})",
                             "vm_image": item["vm_image"],
@@ -233,18 +250,16 @@ class AzurePipelinesComputeProvider:
                             "updated_at": now,
                         }
 
-            self.config = next_cfg
-            should_reconcile = is_configured(self.config) and bool(self.config.get("enabled", True))
-            await self._persist_all_locked()
+            should_reconcile = is_configured(next_cfg) and bool(next_cfg.get("enabled", True))
+            for sid in removed_ids:
+                await self.sdk.storage_delete(record_id=f"spec:{sid}")
+            meta = await self._publish_locked(next_cfg, quota, specs, resources, write_config=True)
             result = {
                 "updated": True,
-                "provider_status": self.meta["status"],
-                "values": self.get_redacted_config()["values"],
+                "provider_status": meta["status"],
+                "values": _format_redacted_config(next_cfg, specs)["values"],
             }
-            if op_id:
-                rec = {"operation_id": op_id, "action": "set_config", "result": result, "updated_at": utc_now()}
-                self.op_dedup[op_id] = rec
-                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "set_config", data, result)
 
         if should_reconcile:
             try:
@@ -266,26 +281,27 @@ class AzurePipelinesComputeProvider:
         op_id = str(data.get("operation_id") or "")
 
         async with self.lock:
-            if op_id and op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+            cached = await self._check_op_dedup_locked(op_id, "set_enabled", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
             if spec_id is not None:
                 sid = str(spec_id)
-                if sid not in self.specs:
+                if sid not in specs:
                     _fail("not_found", f"未知算力规格 '{sid}'")
-                self.specs[sid]["enabled"] = enabled
+                specs[sid]["enabled"] = enabled
+                write_cfg = False
             else:
-                self.config["enabled"] = enabled
-            await self._persist_all_locked()
+                config["enabled"] = enabled
+                write_cfg = True
+            meta = await self._publish_locked(config, quota, specs, resources, write_config=write_cfg)
             result = {
                 "provider_id": PROVIDER_ID,
                 "spec_id": spec_id,
                 "enabled": enabled,
-                "provider_status": self.meta["status"],
+                "provider_status": meta["status"],
             }
-            if op_id:
-                rec = {"operation_id": op_id, "action": "set_enabled", "result": result, "updated_at": utc_now()}
-                self.op_dedup[op_id] = rec
-                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "set_enabled", data, result)
 
         await self._notify_changed("spec", f"spec:{spec_id}" if spec_id else "state")
         return result
@@ -300,9 +316,11 @@ class AzurePipelinesComputeProvider:
             _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
 
         async with self.lock:
-            if op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
-            for existing in self.resources.values():
+            cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
+            for existing in resources.values():
                 if existing.get("client_ref") == client_ref and existing.get("state") in ACTIVE_RESOURCE_STATES:
                     return {
                         "resource_id": existing["resource_id"],
@@ -310,13 +328,13 @@ class AzurePipelinesComputeProvider:
                         "state": existing["state"],
                         "idempotent_hit": True,
                     }
-            if spec_id not in self.specs:
+            if spec_id not in specs:
                 _fail("not_found", f"未知算力规格 '{spec_id}'")
-            self.meta = recompute_spec_admission(self.config, self.quota, self.specs, self.resources)
-            spec = self.specs[spec_id]
-            if not self.config.get("enabled", True) or not spec.get("enabled", True):
+            meta = recompute_spec_admission(config, quota, specs, resources)
+            spec = specs[spec_id]
+            if not config.get("enabled", True) or not spec.get("enabled", True):
                 _fail("disabled", f"厂商或规格 '{spec_id}' 已停用")
-            if not is_configured(self.config) or not str(self.config.get("pipeline_id") or "").strip():
+            if not is_configured(config) or not str(config.get("pipeline_id") or "").strip():
                 _fail("disabled", "Azure Pipelines 尚未配置 pipeline_id 或 PAT")
             if not spec.get("allocatable", False):
                 reason = spec.get("allocatable_reason") or spec.get("supply_stage")
@@ -324,7 +342,7 @@ class AzurePipelinesComputeProvider:
                 _fail(code, f"规格 '{spec_id}' 当前不可分配: {reason}")
             if int(spec["active_count"]) >= int(spec["capacity"]):
                 _fail("capacity_unavailable", f"规格 '{spec_id}' 并发容量已达上限", retryable=True)
-            for pool in self.meta.get("shared_pools") or []:
+            for pool in meta.get("shared_pools") or []:
                 if spec_id in (pool.get("spec_ids") or []):
                     occupied = int(pool.get("active", 0)) + int(pool.get("reserved", 0))
                     limit = int(pool.get("limit", 1))
@@ -340,11 +358,11 @@ class AzurePipelinesComputeProvider:
                             },
                         )
 
-            project = self.config["project"]
-            pipe_id = self.config["pipeline_id"]
-            branch = str(self.config.get("default_branch") or "main")
+            project = config["project"]
+            pipe_id = config["pipeline_id"]
+            branch = str(config.get("default_branch") or "main")
             vm_image = str(spec.get("vm_image") or "windows-latest")
-            client = self._make_client()
+            client = self._make_client(config)
 
             res_id = f"azp-{uuid.uuid4().hex[:8]}"
             now = utc_now()
@@ -361,8 +379,8 @@ class AzurePipelinesComputeProvider:
                 "updated_at": now,
                 "last_error": None,
             }
-            self.resources[res_id] = resource
-            await self._persist_all_locked()
+            resources[res_id] = resource
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[resource])
 
         raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
         startup_script = str(data.get("startup_script") or "").strip()
@@ -402,17 +420,21 @@ class AzurePipelinesComputeProvider:
             web_url = str((run.get("_links") or {}).get("web", {}).get("href") or "")
         except AzurePipelinesApiError as exc:
             async with self.lock:
-                if res_id in self.resources:
-                    self.resources[res_id]["state"] = "failed"
-                    self.resources[res_id]["last_error"] = str(exc)
-                    self.resources[res_id]["updated_at"] = utc_now()
-                    await self._persist_all_locked()
+                config, specs, quota, resources = await self._load_state_locked()
+                if res_id in resources:
+                    resources[res_id]["state"] = "failed"
+                    resources[res_id]["last_error"] = str(exc)
+                    resources[res_id]["updated_at"] = utc_now()
+                    await self._publish_locked(
+                        config, quota, specs, resources, changed_resources=[resources[res_id]]
+                    )
             await self._notify_changed("resource", f"res:{res_id}")
             _fail("provider_error", str(exc), retryable=exc.retryable)
 
         initial_state = "ready" if run_state == "inprogress" else "creating"
         async with self.lock:
-            res = self.resources[res_id]
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources[res_id]
             res["provider_instance_ref"] = run_id or None
             res["state"] = initial_state
             res["updated_at"] = utc_now()
@@ -423,16 +445,14 @@ class AzurePipelinesComputeProvider:
                     "vm_image": vm_image,
                     "web_url": web_url,
                 }
-            await self._persist_all_locked()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             result = {
                 "resource_id": res_id,
                 "spec_id": spec_id,
                 "state": initial_state,
                 "provider_instance_ref": run_id or None,
             }
-            rec = {"operation_id": op_id, "action": "create_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "create_resource", data, result)
 
         await self._notify_changed("resource", f"res:{res_id}")
         self.sdk.logger.info(
@@ -444,10 +464,12 @@ class AzurePipelinesComputeProvider:
         return result
 
     async def _poll_run_ready(self, res_id: str, project: str, pipe_id: str, run_id: str, vm_image: str) -> None:
-        client = self._make_client()
+        async with self.lock:
+            config, _ = await self.store.load_config(default_config)
+            client = self._make_client(config)
         for step in range(360):
             async with self.lock:
-                res = self.resources.get(res_id)
+                res = await self.store.load_resource(res_id)
                 if not res or res.get("state") not in ("creating", "ready"):
                     return
                 cur_state = res.get("state")
@@ -457,7 +479,8 @@ class AzurePipelinesComputeProvider:
                 st = str(run.get("state") or "").lower()
                 if st == "inprogress" and cur_state == "creating":
                     async with self.lock:
-                        res = self.resources.get(res_id)
+                        config, specs, quota, resources = await self._load_state_locked()
+                        res = resources.get(res_id)
                         if not res or res.get("state") != "creating":
                             return
                         res["state"] = "ready"
@@ -468,20 +491,21 @@ class AzurePipelinesComputeProvider:
                             "vm_image": vm_image,
                             "web_url": str((run.get("_links") or {}).get("web", {}).get("href") or ""),
                         }
-                        await self._persist_all_locked()
+                        await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                     await self._notify_changed("resource", f"res:{res_id}")
                 elif st == "completed":
                     bres = str(run.get("result") or "").lower()
                     new_state = "released" if bres in ("succeeded", "partiallysucceeded") else "failed"
                     async with self.lock:
-                        res = self.resources.get(res_id)
+                        config, specs, quota, resources = await self._load_state_locked()
+                        res = resources.get(res_id)
                         if not res or res.get("state") not in ("creating", "ready"):
                             return
                         res["state"] = new_state
                         if new_state == "failed":
                             res["last_error"] = f"Azure Pipelines run #{run_id} ended with '{bres or 'failed'}'"
                         res["updated_at"] = utc_now()
-                        await self._persist_all_locked()
+                        await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                     await self._notify_changed("resource", f"res:{res_id}")
                     if new_state == "failed":
                         self.sdk.logger.warn(f"Azure Pipelines run #{run_id} ({res_id}) failed: {bres}", component=PROVIDER_ID)
@@ -498,7 +522,10 @@ class AzurePipelinesComputeProvider:
         res_id = str(data["resource_id"]).strip()
 
         async with self.lock:
-            res = self.resources.get(res_id)
+            try:
+                res = await self.store.load_resource(res_id)
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("state") != "ready":
@@ -527,9 +554,11 @@ class AzurePipelinesComputeProvider:
             _fail("invalid_request", "release_resource 必须提供 operation_id 与 resource_id")
 
         async with self.lock:
-            if op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
-            res = self.resources.get(res_id)
+            cached = await self._check_op_dedup_locked(op_id, "release_resource", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources.get(res_id)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("state") == "released":
@@ -537,16 +566,17 @@ class AzurePipelinesComputeProvider:
             run_id = res.get("provider_instance_ref")
             if res.get("state") == "creating" and not run_id:
                 _fail("resource_not_ready", "Azure 构建尚未返回 ID，暂无法取消", retryable=True)
-            project = self.config["project"]
+            project = config["project"]
+            configured = is_configured(config)
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
             self._ephemeral_access.pop(res_id, None)
-            await self._persist_all_locked()
-            client = self._make_client()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
+            client = self._make_client(config)
 
         release_uncertain_err: str | None = None
         if run_id:
-            if not is_configured(self.config):
+            if not configured:
                 release_uncertain_err = "Azure Pipelines 配置不可用，无法取消构建"
             else:
                 try:
@@ -556,25 +586,25 @@ class AzurePipelinesComputeProvider:
                     release_uncertain_err = str(exc)
 
         async with self.lock:
-            res = self.resources[res_id]
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources[res_id]
             if release_uncertain_err is not None:
                 res["state"] = "uncertain"
                 res["last_error"] = release_uncertain_err
                 res["updated_at"] = utc_now()
-                await self._persist_all_locked()
+                await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                 result = {"resource_id": res_id, "state": "uncertain"}
             else:
                 res["state"] = "released"
                 res["last_error"] = None
                 res["updated_at"] = utc_now()
-                await self._persist_all_locked()
+                await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                 result = {"resource_id": res_id, "state": "released"}
-                rec = {"operation_id": op_id, "action": "release_resource", "result": result, "updated_at": utc_now()}
-                self.op_dedup[op_id] = rec
-                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+                await self.store.record_op_dedup(op_id, "release_resource", data, result)
+            configured = is_configured(config)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if release_uncertain_err is None and is_configured(self.config):
+        if release_uncertain_err is None and configured:
             self._spawn(self._post_release_quota_refresh())
         return result
 
@@ -590,10 +620,15 @@ class AzurePipelinesComputeProvider:
         while True:
             await asyncio.sleep(delay)
             async with self.lock:
+                try:
+                    config, _ = await self.store.load_config(default_config)
+                    quota, _ = await self.store.load_quota(default_quota)
+                except StorageReadError:
+                    return
                 if (
-                    self.quota.get("status") != "unknown"
-                    or not self.config.get("enabled", True)
-                    or not is_configured(self.config)
+                    quota.get("status") != "unknown"
+                    or not config.get("enabled", True)
+                    or not is_configured(config)
                 ):
                     return
             try:
@@ -610,28 +645,27 @@ class AzurePipelinesComputeProvider:
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
         quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
         async with self.lock:
-            if not is_configured(self.config):
-                self.quota = default_quota()
-                await self._persist_all_locked()
+            config, specs, quota, resources = await self._load_state_locked()
+            if not is_configured(config):
+                quota = default_quota()
+                meta = await self._publish_locked(config, quota, specs, resources)
                 return {
                     "provider_id": PROVIDER_ID,
                     "reconciled": False,
-                    "provider_status": self.meta["status"],
+                    "provider_status": meta["status"],
                     "reason": "unconfigured",
                     "observed_at": utc_now(),
                 }
-            project = self.config["project"]
-            pipe_id = str(self.config.get("pipeline_id") or "").strip()
-            client = self._make_client()
+            project = config["project"]
+            pipe_id = str(config.get("pipeline_id") or "").strip()
+            client = self._make_client(config)
 
+        discovered_pipe_id = ""
         if not pipe_id:
             try:
                 pipes = await client.list_pipelines(project)
                 if pipes:
-                    pipe_id = str(pipes[0].get("id") or "").strip()
-                    if pipe_id:
-                        async with self.lock:
-                            self.config["pipeline_id"] = pipe_id
+                    discovered_pipe_id = str(pipes[0].get("id") or "").strip()
             except AzurePipelinesApiError as exc:
                 _fail("provider_error", f"连接 Azure DevOps 获取流水线列表失败: {exc}", retryable=exc.retryable)
 
@@ -642,9 +676,12 @@ class AzurePipelinesComputeProvider:
         except AzurePipelinesApiError as exc:
             network_error = exc.retryable and exc.status_code is None
             async with self.lock:
-                self.quota["status"] = "unknown"
-                self.quota["observed_at"] = utc_now()
-                await self._persist_all_locked()
+                config, specs, quota, resources = await self._load_state_locked()
+                if discovered_pipe_id:
+                    config["pipeline_id"] = discovered_pipe_id
+                quota["status"] = "unknown"
+                quota["observed_at"] = utc_now()
+                await self._publish_locked(config, quota, specs, resources, write_config=bool(discovered_pipe_id))
                 if network_error and (self._quota_recovery is None or self._quota_recovery.done()):
                     self._quota_recovery = self._spawn(self._recover_quota_after_network_failure())
             await self._notify_changed("quota", "current")
@@ -654,8 +691,12 @@ class AzurePipelinesComputeProvider:
             )
 
         builds_by_id = {str(b.get("id")): b for b in builds if b.get("id") is not None}
+        changed_resources: list[dict[str, Any]] = []
         async with self.lock:
-            for res in self.resources.values():
+            config, specs, _quota, resources = await self._load_state_locked()
+            if discovered_pipe_id:
+                config["pipeline_id"] = discovered_pipe_id
+            for res in resources.values():
                 if res.get("state") in ACTIVE_RESOURCE_STATES:
                     ref = str(res.get("provider_instance_ref") or "").strip()
                     if ref and ref in builds_by_id:
@@ -665,15 +706,23 @@ class AzurePipelinesComputeProvider:
                         if bst == "completed":
                             res["state"] = "released" if bres in ("succeeded", "partiallysucceeded", "canceled") else "failed"
                             res["updated_at"] = utc_now()
-            self.quota = build_quota_from_builds(builds, self.config, self.specs, now=now_dt)
-            await self._persist_all_locked()
+                            changed_resources.append(res)
+            quota = build_quota_from_builds(builds, config, specs, now=now_dt)
+            meta = await self._publish_locked(
+                config,
+                quota,
+                specs,
+                resources,
+                write_config=bool(discovered_pipe_id),
+                changed_resources=changed_resources,
+            )
             out = {
                 "provider_id": PROVIDER_ID,
                 "reconciled": True,
                 "quota_only": quota_only,
-                "provider_status": self.meta["status"],
-                "quota_status": self.quota["status"],
-                "observed_at": self.quota["observed_at"],
+                "provider_status": meta["status"],
+                "quota_status": quota["status"],
+                "observed_at": quota["observed_at"],
             }
 
         await self._notify_changed("quota", "current")
@@ -690,7 +739,7 @@ async def get_config_schema(_msg: Any) -> dict[str, Any]:
 
 @domain.handler("get_config")
 async def get_config(_msg: Any) -> dict[str, Any]:
-    return provider.get_redacted_config()
+    return await provider.get_redacted_config()
 
 
 @domain.handler("set_config")
@@ -733,23 +782,16 @@ async def reconcile(msg: Any) -> dict[str, Any]:
     return await provider.reconcile(msg.data)
 
 
-@domain.on_observation
-def _on_observation(payload: Any) -> None:
-    if isinstance(payload, dict) and (payload.get("domain") == "web" or payload.get("domain_id") == "web"):
-        if str(payload.get("status") or payload.get("state") or "").lower() == "active":
-            provider._spawn(provider.register_settings_with_ui())
-
-
 async def _on_start() -> None:
     await provider.bootstrap()
 
     async def _post_start() -> None:
-        try:
-            await domain.subscribe_observer()
-        except Exception:  # noqa: BLE001
-            pass
         await provider.register_settings_with_ui()
-        if is_configured(provider.config) and provider.config.get("enabled", True):
+        try:
+            config, _ = await provider.store.load_config(default_config)
+        except StorageReadError:
+            return
+        if is_configured(config) and config.get("enabled", True):
             try:
                 await provider.reconcile({"quota_only": False})
             except DomainExecutionFailed:

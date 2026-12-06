@@ -9,7 +9,7 @@ use crate::gitea_client::delete_gitea_runner_if_exists;
 use crate::reconciler::{
     normalize_arch, normalize_os, reconcile_runners, RunnerRecord, SharedPoolSnapshot, SpecSupply,
 };
-use crate::service::{extract_rows, fail, now_iso, ClusterService};
+use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -169,7 +169,9 @@ impl ClusterService {
                 .storage_query(json!({ "domain": pid, "record_id": "state", "limit": 1 }))
                 .await
                 .map_err(|e| fail("storage_error", format!("读取厂商 {pid} 元数据失败，中止本轮对账: {e}"), true))?;
-            if let Some(m) = extract_rows(&meta_res).first() {
+            let meta_rows = extract_rows_strict(&meta_res, &format!("read_live_supply state({pid})"), false)
+                .map_err(|e| fail("storage_error", format!("解析厂商 {pid} 元数据失败，中止本轮对账: {e}"), true))?;
+            if let Some(m) = meta_rows.first() {
                 meta_ok = m.get("enabled").and_then(Value::as_bool).unwrap_or(false)
                     && m.get("status").and_then(Value::as_str).unwrap_or("") != "disabled";
                 if let Some(dn) = m.get("display_name").and_then(Value::as_str) {
@@ -481,7 +483,9 @@ impl ClusterService {
         else {
             return;
         };
-        let rows = extract_rows(&res);
+        let Ok(rows) = extract_rows_strict(&res, "retry_pending_runner_cleanups", true) else {
+            return;
+        };
         if rows.is_empty() {
             return;
         }

@@ -108,13 +108,13 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(DomainExecutionFailed):
                 await self.provider.reconcile({"quota_only": True})
             recovery = self.provider._quota_recovery
-            self.assertEqual(self.provider.quota["status"], "unknown")
-            self.assertFalse(self.provider.specs["linux-x64"]["allocatable"])
+            self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
+            self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
             await recovery
         self.assertEqual(reads.await_count, 3)
         self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10])
-        self.assertEqual(self.provider.quota["status"], "authoritative")
-        self.assertTrue(self.provider.specs["linux-x64"]["allocatable"])
+        self.assertEqual(self.sdk.store["current"]["data"]["status"], "authoritative")
+        self.assertTrue(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
 
     async def test_multi_os_quota_and_run_lifecycle(self):
         await self.provider.set_config(
@@ -123,13 +123,13 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
                 "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788"},
             }
         )
-        self.assertEqual(self.provider.config["pipeline_id"], "7")
-        dim = self.provider.quota["dimensions"][0]
+        self.assertEqual(self.sdk.store["global"]["data"]["pipeline_id"], "7")
+        dim = self.sdk.store["current"]["data"]["dimensions"][0]
         self.assertEqual(dim["name"], "azure_hosted_minutes")
         self.assertEqual(dim["used"], 30.0)
         self.assertEqual(dim["remaining"], 1770.0)
-        self.assertTrue(self.provider.specs["windows-x64"]["allocatable"])
-        self.assertTrue(self.provider.specs["macos-arm64"]["allocatable"])
+        self.assertTrue(self.sdk.store["spec:windows-x64"]["data"]["allocatable"])
+        self.assertTrue(self.sdk.store["spec:macos-arm64"]["data"]["allocatable"])
 
         created = await self.provider.create_resource(
             {"operation_id": "op-azp-cr1", "client_ref": "alloc-azp-1", "spec_id": "windows-x64"}
@@ -159,7 +159,7 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             {"operation_id": "op-azp-p1", "client_ref": "alloc-p1", "spec_id": "linux-x64"}
         )
         res_id = first["resource_id"]
-        pools = self.provider.meta.get("shared_pools") or []
+        pools = self.sdk.store["state"]["data"].get("shared_pools") or []
         self.assertEqual(len(pools), 1)
         self.assertEqual(pools[0]["limit"], 1)
         self.assertEqual(pools[0]["active"], 1)
