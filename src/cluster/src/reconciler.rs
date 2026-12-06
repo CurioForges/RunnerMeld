@@ -134,6 +134,7 @@ pub struct SharedPoolSnapshot {
 #[derive(Clone, Debug)]
 pub struct SpecSupply {
     pub provider_id: String,
+    #[allow(dead_code)]
     pub provider_display_name: String,
     pub spec_id: String,
     pub os: String,
@@ -145,6 +146,7 @@ pub struct SpecSupply {
     pub supply_stage: String,
     pub allocatable_reason: Option<String>,
     pub capacity: usize,
+    #[allow(dead_code)]
     pub active_count: usize,
     pub pool_id: Option<String>,
 }
