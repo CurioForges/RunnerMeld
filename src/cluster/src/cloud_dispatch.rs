@@ -1,8 +1,9 @@
-//! Cloud ephemeral runner demand polling, Gitea assignment observation,
-//! startup recovery, retired runner cleanup, and cloud job dispatch.
+//! Event-driven cloud ephemeral runner lifecycle, Gitea assignment observation,
+//! startup recovery, retired runner cleanup, and capacity-driven cloud provisioning (A01).
 //!
-//! Reads and writes authoritative `store_cluster` records directly with zero resident
-//! in-memory business replicas.
+//! Eliminates 5-second Gitea queue polling and expected job-ID pre-binding:
+//! new cloud allocations carry `gitea_job_id: None` and are named `{runner_name}-{alloc_id}`,
+//! while retaining full backward compatibility for legacy `gitea_job_id: Some(...)` records.
 
 use crate::allocation::{
     create_failure_cooldown, ephemeral_runner_already_retired, is_uncertain_create_error,
@@ -10,21 +11,20 @@ use crate::allocation::{
 };
 use crate::gitea_client::{
     build_ephemeral_bootstrap_script, delete_gitea_runner, list_gitea_actions_jobs,
-    list_gitea_runners, pause_gitea_runner, GiteaActionJob,
+    list_gitea_runners, pause_gitea_runner, GiteaActionJob, GiteaRunner,
 };
-use crate::reconciler::RunnerRecord;
 use crate::service::{extract_rows_strict, now_iso, ClusterService};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
 
 impl ClusterService {
-    /// Record Gitea's assignment for one-shot runners before using it for recovery or release.
+    /// Record Gitea's actual assignment for one-shot cloud runners before using it for
+    /// recovery or release (works for both A01 `gitea_job_id: None` and legacy allocations).
     pub async fn observe_gitea_assignments(&self, jobs: &[GiteaActionJob]) -> bool {
         let names: HashMap<_, _> = jobs
             .iter()
@@ -34,7 +34,9 @@ impl ClusterService {
             return true;
         }
         let _guard = self.state_lock.lock().await;
-        let Ok(open_allocs) = self.load_allocations_by_phases(&["requesting", "waiting_capacity", "executing"]).await
+        let Ok(open_allocs) = self
+            .load_allocations_by_phases(&["requesting", "waiting_capacity", "executing"])
+            .await
         else {
             return false;
         };
@@ -42,7 +44,7 @@ impl ClusterService {
             return false;
         };
         for mut alloc in open_allocs {
-            if alloc.gitea_job_id.is_none() || alloc.assigned_gitea_job_id.is_some() {
+            if alloc.provider_id == "provider_local" || alloc.assigned_gitea_job_id.is_some() {
                 continue;
             }
             let Some(name) = alloc.registered_runner_name(runners.get(&alloc.runner_id)) else {
@@ -67,13 +69,12 @@ impl ClusterService {
         let unclosed: Vec<AllocationRecord> = open_allocs
             .into_iter()
             .filter(|a| {
-                if a.session_phase == "uncertain" {
+                if matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain" | "closed") {
                     return false;
                 }
                 let releasing = a.session_phase == "releasing";
-                let needs_job_snapshot = !releasing && a.gitea_job_id.is_some();
+                let needs_job_snapshot = !releasing && a.provider_id != "provider_local";
                 (releasing || a.provider_id != "provider_local")
-                    && a.session_phase != "closed"
                     && needs_job_snapshot == running_job_ids.is_some()
             })
             .collect();
@@ -232,12 +233,16 @@ impl ClusterService {
         Ok(())
     }
 
-    async fn release_idle_cloud_runners(
+    /// Safely pause, re-verify idle, and release idle/excess cloud allocations (A01).
+    pub async fn release_idle_cloud_allocations(
         &self,
         gitea_url: &str,
         admin_token: &str,
         candidates: Vec<(AllocationRecord, String, bool)>,
     ) {
+        if candidates.is_empty() {
+            return;
+        }
         let runners = match list_gitea_runners(gitea_url, admin_token).await {
             Ok(runners) => runners,
             Err(error) => {
@@ -281,55 +286,42 @@ impl ClusterService {
             if running.contains(name.as_str()) {
                 continue;
             }
-            let job_id = allocation.gitea_job_id.expect("cloud demand job");
             let reason = if timed_out {
-                self.runtime.lock().await.failed_job_cooldowns.insert(
-                    (job_id, allocation.provider_id.clone()),
+                self.runtime.lock().await.spec_failure_cooldowns.insert(
+                    (allocation.provider_id.clone(), allocation.spec_id.clone()),
                     tokio::time::Instant::now() + Duration::from_secs(600),
                 );
-                format!("cloud runner received no Gitea assignment for demand #{job_id} within 20m")
+                format!(
+                    "cloud runner {} received no Gitea assignment within 20m",
+                    allocation.allocation_id
+                )
             } else {
-                format!("Gitea demand #{job_id} is gone and the cloud runner has no assignment")
+                format!(
+                    "capacity demand cleared and cloud runner {} has no active assignment",
+                    allocation.allocation_id
+                )
             };
             self.handle_task_finished(&allocation.runner_id, Some(&allocation.allocation_id), &reason)
                 .await;
         }
     }
 
-    pub async fn poll_gitea_cloud_demand(self: &Arc<Self>, recover_jobs: &mut bool) {
-        let Ok(cfg) = self.load_config().await else {
-            return;
-        };
-        let (gitea_url, admin_tok, reg_tok, native_mode) = (
-            cfg.gitea_url,
-            cfg.admin_api_token,
-            cfg.default_registration_token,
-            cfg.runner_mode == "native",
-        );
-        let can_dispatch = native_mode && !reg_tok.trim().is_empty();
-        if admin_tok.trim().is_empty() || (!can_dispatch && !*recover_jobs) {
-            return;
-        }
-
-        let Ok(queued_jobs) = list_gitea_actions_jobs(&gitea_url, &admin_tok, Some("queued")).await else {
-            return;
-        };
-        let Ok(in_progress_jobs) = list_gitea_actions_jobs(&gitea_url, &admin_tok, Some("in_progress")).await else {
-            return;
-        };
-        if !self.observe_gitea_assignments(&in_progress_jobs).await {
+    /// Reconcile existing open cloud allocations against an authoritative Gitea snapshot:
+    /// observe assignments, release completed jobs (with pagination drift protection),
+    /// release failed/retired resources, and expire timed-out unassigned cloud runners.
+    pub async fn reconcile_cloud_allocations_with_gitea(
+        &self,
+        gitea_url: &str,
+        admin_tok: &str,
+        in_progress_jobs: &[GiteaActionJob],
+        gitea_runners: &[GiteaRunner],
+    ) {
+        if !self.observe_gitea_assignments(in_progress_jobs).await {
             return;
         }
-        let running_job_ids: HashSet<_> = in_progress_jobs.iter().map(|job| job.id).collect();
-
-        if *recover_jobs {
-            self.recover_inflight_cloud_allocations(Some(&running_job_ids)).await;
-            *recover_jobs = false;
-            self.request_reconcile();
-        }
-        if !can_dispatch {
-            return;
-        }
+        let running_job_ids: HashSet<u64> = in_progress_jobs.iter().map(|j| j.id).collect();
+        let runners_by_name: HashMap<&str, &GiteaRunner> =
+            gitea_runners.iter().map(|r| (r.name.as_str(), r)).collect();
 
         let Ok(all_runners) = self.load_all_runners().await else {
             return;
@@ -342,7 +334,9 @@ impl ClusterService {
             .map(|a| (a.allocation_id.clone(), a))
             .collect();
 
-        let mut active_cloud_runners = Vec::new();
+        let now_utc = Utc::now();
+        let mut idle_to_release: Vec<(AllocationRecord, String, bool)> = Vec::new();
+
         for r in all_runners.values() {
             if r.provider_id == "provider_local" {
                 continue;
@@ -350,30 +344,41 @@ impl ClusterService {
             let Some(ref alloc_id) = r.active_allocation_id else {
                 continue;
             };
-            let Some(alloc) = open_allocs.get(alloc_id) else {
+            let Some(alloc) = open_allocs.get(alloc_id).cloned() else {
                 continue;
             };
-            if alloc.gitea_job_id.is_some() {
-                active_cloud_runners.push((alloc.clone(), alloc.registered_runner_name(Some(r)), r.labels.clone()));
-            }
-        }
+            let registered_name = alloc.registered_runner_name(Some(r));
 
-        let now_utc = Utc::now();
-        let mut finished_candidates: Vec<(AllocationRecord, Option<String>, u64)> = Vec::new();
-        let mut unobserved_active: Vec<(AllocationRecord, String)> = Vec::new();
-        let mut idle_candidates = Vec::new();
-        for (alloc, registered_name, labels) in active_cloud_runners {
-            let rid = &alloc.runner_id;
-            let pid = &alloc.provider_id;
+            // 1. Assigned job finished (no longer in in_progress) -> verify runner not busy before release
             if let Some(job_id) = alloc.finished_assignment(&running_job_ids) {
-                finished_candidates.push((alloc, registered_name, job_id));
+                if runner_confirms_job_still_busy(registered_name.as_deref(), &runners_by_name) {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!(
+                                "[{}] Gitea job #{job_id} absent from paginated in_progress list, but runner {:?} is still busy; skipping release",
+                                alloc.runner_id, registered_name
+                            ),
+                            json!({}),
+                        )
+                        .await;
+                    continue;
+                }
+                self.handle_task_finished(
+                    &alloc.runner_id,
+                    Some(&alloc.allocation_id),
+                    &format!("gitea job #{job_id} completed"),
+                )
+                .await;
                 continue;
             }
+
+            // 2. Executing without observed assignment yet -> check provider failure, ultra-short retirement, or timeout
             if alloc.assigned_gitea_job_id.is_none() && alloc.session_phase == "executing" {
-                let jid = alloc.gitea_job_id.expect("cloud demand job");
                 let mut failover_reason: Option<String> = None;
                 if let Some(ref res_id) = alloc.resource_id {
-                    if let Some(res_state) = self.read_provider_resource_state(pid, res_id).await {
+                    if let Some(res_state) = self.read_provider_resource_state(&alloc.provider_id, res_id).await {
                         if matches!(res_state.as_str(), "failed" | "released") {
                             failover_reason = Some(format!(
                                 "cloud resource {res_id} ended with '{res_state}' before an assignment was observed"
@@ -382,144 +387,51 @@ impl ClusterService {
                     }
                 }
                 if let Some(reason) = failover_reason {
-                    self.runtime.lock().await.failed_job_cooldowns.insert(
-                        (jid, pid.clone()),
+                    self.runtime.lock().await.spec_failure_cooldowns.insert(
+                        (alloc.provider_id.clone(), alloc.spec_id.clone()),
                         tokio::time::Instant::now() + Duration::from_secs(600),
                     );
                     let _ = self
                         .sdk
-                        .log("WARN", &format!("[{rid}] {reason}; releasing for failover"), json!({}))
+                        .log("WARN", &format!("[{}] {reason}; releasing", alloc.runner_id), json!({}))
                         .await;
-                    self.handle_task_finished(rid, Some(&alloc.allocation_id), &reason).await;
+                    self.handle_task_finished(&alloc.runner_id, Some(&alloc.allocation_id), &reason)
+                        .await;
                 } else if let Some(name) = registered_name {
                     let timed_out = chrono::DateTime::parse_from_rfc3339(&alloc.started_at)
                         .is_ok_and(|started| (now_utc - started.with_timezone(&Utc)).num_seconds() > 1200);
-                    let demand_exists = queued_jobs
-                        .iter()
-                        .any(|job| job.id == jid || job.matches_runner(&labels));
-                    if timed_out || !demand_exists {
-                        idle_candidates.push((alloc, name, timed_out));
-                    } else {
-                        unobserved_active.push((alloc, name));
+                    if timed_out || ephemeral_runner_already_retired(&name, &runners_by_name) {
+                        idle_to_release.push((alloc, name, timed_out));
                     }
                 }
             }
         }
 
-        if !finished_candidates.is_empty() || !unobserved_active.is_empty() {
-            match list_gitea_runners(&gitea_url, &admin_tok).await {
-                Ok(runners) => {
-                    let runners_by_name: HashMap<_, _> =
-                        runners.iter().map(|runner| (runner.name.as_str(), runner)).collect();
-                    for (alloc, registered_name, job_id) in finished_candidates {
-                        if runner_confirms_job_still_busy(registered_name.as_deref(), &runners_by_name) {
-                            let _ = self
-                                .sdk
-                                .log(
-                                    "WARN",
-                                    &format!(
-                                        "[{}] Gitea job #{job_id} absent from paginated in_progress list, but runner {:?} is still busy; skipping release",
-                                        alloc.runner_id, registered_name
-                                    ),
-                                    json!({}),
-                                )
-                                .await;
-                            continue;
-                        }
-                        self.handle_task_finished(
-                            &alloc.runner_id,
-                            Some(&alloc.allocation_id),
-                            &format!("gitea job #{job_id} completed"),
-                        )
-                        .await;
-                    }
-                    for (alloc, name) in unobserved_active {
-                        if ephemeral_runner_already_retired(&name, &runners_by_name) {
-                            idle_candidates.push((alloc, name, false));
-                        }
-                    }
-                }
-                Err(error) => {
-                    let _ = self
-                        .sdk
-                        .log(
-                            "WARN",
-                            &format!("Could not verify Gitea runner busy states before release: {error}"),
-                            json!({}),
-                        )
-                        .await;
-                }
-            }
-        }
-
-        if !idle_candidates.is_empty() {
-            self.release_idle_cloud_runners(&gitea_url, &admin_tok, idle_candidates)
+        if !idle_to_release.is_empty() {
+            self.release_idle_cloud_allocations(gitea_url, admin_tok, idle_to_release)
                 .await;
-        }
-
-        if queued_jobs.is_empty() {
-            return;
-        }
-        let waiting_jobs = queued_jobs;
-
-        // Zero secondary scheduling: no cross-provider priority queue.
-        // Cluster only enforces per-runner concurrency/supply admission (`matrix_state == "idle"`).
-        let mut to_dispatch: Vec<(String, GiteaActionJob)> = Vec::new();
-        {
-            let mut rt = self.runtime.lock().await;
-            let now_inst = tokio::time::Instant::now();
-            rt.failed_job_cooldowns.retain(|_, exp| *exp > now_inst);
-
-            let active_job_ids: HashSet<u64> = open_allocs
-                .values()
-                .filter(|a| !matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed"))
-                .filter_map(|a| a.assigned_gitea_job_id.or(a.gitea_job_id))
-                .collect();
-            let mut claimed_runners: HashSet<String> = HashSet::new();
-
-            for job in waiting_jobs {
-                if active_job_ids.contains(&job.id) {
-                    continue;
-                }
-                let mut candidates: Vec<&RunnerRecord> = all_runners
-                    .values()
-                    .filter(|r| {
-                        r.provider_id != "provider_local"
-                            && r.matrix_state == "idle"
-                            && r.active_allocation_id.is_none()
-                            && !claimed_runners.contains(&r.runner_id)
-                            && !rt
-                                .failed_job_cooldowns
-                                .contains_key(&(job.id, r.provider_id.clone()))
-                            && job.matches_runner(&r.labels)
-                    })
-                    .collect();
-                candidates.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.runner_id.cmp(&b.runner_id)));
-                if let Some(chosen) = candidates.first() {
-                    claimed_runners.insert(chosen.runner_id.clone());
-                    to_dispatch.push((chosen.runner_id.clone(), job));
-                }
-            }
-        }
-
-        for (rid, job) in to_dispatch {
-            let s = self.clone();
-            tokio::spawn(async move {
-                s.dispatch_cloud_job(&rid, job).await;
-            });
         }
     }
 
-    async fn dispatch_cloud_job(&self, runner_id: &str, job: GiteaActionJob) {
+    /// Capacity-driven cloud ephemeral runner provisioning (A01).
+    /// Persists `requesting` Allocation intent (`gitea_job_id: None`, named `{runner_name}-{alloc_id}`)
+    /// BEFORE invoking `provider.create_resource`, and uses spec-level cooldowns on failure.
+    pub async fn start_cloud_capacity_for_runner(&self, runner_id: &str) {
         let (alloc, provider_id, spec_id, os, arch, labels, gitea_url, reg_tok, gitea_name, acquire_timeout) = {
             let _guard = self.state_lock.lock().await;
             let Ok(cfg) = self.load_config().await else {
                 return;
             };
+            if cfg.runner_mode != "native" || cfg.default_registration_token.trim().is_empty() {
+                return;
+            }
             let Ok(Some(mut rec)) = self.load_runner(runner_id).await else {
                 return;
             };
-            if rec.active_allocation_id.is_some() || rec.matrix_state != "idle" {
+            if rec.provider_id == "provider_local"
+                || rec.active_allocation_id.is_some()
+                || !rec.admin_enabled
+            {
                 return;
             }
             if let Ok(open_allocs) = self.load_open_allocations().await {
@@ -531,14 +443,14 @@ impl ClusterService {
             }
             let alloc_id = format!("alloc-{}", &Uuid::new_v4().to_string()[..8]);
             let create_op_id = format!("op-cr-{alloc_id}");
-            let gname = format!("{}-j{}-{alloc_id}", rec.gitea_runner_name, job.id);
+            let gname = format!("{}-{alloc_id}", rec.gitea_runner_name);
             let mut alloc = AllocationRecord {
                 allocation_id: alloc_id.clone(),
                 runner_id: runner_id.to_string(),
                 provider_id: rec.provider_id.clone(),
                 spec_id: rec.spec_id.clone(),
                 resource_id: None,
-                gitea_job_id: Some(job.id),
+                gitea_job_id: None,
                 gitea_runner_name: Some(gname.clone()),
                 assigned_gitea_job_id: None,
                 create_op_id,
@@ -559,16 +471,13 @@ impl ClusterService {
                     .sdk
                     .log(
                         "ERROR",
-                        &format!(
-                            "[{runner_id}] Aborting cloud create_resource for job #{}: failed to persist allocation {alloc_id}",
-                            job.id
-                        ),
+                        &format!("[{runner_id}] Aborting cloud create_resource: failed to persist allocation {alloc_id}"),
                         json!({}),
                     )
                     .await;
                 return;
             }
-            rec.daemon_state = "online_busy".to_string();
+            rec.daemon_state = "starting".to_string();
             rec.matrix_state = "busy".to_string();
             rec.constrained_reason = None;
             rec.active_allocation_id = Some(alloc_id.clone());
@@ -577,17 +486,6 @@ impl ClusterService {
                 alloc.session_phase = "closed".to_string();
                 alloc.finished_at = Some(now_iso());
                 let _ = self.persist_allocation(&alloc).await;
-                let _ = self
-                    .sdk
-                    .log(
-                        "ERROR",
-                        &format!(
-                            "[{runner_id}] Aborting cloud create_resource for job #{}: failed to bind runner to allocation {alloc_id}",
-                            job.id
-                        ),
-                        json!({}),
-                    )
-                    .await;
                 return;
             }
             (
@@ -608,15 +506,11 @@ impl ClusterService {
             .sdk
             .log(
                 "INFO",
-                &format!(
-                    "[{runner_id}] Waiting Gitea job #{} ({}) matched; provisioning ephemeral cloud runner on {provider_id}/{spec_id}",
-                    job.id, job.name
-                ),
+                &format!("[{runner_id}] Capacity delta > 0; provisioning ephemeral cloud runner on {provider_id}/{spec_id} ({gitea_name})"),
                 json!({}),
             )
             .await;
         self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
-        self.request_reconcile();
 
         let startup_script = build_ephemeral_bootstrap_script(&os, &arch);
         let startup_env = json!({
@@ -629,7 +523,7 @@ impl ClusterService {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(acquire_timeout);
         let (resource_id, cooldown, create_uncertain) = loop {
             if let Ok(Some(a)) = self.load_allocation(&alloc.allocation_id).await {
-                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
+                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "unresolved_uncertain" | "closed") {
                     return;
                 }
             }
@@ -664,7 +558,7 @@ impl ClusterService {
                         {
                             let _guard = self.state_lock.lock().await;
                             if let Ok(Some(mut a)) = self.load_allocation(&alloc.allocation_id).await {
-                                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
+                                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "unresolved_uncertain" | "closed") {
                                     return;
                                 }
                                 a.session_phase = "waiting_capacity".to_string();
@@ -681,8 +575,7 @@ impl ClusterService {
                         .log(
                             "WARN",
                             &format!(
-                                "[{runner_id}] cloud create_resource failed for job #{}: {err_text}; provider cooldown {}s (uncertain={uncertain})",
-                                job.id,
+                                "[{runner_id}] cloud create_resource failed on {provider_id}/{spec_id}: {err_text}; spec cooldown {}s (uncertain={uncertain})",
                                 cooldown.as_secs()
                             ),
                             json!({}),
@@ -694,8 +587,8 @@ impl ClusterService {
         };
 
         let Some(res_id) = resource_id else {
-            self.runtime.lock().await.failed_job_cooldowns.insert(
-                (job.id, provider_id.clone()),
+            self.runtime.lock().await.spec_failure_cooldowns.insert(
+                (provider_id.clone(), spec_id.clone()),
                 tokio::time::Instant::now() + cooldown,
             );
             if create_uncertain {
@@ -709,6 +602,7 @@ impl ClusterService {
                 self.handle_task_finished(runner_id, Some(&alloc.allocation_id), "cloud create_resource failed")
                     .await;
             }
+            self.request_reconcile();
             return;
         };
 
@@ -718,6 +612,7 @@ impl ClusterService {
         {
             self.notify_changed("allocation", Some(&format!("alloc:{}", alloc.allocation_id)))
                 .await;
+            self.request_reconcile();
         }
     }
 }

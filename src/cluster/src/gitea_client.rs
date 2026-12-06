@@ -11,14 +11,18 @@ use tokio::{io::AsyncWriteExt, process::Command};
 #[derive(Clone, Debug)]
 pub struct GiteaActionJob {
     pub id: u64,
+    #[allow(dead_code)]
     pub name: String,
     pub labels: Vec<String>,
     #[allow(dead_code)]
     pub status: String,
     pub runner_name: Option<String>,
+    pub owner: String,
+    pub repo_full_name: String,
 }
 
 impl GiteaActionJob {
+    #[allow(dead_code)]
     pub fn matches_runner(&self, labels: &[String]) -> bool {
         !self.labels.is_empty()
             && self
@@ -28,14 +32,15 @@ impl GiteaActionJob {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct GiteaRunner {
     pub id: u64,
     pub name: String,
     pub busy: bool,
     #[serde(default)]
     pub status: String,
-    disabled: bool,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 /// Query Gitea global Actions jobs via `GET /api/v1/admin/actions/jobs` with full pagination.
@@ -176,14 +181,71 @@ pub async fn pause_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) ->
     if runner.disabled {
         return Ok(());
     }
-    let url = format!("{}/api/v1/admin/actions/runners/{}", url.trim().trim_end_matches('/'), runner.id);
+    set_gitea_runner_disabled(url, token, runner.id, true).await
+}
+
+/// Re-enable a paused registered runner so Gitea can assign new jobs to it (A01 local on-demand start).
+pub async fn resume_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) -> Result<(), String> {
+    if !runner.disabled {
+        return Ok(());
+    }
+    set_gitea_runner_disabled(url, token, runner.id, false).await
+}
+
+pub async fn set_gitea_runner_disabled(
+    url: &str,
+    token: &str,
+    runner_id: u64,
+    disabled: bool,
+) -> Result<(), String> {
+    let url = format!("{}/api/v1/admin/actions/runners/{runner_id}", url.trim().trim_end_matches('/'));
+    let payload = if disabled {
+        r#"{"disabled":true}"#
+    } else {
+        r#"{"disabled":false}"#
+    };
     gitea_actions_request(
         &url,
         token.trim(),
-        &["--request", "PATCH", "--header", "Content-Type: application/json", "--data", r#"{"disabled":true}"#],
+        &["--request", "PATCH", "--header", "Content-Type: application/json", "--data", payload],
     )
     .await?;
     Ok(())
+}
+
+/// Extract `(owner, owner/repo)` from Gitea Actions job JSON (`repository.full_name`, `url`, or `html_url`).
+fn extract_job_repo_scope(item: &serde_json::Value) -> (String, String) {
+    if let Some(full) = item
+        .get("repository")
+        .and_then(|r| r.get("full_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.contains('/'))
+    {
+        let owner = full.split('/').next().unwrap_or("").to_string();
+        return (owner, full.to_string());
+    }
+    if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
+        if let Some((_, rest)) = url.split_once("/api/v1/repos/") {
+            let mut parts = rest.split('/');
+            if let (Some(owner), Some(repo)) = (parts.next(), parts.next()) {
+                if !owner.is_empty() && !repo.is_empty() {
+                    return (owner.to_string(), format!("{owner}/{repo}"));
+                }
+            }
+        }
+    }
+    if let Some(html) = item.get("html_url").and_then(|v| v.as_str()) {
+        if let Some((_, rest)) = html.split_once("://") {
+            let mut parts = rest.split('/').skip(1);
+            if let (Some(owner), Some(repo)) = (parts.next(), parts.next()) {
+                if !owner.is_empty() && !repo.is_empty() {
+                    return (owner.to_string(), format!("{owner}/{repo}"));
+                }
+            }
+        }
+    }
+    (String::new(), String::new())
 }
 
 fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> {
@@ -220,12 +282,15 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             .and_then(|v| v.as_str())
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
+        let (owner, repo_full_name) = extract_job_repo_scope(item);
         jobs.push(GiteaActionJob {
             id,
             name,
             labels,
             status,
             runner_name,
+            owner,
+            repo_full_name,
         });
     }
     Ok(jobs)

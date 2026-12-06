@@ -112,7 +112,8 @@ pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
 /// Pure non-persistable runtime objects (never a second copy of business state).
 pub struct ClusterRuntime {
     pub daemons: DaemonManager,
-    pub failed_job_cooldowns: HashMap<(u64, String), tokio::time::Instant>,
+    /// Ephemeral `(provider_id, spec_id)` supply failure cooldowns (A01 — replaces per-job cooldowns).
+    pub spec_failure_cooldowns: HashMap<(String, String), tokio::time::Instant>,
 }
 
 pub enum OpDedupLookup {
@@ -144,7 +145,7 @@ impl ClusterService {
                 sdk,
                 runtime: Mutex::new(ClusterRuntime {
                     daemons: DaemonManager::new(),
-                    failed_job_cooldowns: HashMap::new(),
+                    spec_failure_cooldowns: HashMap::new(),
                 }),
                 state_lock: Mutex::new(()),
                 reconcile_lock: Mutex::new(()),

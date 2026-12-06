@@ -77,6 +77,7 @@ export function formatDomainError(err) {
 
   const statusMap = {
     invalid_request: 400,
+    unauthorized: 401,
     not_found: 404,
     conflict: 409,
     disabled: 409,

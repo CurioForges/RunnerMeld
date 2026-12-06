@@ -351,6 +351,10 @@ impl DaemonManager {
         }
     }
 
+    pub fn is_running(&self, runner_id: &str) -> bool {
+        self.children.contains_key(runner_id)
+    }
+
     pub async fn stop_daemon(&mut self, runner_id: &str) {
         if let Some(mut child) = self.children.remove(runner_id) {
             let _ = child.kill().await;

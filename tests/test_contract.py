@@ -26,6 +26,7 @@ CLUSTER_HANDLERS = {
     "reconcile",
     "register_provider",
     "notify_provider_changed",
+    "handle_gitea_webhook",
 }
 
 PROVIDER_HANDLERS = {

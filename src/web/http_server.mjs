@@ -9,6 +9,22 @@ import http from "node:http";
 import { INDEX_HTML } from "./ui.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_WEBHOOK_BODY_BYTES = 512 * 1024;
+
+async function readRawBody(req, maxBytes = MAX_WEBHOOK_BODY_BYTES) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      const err = new Error(`Webhook 请求体超过 ${Math.floor(maxBytes / 1024)} KiB 限制`);
+      err.httpStatus = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 const HTML_HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
@@ -127,6 +143,29 @@ export class WebHttpServer {
       this.clients.add(res);
       res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
       req.on("close", () => this.clients.delete(res));
+      return;
+    }
+
+    // A01: Gitea System Webhook ingress (server-to-server, authenticated by HMAC-SHA256 in cluster).
+    // Strictly wakes cluster reconcile; never persists webhook payload or mutates resources inline.
+    if (method === "POST" && path === "/api/webhooks/gitea") {
+      const rawBody = await readRawBody(req, MAX_WEBHOOK_BODY_BYTES);
+      const event = String(req.headers["x-gitea-event"] || "").trim();
+      const deliveryId = String(req.headers["x-gitea-delivery"] || "").trim();
+      const signature = String(req.headers["x-gitea-signature"] || "").trim();
+      const out = await this.bridge.forwardCommand(
+        "cluster.handle_gitea_webhook",
+        "HandleGiteaWebhook",
+        {
+          event,
+          delivery_id: deliveryId,
+          signature,
+          raw_body: rawBody,
+        },
+        { injectOperationId: false }
+      );
+      const httpStatus = out.status === 200 && out.body?.accepted ? 202 : out.status;
+      sendJson(res, httpStatus, out.body);
       return;
     }
 

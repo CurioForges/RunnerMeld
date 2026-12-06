@@ -17,6 +17,8 @@ pub struct ClusterConfig {
     pub default_registration_token: String,
     #[serde(default)]
     pub admin_api_token: String,
+    #[serde(default)]
+    pub webhook_secret: String,
     #[serde(default = "default_runner_mode")]
     pub runner_mode: String,
     #[serde(default = "default_runner_binary")]
@@ -48,6 +50,7 @@ impl Default for ClusterConfig {
             gitea_url: "https://git.curioforge.top".to_string(),
             default_registration_token: String::new(),
             admin_api_token: String::new(),
+            webhook_secret: String::new(),
             runner_mode: default_runner_mode(),
             runner_binary: default_runner_binary(),
             default_acquire_timeout_seconds: 300,
@@ -79,6 +82,9 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "admin_api_token": "",
         "admin_api_token_configured": !cfg.admin_api_token.is_empty(),
         "admin_api_token_hint": mask_secret_hint(&cfg.admin_api_token),
+        "webhook_secret": "",
+        "webhook_secret_configured": !cfg.webhook_secret.is_empty(),
+        "webhook_secret_hint": mask_secret_hint(&cfg.webhook_secret),
         "runner_mode": cfg.runner_mode,
         "runner_binary": cfg.runner_binary,
         "default_acquire_timeout_seconds": cfg.default_acquire_timeout_seconds,
@@ -256,6 +262,14 @@ pub fn build_settings_schema() -> Value {
                         "required": false
                     },
                     {
+                        "key": "webhook_secret",
+                        "widget": "secret",
+                        "label": "Gitea System Webhook 验签密钥",
+                        "description": "用于校验 POST /api/webhooks/gitea 的 X-Gitea-Signature (HMAC-SHA256)；回读脱敏、不写日志。",
+                        "placeholder": "输入与 Gitea System Webhook 一致的密钥",
+                        "required": false
+                    },
+                    {
                         "key": "runner_mode",
                         "widget": "select",
                         "label": "守护进程托管模式",
@@ -349,6 +363,16 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
         }
         if !s.is_empty() {
             next.admin_api_token = s.to_string();
+        }
+    }
+
+    if let Some(v) = obj.get("webhook_secret") {
+        let s = v.as_str().map(str::trim).unwrap_or("");
+        if s.len() > 512 {
+            return Err("webhook_secret 长度不能超过 512 字符".to_string());
+        }
+        if !s.is_empty() {
+            next.webhook_secret = s.to_string();
         }
     }
 

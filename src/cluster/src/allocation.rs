@@ -76,7 +76,6 @@ impl AllocationRecord {
     pub fn owns_retired_runner(&self, runner: &GiteaRunner) -> bool {
         self.provider_id != "provider_local"
             && self.session_phase == "closed"
-            && self.gitea_job_id.is_some()
             && self.gitea_runner_name.as_deref() == Some(runner.name.as_str())
     }
 

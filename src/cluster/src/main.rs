@@ -6,6 +6,7 @@
 //! and zero secondary scheduling.
 
 mod allocation;
+mod capacity_solver;
 mod cloud_dispatch;
 mod daemon_manager;
 mod gitea_client;
@@ -123,6 +124,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             async move { s.notify_provider_changed(msg.data).await }
         });
     }
+    {
+        let s = svc.clone();
+        domain.handler("handle_gitea_webhook", "Verify Gitea System Webhook signature and wake reconcile worker (A01)", move |msg| {
+            let s = s.clone();
+            async move { s.handle_gitea_webhook(msg.data).await }
+        });
+    }
 
     // Watch KernelObserver domain lifecycle events serially through a bounded/unbounded channel
     // so stream_id + revision ordering is strictly preserved (fixes R05).
@@ -159,17 +167,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::spawn(async move {
                     let _ = s_bg.ensure_observer_subscribed().await;
                     let _ = s_bg.register_settings_with_ui(None).await;
-                    let mut recover_jobs = s_bg
-                        .load_open_allocations()
-                        .await
-                        .map(|allocs| {
-                            allocs.iter().any(|allocation| {
-                                allocation.provider_id != "provider_local"
-                                    && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
-                                    && allocation.gitea_job_id.is_some()
-                            })
-                        })
-                        .unwrap_or(false);
+                    // A01: Startup recovery for in-flight allocations, pending releases, uncertain
+                    // resources, and retired cloud runners.
                     s_bg.recover_inflight_cloud_allocations(None).await;
                     s_bg.retry_pending_releases_and_uncertain().await;
                     if let Err(error) = s_bg.cleanup_retired_cloud_runners().await {
@@ -177,13 +176,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .log("WARN", &format!("启动清理临时 Gitea runner 失败: {error}"), json!({}))
                             .await;
                     }
-                    // R13: Route initial startup convergence through `reconcile_worker` so
-                    // transient startup failures are retried and never silently dropped.
+                    // Route initial startup convergence through `reconcile_worker` so transient
+                    // startup failures are retried and never silently dropped (R13/A01).
                     s_bg.request_reconcile();
+                    // A01: Pure event-driven capacity discovery — NO periodic Gitea queue polling!
+                    // This loop ONLY retries already-known in-flight release/uncertain obligations
+                    // and wakes `reconcile_worker` if a previous pass ended unconverged.
                     let mut slow_recovery_ticks = 0u64;
                     loop {
                         s_bg.retry_pending_releases_and_uncertain().await;
-                        s_bg.poll_gitea_cloud_demand(&mut recover_jobs).await;
                         slow_recovery_ticks += 1;
                         if s_bg.reconcile_unconverged.load(std::sync::atomic::Ordering::Acquire)
                             && slow_recovery_ticks % 6 == 0
