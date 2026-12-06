@@ -1,8 +1,10 @@
-//! Live provider supply reader and runner reconciliation orchestrator.
+//! Live provider supply reader and target-state runner convergence orchestrator.
+//!
+//! Reads authoritative `store_provider_*` and `store_cluster` records directly per pass
+//! with zero resident business replicas. Persists remote Gitea cleanup obligations bound
+//! to the specific external `gitea_runner_id` BEFORE deleting logical runner records (R06).
 
-use crate::daemon_manager::{
-    cleanup_permanent_runner_identity, read_gitea_runner_numeric_id, runner_work_dir, DaemonManager,
-};
+use crate::daemon_manager::{read_gitea_runner_numeric_id, runner_work_dir, DaemonManager};
 use crate::gitea_client::delete_gitea_runner_if_exists;
 use crate::reconciler::{
     normalize_arch, normalize_os, reconcile_runners, RunnerRecord, SharedPoolSnapshot, SpecSupply,
@@ -19,7 +21,6 @@ pub struct LiveSupplySnapshot {
 }
 
 /// Strictly parses active `provider_*` domain IDs from a `query_runtime` response.
-/// Rejects malformed responses rather than silently treating them as "all providers offline".
 pub(crate) fn parse_active_providers_from_runtime(rt: &Value) -> Result<Vec<String>, String> {
     let mut active_providers = Vec::new();
     if let Some(arr) = rt.get("domains").and_then(Value::as_array) {
@@ -60,7 +61,7 @@ pub(crate) fn parse_active_providers_from_runtime(rt: &Value) -> Result<Vec<Stri
 }
 
 /// Strictly parses a provider's spec query response; rejects malformed/truncated payloads
-/// so a read/parse error can never be mistaken for "all specs deleted".
+/// so a read/parse error can never be mistaken for "all specs deleted" (R01).
 pub(crate) fn parse_provider_specs(
     pid: &str,
     display_name: &str,
@@ -130,9 +131,20 @@ pub(crate) fn parse_provider_specs(
     Ok(out)
 }
 
+/// Removes local `.runner` file inside `dir` ONLY if its numeric ID still matches `expected_gid`,
+/// preventing a delayed cleanup from deleting a newly re-created runner's identity (R06).
+pub(crate) async fn remove_local_runner_identity_in_dir_if_matches(dir: &std::path::Path, expected_gid: u64) {
+    if crate::daemon_manager::read_gitea_runner_numeric_id_in_dir(dir) == Some(expected_gid) {
+        let _ = tokio::fs::remove_file(dir.join(".runner")).await;
+    }
+}
+
+pub(crate) async fn remove_local_runner_identity_if_matches(runner_id: &str, expected_gid: u64) {
+    remove_local_runner_identity_in_dir_if_matches(&runner_work_dir(runner_id), expected_gid).await;
+}
+
 impl ClusterService {
     /// Read authoritative supply status & shared concurrency pools directly from each active `store_provider_*` table.
-    /// Fails explicitly on any runtime, meta, or spec query error so incomplete snapshots can NEVER cause runner deletion.
     pub async fn read_live_supply(&self) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
         let rt = self
             .sdk
@@ -197,7 +209,7 @@ impl ClusterService {
     }
 
     pub async fn run_reconcile(&self) -> Result<Value, DomainExecutionFailed> {
-        let (changed_vec, removed_ids, hard_stop_allocations, total, online, gitea_url, admin_token_for_cleanup, now) = {
+        let (changed_vec, removed_count, hard_stop_allocations, total, online, gitea_url, admin_token_for_cleanup, now) = {
             let _reconcile_guard = self.reconcile_lock.lock().await;
             let snapshot = self.read_live_supply().await?;
             let active_providers = snapshot.active_providers;
@@ -205,198 +217,229 @@ impl ClusterService {
             let shared_pools = snapshot.shared_pools;
             let now = now_iso();
 
-        // Phase 1: Plan auto-creates, scale-downs, and state transitions
-        let (to_create, to_remove, initial_changed, native_mode, runner_bin, gitea_url, default_token) = {
-            let mut st = self.state.lock().await;
-            let cfg_snap = st.config.clone();
-            let outcome = reconcile_runners(
-                &mut st.runners,
-                &active_providers,
-                &supply,
-                &shared_pools,
-                &cfg_snap,
-                &now,
-            );
-            (
-                outcome.to_create,
-                outcome.to_remove,
-                outcome.changed,
-                cfg_snap.runner_mode == "native",
-                cfg_snap.runner_binary,
-                cfg_snap.gitea_url,
-                cfg_snap.default_registration_token,
-            )
-        };
+            // Phase 1: Plan auto-creates, scale-downs, and state transitions on a fresh SSOT snapshot
+            let (to_create, to_remove, initial_changed, native_mode, runner_bin, gitea_url, default_token) = {
+                let _guard = self.state_lock.lock().await;
+                let cfg_snap = self.load_config().await?;
+                let mut runners_snap = self.load_all_runners().await?;
+                let outcome = reconcile_runners(
+                    &mut runners_snap,
+                    &active_providers,
+                    &supply,
+                    &shared_pools,
+                    &cfg_snap,
+                    &now,
+                );
+                (
+                    outcome.to_create,
+                    outcome.to_remove,
+                    outcome.changed,
+                    cfg_snap.runner_mode == "native",
+                    cfg_snap.runner_binary,
+                    cfg_snap.gitea_url,
+                    cfg_snap.default_registration_token,
+                )
+            };
 
-        // Phase 2: Register newly derived logical runners outside the state lock.
-        // Only `provider_local` registers & hosts a persistent local `act_runner` on this machine;
-        // cloud providers execute via on-demand ephemeral cloud `act_runner --ephemeral` instances.
-        let mut created_records: Vec<RunnerRecord> = Vec::new();
-        for mut rec in to_create {
-            let is_local = rec.provider_id == "provider_local";
-            if native_mode && is_local {
-                let already_has_identity = runner_work_dir(&rec.runner_id).join(".runner").exists();
-                if already_has_identity {
-                    rec.registration_state = "registered".to_string();
-                    rec.last_error = None;
-                } else if default_token.trim().is_empty() {
-                    rec.registration_state = "unregistered".to_string();
-                    rec.daemon_state = "offline".to_string();
-                    rec.matrix_state = "offline".to_string();
-                    rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
-                    rec.last_error = Some("请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string());
-                } else {
-                    let tmp_mgr = DaemonManager::new();
-                    match tmp_mgr
-                        .register_native(
-                            &self.sdk,
-                            &runner_bin,
-                            &gitea_url,
-                            &rec.runner_id,
-                            &rec.gitea_runner_name,
-                            &rec.labels,
-                            &default_token,
-                        )
-                        .await
-                    {
-                        Ok(()) => {
-                            rec.registration_state = "registered".to_string();
-                            rec.last_error = None;
-                            let _ = self
-                                .sdk
-                                .log(
-                                    "INFO",
-                                    &format!("Auto-registered local runner {} ({}/{})", rec.runner_id, rec.provider_id, rec.spec_id),
-                                    json!({}),
-                                )
-                                .await;
-                        }
-                        Err(err_msg) => {
-                            rec.registration_state = "failed".to_string();
-                            rec.daemon_state = "error".to_string();
-                            rec.matrix_state = "offline".to_string();
-                            rec.constrained_reason = Some("自动注册失败".to_string());
-                            rec.last_error = Some(err_msg.clone());
-                            let _ = self
-                                .sdk
-                                .log("WARN", &format!("Auto-register {} failed: {err_msg}", rec.runner_id), json!({}))
-                                .await;
+            // Phase 2: Register newly derived local runners outside `state_lock`
+            let mut created_records: Vec<RunnerRecord> = Vec::new();
+            for mut rec in to_create {
+                let is_local = rec.provider_id == "provider_local";
+                if native_mode && is_local {
+                    let already_has_identity = runner_work_dir(&rec.runner_id).join(".runner").exists();
+                    if already_has_identity {
+                        rec.registration_state = "registered".to_string();
+                        rec.last_error = None;
+                    } else if default_token.trim().is_empty() {
+                        rec.registration_state = "unregistered".to_string();
+                        rec.daemon_state = "offline".to_string();
+                        rec.matrix_state = "offline".to_string();
+                        rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
+                        rec.last_error = Some("请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string());
+                    } else {
+                        let tmp_mgr = DaemonManager::new();
+                        match tmp_mgr
+                            .register_native(
+                                &self.sdk,
+                                &runner_bin,
+                                &gitea_url,
+                                &rec.runner_id,
+                                &rec.gitea_runner_name,
+                                &rec.labels,
+                                &default_token,
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                rec.registration_state = "registered".to_string();
+                                rec.last_error = None;
+                                let _ = self
+                                    .sdk
+                                    .log(
+                                        "INFO",
+                                        &format!("Auto-registered local runner {} ({}/{})", rec.runner_id, rec.provider_id, rec.spec_id),
+                                        json!({}),
+                                    )
+                                    .await;
+                            }
+                            Err(err_msg) => {
+                                rec.registration_state = "failed".to_string();
+                                rec.daemon_state = "error".to_string();
+                                rec.matrix_state = "offline".to_string();
+                                rec.constrained_reason = Some("自动注册失败".to_string());
+                                rec.last_error = Some(err_msg.clone());
+                                let _ = self
+                                    .sdk
+                                    .log("WARN", &format!("Auto-register {} failed: {err_msg}", rec.runner_id), json!({}))
+                                    .await;
+                            }
                         }
                     }
+                } else {
+                    rec.registration_state = "registered".to_string();
                 }
-            } else {
-                rec.registration_state = "registered".to_string();
-            }
-            created_records.push(rec);
-        }
-
-        // Phase 3: Commit created/removed runners, evaluate final states, and sync daemons
-        let (changed_vec, removed_ids, hard_stop_allocations, total, online, admin_token_for_cleanup) = {
-            let mut st = self.state.lock().await;
-            let mut changed_ids: HashSet<String> = initial_changed.into_iter().collect();
-            let mut removed_ids: Vec<String> = Vec::new();
-
-            for rec in created_records {
-                if !st.runners.contains_key(&rec.runner_id) {
-                    changed_ids.insert(rec.runner_id.clone());
-                    st.runners.insert(rec.runner_id.clone(), rec);
-                }
+                created_records.push(rec);
             }
 
-            for rid in &to_remove {
-                if let Some(r) = st.runners.get(rid) {
+            // Phase 3: Re-read authoritative `store_cluster`, commit creations/deletions/states, sync daemons
+            let (changed_vec, removed_count, hard_stop_allocations, total, online, admin_token_for_cleanup) = {
+                let _guard = self.state_lock.lock().await;
+                let cfg_snap = self.load_config().await?;
+                let mut runners = self.load_all_runners().await?;
+                let mut changed_ids: HashSet<String> = initial_changed.into_iter().collect();
+                let mut removed_count: usize = 0;
+
+                for rec in created_records {
+                    if !runners.contains_key(&rec.runner_id) {
+                        changed_ids.insert(rec.runner_id.clone());
+                        runners.insert(rec.runner_id.clone(), rec);
+                    }
+                }
+
+                for rid in &to_remove {
+                    let Some(r) = runners.get(rid).cloned() else {
+                        continue;
+                    };
                     if r.active_allocation_id.is_some() || r.daemon_state == "online_busy" {
                         continue;
                     }
-                }
-                st.daemons.stop_daemon(rid).await;
-                if let Err(err) = self
-                    .sdk
-                    .storage_delete(json!({ "record_id": format!("runner:{rid}") }))
-                    .await
-                {
-                    let _ = self
-                        .sdk
-                        .log(
-                            "WARN",
-                            &format!("Failed to delete scaled-down runner {rid} from store_cluster: {err}; keeping record for retry"),
-                            json!({}),
-                        )
-                        .await;
-                    continue;
-                }
-                if st.runners.remove(rid).is_some() {
-                    removed_ids.push(rid.clone());
-                    changed_ids.remove(rid);
-                }
-            }
+                    self.runtime.lock().await.daemons.stop_daemon(rid).await;
 
-            let cfg_snap = st.config.clone();
-            let admin_tok = cfg_snap.admin_api_token.clone();
-            let pass2 = reconcile_runners(
-                &mut st.runners,
-                &active_providers,
-                &supply,
-                &shared_pools,
-                &cfg_snap,
-                &now,
-            );
-            for rid in pass2.changed {
-                changed_ids.insert(rid);
-            }
-            let hard_stop_allocations = pass2.hard_stop_allocations;
-
-            if native_mode {
-                let runner_list: Vec<_> = st
-                    .runners
-                    .values()
-                    .map(|r| {
-                        let should_run = r.provider_id == "provider_local"
-                            && matches!(
-                                r.daemon_state.as_str(),
-                                "online_idle" | "online_busy" | "starting" | "draining"
-                            );
-                        (r.runner_id.clone(), r.labels.clone(), r.os.clone(), r.arch.clone(), should_run)
-                    })
-                    .collect();
-                for (rid, labels, os, arch, should_run) in runner_list {
-                    if let Err(err_msg) = st
-                        .daemons
-                        .sync_daemon(&self.sdk, &runner_bin, &rid, &labels, (&os, &arch), should_run, &self.daemon_tx)
-                        .await
-                    {
-                        if let Some(rec) = st.runners.get_mut(&rid) {
-                            rec.daemon_state = "error".to_string();
-                            rec.matrix_state = "offline".to_string();
-                            rec.constrained_reason = Some("守护进程启动失败".to_string());
-                            rec.last_error = Some(err_msg);
-                            rec.updated_at = now.clone();
-                            changed_ids.insert(rid);
+                    // R06: Persist external Gitea cleanup obligation bound to specific `gitea_runner_id`
+                    // BEFORE deleting `runner:{rid}` so a crash at any point remains recoverable and
+                    // can never delete a newly re-created runner of the same logical ID.
+                    if let Some(gid) = read_gitea_runner_numeric_id(rid) {
+                        if let Err(err) = self
+                            .sdk
+                            .storage_insert(
+                                &format!("cleanup:{gid}"),
+                                "pending_cleanup",
+                                json!({
+                                    "gitea_runner_id": gid,
+                                    "runner_id": rid,
+                                    "gitea_runner_name": r.gitea_runner_name,
+                                    "updated_at": now_iso(),
+                                }),
+                                true,
+                            )
+                            .await
+                        {
+                            let _ = self
+                                .sdk
+                                .log(
+                                    "WARN",
+                                    &format!("Failed to persist cleanup obligation cleanup:{gid} for {rid}: {err}; deferring scale-down"),
+                                    json!({}),
+                                )
+                                .await;
+                            continue;
                         }
                     }
-                }
-            } else {
-                st.daemons.stop_all().await;
-            }
 
-            for rid in &changed_ids {
-                if let Some(rec) = st.runners.get(rid) {
-                    self.persist_runner_strict(rec).await?;
+                    if let Err(err) = self
+                        .sdk
+                        .storage_delete(json!({ "record_id": format!("runner:{rid}") }))
+                        .await
+                    {
+                        let _ = self
+                            .sdk
+                            .log(
+                                "WARN",
+                                &format!("Failed to delete scaled-down runner {rid} from store_cluster: {err}; keeping record for retry"),
+                                json!({}),
+                            )
+                            .await;
+                        continue;
+                    }
+                    runners.remove(rid);
+                    removed_count += 1;
+                    changed_ids.remove(rid);
                 }
-            }
-            let total = st.runners.len();
-            let online = st
-                .runners
-                .values()
-                .filter(|r| matches!(r.matrix_state.as_str(), "idle" | "busy"))
-                .count();
-            let mut changed_vec: Vec<String> = changed_ids.into_iter().collect();
-            changed_vec.sort();
-            (changed_vec, removed_ids, hard_stop_allocations, total, online, admin_tok)
-        };
+
+                let admin_tok = cfg_snap.admin_api_token.clone();
+                let pass2 = reconcile_runners(
+                    &mut runners,
+                    &active_providers,
+                    &supply,
+                    &shared_pools,
+                    &cfg_snap,
+                    &now,
+                );
+                for rid in pass2.changed {
+                    changed_ids.insert(rid);
+                }
+                let hard_stop_allocations = pass2.hard_stop_allocations;
+
+                if native_mode {
+                    let runner_list: Vec<_> = runners
+                        .values()
+                        .map(|r| {
+                            let should_run = r.provider_id == "provider_local"
+                                && matches!(
+                                    r.daemon_state.as_str(),
+                                    "online_idle" | "online_busy" | "starting" | "draining"
+                                );
+                            (r.runner_id.clone(), r.labels.clone(), r.os.clone(), r.arch.clone(), should_run)
+                        })
+                        .collect();
+                    let mut rt = self.runtime.lock().await;
+                    for (rid, labels, os, arch, should_run) in runner_list {
+                        if let Err(err_msg) = rt
+                            .daemons
+                            .sync_daemon(&self.sdk, &runner_bin, &rid, &labels, (&os, &arch), should_run, &self.daemon_tx)
+                            .await
+                        {
+                            if let Some(rec) = runners.get_mut(&rid) {
+                                rec.daemon_state = "error".to_string();
+                                rec.matrix_state = "offline".to_string();
+                                rec.constrained_reason = Some("守护进程启动失败".to_string());
+                                rec.last_error = Some(err_msg);
+                                rec.updated_at = now.clone();
+                                changed_ids.insert(rid);
+                            }
+                        }
+                    }
+                } else {
+                    self.runtime.lock().await.daemons.stop_all().await;
+                }
+
+                for rid in &changed_ids {
+                    if let Some(rec) = runners.get(rid) {
+                        self.persist_runner_strict(rec).await?;
+                    }
+                }
+                let total = runners.len();
+                let online = runners
+                    .values()
+                    .filter(|r| matches!(r.matrix_state.as_str(), "idle" | "busy"))
+                    .count();
+                let mut changed_vec: Vec<String> = changed_ids.into_iter().collect();
+                changed_vec.sort();
+                (changed_vec, removed_count, hard_stop_allocations, total, online, admin_tok)
+            };
             (
                 changed_vec,
-                removed_ids,
+                removed_count,
                 hard_stop_allocations,
                 total,
                 online,
@@ -406,56 +449,15 @@ impl ClusterService {
             )
         };
 
-        // Execute cross-domain hard-limit releases AFTER releasing `reconcile_lock` so provider
-        // callbacks cannot create a circular wait (fixes R04).
+        // Execute cross-domain hard-limit releases AFTER releasing `reconcile_lock` (R04).
         for (rid, alloc_id) in &hard_stop_allocations {
             self.force_release_hard_stop_allocation(rid, alloc_id).await;
         }
 
-        // Clean up remote Gitea runner records & local `.runner` files for permanently scaled-down runners.
-        // On remote cleanup failure, persist a `pending_cleanup` obligation so restarts can retry idempotently (fixes R06).
-        for rid in &removed_ids {
-            match cleanup_permanent_runner_identity(&gitea_url, &admin_token_for_cleanup, rid).await {
-                Ok(Some(gid)) => {
-                    let _ = self
-                        .sdk
-                        .storage_delete(json!({ "record_id": format!("cleanup:{rid}") }))
-                        .await;
-                    let _ = self
-                        .sdk
-                        .log("INFO", &format!("Removed scaled-down runner {rid} from Gitea (id={gid})"), json!({}))
-                        .await;
-                }
-                Ok(None) => {
-                    let _ = self
-                        .sdk
-                        .storage_delete(json!({ "record_id": format!("cleanup:{rid}") }))
-                        .await;
-                }
-                Err(e) => {
-                    if let Some(gid) = read_gitea_runner_numeric_id(rid) {
-                        let _ = self
-                            .sdk
-                            .storage_insert(
-                                &format!("cleanup:{rid}"),
-                                "pending_cleanup",
-                                json!({ "runner_id": rid, "gitea_runner_id": gid, "updated_at": now_iso() }),
-                                true,
-                            )
-                            .await;
-                    }
-                    let _ = self
-                        .sdk
-                        .log("WARN", &format!("Remote Gitea cleanup for {rid} failed: {e}; persisted pending_cleanup for retry"), json!({}))
-                        .await;
-                }
-            }
-        }
-
-        // Retry any previously persisted remote Gitea runner cleanup obligations.
+        // Process all durable `pending_cleanup` obligations (both newly scaled-down and crash-recovered; R06).
         self.retry_pending_runner_cleanups(&gitea_url, &admin_token_for_cleanup).await;
 
-        if !changed_vec.is_empty() || !removed_ids.is_empty() {
+        if !changed_vec.is_empty() || removed_count > 0 {
             self.notify_changed("runner", None).await;
         }
 
@@ -468,10 +470,10 @@ impl ClusterService {
         }))
     }
 
+    /// Executes durable `pending_cleanup` obligations bound to specific external `gitea_runner_id`s.
+    /// Never deletes a runner record that still exists in `store_cluster` with the same `gid` (crash
+    /// between persisting `cleanup:{gid}` and `storage_delete(runner:{rid})` is safely resolved).
     pub async fn retry_pending_runner_cleanups(&self, gitea_url: &str, admin_token: &str) {
-        if gitea_url.trim().is_empty() || admin_token.trim().is_empty() {
-            return;
-        }
         let Ok(res) = self
             .sdk
             .storage_query(json!({ "category": "pending_cleanup", "limit": u32::MAX }))
@@ -479,24 +481,50 @@ impl ClusterService {
         else {
             return;
         };
-        for row in extract_rows(&res) {
-            let Some(rid) = row.get("runner_id").and_then(Value::as_str) else {
-                continue;
-            };
+        let rows = extract_rows(&res);
+        if rows.is_empty() {
+            return;
+        }
+        let Ok(existing_runners) = self.load_all_runners().await else {
+            return;
+        };
+        for row in rows {
             let Some(gid) = row.get("gitea_runner_id").and_then(Value::as_u64) else {
                 continue;
             };
-            if delete_gitea_runner_if_exists(gitea_url, admin_token, gid).await.is_ok() {
-                let _ = tokio::fs::remove_file(runner_work_dir(rid).join(".runner")).await;
-                let _ = self
-                    .sdk
-                    .storage_delete(json!({ "record_id": format!("cleanup:{rid}") }))
-                    .await;
-                let _ = self
-                    .sdk
-                    .log("INFO", &format!("Retried and removed scaled-down runner {rid} from Gitea (id={gid})"), json!({}))
-                    .await;
+            let rid = row.get("runner_id").and_then(Value::as_str).unwrap_or("");
+            // If the logical runner still exists AND still holds this exact `gid`, storage_delete
+            // hadn't completed yet -> skip remote deletion until scale-down deletes the runner.
+            if !rid.is_empty()
+                && existing_runners.contains_key(rid)
+                && read_gitea_runner_numeric_id(rid) == Some(gid)
+            {
+                continue;
             }
+            if !gitea_url.trim().is_empty() && !admin_token.trim().is_empty() {
+                if let Err(err) = delete_gitea_runner_if_exists(gitea_url, admin_token, gid).await {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!("Remote Gitea cleanup for runner #{gid} ({rid}) failed: {err}; will retry"),
+                            json!({}),
+                        )
+                        .await;
+                    continue;
+                }
+            }
+            if !rid.is_empty() {
+                remove_local_runner_identity_if_matches(rid, gid).await;
+            }
+            let _ = self
+                .sdk
+                .storage_delete(json!({ "record_id": format!("cleanup:{gid}") }))
+                .await;
+            let _ = self
+                .sdk
+                .log("INFO", &format!("Completed durable Gitea runner cleanup #{gid} ({rid})"), json!({}))
+                .await;
         }
     }
 }
@@ -507,17 +535,15 @@ mod tests {
 
     #[test]
     fn fi01_fi02_rejects_malformed_runtime_and_truncated_or_invalid_spec_snapshots() {
-        // Missing domains field -> Err (must NOT be interpreted as all providers offline)
         assert!(parse_active_providers_from_runtime(&json!({})).is_err());
         assert!(parse_active_providers_from_runtime(&json!({"domains": "bad"})).is_err());
-
-        // Valid empty array is a legitimate empty runtime
-        assert_eq!(parse_active_providers_from_runtime(&json!({"domains": []})).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_active_providers_from_runtime(&json!({"domains": []})).unwrap(),
+            Vec::<String>::new()
+        );
 
         let empty_pools = HashMap::new();
-        // Missing records/rows/items -> Err
         assert!(parse_provider_specs("provider_cnb", "CNB", true, &empty_pools, &json!({})).is_err());
-        // Truncated snapshot -> Err (cannot delete runners based on incomplete snapshot)
         assert!(parse_provider_specs(
             "provider_cnb",
             "CNB",
@@ -526,7 +552,6 @@ mod tests {
             &json!({"records": [], "has_more": true})
         )
         .is_err());
-        // Missing spec_id -> Err
         assert!(parse_provider_specs(
             "provider_cnb",
             "CNB",
@@ -535,7 +560,6 @@ mod tests {
             &json!({"records": [{"data": {"enabled": true}}]})
         )
         .is_err());
-        // Legitimate empty spec list (real deletion) -> Ok(empty)
         assert!(parse_provider_specs(
             "provider_cnb",
             "CNB",
@@ -545,5 +569,32 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+    }
+
+    #[tokio::test]
+    async fn fi08_local_runner_identity_cleanup_never_deletes_recreated_runner_with_new_gid() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("runnermeld-fi08-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let dot_runner = dir.join(".runner");
+        // Newly recreated runner has gid = 2002
+        tokio::fs::write(&dot_runner, r#"{"id":2002,"name":"rm-recreated"}"#)
+            .await
+            .unwrap();
+
+        // Delayed cleanup for old gid = 1001 MUST NOT delete the recreated `.runner` file
+        remove_local_runner_identity_in_dir_if_matches(&dir, 1001).await;
+        assert!(dot_runner.exists());
+        assert_eq!(
+            crate::daemon_manager::read_gitea_runner_numeric_id_in_dir(&dir),
+            Some(2002)
+        );
+
+        // Cleanup for matching gid = 2002 deletes it
+        remove_local_runner_identity_in_dir_if_matches(&dir, 2002).await;
+        assert!(!dot_runner.exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

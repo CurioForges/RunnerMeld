@@ -1,7 +1,8 @@
 //! Cluster configuration and logical runner CRUD handlers.
 //!
-//! Enforces strict persistence-before-memory-commit (R07) and explicit idempotency
-//! error/conflict handling (R08).
+//! Directly reads and writes authoritative `store_cluster` records under `state_lock`
+//! with zero resident in-memory business replicas (eliminates R07 memory/storage drift)
+//! and supports `in_progress` idempotency reconciliation for external side effects (R08).
 
 use crate::reconciler::{
     normalize_arch, normalize_os, parse_runner_index, redacted_config_json, validate_config_update,
@@ -16,9 +17,9 @@ fn canonical_fingerprint(val: &Value) -> String {
 }
 
 impl ClusterService {
-    pub async fn get_config(&self) -> Value {
-        let st = self.state.lock().await;
-        json!({ "values": redacted_config_json(&st.config) })
+    pub async fn get_config(&self) -> Result<Value, DomainExecutionFailed> {
+        let cfg = self.load_config().await?;
+        Ok(json!({ "values": redacted_config_json(&cfg) }))
     }
 
     pub async fn set_config(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
@@ -27,8 +28,8 @@ impl ClusterService {
         let fp = canonical_fingerprint(values);
 
         let (result, mode_changed) = {
-            let mut st = self.state.lock().await;
-            match self.lookup_op_dedup_locked(&mut st, &op_id, "set_config", &fp).await? {
+            let _guard = self.state_lock.lock().await;
+            match self.lookup_op_dedup(&op_id, "set_config", &fp).await? {
                 OpDedupLookup::Hit(cached) => return Ok(cached),
                 OpDedupLookup::Conflict => {
                     return Err(fail(
@@ -37,21 +38,18 @@ impl ClusterService {
                         false,
                     ));
                 }
-                OpDedupLookup::Miss => {}
+                OpDedupLookup::Miss | OpDedupLookup::InProgress => {}
             }
 
-            let prev_mode = st.config.runner_mode.clone();
-            let next_cfg = validate_config_update(&st.config, values)
+            let current_cfg = self.load_config().await?;
+            let prev_mode = current_cfg.runner_mode.clone();
+            let next_cfg = validate_config_update(&current_cfg, values)
                 .map_err(|e| fail("invalid_request", e, false))?;
             let mode_changed = prev_mode != next_cfg.runner_mode;
 
-            // Persist candidate BEFORE mutating in-memory state (R07).
-            self.persist_config_locked(&next_cfg).await?;
-            st.config = next_cfg;
+            self.persist_config(&next_cfg).await?;
 
-            // `global` is already durably persisted and committed to memory; if derived `meta` fails,
-            // log and continue rather than falsely claiming `global` was rolled back.
-            if let Err(meta_err) = self.persist_meta_locked(&st).await {
+            if let Err(meta_err) = self.persist_meta(&next_cfg).await {
                 let _ = self
                     .sdk
                     .log(
@@ -62,8 +60,8 @@ impl ClusterService {
                     .await;
             }
 
-            let out = json!({ "updated": true, "values": redacted_config_json(&st.config) });
-            self.record_op_dedup_locked(&mut st, &op_id, "set_config", &fp, &out).await?;
+            let out = json!({ "updated": true, "values": redacted_config_json(&next_cfg) });
+            self.record_op_completed(&op_id, "set_config", &fp, &out).await?;
             (out, mode_changed)
         };
 
@@ -135,8 +133,8 @@ impl ClusterService {
         let admin_enabled = data.get("admin_enabled").and_then(Value::as_bool).unwrap_or(true);
 
         let created_ids = {
-            let mut st = self.state.lock().await;
-            match self.lookup_op_dedup_locked(&mut st, &op_id, "register_runner", &fp).await? {
+            let _guard = self.state_lock.lock().await;
+            let resuming_in_progress = match self.lookup_op_dedup(&op_id, "register_runner", &fp).await? {
                 OpDedupLookup::Hit(cached) => return Ok(cached),
                 OpDedupLookup::Conflict => {
                     return Err(fail(
@@ -145,19 +143,24 @@ impl ClusterService {
                         false,
                     ));
                 }
-                OpDedupLookup::Miss => {}
-            }
+                OpDedupLookup::InProgress => true,
+                OpDedupLookup::Miss => false,
+            };
+
+            let cfg = self.load_config().await?;
+            let existing_runners = self.load_all_runners().await?;
 
             let acquire_timeout = data
                 .get("acquire_timeout_seconds")
                 .and_then(Value::as_u64)
-                .unwrap_or(st.config.default_acquire_timeout_seconds);
+                .unwrap_or(cfg.default_acquire_timeout_seconds);
             let max_exec = data
                 .get("max_exec_seconds")
                 .and_then(Value::as_u64)
-                .unwrap_or(st.config.default_max_exec_seconds);
+                .unwrap_or(cfg.default_max_exec_seconds);
 
             let mut to_insert = Vec::new();
+            let mut all_requested_ids = Vec::new();
             for item in raw_runners {
                 let rid = item
                     .get("runner_id")
@@ -168,7 +171,13 @@ impl ClusterService {
                 if rid.is_empty() {
                     return Err(fail("invalid_request", "每个 runner 必须包含非空 runner_id", false));
                 }
-                if st.runners.contains_key(&rid) {
+                all_requested_ids.push(rid.clone());
+                if existing_runners.contains_key(&rid) {
+                    if resuming_in_progress {
+                        // Already persisted during an earlier interrupted attempt of the same operation_id:
+                        // converge without repeating external registration side effects (R08).
+                        continue;
+                    }
                     return Err(fail("conflict", format!("逻辑 Runner '{rid}' 已存在"), false));
                 }
                 let display_name = item
@@ -203,13 +212,11 @@ impl ClusterService {
                 });
             }
 
-            let native_mode = st.config.runner_mode == "native";
-            let runner_bin = st.config.runner_binary.clone();
-            let gitea_url = st.config.gitea_url.clone();
+            let native_mode = cfg.runner_mode == "native";
             let effective_token = if !explicit_token.is_empty() {
                 explicit_token.clone()
             } else {
-                st.config.default_registration_token.clone()
+                cfg.default_registration_token.clone()
             };
             if native_mode && effective_token.is_empty() {
                 return Err(fail(
@@ -219,14 +226,25 @@ impl ClusterService {
                 ));
             }
 
-            let mut ids = Vec::new();
+            // Write `in_progress` marker BEFORE external registration side effects (R08).
+            if !resuming_in_progress {
+                self.mark_op_in_progress(
+                    &op_id,
+                    "register_runner",
+                    &fp,
+                    &json!({ "runner_ids": all_requested_ids }),
+                )
+                .await?;
+            }
+
             for rec in to_insert {
                 if native_mode {
-                    st.daemons
+                    let rt = self.runtime.lock().await;
+                    rt.daemons
                         .register_native(
                             &self.sdk,
-                            &runner_bin,
-                            &gitea_url,
+                            &cfg.runner_binary,
+                            &cfg.gitea_url,
                             &rec.runner_id,
                             &rec.gitea_runner_name,
                             &rec.labels,
@@ -236,13 +254,11 @@ impl ClusterService {
                         .map_err(|e| fail("provider_error", e, false))?;
                 }
                 self.persist_runner_strict(&rec).await?;
-                ids.push(rec.runner_id.clone());
-                st.runners.insert(rec.runner_id.clone(), rec);
             }
 
-            let out = json!({ "registered": true, "runner_ids": ids });
-            self.record_op_dedup_locked(&mut st, &op_id, "register_runner", &fp, &out).await?;
-            ids
+            let out = json!({ "registered": true, "runner_ids": all_requested_ids });
+            self.record_op_completed(&op_id, "register_runner", &fp, &out).await?;
+            all_requested_ids
         };
 
         self.request_reconcile();
@@ -260,12 +276,10 @@ impl ClusterService {
         }
 
         let updated = {
-            let mut st = self.state.lock().await;
-            // Construct and validate a candidate copy; NEVER mutate `st.runners` before persistence succeeds (R07).
-            let mut candidate = st
-                .runners
-                .get(&rid)
-                .cloned()
+            let _guard = self.state_lock.lock().await;
+            let mut candidate = self
+                .load_runner(&rid)
+                .await?
                 .ok_or_else(|| fail("not_found", format!("未找到逻辑 Runner '{rid}'"), false))?;
 
             if let Some(name) = data.get("display_name").and_then(Value::as_str).map(str::trim) {
@@ -294,7 +308,6 @@ impl ClusterService {
             candidate.updated_at = now_iso();
 
             self.persist_runner_strict(&candidate).await?;
-            st.runners.insert(rid.clone(), candidate.clone());
             candidate
         };
 
@@ -309,10 +322,10 @@ impl ClusterService {
         }
 
         {
-            let mut st = self.state.lock().await;
-            let rec = st
-                .runners
-                .get(&rid)
+            let _guard = self.state_lock.lock().await;
+            let rec = self
+                .load_runner(&rid)
+                .await?
                 .ok_or_else(|| fail("not_found", format!("未找到逻辑 Runner '{rid}'"), false))?;
             if !matches!(rec.daemon_state.as_str(), "offline" | "offline_supply" | "error")
                 || rec.active_allocation_id.is_some()
@@ -323,19 +336,15 @@ impl ClusterService {
                     false,
                 ));
             }
-            st.daemons.stop_daemon(&rid).await;
+            self.runtime.lock().await.daemons.stop_daemon(&rid).await;
             self.delete_runner_record_strict(&rid).await?;
-            st.runners.remove(&rid);
         }
 
         self.notify_changed("runner", Some(&format!("runner:{rid}"))).await;
         Ok(json!({ "removed": true, "runner_id": rid }))
     }
 
-    /// Updates `admin_enabled` using candidate-first per-record commit semantics (R07):
-    /// each record is persisted BEFORE updating in-memory state. If a mid-batch write fails,
-    /// already-persisted records stay committed in memory, reconcile is triggered, and the
-    /// error payload explicitly reports `committed_runner_ids` and `failed_runner_id`.
+    /// Updates `admin_enabled` directly against `store_cluster` with explicit per-record commit semantics.
     pub async fn set_runner_enabled(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let Some(enabled) = data.get("enabled").and_then(Value::as_bool) else {
             return Err(fail("invalid_request", "enabled 必须为布尔值", false));
@@ -349,11 +358,11 @@ impl ClusterService {
         }
 
         let (committed, partial_err) = {
-            let mut st = self.state.lock().await;
+            let _guard = self.state_lock.lock().await;
+            let all = self.load_all_runners().await?;
             let now = now_iso();
-            let mut candidates: Vec<RunnerRecord> = st
-                .runners
-                .values()
+            let mut candidates: Vec<RunnerRecord> = all
+                .into_values()
                 .filter(|rec| {
                     if let Some(rid) = rid_opt {
                         rec.runner_id == rid
@@ -363,7 +372,6 @@ impl ClusterService {
                         pid_match && sid_match
                     }
                 })
-                .cloned()
                 .map(|mut rec| {
                     rec.admin_enabled = enabled;
                     rec.updated_at = now.clone();
@@ -380,9 +388,7 @@ impl ClusterService {
             for candidate in candidates {
                 match self.persist_runner_strict(&candidate).await {
                     Ok(()) => {
-                        let rid = candidate.runner_id.clone();
-                        st.runners.insert(rid.clone(), candidate);
-                        committed.push(rid);
+                        committed.push(candidate.runner_id);
                     }
                     Err(err) => {
                         let msg = err.0["error"]["message"]

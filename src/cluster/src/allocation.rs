@@ -1,5 +1,8 @@
 //! Allocation ledger model, pure lifecycle predicates, local task execution,
 //! two-phase release, uncertain creation recovery, and hard-limit forced release.
+//!
+//! Reads and writes authoritative `store_cluster` records directly under `state_lock`
+//! with zero resident in-memory business replicas.
 
 use crate::gitea_client::GiteaRunner;
 use crate::reconciler::RunnerRecord;
@@ -24,8 +27,6 @@ pub fn create_failure_cooldown(error: &DomainRequestError) -> Duration {
     }
 }
 
-/// Returns true when a `create_resource` error cannot prove the provider never created a remote instance
-/// (e.g. local timeout, transport drop, or provider explicitly reporting an uncertain state).
 pub fn is_uncertain_create_error(error: &DomainRequestError) -> bool {
     if error.status == "execution_failed" {
         return error.data["error"]["code"].as_str() == Some("uncertain");
@@ -33,8 +34,6 @@ pub fn is_uncertain_create_error(error: &DomainRequestError) -> bool {
     true
 }
 
-/// Guards against Gitea `in_progress` pagination drift: if the unique ephemeral runner is still
-/// reported as `busy` by Gitea, do NOT treat the missing job ID in a paginated snapshot as finished.
 pub fn runner_confirms_job_still_busy(
     registered_name: Option<&str>,
     runners_by_name: &HashMap<&str, &GiteaRunner>,
@@ -44,8 +43,6 @@ pub fn runner_confirms_job_still_busy(
         .is_some_and(|runner| runner.busy)
 }
 
-/// Detects an ephemeral cloud runner that registered, executed an ultra-short job (< poll interval),
-/// and already exited (`status == "offline"` and `!busy`) while queued demand still exists.
 pub fn ephemeral_runner_already_retired(
     registered_name: &str,
     runners_by_name: &HashMap<&str, &GiteaRunner>,
@@ -87,7 +84,6 @@ impl AllocationRecord {
         if let Some(name) = &self.gitea_runner_name {
             return Some(name.clone());
         }
-        // Allocations created before the unique name was persisted used this format.
         let job_id = self.gitea_job_id?;
         let runner = runner?;
         Some(format!("{}-j{job_id}", runner.gitea_runner_name))
@@ -107,12 +103,10 @@ impl AllocationRecord {
 
 impl ClusterService {
     /// Invoked when a native `act_runner` picks up a Gitea Actions job.
-    /// Executes the on-demand compute session flow: write-ahead allocation ->
-    /// `provider.create_resource` -> wait `ready` -> `provider.acquire_access`.
     pub async fn handle_task_started(&self, runner_id: &str, trigger_line: &str) {
         let (alloc, provider_id, spec_id, acquire_timeout) = {
-            let mut st = self.state.lock().await;
-            let Some(rec) = st.runners.get_mut(runner_id) else {
+            let _guard = self.state_lock.lock().await;
+            let Ok(Some(mut rec)) = self.load_runner(runner_id).await else {
                 return;
             };
             if rec.active_allocation_id.is_some() {
@@ -153,12 +147,9 @@ impl ClusterService {
             rec.daemon_state = "online_busy".to_string();
             rec.matrix_state = "busy".to_string();
             rec.constrained_reason = None;
-            rec.active_allocation_id = Some(alloc_id.clone());
+            rec.active_allocation_id = Some(alloc_id);
             rec.updated_at = now_iso();
-            let rec_snap = rec.clone();
-            st.allocations.insert(alloc_id.clone(), alloc.clone());
-
-            self.persist_runner_best_effort(&rec_snap).await;
+            self.persist_runner_best_effort(&rec).await;
             (alloc, pid, sid, acq_timeout)
         };
 
@@ -174,18 +165,15 @@ impl ClusterService {
             )
             .await;
         self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
-        let _ = self.run_reconcile().await;
+        self.request_reconcile();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(acquire_timeout);
         let mut resource_id: Option<String> = None;
         let mut create_uncertain = false;
         loop {
-            {
-                let st = self.state.lock().await;
-                if let Some(a) = st.allocations.get(&alloc.allocation_id) {
-                    if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
-                        return;
-                    }
+            if let Ok(Some(a)) = self.load_allocation(&alloc.allocation_id).await {
+                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
+                    return;
                 }
             }
 
@@ -218,14 +206,14 @@ impl ClusterService {
                     let is_capacity_wait = err_text.contains("capacity_unavailable");
                     if is_capacity_wait && tokio::time::Instant::now() < deadline {
                         {
-                            let mut st = self.state.lock().await;
-                            if let Some(a) = st.allocations.get_mut(&alloc.allocation_id) {
+                            let _guard = self.state_lock.lock().await;
+                            if let Ok(Some(mut a)) = self.load_allocation(&alloc.allocation_id).await {
                                 if !matches!(
                                     a.session_phase.as_str(),
                                     "waiting_capacity" | "releasing" | "uncertain" | "closed"
                                 ) {
                                     a.session_phase = "waiting_capacity".to_string();
-                                    let _ = self.persist_allocation(a).await;
+                                    let _ = self.persist_allocation(&a).await;
                                 }
                             }
                         }
@@ -263,14 +251,10 @@ impl ClusterService {
             return;
         }
 
-        // Poll store_provider_<id> until resource reaches `ready`
         for _ in 0..40 {
-            {
-                let st = self.state.lock().await;
-                if let Some(a) = st.allocations.get(&alloc.allocation_id) {
-                    if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
-                        break;
-                    }
+            if let Ok(Some(a)) = self.load_allocation(&alloc.allocation_id).await {
+                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
+                    break;
                 }
             }
             if let Ok(q) = self
@@ -295,11 +279,13 @@ impl ClusterService {
                             Some(Duration::from_secs(10)),
                         )
                         .await;
-                    let mut st = self.state.lock().await;
-                    if let Some(a) = st.allocations.get_mut(&alloc.allocation_id) {
-                        if a.session_phase == "requesting" {
-                            a.session_phase = "executing".to_string();
-                            let _ = self.persist_allocation(a).await;
+                    {
+                        let _guard = self.state_lock.lock().await;
+                        if let Ok(Some(mut a)) = self.load_allocation(&alloc.allocation_id).await {
+                            if a.session_phase == "requesting" {
+                                a.session_phase = "executing".to_string();
+                                let _ = self.persist_allocation(&a).await;
+                            }
                         }
                     }
                     let _ = self
@@ -322,7 +308,6 @@ impl ClusterService {
         }
     }
 
-    /// Single transition helper for marking an allocation `uncertain` under the state lock.
     pub async fn mark_allocation_uncertain(&self, allocation: &mut AllocationRecord) -> bool {
         let mut next = allocation.clone();
         next.session_phase = "uncertain".to_string();
@@ -335,7 +320,6 @@ impl ClusterService {
         }
     }
 
-    /// Called under the state lock so a late create receipt and job completion agree on who releases.
     pub async fn prepare_allocation_release(
         &self,
         allocation: &mut AllocationRecord,
@@ -374,14 +358,11 @@ impl ClusterService {
             .await;
         match result {
             Ok(receipt) if receipt.data.get("state").and_then(Value::as_str) == Some("released") => {
-                let mut st = self.state.lock().await;
-                if let Some(current) = st.allocations.get_mut(&allocation.allocation_id) {
-                    let mut closed = current.clone();
-                    closed.session_phase = "closed".to_string();
-                    closed.finished_at = Some(now_iso());
-                    if self.persist_allocation(&closed).await {
-                        *current = closed;
-                    }
+                let _guard = self.state_lock.lock().await;
+                if let Ok(Some(mut current)) = self.load_allocation(&allocation.allocation_id).await {
+                    current.session_phase = "closed".to_string();
+                    current.finished_at = Some(now_iso());
+                    let _ = self.persist_allocation(&current).await;
                 }
             }
             result => {
@@ -402,26 +383,20 @@ impl ClusterService {
         self.notify_changed("allocation", Some(&format!("alloc:{}", allocation.allocation_id))).await;
     }
 
-    /// Binds a create receipt, or hands it to release if the job ended while the request was in flight.
     pub async fn bind_created_resource(&self, allocation_id: &str, resource_id: &str, phase: Option<&str>) -> bool {
         let pending_release = {
-            let mut st = self.state.lock().await;
-            let Some(allocation) = st.allocations.get_mut(allocation_id) else {
+            let _guard = self.state_lock.lock().await;
+            let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
                 return false;
             };
             if matches!(allocation.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
-                self.prepare_allocation_release(allocation, Some(resource_id)).await
+                self.prepare_allocation_release(&mut allocation, Some(resource_id)).await
             } else {
-                let mut next = allocation.clone();
-                next.resource_id = Some(resource_id.to_string());
+                allocation.resource_id = Some(resource_id.to_string());
                 if let Some(phase) = phase {
-                    next.session_phase = phase.to_string();
+                    allocation.session_phase = phase.to_string();
                 }
-                if !self.persist_allocation(&next).await {
-                    return false;
-                }
-                *allocation = next;
-                return true;
+                return self.persist_allocation(&allocation).await;
             }
         };
         if let Some(allocation) = pending_release {
@@ -430,31 +405,29 @@ impl ClusterService {
         false
     }
 
-    /// Transitions an allocation whose `create_resource` timed out / dropped into `uncertain`
-    /// (or straight into `releasing` if the provider already persisted a resource).
     pub async fn handle_uncertain_create_failure(&self, runner_id: &str, allocation_id: &str, reason: &str) {
         let pending_release = {
-            let mut st = self.state.lock().await;
-            if let Some(runner) = st.runners.get_mut(runner_id) {
-                self.detach_runner_allocation(runner, allocation_id).await;
+            let _guard = self.state_lock.lock().await;
+            if let Ok(Some(mut runner)) = self.load_runner(runner_id).await {
+                self.detach_runner_allocation(&mut runner, allocation_id).await;
             }
-            let Some(allocation) = st.allocations.get_mut(allocation_id) else {
+            let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
                 return;
             };
             if matches!(allocation.session_phase.as_str(), "releasing" | "closed") {
                 return;
             }
-            match self.find_created_resource(allocation).await {
+            match self.find_created_resource(&allocation).await {
                 Ok(Some(resource)) => {
                     if let Some(rid) = resource.get("resource_id").and_then(Value::as_str) {
-                        self.prepare_allocation_release(allocation, Some(rid)).await
+                        self.prepare_allocation_release(&mut allocation, Some(rid)).await
                     } else {
-                        let _ = self.mark_allocation_uncertain(allocation).await;
+                        let _ = self.mark_allocation_uncertain(&mut allocation).await;
                         None
                     }
                 }
                 Ok(None) | Err(_) => {
-                    let _ = self.mark_allocation_uncertain(allocation).await;
+                    let _ = self.mark_allocation_uncertain(&mut allocation).await;
                     None
                 }
             }
@@ -487,20 +460,13 @@ impl ClusterService {
             self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
         }
 
-        let _ = self.run_reconcile().await;
+        self.request_reconcile();
         self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
     }
 
-    /// Periodically retries allocations stuck in `releasing` (preserving the same `release_op_id`)
-    /// and reconciles `uncertain` creations against `store_provider_*` until a terminal state is proven.
     pub async fn retry_pending_releases_and_uncertain(&self) {
-        let pending: Vec<AllocationRecord> = {
-            let st = self.state.lock().await;
-            st.allocations
-                .values()
-                .filter(|a| matches!(a.session_phase.as_str(), "releasing" | "uncertain"))
-                .cloned()
-                .collect()
+        let Ok(pending) = self.load_allocations_by_phases(&["releasing", "uncertain"]).await else {
+            return;
         };
         if pending.is_empty() {
             return;
@@ -519,10 +485,10 @@ impl ClusterService {
                 };
                 let recovered_id = recovered.as_ref().and_then(|r| r.get("resource_id")).and_then(Value::as_str);
                 let pending_release = {
-                    let mut st = self.state.lock().await;
-                    match st.allocations.get_mut(&alloc.allocation_id) {
-                        Some(current) if current.session_phase == "releasing" => {
-                            self.prepare_allocation_release(current, recovered_id).await
+                    let _guard = self.state_lock.lock().await;
+                    match self.load_allocation(&alloc.allocation_id).await {
+                        Ok(Some(mut current)) if current.session_phase == "releasing" => {
+                            self.prepare_allocation_release(&mut current, recovered_id).await
                         }
                         _ => None,
                     }
@@ -537,13 +503,13 @@ impl ClusterService {
                 };
                 if let Some(rid) = recovered.as_ref().and_then(|r| r.get("resource_id")).and_then(Value::as_str) {
                     let pending_release = {
-                        let mut st = self.state.lock().await;
-                        if let Some(runner) = st.runners.get_mut(&alloc.runner_id) {
-                            self.detach_runner_allocation(runner, &alloc.allocation_id).await;
+                        let _guard = self.state_lock.lock().await;
+                        if let Ok(Some(mut runner)) = self.load_runner(&alloc.runner_id).await {
+                            self.detach_runner_allocation(&mut runner, &alloc.allocation_id).await;
                         }
-                        match st.allocations.get_mut(&alloc.allocation_id) {
-                            Some(current) if current.session_phase == "uncertain" => {
-                                self.prepare_allocation_release(current, Some(rid)).await
+                        match self.load_allocation(&alloc.allocation_id).await {
+                            Ok(Some(mut current)) if current.session_phase == "uncertain" => {
+                                self.prepare_allocation_release(&mut current, Some(rid)).await
                             }
                             _ => None,
                         }
@@ -564,23 +530,18 @@ impl ClusterService {
                     }
                 } else if alloc.is_uncertain_expired(now, UNCERTAIN_CREATE_GRACE_SECS) {
                     let closed_id = {
-                        let mut st = self.state.lock().await;
-                        if let Some(current) = st.allocations.get_mut(&alloc.allocation_id) {
-                            if current.session_phase == "uncertain" {
-                                let mut closed = current.clone();
-                                closed.session_phase = "closed".to_string();
-                                closed.finished_at = Some(now_iso());
-                                if self.persist_allocation(&closed).await {
-                                    *current = closed;
+                        let _guard = self.state_lock.lock().await;
+                        match self.load_allocation(&alloc.allocation_id).await {
+                            Ok(Some(mut current)) if current.session_phase == "uncertain" => {
+                                current.session_phase = "closed".to_string();
+                                current.finished_at = Some(now_iso());
+                                if self.persist_allocation(&current).await {
                                     Some(alloc.allocation_id.clone())
                                 } else {
                                     None
                                 }
-                            } else {
-                                None
                             }
-                        } else {
-                            None
+                            _ => None,
                         }
                     };
                     if let Some(aid) = closed_id {
@@ -610,11 +571,10 @@ impl ClusterService {
         }
     }
 
-    /// Releases the bound compute resource and reconciles runner back to idle/offline.
     pub async fn handle_task_finished(&self, runner_id: &str, allocation_id: Option<&str>, trigger_line: &str) {
         let release_ctx = {
-            let mut st = self.state.lock().await;
-            let Some(rec) = st.runners.get_mut(runner_id) else {
+            let _guard = self.state_lock.lock().await;
+            let Ok(Some(mut rec)) = self.load_runner(runner_id).await else {
                 return;
             };
             let Some(alloc_id) = rec.active_allocation_id.clone() else {
@@ -623,11 +583,11 @@ impl ClusterService {
             if allocation_id.is_some_and(|expected| expected != alloc_id) {
                 return;
             }
-            self.detach_runner_allocation(rec, &alloc_id).await;
+            self.detach_runner_allocation(&mut rec, &alloc_id).await;
 
-            if let Some(allocation) = st.allocations.get_mut(&alloc_id) {
+            if let Ok(Some(mut allocation)) = self.load_allocation(&alloc_id).await {
                 let recovered = if allocation.resource_id.is_none() && allocation.gitea_job_id.is_some() {
-                    self.find_created_resource(allocation).await
+                    self.find_created_resource(&allocation).await
                 } else {
                     Ok(None)
                 };
@@ -637,7 +597,7 @@ impl ClusterService {
                             .as_ref()
                             .and_then(|row| row.get("resource_id"))
                             .and_then(Value::as_str);
-                        self.prepare_allocation_release(allocation, recovered_id).await
+                        self.prepare_allocation_release(&mut allocation, recovered_id).await
                     }
                     Err(_) => None,
                 }
@@ -661,48 +621,45 @@ impl ClusterService {
             self.release_allocation_resource(allocation).await;
         }
 
-        let _ = self.run_reconcile().await;
+        self.request_reconcile();
         self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
     }
 
-    /// Immediately detaches and releases an active allocation when its provider/spec reaches `hard_limit`.
-    /// Preserves the runner's `offline_supply`/`offline` state and does NOT re-enter `run_reconcile`.
     pub async fn force_release_hard_stop_allocation(&self, runner_id: &str, allocation_id: &str) {
         let pending_release = {
-            let mut st = self.state.lock().await;
-            if let Some(runner) = st.runners.get_mut(runner_id) {
+            let _guard = self.state_lock.lock().await;
+            if let Ok(Some(mut runner)) = self.load_runner(runner_id).await {
                 if runner.active_allocation_id.as_deref() == Some(allocation_id) {
                     runner.active_allocation_id = None;
                     runner.updated_at = now_iso();
-                    let snap = runner.clone();
-                    self.persist_runner_best_effort(&snap).await;
+                    self.persist_runner_best_effort(&runner).await;
                 }
             }
-            let Some(allocation) = st.allocations.get_mut(allocation_id) else {
+            let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
                 return;
             };
             if matches!(allocation.session_phase.as_str(), "releasing" | "closed") {
                 return;
             }
             if allocation.resource_id.is_some() {
-                self.prepare_allocation_release(allocation, None).await
+                self.prepare_allocation_release(&mut allocation, None).await
             } else {
-                match self.find_created_resource(allocation).await {
+                match self.find_created_resource(&allocation).await {
                     Ok(Some(resource)) => {
                         if let Some(rid) = resource.get("resource_id").and_then(Value::as_str) {
-                            self.prepare_allocation_release(allocation, Some(rid)).await
+                            self.prepare_allocation_release(&mut allocation, Some(rid)).await
                         } else {
-                            let _ = self.mark_allocation_uncertain(allocation).await;
+                            let _ = self.mark_allocation_uncertain(&mut allocation).await;
                             None
                         }
                     }
                     Ok(None) if matches!(allocation.session_phase.as_str(), "requesting" | "waiting_capacity") => {
-                        let _ = self.mark_allocation_uncertain(allocation).await;
+                        let _ = self.mark_allocation_uncertain(&mut allocation).await;
                         None
                     }
-                    Ok(None) => self.prepare_allocation_release(allocation, None).await,
+                    Ok(None) => self.prepare_allocation_release(&mut allocation, None).await,
                     Err(_) => {
-                        let _ = self.mark_allocation_uncertain(allocation).await;
+                        let _ = self.mark_allocation_uncertain(&mut allocation).await;
                         None
                     }
                 }

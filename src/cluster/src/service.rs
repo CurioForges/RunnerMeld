@@ -1,9 +1,10 @@
-//! Core `ClusterService` state container, bootstrap recovery, and single-source
-//! kernel storage/notification helpers.
+//! Core `ClusterService` runtime container and direct `store_cluster` SSOT access layer.
 //!
-//! All reads and writes to `store_cluster` (and read-only queries to `store_provider_*`)
-//! flow through this module so error handling, `limit` bounds, and record schemas stay
-//! strictly consistent across handlers and background loops.
+//! Architecture rule (Single Source of Truth):
+//! - `store_cluster` is the sole authoritative store for `config`, `runner`, `allocation`,
+//!   `op_dedup`, and `pending_cleanup` records. NO resident in-memory business replicas are kept.
+//! - `ClusterRuntime` holds ONLY non-persistable process runtime objects (local `act_runner`
+//!   child handles and short-lived failure cooldown timers).
 
 use crate::allocation::AllocationRecord;
 use crate::daemon_manager::{DaemonEvent, DaemonManager};
@@ -26,6 +27,14 @@ use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     Mutex, Notify,
 };
+
+pub const OPEN_ALLOCATION_PHASES: [&str; 5] = [
+    "requesting",
+    "waiting_capacity",
+    "executing",
+    "uncertain",
+    "releasing",
+];
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -62,31 +71,24 @@ pub fn extract_rows(val: &Value) -> Vec<Value> {
         .collect()
 }
 
-pub struct ClusterState {
-    pub config: ClusterConfig,
-    pub runners: HashMap<String, RunnerRecord>,
-    pub allocations: HashMap<String, AllocationRecord>,
-    pub op_dedup: HashMap<String, OpDedupEntry>,
-    pub failed_job_cooldowns: HashMap<(u64, String), tokio::time::Instant>,
+/// Pure non-persistable runtime objects (never a second copy of business state).
+pub struct ClusterRuntime {
     pub daemons: DaemonManager,
-}
-
-#[derive(Clone, Debug)]
-pub struct OpDedupEntry {
-    pub action: String,
-    pub fingerprint: String,
-    pub result: Value,
+    pub failed_job_cooldowns: HashMap<(u64, String), tokio::time::Instant>,
 }
 
 pub enum OpDedupLookup {
     Hit(Value),
+    InProgress,
     Miss,
     Conflict,
 }
 
 pub struct ClusterService {
     pub sdk: AtelierDomain,
-    pub state: Mutex<ClusterState>,
+    pub runtime: Mutex<ClusterRuntime>,
+    /// Serializes read-modify-write mutations against `store_cluster`.
+    pub state_lock: Mutex<()>,
     pub reconcile_lock: Mutex<()>,
     pub reconcile_dirty: AtomicBool,
     pub reconcile_wakeup: Notify,
@@ -100,14 +102,11 @@ impl ClusterService {
         (
             Self {
                 sdk,
-                state: Mutex::new(ClusterState {
-                    config: ClusterConfig::default(),
-                    runners: HashMap::new(),
-                    allocations: HashMap::new(),
-                    op_dedup: HashMap::new(),
-                    failed_job_cooldowns: HashMap::new(),
+                runtime: Mutex::new(ClusterRuntime {
                     daemons: DaemonManager::new(),
+                    failed_job_cooldowns: HashMap::new(),
                 }),
+                state_lock: Mutex::new(()),
                 reconcile_lock: Mutex::new(()),
                 reconcile_dirty: AtomicBool::new(false),
                 reconcile_wakeup: Notify::new(),
@@ -118,54 +117,71 @@ impl ClusterService {
         )
     }
 
-    /// Signals the event-driven reconcile worker to run (coalescing bursts, zero polling).
+    /// Signals the event-driven reconcile worker to run (coalescing bursts, zero steady-state polling).
     pub fn request_reconcile(&self) {
         self.reconcile_dirty.store(true, Ordering::Release);
         self.reconcile_wakeup.notify_one();
     }
 
-    /// Pure event-driven serial reconcile worker: sleeps on `Notify` with zero polling until woken.
+    /// Pure event-driven serial reconcile worker: sleeps on `Notify` until woken.
+    /// If a reconcile pass fails transiently, retains dirty intent and applies bounded backoff
+    /// so an `accepted` reconcile intent is never silently dropped (fixes R03/R04).
     pub async fn run_reconcile_worker(self: Arc<Self>) {
+        let retry_delays_ms = [1000u64, 2000, 4000, 8000];
         loop {
             self.reconcile_wakeup.notified().await;
+            let mut consecutive_failures = 0usize;
             while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
-                if let Err(err) = self.run_reconcile().await {
-                    let _ = self
-                        .sdk
-                        .log(
-                            "WARN",
-                            &format!("Event-driven reconcile failed: {}", err.0),
-                            json!({}),
-                        )
-                        .await;
+                match self.run_reconcile().await {
+                    Ok(_) => {
+                        consecutive_failures = 0;
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .sdk
+                            .log(
+                                "WARN",
+                                &format!("Event-driven reconcile failed (attempt {}): {}", consecutive_failures + 1, err.0),
+                                json!({}),
+                            )
+                            .await;
+                        if consecutive_failures < retry_delays_ms.len() {
+                            let delay = retry_delays_ms[consecutive_failures];
+                            consecutive_failures += 1;
+                            self.reconcile_dirty.store(true, Ordering::Release);
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        } else {
+                            // Bounded retry exhausted; next event or restart will re-trigger.
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// Hydrates authoritative cluster state from `store_cluster`.
-    /// Propagates kernel storage errors for `global`, `allocation`, and `runner` so a transient
-    /// storage failure can never silently overwrite saved configuration or runner identities.
+    /// Startup initialization against `store_cluster`:
+    /// - Ensures initial `global` config exists only when truly absent (never overwrites saved config).
+    /// - Resets non-active-cloud runner daemon states from previous process lifetime back to `offline`
+    ///   directly in `store_cluster`.
     pub async fn bootstrap(&self) -> Result<(), DomainRequestError> {
-        let mut st = self.state.lock().await;
+        let _guard = self.state_lock.lock().await;
 
         let cfg_res = self
             .sdk
             .storage_query(json!({ "record_id": "global", "limit": 1 }))
             .await?;
-        let has_saved_config = if let Some(first) = extract_rows(&cfg_res).into_iter().next() {
-            if let Ok(cfg) = serde_json::from_value::<ClusterConfig>(first) {
-                st.config = cfg;
-                true
-            } else {
-                false
+        let (cfg, has_saved_config) = if let Some(first) = extract_rows(&cfg_res).into_iter().next() {
+            match serde_json::from_value::<ClusterConfig>(first) {
+                Ok(c) => (c, true),
+                Err(_) => (ClusterConfig::default(), false),
             }
         } else {
-            false
+            (ClusterConfig::default(), false)
         };
 
-        // Kernel's storage filter is exact-match. Load each outstanding phase without history.
-        for phase in ["requesting", "waiting_capacity", "executing", "uncertain", "releasing"] {
+        let mut open_allocs: HashMap<String, AllocationRecord> = HashMap::new();
+        for phase in OPEN_ALLOCATION_PHASES {
             let res = self
                 .sdk
                 .storage_query(json!({
@@ -176,7 +192,7 @@ impl ClusterService {
                 .await?;
             for row in extract_rows(&res) {
                 if let Ok(alloc) = serde_json::from_value::<AllocationRecord>(row) {
-                    st.allocations.insert(alloc.allocation_id.clone(), alloc);
+                    open_allocs.insert(alloc.allocation_id.clone(), alloc);
                 }
             }
         }
@@ -191,12 +207,11 @@ impl ClusterService {
                     && rec
                         .active_allocation_id
                         .as_ref()
-                        .and_then(|id| st.allocations.get(id))
+                        .and_then(|id| open_allocs.get(id))
                         .is_some_and(|allocation| {
                             allocation.gitea_job_id.is_some()
                                 && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
                         });
-                // A cloud job can outlive Cluster. Keep its binding until Gitea can be queried.
                 if !active_cloud_job
                     && matches!(
                         rec.daemon_state.as_str(),
@@ -205,57 +220,118 @@ impl ClusterService {
                 {
                     rec.daemon_state = "offline".to_string();
                     rec.active_allocation_id = None;
-                }
-                st.runners.insert(rec.runner_id.clone(), rec);
-            }
-        }
-
-        if let Ok(res) = self
-            .sdk
-            .storage_query(json!({ "category": "op_dedup", "limit": 500 }))
-            .await
-        {
-            for row in extract_rows(&res) {
-                if let (Some(op_id), Some(result)) = (
-                    row.get("operation_id").and_then(Value::as_str),
-                    row.get("result"),
-                ) {
-                    let action = row
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let fingerprint = row
-                        .get("fingerprint")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    st.op_dedup.insert(
-                        op_id.to_string(),
-                        OpDedupEntry {
-                            action,
-                            fingerprint,
-                            result: result.clone(),
-                        },
-                    );
+                    rec.updated_at = now_iso();
+                    let _ = self
+                        .sdk
+                        .storage_insert(&format!("runner:{}", rec.runner_id), "runner", json!(rec), true)
+                        .await;
                 }
             }
         }
 
-        let _ = self.persist_meta_locked(&st).await;
+        let _ = self.persist_meta(&cfg).await;
         if !has_saved_config {
             let _ = self
                 .sdk
-                .storage_insert("global", "config", json!(st.config), true)
+                .storage_insert("global", "config", json!(cfg), true)
                 .await;
         }
         Ok(())
     }
 
-    pub async fn persist_meta_locked(&self, st: &ClusterState) -> Result<(), DomainExecutionFailed> {
+    // -------------------------------------------------------------------------
+    // Direct `store_cluster` SSOT read/write helpers (zero resident replicas)
+    // -------------------------------------------------------------------------
+
+    pub async fn load_config(&self) -> Result<ClusterConfig, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "record_id": "global", "limit": 1 }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取集群配置失败: {e}"), true))?;
+        if let Some(row) = extract_rows(&res).into_iter().next() {
+            serde_json::from_value::<ClusterConfig>(row)
+                .map_err(|e| fail("storage_error", format!("解析集群配置失败: {e}"), false))
+        } else {
+            Ok(ClusterConfig::default())
+        }
+    }
+
+    pub async fn load_runner(&self, runner_id: &str) -> Result<Option<RunnerRecord>, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "record_id": format!("runner:{runner_id}"), "limit": 1 }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取运行器 {runner_id} 失败: {e}"), true))?;
+        let Some(row) = extract_rows(&res).into_iter().next() else {
+            return Ok(None);
+        };
+        serde_json::from_value::<RunnerRecord>(row)
+            .map(Some)
+            .map_err(|e| fail("storage_error", format!("解析运行器 {runner_id} 失败: {e}"), false))
+    }
+
+    pub async fn load_all_runners(&self) -> Result<HashMap<String, RunnerRecord>, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "category": "runner", "limit": u32::MAX }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取运行器列表失败: {e}"), true))?;
+        let mut map = HashMap::new();
+        for row in extract_rows(&res) {
+            if let Ok(rec) = serde_json::from_value::<RunnerRecord>(row) {
+                map.insert(rec.runner_id.clone(), rec);
+            }
+        }
+        Ok(map)
+    }
+
+    pub async fn load_allocation(&self, allocation_id: &str) -> Result<Option<AllocationRecord>, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "record_id": format!("alloc:{allocation_id}"), "limit": 1 }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取分配记录 {allocation_id} 失败: {e}"), true))?;
+        let Some(row) = extract_rows(&res).into_iter().next() else {
+            return Ok(None);
+        };
+        serde_json::from_value::<AllocationRecord>(row)
+            .map(Some)
+            .map_err(|e| fail("storage_error", format!("解析分配记录 {allocation_id} 失败: {e}"), false))
+    }
+
+    pub async fn load_allocations_by_phases(
+        &self,
+        phases: &[&str],
+    ) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        let mut out = Vec::new();
+        for phase in phases {
+            let res = self
+                .sdk
+                .storage_query(json!({
+                    "category": "allocation",
+                    "filter": { "session_phase": phase },
+                    "limit": u32::MAX,
+                }))
+                .await
+                .map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
+            for row in extract_rows(&res) {
+                if let Ok(alloc) = serde_json::from_value::<AllocationRecord>(row) {
+                    out.push(alloc);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn load_open_allocations(&self) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        self.load_allocations_by_phases(&OPEN_ALLOCATION_PHASES).await
+    }
+
+    pub async fn persist_meta(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
         let meta = json!({
             "cluster_status": "ready",
-            "gitea_url": st.config.gitea_url,
+            "gitea_url": cfg.gitea_url,
             "updated_at": now_iso(),
         });
         self.sdk
@@ -265,7 +341,7 @@ impl ClusterService {
         Ok(())
     }
 
-    pub async fn persist_config_locked(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
+    pub async fn persist_config(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
         self.sdk
             .storage_insert("global", "config", json!(cfg), true)
             .await
@@ -332,26 +408,16 @@ impl ClusterService {
         }
     }
 
-    /// Strictly distinguishes Hit / Miss / Conflict / StorageError so a query failure
-    /// can NEVER cause a duplicate operation to execute as new (fixes R08).
-    pub async fn lookup_op_dedup_locked(
+    /// Directly queries `store_cluster/op:{op_id}` (no memory cache).
+    /// Distinguishes `Hit` / `InProgress` / `Miss` / `Conflict` / `StorageError` (fixes R08).
+    pub async fn lookup_op_dedup(
         &self,
-        st: &mut ClusterState,
         op_id: &str,
         action: &str,
         fingerprint: &str,
     ) -> Result<OpDedupLookup, DomainExecutionFailed> {
         if op_id.is_empty() {
             return Ok(OpDedupLookup::Miss);
-        }
-        if let Some(entry) = st.op_dedup.get(op_id) {
-            let matches = (entry.action.is_empty() || entry.action == action)
-                && (entry.fingerprint.is_empty() || entry.fingerprint == fingerprint);
-            return Ok(if matches {
-                OpDedupLookup::Hit(entry.result.clone())
-            } else {
-                OpDedupLookup::Conflict
-            });
         }
         let res = self
             .sdk
@@ -367,35 +433,56 @@ impl ClusterService {
         let Some(row) = extract_rows(&res).into_iter().next() else {
             return Ok(OpDedupLookup::Miss);
         };
-        let Some(result) = row.get("result").cloned() else {
-            return Ok(OpDedupLookup::Miss);
-        };
-        let stored_action = row.get("action").and_then(Value::as_str).unwrap_or("").to_string();
-        let stored_fp = row
-            .get("fingerprint")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let entry = OpDedupEntry {
-            action: stored_action,
-            fingerprint: stored_fp,
-            result: result.clone(),
-        };
-        let matches = (entry.action.is_empty() || entry.action == action)
-            && (entry.fingerprint.is_empty() || entry.fingerprint == fingerprint);
-        st.op_dedup.insert(op_id.to_string(), entry);
-        Ok(if matches {
-            OpDedupLookup::Hit(result)
-        } else {
-            OpDedupLookup::Conflict
-        })
+        let stored_action = row.get("action").and_then(Value::as_str).unwrap_or("");
+        let stored_fp = row.get("fingerprint").and_then(Value::as_str).unwrap_or("");
+        let matches = (stored_action.is_empty() || stored_action == action)
+            && (stored_fp.is_empty() || stored_fp == fingerprint);
+        if !matches {
+            return Ok(OpDedupLookup::Conflict);
+        }
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("completed");
+        if status == "in_progress" {
+            return Ok(OpDedupLookup::InProgress);
+        }
+        match row.get("result").cloned() {
+            Some(result) => Ok(OpDedupLookup::Hit(result)),
+            None => Ok(OpDedupLookup::InProgress),
+        }
     }
 
-    /// Persists the idempotency record BEFORE committing it to the in-memory cache;
-    /// propagates storage failure rather than silently swallowing it (fixes R08).
-    pub async fn record_op_dedup_locked(
+    /// Records an `in_progress` idempotency marker BEFORE executing external side effects (R08).
+    pub async fn mark_op_in_progress(
         &self,
-        st: &mut ClusterState,
+        op_id: &str,
+        action: &str,
+        fingerprint: &str,
+        metadata: &Value,
+    ) -> Result<(), DomainExecutionFailed> {
+        if op_id.is_empty() {
+            return Ok(());
+        }
+        self.sdk
+            .storage_insert(
+                &format!("op:{op_id}"),
+                "op_dedup",
+                json!({
+                    "operation_id": op_id,
+                    "action": action,
+                    "fingerprint": fingerprint,
+                    "status": "in_progress",
+                    "metadata": metadata,
+                    "updated_at": now_iso(),
+                }),
+                true,
+            )
+            .await
+            .map_err(|e| fail("storage_error", format!("写入进行中幂等记录 op:{op_id} 失败: {e}"), true))?;
+        Ok(())
+    }
+
+    /// Persists the final `completed` idempotency result directly to `store_cluster` (R08).
+    pub async fn record_op_completed(
+        &self,
         op_id: &str,
         action: &str,
         fingerprint: &str,
@@ -412,6 +499,7 @@ impl ClusterService {
                     "operation_id": op_id,
                     "action": action,
                     "fingerprint": fingerprint,
+                    "status": "completed",
                     "result": result,
                     "updated_at": now_iso(),
                 }),
@@ -419,14 +507,6 @@ impl ClusterService {
             )
             .await
             .map_err(|e| fail("storage_error", format!("持久化操作幂等记录 op:{op_id} 失败: {e}"), true))?;
-        st.op_dedup.insert(
-            op_id.to_string(),
-            OpDedupEntry {
-                action: action.to_string(),
-                fingerprint: fingerprint.to_string(),
-                result: result.clone(),
-            },
-        );
         Ok(())
     }
 
@@ -488,8 +568,6 @@ impl ClusterService {
             .await;
     }
 
-    /// Establishes `KernelObserver` subscription with bounded backoff so transient startup
-    /// subscription errors never leave peer lifecycle tracking silently dead (fixes R02).
     pub async fn ensure_observer_subscribed(&self) -> bool {
         let delays = [500u64, 1000, 2000, 4000, 8000];
         for (attempt, delay_ms) in std::iter::once(0u64).chain(delays).enumerate() {
@@ -513,8 +591,6 @@ impl ClusterService {
         false
     }
 
-    /// Registers cluster settings schema with `web`, verifying the target generation is still
-    /// current upon completion (R05) and performing bounded recovery if `web` stays active (R02).
     pub async fn register_settings_with_ui(&self, generation: Option<u64>) -> bool {
         let gen = match generation {
             Some(g) => g,
@@ -569,8 +645,6 @@ impl ClusterService {
             .map(|s| s.generation)
     }
 
-    /// Handles `KernelObserver` lifecycle events (`DomainStatusChanged` / `DomainStateSnapshot`)
-    /// serially with `stream_id` + monotonic `revision` validation (fixes R05).
     pub async fn handle_observer_event(&self, payload: Value) {
         let env = extract_observation_envelope(&payload);
         if env.states.is_empty() {
@@ -617,8 +691,6 @@ impl ClusterService {
         }
     }
 
-    /// Standard handler invoked by provider domains upon startup or cluster restart.
-    /// Enqueues a coalesced event-driven reconcile and explicitly returns `accepted` (fixes R03 & R04).
     pub async fn register_provider(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let provider_id = data
             .get("provider_id")
@@ -642,9 +714,6 @@ impl ClusterService {
         }))
     }
 
-    /// Standard reliable handler invoked by provider domains on authoritative state/quota changes.
-    /// Coalesces reconcile intent via `Notify` and returns immediately without holding `reconcile_lock`,
-    /// completely eliminating cross-domain circular wait during `hard_limit` releases (fixes R03 & R04).
     pub async fn notify_provider_changed(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let provider_id = data
             .get("provider_id")

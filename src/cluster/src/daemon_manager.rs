@@ -3,7 +3,7 @@
 //! Registration tokens are passed directly to `act_runner register` in memory
 //! and are never written to logs, `config.yaml`, or `runner:<id>` records.
 
-use crate::gitea_client::{delete_gitea_runner_if_exists, RUNNER_ENVIRONMENT};
+use crate::gitea_client::RUNNER_ENVIRONMENT;
 use atelier_sdk::AtelierDomain;
 use serde::Deserialize;
 use std::{
@@ -95,27 +95,14 @@ pub async fn ensure_runner_config_vfs(
 
 /// Read numeric Gitea runner ID from `.runner` identity file if present.
 pub fn read_gitea_runner_numeric_id(runner_id: &str) -> Option<u64> {
-    let raw = std::fs::read_to_string(runner_work_dir(runner_id).join(".runner")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("id").and_then(|v| v.as_u64()).filter(|id| *id > 0)
+    read_gitea_runner_numeric_id_in_dir(&runner_work_dir(runner_id))
 }
 
-/// On permanent runner scale-down/removal, delete the runner record from Gitea (if configured)
-/// and remove the local `.runner` identity file ONLY after remote cleanup succeeds (or is unconfigured).
-/// If remote deletion fails, preserves `.runner` so the numeric Gitea ID remains recoverable for retry.
-pub async fn cleanup_permanent_runner_identity(
-    gitea_url: &str,
-    admin_api_token: &str,
-    runner_id: &str,
-) -> Result<Option<u64>, String> {
-    let mut deleted_id = None;
-    if let Some(gid) = read_gitea_runner_numeric_id(runner_id) {
-        if delete_gitea_runner_if_exists(gitea_url, admin_api_token, gid).await? {
-            deleted_id = Some(gid);
-        }
-    }
-    let _ = tokio::fs::remove_file(runner_work_dir(runner_id).join(".runner")).await;
-    Ok(deleted_id)
+/// Read numeric Gitea runner ID from `.runner` inside a specific work directory.
+pub fn read_gitea_runner_numeric_id_in_dir(dir: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(dir.join(".runner")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("id").and_then(|v| v.as_u64()).filter(|id| *id > 0)
 }
 
 #[derive(Deserialize)]

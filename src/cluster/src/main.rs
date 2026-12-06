@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let s = svc.clone();
         domain.handler("get_config", "Return redacted cluster configuration", move |_msg| {
             let s = s.clone();
-            async move { Ok(s.get_config().await) }
+            async move { s.get_config().await }
         });
     }
     {
@@ -159,11 +159,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::spawn(async move {
                     let _ = s_bg.ensure_observer_subscribed().await;
                     let _ = s_bg.register_settings_with_ui(None).await;
-                    let mut recover_jobs = s_bg.state.lock().await.allocations.values().any(|allocation| {
-                        allocation.provider_id != "provider_local"
-                            && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
-                            && allocation.gitea_job_id.is_some()
-                    });
+                    let mut recover_jobs = s_bg
+                        .load_open_allocations()
+                        .await
+                        .map(|allocs| {
+                            allocs.iter().any(|allocation| {
+                                allocation.provider_id != "provider_local"
+                                    && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
+                                    && allocation.gitea_job_id.is_some()
+                            })
+                        })
+                        .unwrap_or(false);
                     s_bg.recover_inflight_cloud_allocations(None).await;
                     s_bg.retry_pending_releases_and_uncertain().await;
                     if let Err(error) = s_bg.cleanup_retired_cloud_runners().await {
@@ -181,8 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             },
             move || async move {
-                let mut st = svc_close.state.lock().await;
-                st.daemons.stop_all().await;
+                let mut rt = svc_close.runtime.lock().await;
+                rt.daemons.stop_all().await;
                 Ok(())
             },
         )
