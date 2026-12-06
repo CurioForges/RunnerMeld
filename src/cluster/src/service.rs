@@ -7,6 +7,7 @@
 
 use crate::allocation::AllocationRecord;
 use crate::daemon_manager::{DaemonEvent, DaemonManager};
+use crate::peer_watcher::{extract_observed_domain_states, PeerRegistrationTracker, PeerTransition};
 use crate::reconciler::{build_settings_schema, ClusterConfig, RunnerRecord};
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
@@ -65,6 +66,7 @@ pub struct ClusterService {
     pub sdk: AtelierDomain,
     pub state: Mutex<ClusterState>,
     pub reconcile_lock: Mutex<()>,
+    pub peers: Mutex<PeerRegistrationTracker>,
     pub daemon_tx: UnboundedSender<DaemonEvent>,
 }
 
@@ -83,6 +85,7 @@ impl ClusterService {
                     daemons: DaemonManager::new(),
                 }),
                 reconcile_lock: Mutex::new(()),
+                peers: Mutex::new(PeerRegistrationTracker::new()),
                 daemon_tx,
             },
             daemon_rx,
@@ -353,7 +356,11 @@ impl ClusterService {
             .await;
     }
 
-    pub async fn register_settings_with_ui(&self) {
+    pub async fn register_settings_with_ui(&self, generation: Option<u64>) -> bool {
+        let gen = match generation {
+            Some(g) => g,
+            None => self.lookup_domain_generation("web").await.unwrap_or(0),
+        };
         if self
             .sdk
             .request(
@@ -366,10 +373,103 @@ impl ClusterService {
             .await
             .is_ok()
         {
+            self.peers.lock().await.mark_registered("web", gen);
             let _ = self
                 .sdk
                 .log("INFO", "Registered cluster settings schema with web host", json!({}))
                 .await;
+            true
+        } else {
+            self.peers.lock().await.mark_unregistered("web");
+            false
         }
+    }
+
+    async fn lookup_domain_generation(&self, target_domain: &str) -> Option<u64> {
+        let rt = self.sdk.query_runtime(json!({})).await.ok()?;
+        extract_observed_domain_states(&rt)
+            .into_iter()
+            .find(|s| s.domain_id == target_domain && s.status == "active")
+            .map(|s| s.generation)
+    }
+
+    /// Handles `KernelObserver` lifecycle events (`DomainStatusChanged` / `DomainStateSnapshot`):
+    /// - Re-registers cluster settings whenever `web` comes online or restarts (new `generation`).
+    /// - Reconciles supply whenever any `provider_*` goes offline or restarts.
+    pub async fn handle_observer_event(&self, payload: Value) {
+        let states = extract_observed_domain_states(&payload);
+        if states.is_empty() {
+            return;
+        }
+        let mut need_web_register: Option<u64> = None;
+        let mut need_reconcile = false;
+        let mut provider_online_gens: Vec<(String, u64)> = Vec::new();
+        {
+            let mut tracker = self.peers.lock().await;
+            for st in &states {
+                if st.domain_id == "web" {
+                    if let Some(PeerTransition::NeedsRegister { generation }) = tracker.observe(st) {
+                        need_web_register = Some(generation);
+                    }
+                } else if st.domain_id.starts_with("provider_") {
+                    match tracker.observe(st) {
+                        Some(PeerTransition::NeedsRegister { generation }) => {
+                            need_reconcile = true;
+                            provider_online_gens.push((st.domain_id.clone(), generation));
+                        }
+                        Some(PeerTransition::WentOffline) => {
+                            need_reconcile = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if let Some(gen) = need_web_register {
+            let _ = self.register_settings_with_ui(Some(gen)).await;
+        }
+        if need_reconcile {
+            if self.run_reconcile().await.is_ok() {
+                let mut tracker = self.peers.lock().await;
+                for (pid, gen) in provider_online_gens {
+                    tracker.mark_registered(&pid, gen);
+                }
+            }
+        }
+    }
+
+    /// Standard handler invoked by provider domains upon startup or cluster restart.
+    pub async fn register_provider(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
+        let provider_id = data
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !provider_id.starts_with("provider_") {
+            return Err(fail("invalid_request", "register_provider 必须提供合法的 provider_id", false));
+        }
+        let _ = self
+            .sdk
+            .log("INFO", &format!("Provider {provider_id} registered with cluster"), json!({}))
+            .await;
+        let _ = self.run_reconcile().await;
+        Ok(json!({ "registered": true, "provider_id": provider_id }))
+    }
+
+    /// Standard reliable handler invoked by provider domains on authoritative state/quota changes
+    /// (including `hard_limit` transitions), replacing best-effort `kernel.notify` subscriptions.
+    pub async fn notify_provider_changed(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
+        let provider_id = data
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !provider_id.starts_with("provider_") {
+            return Err(fail("invalid_request", "notify_provider_changed 必须提供合法的 provider_id", false));
+        }
+        let _ = self.run_reconcile().await;
+        Ok(json!({ "acknowledged": true, "provider_id": provider_id }))
     }
 }

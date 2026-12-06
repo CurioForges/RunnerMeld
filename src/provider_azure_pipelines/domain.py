@@ -9,7 +9,8 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from atelier_sdk import AtelierDomain, DomainExecutionFailed, DomainRequestError
+from atelier_sdk import AtelierDomain, DomainExecutionFailed
+from provider_peer_link import create_provider_peer_link
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient
 from .state import (
@@ -67,6 +68,7 @@ class AzurePipelinesComputeProvider:
 
     def __init__(self, sdk_domain: Any, client_factory=AzurePipelinesClient) -> None:
         self.sdk = sdk_domain
+        self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self._client_factory = client_factory
         self.lock = asyncio.Lock()
         self.config: dict[str, Any] = default_config()
@@ -146,19 +148,15 @@ class AzurePipelinesComputeProvider:
             )
         except Exception:  # noqa: BLE001
             pass
+        await self.peer_link.notify_peer(
+            "cluster",
+            "cluster.notify_provider_changed",
+            "NotifyProviderChanged",
+            {"provider_id": PROVIDER_ID, "category": category, "record_id": record_id},
+        )
 
     async def register_settings_with_ui(self) -> None:
-        try:
-            await self.sdk.request(
-                "web.register_settings_schema",
-                "RegisterSettingsSchema",
-                {},
-                build_settings_schema(),
-                timeout=3.0,
-            )
-            self.sdk.logger.info("Registered Azure Pipelines settings schema with web host", component=PROVIDER_ID)
-        except (DomainRequestError, Exception):  # noqa: BLE001
-            pass
+        await self.peer_link.start()
 
     def get_config_schema(self) -> dict[str, Any]:
         return build_settings_schema()

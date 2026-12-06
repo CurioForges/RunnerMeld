@@ -10,7 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from atelier_sdk import AtelierDomain, DomainExecutionFailed, DomainRequestError
+from atelier_sdk import AtelierDomain, DomainExecutionFailed
+from provider_peer_link import create_provider_peer_link
 
 from .state import (
     ACTIVE_RESOURCE_STATES,
@@ -63,6 +64,7 @@ class LocalComputeProvider:
 
     def __init__(self, sdk_domain: Any) -> None:
         self.sdk = sdk_domain
+        self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self.lock = asyncio.Lock()
         self.config: dict[str, Any] = default_config()
         self.specs: dict[str, dict[str, Any]] = default_specs()
@@ -122,19 +124,15 @@ class LocalComputeProvider:
             )
         except Exception:  # noqa: BLE001
             pass
+        await self.peer_link.notify_peer(
+            "cluster",
+            "cluster.notify_provider_changed",
+            "NotifyProviderChanged",
+            {"provider_id": PROVIDER_ID, "category": category, "record_id": record_id},
+        )
 
     async def register_settings_with_ui(self) -> None:
-        try:
-            await self.sdk.request(
-                "web.register_settings_schema",
-                "RegisterSettingsSchema",
-                {},
-                build_settings_schema(),
-                timeout=3.0,
-            )
-            self.sdk.logger.info("Registered Local Host settings schema with web host", component=PROVIDER_ID)
-        except (DomainRequestError, Exception):  # noqa: BLE001
-            pass
+        await self.peer_link.start()
 
     def get_config_schema(self) -> dict[str, Any]:
         return build_settings_schema()
