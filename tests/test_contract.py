@@ -24,6 +24,8 @@ CLUSTER_HANDLERS = {
     "remove_runner",
     "set_runner_enabled",
     "reconcile",
+    "register_provider",
+    "notify_provider_changed",
 }
 
 PROVIDER_HANDLERS = {
@@ -38,6 +40,14 @@ PROVIDER_HANDLERS = {
     "release_resource",
     "reconcile",
 }
+
+
+def iter_domain_dirs() -> list[Path]:
+    return sorted(
+        path
+        for path in SRC.iterdir()
+        if path.is_dir() and not path.name.startswith((".", "__"))
+    )
 
 
 def find_domain_entrypoint(domain_dir: Path) -> Path:
@@ -112,12 +122,12 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(WEB_HANDLERS, actual)
 
     def test_domain_ids_match_directory_names(self):
-        for domain_dir in sorted(path for path in SRC.iterdir() if path.is_dir()):
+        for domain_dir in iter_domain_dirs():
             with self.subTest(domain=domain_dir.name):
                 self.assertEqual(domain_dir.name, declared_domain_id(find_domain_entrypoint(domain_dir)))
 
     def test_no_state_replication_sync_handlers(self):
-        for domain_dir in sorted(path for path in SRC.iterdir() if path.is_dir()):
+        for domain_dir in iter_domain_dirs():
             handlers = registered_handlers(find_domain_entrypoint(domain_dir))
             for handler in handlers:
                 with self.subTest(domain=domain_dir.name, handler=handler):
@@ -177,7 +187,7 @@ class ContractTests(unittest.TestCase):
     def test_boot_domains_match_source_directories(self):
         boot = json.loads((ROOT / "kernel_boot.json").read_text(encoding="utf-8"))
         configured = {item["domain_id"] for item in boot["domains"]}
-        source_domains = {path.name for path in SRC.iterdir() if path.is_dir()}
+        source_domains = {path.name for path in iter_domain_dirs()}
         self.assertIn("provider_local", source_domains)
         self.assertEqual(source_domains - {"provider_local"}, configured)
         self.assertEqual(len(configured), len(boot["domains"]))

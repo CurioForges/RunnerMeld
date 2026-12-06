@@ -134,6 +134,7 @@ pub struct SharedPoolSnapshot {
 #[derive(Clone, Debug)]
 pub struct SpecSupply {
     pub provider_id: String,
+    #[allow(dead_code)]
     pub provider_display_name: String,
     pub spec_id: String,
     pub os: String,
@@ -145,6 +146,7 @@ pub struct SpecSupply {
     pub supply_stage: String,
     pub allocatable_reason: Option<String>,
     pub capacity: usize,
+    #[allow(dead_code)]
     pub active_count: usize,
     pub pool_id: Option<String>,
 }
@@ -155,6 +157,9 @@ pub struct ReconcileOutcome {
     pub to_create: Vec<RunnerRecord>,
     pub to_remove: Vec<String>,
     pub changed: Vec<String>,
+    /// Active `(runner_id, allocation_id)` pairs whose provider/spec hit `hard_limit`
+    /// and must have their compute resources immediately force-released.
+    pub hard_stop_allocations: Vec<(String, String)>,
 }
 
 pub fn normalize_os(os: &str, spec_id: &str) -> String {
@@ -628,6 +633,11 @@ pub fn reconcile_runners(
             };
             for rid in keep_ids {
                 if let Some(r) = runners.get_mut(&rid) {
+                    if hard_stop {
+                        if let Some(ref alloc_id) = r.active_allocation_id {
+                            outcome.hard_stop_allocations.push((rid.clone(), alloc_id.clone()));
+                        }
+                    }
                     let (next_daemon, next_matrix, reason) = if is_busy_runner(r) && !hard_stop {
                         ("draining", "busy", Some(offline_reason.clone()))
                     } else if !r.admin_enabled {
@@ -907,5 +917,105 @@ mod tests {
         let kept = validate_config_update(&saved, &json!({ "default_registration_token": "" }))
             .expect("empty update should keep existing token");
         assert_eq!(kept.default_registration_token, "tok_abcd1234");
+    }
+
+    #[test]
+    fn hard_limit_plans_immediate_force_release_while_soft_limit_drains() {
+        let mut runners = HashMap::new();
+        let mut busy = mk_runner("runner-cnb-linux-x64-01", "provider_cnb", "linux-x64", 1, "online_busy");
+        busy.active_allocation_id = Some("alloc-busy-1".into());
+        let idle = mk_runner("runner-cnb-linux-x64-02", "provider_cnb", "linux-x64", 2, "online_idle");
+        runners.insert(busy.runner_id.clone(), busy);
+        runners.insert(idle.runner_id.clone(), idle);
+
+        let active = HashSet::from(["provider_cnb".to_string()]);
+        let mut sup = mk_supply("provider_cnb", "linux-x64", "linux", "x64", 2, None);
+        sup.allocatable = false;
+        sup.supply_stage = "soft_limit".into();
+        sup.allocatable_reason = Some("接近软限".into());
+        let mut supply = HashMap::new();
+        supply.insert(("provider_cnb".into(), "linux-x64".into()), sup.clone());
+        let pools = HashMap::new();
+        let cfg = ClusterConfig::default();
+
+        // Soft limit -> busy runner drains, no forced release
+        let soft_out = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-06T01:00:00Z");
+        assert!(soft_out.hard_stop_allocations.is_empty());
+        assert_eq!(runners["runner-cnb-linux-x64-01"].daemon_state, "draining");
+        assert_eq!(runners["runner-cnb-linux-x64-02"].daemon_state, "offline_supply");
+
+        // Hard limit -> busy runner transitions offline_supply AND schedules forced release
+        sup.supply_stage = "hard_limit".into();
+        sup.allocatable_reason = Some("触及硬止损红线".into());
+        supply.insert(("provider_cnb".into(), "linux-x64".into()), sup);
+
+        let hard_out = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-06T01:01:00Z");
+        assert_eq!(
+            hard_out.hard_stop_allocations,
+            vec![("runner-cnb-linux-x64-01".to_string(), "alloc-busy-1".to_string())]
+        );
+        assert_eq!(runners["runner-cnb-linux-x64-01"].daemon_state, "offline_supply");
+        assert_eq!(runners["runner-cnb-linux-x64-01"].matrix_state, "offline");
+    }
+
+    #[test]
+    fn stability_stress_hard_limit_soft_limit_and_recovery_oscillation() {
+        let mut runners = HashMap::new();
+        for i in 1..=50u32 {
+            let rid = format!("runner-cnb-linux-x64-{i:02}");
+            let mut r = mk_runner(&rid, "provider_cnb", "linux-x64", i, if i <= 25 { "online_busy" } else { "online_idle" });
+            if i <= 25 {
+                r.active_allocation_id = Some(format!("alloc-{i:02}"));
+            }
+            runners.insert(rid, r);
+        }
+
+        let active = HashSet::from(["provider_cnb".to_string()]);
+        let pools = HashMap::new();
+        let cfg = ClusterConfig::default();
+
+        for round in 0..50u32 {
+            let mut sup = mk_supply("provider_cnb", "linux-x64", "linux", "x64", 50, None);
+            match round % 3 {
+                0 => {
+                    sup.allocatable = true;
+                    sup.supply_stage = "healthy".into();
+                }
+                1 => {
+                    sup.allocatable = false;
+                    sup.supply_stage = "soft_limit".into();
+                }
+                _ => {
+                    sup.allocatable = false;
+                    sup.supply_stage = "hard_limit".into();
+                }
+            }
+            let mut supply = HashMap::new();
+            supply.insert(("provider_cnb".into(), "linux-x64".into()), sup);
+
+            let out = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-06T02:00:00Z");
+            assert!(out.to_create.is_empty());
+            assert!(out.to_remove.is_empty());
+            match round % 3 {
+                0 => {
+                    assert!(out.hard_stop_allocations.is_empty());
+                    assert_eq!(
+                        runners.values().filter(|r| r.active_allocation_id.is_some()).count(),
+                        25
+                    );
+                }
+                1 => {
+                    assert!(out.hard_stop_allocations.is_empty());
+                    assert_eq!(
+                        runners.values().filter(|r| r.daemon_state == "draining").count(),
+                        25
+                    );
+                }
+                _ => {
+                    assert_eq!(out.hard_stop_allocations.len(), 25);
+                    assert!(runners.values().all(|r| r.daemon_state == "offline_supply" && r.matrix_state == "offline"));
+                }
+            }
+        }
     }
 }
