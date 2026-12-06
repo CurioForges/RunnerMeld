@@ -129,6 +129,8 @@ pub struct ClusterService {
     pub state_lock: Mutex<()>,
     pub reconcile_lock: Mutex<()>,
     pub reconcile_dirty: AtomicBool,
+    /// Explicitly tracks an `accepted` reconcile intent whose fast retries exhausted (R13/FI-18).
+    pub reconcile_unconverged: AtomicBool,
     pub reconcile_wakeup: Notify,
     pub peers: Mutex<PeerRegistrationTracker>,
     pub daemon_tx: UnboundedSender<DaemonEvent>,
@@ -147,6 +149,7 @@ impl ClusterService {
                 state_lock: Mutex::new(()),
                 reconcile_lock: Mutex::new(()),
                 reconcile_dirty: AtomicBool::new(false),
+                reconcile_unconverged: AtomicBool::new(false),
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
                 daemon_tx,
@@ -173,6 +176,11 @@ impl ClusterService {
                 match self.run_reconcile().await {
                     Ok(_) => {
                         consecutive_failures = 0;
+                        if self.reconcile_unconverged.swap(false, Ordering::AcqRel) {
+                            if let Ok(cfg) = self.load_config().await {
+                                let _ = self.persist_meta(&cfg).await;
+                            }
+                        }
                     }
                     Err(err) => {
                         let _ = self
@@ -189,7 +197,26 @@ impl ClusterService {
                             self.reconcile_dirty.store(true, Ordering::Release);
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                         } else {
-                            // Bounded retry exhausted; next event or restart will re-trigger.
+                            // R13/FI-18: Fast backoff exhausted — retain dirty intent, explicitly
+                            // expose `degraded_unconverged` status, and let slow supervision tick recover.
+                            self.reconcile_dirty.store(true, Ordering::Release);
+                            self.reconcile_unconverged.store(true, Ordering::Release);
+                            if let Ok(cfg) = self.load_config().await {
+                                let _ = self
+                                    .sdk
+                                    .storage_insert(
+                                        "state",
+                                        "cluster_meta",
+                                        json!({
+                                            "cluster_status": "degraded_unconverged",
+                                            "gitea_url": cfg.gitea_url,
+                                            "last_reconcile_error": err.0.to_string(),
+                                            "updated_at": now_iso(),
+                                        }),
+                                        true,
+                                    )
+                                    .await;
+                            }
                             break;
                         }
                     }
@@ -692,18 +719,22 @@ impl ClusterService {
 
     pub async fn handle_observer_event(&self, payload: Value) {
         let env = extract_observation_envelope(&payload);
-        if env.states.is_empty() {
+        if env.states.is_empty() && !env.is_snapshot {
             return;
         }
         let mut need_web_register: Option<u64> = None;
         let mut need_reconcile = false;
         let mut provider_online_gens: Vec<(String, u64)> = Vec::new();
+        let accepted_stream: Option<String>;
         {
             let mut tracker = self.peers.lock().await;
             if !tracker.accept_envelope(&env) {
                 return;
             }
+            accepted_stream = tracker.current_stream_id();
+            let mut present_domains: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for st in &env.states {
+                present_domains.insert(st.domain_id.as_str());
                 if st.domain_id == "web" {
                     if let Some(PeerTransition::NeedsRegister { generation }) = tracker.observe(st) {
                         need_web_register = Some(generation);
@@ -721,6 +752,12 @@ impl ClusterService {
                     }
                 }
             }
+            if env.is_snapshot {
+                let pruned = tracker.prune_missing_from_snapshot(&present_domains);
+                if pruned.iter().any(|id| id.starts_with("provider_")) {
+                    need_reconcile = true;
+                }
+            }
         }
         if let Some(gen) = need_web_register {
             let _ = self.register_settings_with_ui(Some(gen)).await;
@@ -728,8 +765,10 @@ impl ClusterService {
         if need_reconcile {
             {
                 let mut tracker = self.peers.lock().await;
-                for (pid, gen) in provider_online_gens {
-                    let _ = tracker.mark_registered_if_current(&pid, gen);
+                if tracker.current_stream_id() == accepted_stream {
+                    for (pid, gen) in provider_online_gens {
+                        let _ = tracker.mark_registered_if_current(&pid, gen);
+                    }
                 }
             }
             self.request_reconcile();

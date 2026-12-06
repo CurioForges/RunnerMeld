@@ -272,13 +272,43 @@ class PeerRegistrationLinkTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(link.registered_generation("cluster"), 2)
 
-        # Stream s2 resets baseline (rev 1 < 5 accepted) with gen 3 -> re-registers!
-        sdk.online_domains["cluster"] = 3
+        # Stream s2 replaces baseline completely: lower gen (1 < 2) still re-registers (R15/FI-20)!
+        sdk.online_domains["cluster"] = 1
         await sdk.emit_observation({
             "message_type": "DomainStateSnapshot",
-            "details": {"stream_id": "s2", "revision": 1, "domains": [{"domain_id": "cluster", "generation": 3, "status": "active"}]},
+            "details": {"stream_id": "s2", "revision": 1, "domains": [{"domain_id": "cluster", "generation": 1, "status": "active"}]},
         })
-        self.assertEqual(link.registered_generation("cluster"), 3)
+        self.assertEqual(link.registered_generation("cluster"), 1)
+
+        # Snapshot omitting cluster (e.g., after detach) prunes active/registered state (R15/FI-20)
+        await sdk.emit_observation({
+            "message_type": "DomainStateSnapshot",
+            "details": {"stream_id": "s2", "revision": 2, "domains": []},
+        })
+        self.assertIsNone(link.registered_generation("cluster"))
+
+    async def test_fi21_business_rejection_and_target_offline_do_not_replay_timers(self) -> None:
+        sdk = FakeObserverSdk()
+        sdk.online_domains["cluster"] = 1
+        attempts = {"count": 0}
+        orig_req = sdk.request
+
+        async def rejecting_req(target, mtype, params, data, timeout=3.0):
+            if target == "cluster.notify_provider_changed":
+                attempts["count"] += 1
+                raise RuntimeError("invalid_request: bad payload")
+            return await orig_req(target, mtype, params, data, timeout=timeout)
+
+        sdk.request = rejecting_req  # type: ignore[method-assign]
+        link = PeerRegistrationLink(sdk, "provider_cnb", retry_delays=(0.02, 0.03))
+        link.add_registration("cluster", "cluster.register_provider", "RegisterProvider", lambda: {"provider_id": "provider_cnb"})
+        await link.start()
+
+        ok = await link.notify_peer("cluster", "cluster.notify_provider_changed", "NotifyProviderChanged", {"provider_id": "bad"})
+        self.assertFalse(ok)
+        await asyncio.sleep(0.08)
+        # Non-retryable business rejection MUST NOT trigger timer retries (R16/FI-21)
+        self.assertEqual(attempts["count"], 1)
 
 
 if __name__ == "__main__":

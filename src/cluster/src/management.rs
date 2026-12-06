@@ -27,7 +27,7 @@ impl ClusterService {
         let values = data.get("values").unwrap_or(&data);
         let fp = canonical_fingerprint(values);
 
-        let (result, mode_changed) = {
+        let result = {
             let _guard = self.state_lock.lock().await;
             match self.lookup_op_dedup(&op_id, "set_config", &fp).await? {
                 OpDedupLookup::Hit(cached) => return Ok(cached),
@@ -49,6 +49,13 @@ impl ClusterService {
 
             self.persist_config(&next_cfg).await?;
 
+            // R13/FI-24: Trigger convergence immediately once config is durably committed,
+            // BEFORE writing op_dedup completion, so an op_dedup write failure never drops
+            // convergence for an already-committed config change.
+            if mode_changed {
+                self.request_reconcile();
+            }
+
             if let Err(meta_err) = self.persist_meta(&next_cfg).await {
                 let _ = self
                     .sdk
@@ -62,12 +69,9 @@ impl ClusterService {
 
             let out = json!({ "updated": true, "values": redacted_config_json(&next_cfg) });
             self.record_op_completed(&op_id, "set_config", &fp, &out).await?;
-            (out, mode_changed)
+            out
         };
 
-        if mode_changed {
-            self.request_reconcile();
-        }
         self.notify_changed("cluster_meta", Some("state")).await;
         Ok(result)
     }

@@ -135,12 +135,15 @@ impl PeerRegistrationTracker {
 
     /// Validates `stream_id` and `revision` before applying an observation envelope.
     /// Returns `false` if the envelope is stale and must be ignored.
+    /// On a new `stream_id`, replaces the entire generation/registration baseline so
+    /// lower or reused generations on the new stream are never blocked by old-stream state (R15).
     pub fn accept_envelope(&mut self, env: &ObservationEnvelope) -> bool {
         if let Some(ref sid) = env.stream_id {
             if self.stream_id.as_deref() != Some(sid.as_str()) {
-                // New observer stream: replace baseline and reset revision counter.
                 self.stream_id = Some(sid.clone());
                 self.last_revision = env.revision.unwrap_or(0);
+                self.last_seen_active.clear();
+                self.registered_generations.clear();
                 return true;
             }
         }
@@ -151,6 +154,25 @@ impl PeerRegistrationTracker {
             self.last_revision = rev;
         }
         true
+    }
+
+    pub fn current_stream_id(&self) -> Option<String> {
+        self.stream_id.clone()
+    }
+
+    /// Removes tracked domains that are absent from a full `DomainStateSnapshot` (e.g. detached).
+    pub fn prune_missing_from_snapshot(&mut self, present_domains: &std::collections::HashSet<&str>) -> Vec<String> {
+        let missing: Vec<String> = self
+            .last_seen_active
+            .keys()
+            .filter(|id| !present_domains.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in &missing {
+            self.last_seen_active.remove(id);
+            self.registered_generations.remove(id);
+        }
+        missing
     }
 
     /// Apply a domain state observation for a tracked target domain.
@@ -299,19 +321,26 @@ mod tests {
         assert!(tracker.mark_registered_if_current("web", 2));
         assert!(tracker.is_registered("web", 2));
 
-        // New stream-b resets revision baseline (rev 1 < 10 is accepted!) and gen 3 triggers re-register
+        // New stream-b replaces baseline completely: even lower generation (1 < 2) triggers re-register (R15/FI-20)
         let env_new_stream = extract_observation_envelope(&json!({
             "message_type": "DomainStateSnapshot",
             "details": {
                 "stream_id": "stream-b",
                 "revision": 1,
-                "domains": [{"domain_id": "web", "generation": 3, "status": "active"}]
+                "domains": [{"domain_id": "web", "generation": 1, "status": "active"}]
             }
         }));
         assert!(tracker.accept_envelope(&env_new_stream));
+        assert_eq!(tracker.current_stream_id().as_deref(), Some("stream-b"));
         assert_eq!(
             tracker.observe(&env_new_stream.states[0]),
-            Some(PeerTransition::NeedsRegister { generation: 3 })
+            Some(PeerTransition::NeedsRegister { generation: 1 })
         );
+        assert!(tracker.mark_registered_if_current("web", 1));
+
+        // Full snapshot omitting a previously active domain prunes it (e.g., after detach)
+        let empty: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        assert_eq!(tracker.prune_missing_from_snapshot(&empty), vec!["web".to_string()]);
+        assert_eq!(tracker.current_active_generation("web"), None);
     }
 }

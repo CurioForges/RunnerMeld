@@ -177,10 +177,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .log("WARN", &format!("启动清理临时 Gitea runner 失败: {error}"), json!({}))
                             .await;
                     }
-                    let _ = s_bg.run_reconcile().await;
+                    // R13: Route initial startup convergence through `reconcile_worker` so
+                    // transient startup failures are retried and never silently dropped.
+                    s_bg.request_reconcile();
+                    let mut slow_recovery_ticks = 0u64;
                     loop {
                         s_bg.retry_pending_releases_and_uncertain().await;
                         s_bg.poll_gitea_cloud_demand(&mut recover_jobs).await;
+                        slow_recovery_ticks += 1;
+                        if s_bg.reconcile_unconverged.load(std::sync::atomic::Ordering::Acquire)
+                            && slow_recovery_ticks % 6 == 0
+                        {
+                            s_bg.reconcile_wakeup.notify_one();
+                        }
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 });
