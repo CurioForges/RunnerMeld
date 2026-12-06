@@ -1,21 +1,22 @@
-"""CircleCI generic compute Provider domain implementing the 10-handler contract.
+"""CircleCI Multi-Architecture Compute Provider Domain (`provider_circleci`).
 
-Stores authoritative state in `store_provider_circleci` via `kernel.storage`,
-auto-discovers organization slug via `/me/collaborations`, tracks monthly free
-credits (30,000 credits/month) via `/insights/{org_slug}/summary`, triggers
-ephemeral pipelines on `create_resource`, and cancels workflows on `release_resource`.
+Exposes Linux x64, Linux ARM64, and Windows x64 ephemeral compute through
+CircleCI API v2, implementing the aligned 10-handler compute contract backed
+directly by `store_provider_circleci` as sole SSOT (zero resident business replicas).
 """
 
 from __future__ import annotations
 
 import asyncio
-import uuid
+import base64
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import uuid
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from provider_peer_link import create_provider_peer_link
+from provider_store import ProviderStore, StorageReadError
 
 from .client import CircleCiApiError, CircleCiClient
 from .state import (
@@ -36,7 +37,7 @@ from .state import (
 domain = AtelierDomain("provider_circleci")
 
 
-def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None):
+def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
     raise DomainExecutionFailed(
         {
             "error": {
@@ -49,44 +50,45 @@ def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str
     )
 
 
-def _extract_rows(result: Any) -> list[dict[str, Any]]:
-    if not isinstance(result, dict):
-        return []
-    raw = result.get("records")
-    if raw is None:
-        raw = result.get("rows")
-    if raw is None:
-        raw = result.get("items")
-    if not isinstance(raw, list):
-        return []
-    rows: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        data = item.get("data")
-        rows.append(data if isinstance(data, dict) else item)
-    return rows
+def _sync_quota_thresholds(config: dict[str, Any], quota: dict[str, Any]) -> None:
+    for dim in quota.get("dimensions") or []:
+        if dim.get("name") == "circleci_credits":
+            dim["soft_limit_remaining"] = int(config["credits_soft_remaining"])
+            dim["hard_limit_remaining"] = int(config["credits_hard_remaining"])
+
+
+def _format_redacted_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    values = deepcopy(config)
+    raw_token = str(values.get("api_token") or "")
+    values["api_token"] = ""
+    values["api_token_configured"] = bool(raw_token)
+    values["api_token_hint"] = mask_secret_hint(raw_token)
+    values["spec_capacities"] = [
+        {
+            "spec_id": spec["spec_id"],
+            "resource_class": spec.get("resource_class", "medium"),
+            "capacity": int(spec["capacity"]),
+            "enabled": bool(spec["enabled"]),
+        }
+        for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
+    ]
+    return {"values": values}
 
 
 class CircleCiComputeProvider:
-    """CircleCI multi-architecture compute provider backed by `store_provider_circleci`."""
+    """CircleCI multi-architecture compute provider backed directly by `store_provider_circleci`."""
 
     def __init__(self, sdk_domain: Any, client_factory=CircleCiClient) -> None:
         self.sdk = sdk_domain
+        self.store = ProviderStore(sdk_domain, PROVIDER_ID)
         self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self._client_factory = client_factory
         self.lock = asyncio.Lock()
-        self.config: dict[str, Any] = default_config()
-        self.specs: dict[str, dict[str, Any]] = default_specs()
-        self.quota: dict[str, Any] = default_quota()
-        self.resources: dict[str, dict[str, Any]] = {}
-        self.op_dedup: dict[str, dict[str, Any]] = {}
-        self.meta: dict[str, Any] = {}
         self._ephemeral_access: dict[str, dict[str, Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
-    def _make_client(self) -> CircleCiClient:
-        return self._client_factory(self.config["api_base"], self.config["api_token"])
+    def _make_client(self, config: dict[str, Any]) -> CircleCiClient:
+        return self._client_factory(config["api_base"], config["api_token"])
 
     def _spawn(self, coro) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -94,52 +96,64 @@ class CircleCiComputeProvider:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    async def _load_state_locked(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
+        try:
+            config, _ = await self.store.load_config(default_config)
+            specs, _ = await self.store.load_specs(default_specs)
+            quota, _ = await self.store.load_quota(default_quota)
+            resources = await self.store.load_resources()
+            return config, specs, quota, resources
+        except StorageReadError as exc:
+            _fail("storage_error", str(exc), retryable=True)
+            raise  # unreachable
+
+    async def _check_op_dedup_locked(
+        self,
+        op_id: str,
+        action: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        try:
+            status, cached = await self.store.lookup_op_dedup(op_id, action, payload)
+        except StorageReadError as exc:
+            _fail("storage_error", str(exc), retryable=True)
+            return None
+        if status == "hit" and cached is not None:
+            return deepcopy(cached)
+        if status == "conflict":
+            _fail("conflict", f"operation_id '{op_id}' 已被用于不同的操作或参数载荷")
+        return None
+
+    async def _publish_locked(
+        self,
+        config: dict[str, Any],
+        quota: dict[str, Any],
+        specs: dict[str, dict[str, Any]],
+        resources: dict[str, dict[str, Any]],
+        *,
+        write_config: bool = False,
+        changed_resources: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        _sync_quota_thresholds(config, quota)
+        meta = recompute_spec_admission(config, quota, specs, resources)
+        await self.store.publish_supply(
+            config=config if write_config else None,
+            meta=meta,
+            quota=quota,
+            specs=specs,
+            changed_resources=changed_resources,
+        )
+        return meta
+
     async def bootstrap(self) -> None:
         async with self.lock:
-            cfg_rows = _extract_rows(await self.sdk.storage_query(record_id="global"))
-            if cfg_rows:
-                self.config = {**default_config(), **cfg_rows[0]}
-
-            spec_rows = _extract_rows(await self.sdk.storage_query(category="spec"))
-            if spec_rows:
-                self.specs = {str(s["spec_id"]): s for s in spec_rows if isinstance(s.get("spec_id"), str)}
-            else:
-                self.specs = default_specs()
-
-            quota_rows = _extract_rows(await self.sdk.storage_query(record_id="current"))
-            if quota_rows:
-                self.quota = quota_rows[0]
-            else:
-                self.quota = default_quota()
-
-            res_rows = _extract_rows(await self.sdk.storage_query(category="resource"))
-            self.resources = {
-                str(r["resource_id"]): r for r in res_rows if isinstance(r.get("resource_id"), str)
-            }
-
-            op_rows = _extract_rows(await self.sdk.storage_query(category="op_dedup"))
-            self.op_dedup = {
-                str(o["operation_id"]): o for o in op_rows if isinstance(o.get("operation_id"), str)
-            }
-
-            await self._persist_all_locked()
-
-    async def _persist_all_locked(self) -> None:
-        self._sync_quota_thresholds_locked()
-        self.meta = recompute_spec_admission(self.config, self.quota, self.specs, self.resources)
-        await self.sdk.storage_insert("global", "config", self.config, upsert=True)
-        await self.sdk.storage_insert("state", "provider_meta", self.meta, upsert=True)
-        await self.sdk.storage_insert("current", "quota", self.quota, upsert=True)
-        for sid, spec in self.specs.items():
-            await self.sdk.storage_insert(f"spec:{sid}", "spec", spec, upsert=True)
-        for rid, res in self.resources.items():
-            await self.sdk.storage_insert(f"res:{rid}", "resource", res, upsert=True)
-
-    def _sync_quota_thresholds_locked(self) -> None:
-        for dim in self.quota.get("dimensions") or []:
-            if dim.get("name") == "circleci_credits":
-                dim["soft_limit_remaining"] = int(self.config["credits_soft_remaining"])
-                dim["hard_limit_remaining"] = int(self.config["credits_hard_remaining"])
+            config, has_cfg = await self.store.load_config(default_config)
+            specs, _ = await self.store.load_specs(default_specs)
+            quota, _ = await self.store.load_quota(default_quota)
+            resources = await self.store.load_resources()
+            await self._publish_locked(config, quota, specs, resources, write_config=not has_cfg)
 
     async def _notify_changed(self, category: str, record_id: str | None = None) -> None:
         try:
@@ -164,22 +178,14 @@ class CircleCiComputeProvider:
     def get_config_schema(self) -> dict[str, Any]:
         return build_settings_schema()
 
-    def get_redacted_config(self) -> dict[str, Any]:
-        values = deepcopy(self.config)
-        raw_token = str(values.get("api_token") or "")
-        values["api_token"] = ""
-        values["api_token_configured"] = bool(raw_token)
-        values["api_token_hint"] = mask_secret_hint(raw_token)
-        values["spec_capacities"] = [
-            {
-                "spec_id": spec["spec_id"],
-                "resource_class": spec.get("resource_class", "medium"),
-                "capacity": int(spec["capacity"]),
-                "enabled": bool(spec["enabled"]),
-            }
-            for spec in sorted(self.specs.values(), key=lambda s: s["spec_id"])
-        ]
-        return {"values": values}
+    async def get_redacted_config(self) -> dict[str, Any]:
+        async with self.lock:
+            try:
+                config, _ = await self.store.load_config(default_config)
+                specs, _ = await self.store.load_specs(default_specs)
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
+            return _format_redacted_config(config, specs)
 
     async def set_config(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
@@ -189,35 +195,37 @@ class CircleCiComputeProvider:
 
         should_reconcile = False
         async with self.lock:
-            if op_id and op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+            cached = await self._check_op_dedup_locked(op_id, "set_config", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
 
             try:
-                next_cfg, spec_updates = validate_config_update(self.config, values)
+                next_cfg, spec_updates = validate_config_update(config, values)
             except ValueError as exc:
                 _fail("invalid_request", str(exc))
 
+            removed_ids: list[str] = []
             if spec_updates is not None:
                 incoming_ids = {item["spec_id"] for item in spec_updates}
-                removed_ids = [sid for sid in list(self.specs.keys()) if sid not in incoming_ids]
+                removed_ids = [sid for sid in list(specs.keys()) if sid not in incoming_ids]
                 for sid in removed_ids:
-                    if int(self.specs[sid].get("active_count", 0)) > 0:
+                    if int(specs[sid].get("active_count", 0)) > 0:
                         _fail("conflict", f"规格 '{sid}' 仍有活跃资源，无法删除")
                 for sid in removed_ids:
-                    self.specs.pop(sid, None)
-                    await self.sdk.storage_delete(record_id=f"spec:{sid}")
+                    specs.pop(sid, None)
                 now = utc_now()
                 for item in spec_updates:
                     sid = item["spec_id"]
-                    if sid in self.specs:
-                        self.specs[sid]["resource_class"] = item["resource_class"]
-                        self.specs[sid]["capacity"] = item["capacity"]
-                        self.specs[sid]["enabled"] = item["enabled"]
+                    if sid in specs:
+                        specs[sid]["resource_class"] = item["resource_class"]
+                        specs[sid]["capacity"] = item["capacity"]
+                        specs[sid]["enabled"] = item["enabled"]
                     else:
                         sl = sid.lower()
                         os_name = "windows" if "win" in sl else "macos" if "mac" in sl else "linux"
                         arch = "arm64" if "arm" in sl else "x64"
-                        self.specs[sid] = {
+                        specs[sid] = {
                             "spec_id": sid,
                             "display_name": f"CircleCI {sid} ({item['resource_class']})",
                             "resource_class": item["resource_class"],
@@ -238,18 +246,16 @@ class CircleCiComputeProvider:
                             "updated_at": now,
                         }
 
-            self.config = next_cfg
-            should_reconcile = is_configured(self.config) and bool(self.config.get("enabled", True))
-            await self._persist_all_locked()
+            should_reconcile = is_configured(next_cfg) and bool(next_cfg.get("enabled", True))
+            for sid in removed_ids:
+                await self.sdk.storage_delete(record_id=f"spec:{sid}")
+            meta = await self._publish_locked(next_cfg, quota, specs, resources, write_config=True)
             result = {
                 "updated": True,
-                "provider_status": self.meta["status"],
-                "values": self.get_redacted_config()["values"],
+                "provider_status": meta["status"],
+                "values": _format_redacted_config(next_cfg, specs)["values"],
             }
-            if op_id:
-                rec = {"operation_id": op_id, "action": "set_config", "result": result, "updated_at": utc_now()}
-                self.op_dedup[op_id] = rec
-                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "set_config", data, result)
 
         if should_reconcile:
             try:
@@ -271,28 +277,29 @@ class CircleCiComputeProvider:
         op_id = str(data.get("operation_id") or "")
 
         async with self.lock:
-            if op_id and op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+            cached = await self._check_op_dedup_locked(op_id, "set_enabled", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
 
             if spec_id is not None:
                 sid = str(spec_id)
-                if sid not in self.specs:
+                if sid not in specs:
                     _fail("not_found", f"未知算力规格 '{sid}'")
-                self.specs[sid]["enabled"] = enabled
+                specs[sid]["enabled"] = enabled
+                write_cfg = False
             else:
-                self.config["enabled"] = enabled
+                config["enabled"] = enabled
+                write_cfg = True
 
-            await self._persist_all_locked()
+            meta = await self._publish_locked(config, quota, specs, resources, write_config=write_cfg)
             result = {
                 "provider_id": PROVIDER_ID,
                 "spec_id": spec_id,
                 "enabled": enabled,
-                "provider_status": self.meta["status"],
+                "provider_status": meta["status"],
             }
-            if op_id:
-                rec = {"operation_id": op_id, "action": "set_enabled", "result": result, "updated_at": utc_now()}
-                self.op_dedup[op_id] = rec
-                await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "set_enabled", data, result)
 
         await self._notify_changed("spec", f"spec:{spec_id}" if spec_id else "state")
         return result
@@ -306,11 +313,24 @@ class CircleCiComputeProvider:
         if not op_id or not client_ref or not spec_id:
             _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
 
-        async with self.lock:
-            if op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
+        script = str(data.get("startup_script") or "")
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        # CircleCI documents a limit of 512 characters per pipeline parameter.
+        chunk_size = 500
+        if len(encoded) > 24 * chunk_size:
+            _fail("invalid_request", "startup_script exceeds the CircleCI pipeline transport limit")
+        bootstrap_params = {
+            f"rm_bootstrap_{index // chunk_size:02d}": encoded[index:index + chunk_size]
+            for index in range(0, len(encoded), chunk_size)
+        }
 
-            for existing in self.resources.values():
+        async with self.lock:
+            cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
+
+            for existing in resources.values():
                 if existing.get("client_ref") == client_ref and existing.get("state") in ACTIVE_RESOURCE_STATES:
                     return {
                         "resource_id": existing["resource_id"],
@@ -319,14 +339,14 @@ class CircleCiComputeProvider:
                         "idempotent_hit": True,
                     }
 
-            if spec_id not in self.specs:
+            if spec_id not in specs:
                 _fail("not_found", f"未知算力规格 '{spec_id}'")
 
-            self.meta = recompute_spec_admission(self.config, self.quota, self.specs, self.resources)
-            spec = self.specs[spec_id]
-            if not self.config.get("enabled", True) or not spec.get("enabled", True):
+            recompute_spec_admission(config, quota, specs, resources)
+            spec = specs[spec_id]
+            if not config.get("enabled", True) or not spec.get("enabled", True):
                 _fail("disabled", f"厂商或规格 '{spec_id}' 已停用")
-            if not is_configured(self.config) or not str(self.config.get("project_slug") or "").strip():
+            if not is_configured(config) or not str(config.get("project_slug") or "").strip():
                 _fail("disabled", "CircleCI 尚未配置宿主项目路径（project_slug）或 API Token")
             if not spec.get("allocatable", False):
                 reason = spec.get("allocatable_reason") or spec.get("supply_stage")
@@ -339,10 +359,10 @@ class CircleCiComputeProvider:
                     retryable=True,
                 )
 
-            project_slug = self.config["project_slug"]
-            branch = str(self.config.get("default_branch") or "main")
+            project_slug = config["project_slug"]
+            branch = str(config.get("default_branch") or "main")
             rc = str(spec.get("resource_class") or "medium")
-            client = self._make_client()
+            client = self._make_client(config)
 
             res_id = f"cci-{uuid.uuid4().hex[:8]}"
             now = utc_now()
@@ -360,8 +380,8 @@ class CircleCiComputeProvider:
                 "updated_at": now,
                 "last_error": None,
             }
-            self.resources[res_id] = resource
-            await self._persist_all_locked()
+            resources[res_id] = resource
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[resource])
 
         raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
         pipe_params: dict[str, Any] = {"rm_spec_id": spec_id, "rm_resource_class": rc}
@@ -370,6 +390,7 @@ class CircleCiComputeProvider:
             val_s = str(v)
             if key_l and len(val_s) <= 500:
                 pipe_params[key_l] = val_s
+        pipe_params.update(bootstrap_params)
 
         try:
             pipe = await client.trigger_pipeline(
@@ -380,28 +401,30 @@ class CircleCiComputeProvider:
             pipe_id = str(pipe.get("id") or "").strip()
         except CircleCiApiError as exc:
             async with self.lock:
-                if res_id in self.resources:
-                    self.resources[res_id]["state"] = "failed"
-                    self.resources[res_id]["last_error"] = str(exc)
-                    self.resources[res_id]["updated_at"] = utc_now()
-                    await self._persist_all_locked()
+                config, specs, quota, resources = await self._load_state_locked()
+                if res_id in resources:
+                    resources[res_id]["state"] = "failed"
+                    resources[res_id]["last_error"] = str(exc)
+                    resources[res_id]["updated_at"] = utc_now()
+                    await self._publish_locked(
+                        config, quota, specs, resources, changed_resources=[resources[res_id]]
+                    )
             await self._notify_changed("resource", f"res:{res_id}")
             _fail("provider_error", str(exc), retryable=exc.retryable)
 
         async with self.lock:
-            res = self.resources[res_id]
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources[res_id]
             res["provider_instance_ref"] = pipe_id or None
             res["updated_at"] = utc_now()
-            await self._persist_all_locked()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             result = {
                 "resource_id": res_id,
                 "spec_id": spec_id,
                 "state": "creating",
                 "provider_instance_ref": pipe_id or None,
             }
-            rec = {"operation_id": op_id, "action": "create_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "create_resource", data, result)
 
         await self._notify_changed("resource", f"res:{res_id}")
         self.sdk.logger.info(
@@ -413,10 +436,12 @@ class CircleCiComputeProvider:
         return result
 
     async def _poll_pipeline_workflow(self, res_id: str, pipe_id: str, rc: str) -> None:
-        client = self._make_client()
+        async with self.lock:
+            config, _ = await self.store.load_config(default_config)
+            client = self._make_client(config)
         for step in range(360):
             async with self.lock:
-                res = self.resources.get(res_id)
+                res = await self.store.load_resource(res_id)
                 if not res or res.get("state") not in ("creating", "ready"):
                     return
                 cur_state = res.get("state")
@@ -430,7 +455,8 @@ class CircleCiComputeProvider:
                     transitioned = False
                     terminal = False
                     async with self.lock:
-                        res = self.resources.get(res_id)
+                        config, specs, quota, resources = await self._load_state_locked()
+                        res = resources.get(res_id)
                         if not res or res.get("state") not in ("creating", "ready"):
                             return
                         if wf_id:
@@ -444,7 +470,7 @@ class CircleCiComputeProvider:
                                 "workflow_id": wf_id,
                                 "resource_class": rc,
                             }
-                            await self._persist_all_locked()
+                            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                             transitioned = True
                         elif st in ("success", "failed", "canceled", "error", "failing", "unauthorized"):
                             new_state = "released" if st == "success" else "failed"
@@ -452,7 +478,7 @@ class CircleCiComputeProvider:
                             if new_state == "failed":
                                 res["last_error"] = f"CircleCI workflow {wf_id or pipe_id} ended with '{st}'"
                             res["updated_at"] = utc_now()
-                            await self._persist_all_locked()
+                            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
                             transitioned = True
                             terminal = True
                     if transitioned:
@@ -473,7 +499,10 @@ class CircleCiComputeProvider:
         res_id = str(data["resource_id"]).strip()
 
         async with self.lock:
-            res = self.resources.get(res_id)
+            try:
+                res = await self.store.load_resource(res_id)
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("state") != "ready":
@@ -508,9 +537,11 @@ class CircleCiComputeProvider:
             _fail("invalid_request", "release_resource 必须提供 operation_id 与 resource_id")
 
         async with self.lock:
-            if op_id in self.op_dedup:
-                return deepcopy(self.op_dedup[op_id]["result"])
-            res = self.resources.get(res_id)
+            cached = await self._check_op_dedup_locked(op_id, "release_resource", data)
+            if cached is not None:
+                return cached
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources.get(res_id)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("state") == "released":
@@ -519,14 +550,15 @@ class CircleCiComputeProvider:
             pipe_id = res.get("provider_instance_ref")
             if res.get("state") == "creating" and not (wf_id or pipe_id):
                 _fail("resource_not_ready", "CircleCI 流水线尚未返回 ID，暂无法取消", retryable=True)
+            configured = is_configured(config)
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
             self._ephemeral_access.pop(res_id, None)
-            await self._persist_all_locked()
-            client = self._make_client()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
+            client = self._make_client(config)
 
         if wf_id or pipe_id:
-            if not is_configured(self.config):
+            if not configured:
                 _fail("provider_unavailable", "CircleCI 配置不可用，无法取消工作流", retryable=True)
             try:
                 if not wf_id:
@@ -539,17 +571,17 @@ class CircleCiComputeProvider:
                 _fail("provider_error", str(exc), retryable=exc.retryable)
 
         async with self.lock:
-            res = self.resources[res_id]
+            config, specs, quota, resources = await self._load_state_locked()
+            res = resources[res_id]
             res["state"] = "released"
             res["updated_at"] = utc_now()
-            await self._persist_all_locked()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             result = {"resource_id": res_id, "state": "released"}
-            rec = {"operation_id": op_id, "action": "release_resource", "result": result, "updated_at": utc_now()}
-            self.op_dedup[op_id] = rec
-            await self.sdk.storage_insert(f"op:{op_id}", "op_dedup", rec, upsert=True)
+            await self.store.record_op_dedup(op_id, "release_resource", data, result)
+            configured = is_configured(config)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if is_configured(self.config):
+        if configured:
             self._spawn(self._post_release_quota_refresh())
         return result
 
@@ -564,37 +596,38 @@ class CircleCiComputeProvider:
         quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
 
         async with self.lock:
-            if not is_configured(self.config):
-                self.quota = default_quota()
-                await self._persist_all_locked()
+            config, specs, quota, resources = await self._load_state_locked()
+            if not is_configured(config):
+                quota = default_quota()
+                meta = await self._publish_locked(config, quota, specs, resources)
                 return {
                     "provider_id": PROVIDER_ID,
                     "reconciled": False,
-                    "provider_status": self.meta["status"],
+                    "provider_status": meta["status"],
                     "reason": "unconfigured",
                     "observed_at": utc_now(),
                 }
-            org_slug = str(self.config.get("org_slug") or "").strip()
-            client = self._make_client()
+            org_slug = str(config.get("org_slug") or "").strip()
+            client = self._make_client(config)
 
         # Auto-discover org_slug from /me/collaborations if omitted
+        discovered_org_slug = ""
         if not org_slug:
             try:
                 collabs = await client.list_collaborations()
                 for c in collabs:
                     slug = str(c.get("slug") or "").strip()
                     if slug:
-                        org_slug = slug
+                        discovered_org_slug = slug
                         break
                     vcs = str(c.get("vcs_type") or "gh").lower()
                     vcs_short = "gh" if vcs in ("github", "gh") else "bb" if vcs in ("bitbucket", "bb") else vcs
                     name = str(c.get("name") or "").strip()
                     if name:
-                        org_slug = f"{vcs_short}/{name}"
+                        discovered_org_slug = f"{vcs_short}/{name}"
                         break
-                if org_slug:
-                    async with self.lock:
-                        self.config["org_slug"] = org_slug
+                if discovered_org_slug:
+                    org_slug = discovered_org_slug
             except CircleCiApiError as exc:
                 _fail("provider_error", f"识别 CircleCI 组织失败: {exc}", retryable=exc.retryable)
 
@@ -605,16 +638,20 @@ class CircleCiComputeProvider:
             summary_resp = await client.get_org_summary(org_slug, window="last-30-days")
         except CircleCiApiError as exc:
             async with self.lock:
-                self.quota["status"] = "unknown"
-                self.quota["observed_at"] = utc_now()
-                await self._persist_all_locked()
+                config, specs, quota, resources = await self._load_state_locked()
+                if discovered_org_slug:
+                    config["org_slug"] = discovered_org_slug
+                quota["status"] = "unknown"
+                quota["observed_at"] = utc_now()
+                await self._publish_locked(config, quota, specs, resources, write_config=bool(discovered_org_slug))
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 CircleCI Credits 用量失败: {exc}", retryable=exc.retryable)
 
         active_pipes: list[tuple[str, str]] = []
         if not quota_only:
             async with self.lock:
-                for rid, res in self.resources.items():
+                resources = await self.store.load_resources()
+                for rid, res in resources.items():
                     if res.get("state") in ("creating", "ready") and res.get("provider_instance_ref"):
                         active_pipes.append((rid, str(res["provider_instance_ref"])))
 
@@ -627,31 +664,41 @@ class CircleCiComputeProvider:
             except CircleCiApiError:
                 pass
 
-        res_changed = False
+        changed_resources: list[dict[str, Any]] = []
         async with self.lock:
-            self.quota = build_quota_from_insights(summary_resp, self.config, self.specs)
+            config, specs, _quota, resources = await self._load_state_locked()
+            if discovered_org_slug:
+                config["org_slug"] = discovered_org_slug
+            quota = build_quota_from_insights(summary_resp, config, specs)
             for rid, (wf_id, st) in pipe_states.items():
-                res = self.resources.get(rid)
+                res = resources.get(rid)
                 if res and res.get("state") in ("creating", "ready"):
                     if wf_id:
                         res["workflow_id"] = wf_id
                     if st in ("success", "failed", "canceled", "error", "failing", "unauthorized"):
                         res["state"] = "released" if st == "success" else "failed"
                         res["updated_at"] = utc_now()
-                        res_changed = True
-            await self._persist_all_locked()
+                        changed_resources.append(res)
+            meta = await self._publish_locked(
+                config,
+                quota,
+                specs,
+                resources,
+                write_config=bool(discovered_org_slug),
+                changed_resources=changed_resources,
+            )
             out = {
                 "provider_id": PROVIDER_ID,
                 "reconciled": True,
                 "quota_only": quota_only,
                 "org_slug": org_slug,
-                "provider_status": self.meta["status"],
-                "quota_status": self.quota["status"],
-                "specs_count": len(self.specs),
-                "observed_at": self.quota["observed_at"],
+                "provider_status": meta["status"],
+                "quota_status": quota["status"],
+                "specs_count": len(specs),
+                "observed_at": quota["observed_at"],
             }
 
-        if res_changed:
+        if changed_resources:
             await self._notify_changed("resource")
         await self._notify_changed("quota", "current")
         return out
@@ -667,7 +714,7 @@ async def get_config_schema(_msg: Any) -> dict[str, Any]:
 
 @domain.handler("get_config")
 async def get_config(_msg: Any) -> dict[str, Any]:
-    return provider.get_redacted_config()
+    return await provider.get_redacted_config()
 
 
 @domain.handler("set_config")
@@ -710,23 +757,16 @@ async def reconcile(msg: Any) -> dict[str, Any]:
     return await provider.reconcile(msg.data)
 
 
-@domain.on_observation
-def _on_observation(payload: Any) -> None:
-    if isinstance(payload, dict) and (payload.get("domain") == "web" or payload.get("domain_id") == "web"):
-        if str(payload.get("status") or payload.get("state") or "").lower() == "active":
-            provider._spawn(provider.register_settings_with_ui())
-
-
 async def _on_start() -> None:
     await provider.bootstrap()
 
     async def _post_start() -> None:
-        try:
-            await domain.subscribe_observer()
-        except Exception:  # noqa: BLE001
-            pass
         await provider.register_settings_with_ui()
-        if is_configured(provider.config) and provider.config.get("enabled", True):
+        try:
+            config, _ = await provider.store.load_config(default_config)
+        except StorageReadError:
+            return
+        if is_configured(config) and config.get("enabled", True):
             try:
                 await provider.reconcile({"quota_only": False})
             except DomainExecutionFailed:

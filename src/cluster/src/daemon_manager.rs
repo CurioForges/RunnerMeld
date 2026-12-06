@@ -3,15 +3,16 @@
 //! Registration tokens are passed directly to `act_runner register` in memory
 //! and are never written to logs, `config.yaml`, or `runner:<id>` records.
 
-use crate::gitea_client::delete_gitea_runner_if_exists;
+use crate::gitea_client::RUNNER_ENVIRONMENT;
 use atelier_sdk::AtelierDomain;
+use serde::Deserialize;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::mpsc::UnboundedSender,
 };
@@ -61,6 +62,12 @@ pub async fn ensure_runner_config_vfs(
     runner_id: &str,
     labels: &[String],
 ) -> Result<String, String> {
+    if labels
+        .iter()
+        .any(|label| label.split_once(':').is_some_and(|(_, executor)| executor != "host"))
+    {
+        return Err("运行器基础环境仅支持 host 执行器".into());
+    }
     let formatted_labels: Vec<String> = labels
         .iter()
         .map(|l| {
@@ -86,28 +93,110 @@ pub async fn ensure_runner_config_vfs(
         .ok_or_else(|| "内核未返回配置文件 physical_path".to_string())
 }
 
-/// Read numeric Gitea runner ID from `.runner` identity file if present.
-pub fn read_gitea_runner_numeric_id(runner_id: &str) -> Option<u64> {
-    let raw = std::fs::read_to_string(runner_work_dir(runner_id).join(".runner")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("id").and_then(|v| v.as_u64()).filter(|id| *id > 0)
+/// Canonical normalized Gitea instance URL used consistently across registration, adoption,
+/// ownership verification, and cleanup obligation namespacing (R11/R12).
+pub fn normalize_gitea_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// On permanent runner scale-down/removal, delete the runner record from Gitea (if configured)
-/// and remove the local `.runner` identity file.
-pub async fn cleanup_permanent_runner_identity(
-    gitea_url: &str,
-    admin_api_token: &str,
-    runner_id: &str,
-) -> Result<Option<u64>, String> {
-    let mut deleted_id = None;
-    if let Some(gid) = read_gitea_runner_numeric_id(runner_id) {
-        if delete_gitea_runner_if_exists(gitea_url, admin_api_token, gid).await? {
-            deleted_id = Some(gid);
-        }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalRunnerIdentity {
+    pub id: u64,
+    pub name: String,
+    pub address: String,
+}
+
+impl LocalRunnerIdentity {
+    /// Returns true iff this local `.runner` identity belongs to the target Gitea instance URL
+    /// and expected runner name (R11/R12 adoption & registration verification).
+    pub fn matches_target(&self, expected_url: &str, expected_name: &str) -> bool {
+        let target_url = normalize_gitea_url(expected_url);
+        let local_url = normalize_gitea_url(&self.address);
+        !target_url.is_empty()
+            && !expected_name.trim().is_empty()
+            && local_url == target_url
+            && self.name == expected_name
     }
-    let _ = tokio::fs::remove_file(runner_work_dir(runner_id).join(".runner")).await;
-    Ok(deleted_id)
+
+    /// Returns true iff this local `.runner` identity matches the exact external cleanup target
+    /// `(gitea_runner_id, normalized_gitea_url, gitea_runner_name)` (R12).
+    /// Fails closed when URL does not match so cross-instance same numeric IDs never collide.
+    pub fn matches_cleanup(&self, expected_gid: u64, expected_url: &str, expected_name: &str) -> bool {
+        if self.id != expected_gid {
+            return false;
+        }
+        let target_url = normalize_gitea_url(expected_url);
+        let local_url = normalize_gitea_url(&self.address);
+        if target_url.is_empty() || local_url != target_url {
+            return false;
+        }
+        if !expected_name.trim().is_empty() && self.name != expected_name.trim() {
+            return false;
+        }
+        true
+    }
+}
+
+/// Inspects local `.runner` identity file inside a specific work directory for verifiable
+/// external registration identity (id, runner name, Gitea URL) (R11/R12).
+pub fn inspect_local_runner_identity_in_dir(dir: &Path) -> Option<LocalRunnerIdentity> {
+    let raw = std::fs::read_to_string(dir.join(".runner")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let id = val.get("id").and_then(|v| v.as_u64()).filter(|id| *id > 0)?;
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let address = val
+        .get("address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    Some(LocalRunnerIdentity { id, name, address })
+}
+
+pub fn inspect_local_runner_identity(runner_id: &str) -> Option<LocalRunnerIdentity> {
+    inspect_local_runner_identity_in_dir(&runner_work_dir(runner_id))
+}
+
+#[derive(Deserialize)]
+struct RunnerEnvironment {
+    path: String,
+    pythonpath: Option<String>,
+    profile: String,
+}
+
+async fn local_runner_environment(work: &Path, os: &str, arch: &str) -> Result<RunnerEnvironment, String> {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut child = Command::new(python)
+        .args(["-", "prepare", os, arch])
+        .arg(work.join("environment"))
+        .current_dir(work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("启动运行器环境检查失败: {e}"))?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(RUNNER_ENVIRONMENT.as_bytes())
+        .await
+        .map_err(|e| format!("写入运行器环境脚本失败: {e}"))?;
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("运行器环境检查失败: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("无法读取运行器环境检查结果: {e}"))
 }
 
 pub struct DaemonManager {
@@ -192,6 +281,7 @@ impl DaemonManager {
         runner_binary: &str,
         runner_id: &str,
         labels: &[String],
+        platform: (&str, &str),
         should_run: bool,
         event_tx: &UnboundedSender<DaemonEvent>,
     ) -> Result<(), String> {
@@ -214,9 +304,16 @@ impl DaemonManager {
                 return Ok(());
             }
             let config_path = ensure_runner_config_vfs(sdk, runner_id, labels).await?;
+            let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
 
-            let mut child = Command::new(bin)
+            let mut command = Command::new(bin);
+            if let Some(pythonpath) = environment.pythonpath {
+                command.env("PYTHONPATH", pythonpath);
+            }
+            let mut child = command
                 .args(["daemon", "-c", &config_path])
+                .env("PATH", environment.path)
+                .env("RUNNERMELD_ENVIRONMENT", environment.profile)
                 .current_dir(&work_dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -326,5 +423,28 @@ mod tests {
             classify_daemon_line(r#"level=info msg="🏁  Job succeeded""#),
             Some("finished")
         );
+    }
+
+    #[test]
+    fn fi15_local_runner_identity_verifies_id_name_and_normalized_url() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("runnermeld-fi15-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".runner"),
+            r#"{"id":777,"name":"rm-runner-cnb-01","address":"https://git.curioforge.top/"}"#,
+        )
+        .unwrap();
+        let ident = inspect_local_runner_identity_in_dir(&dir).unwrap();
+        assert_eq!(ident.id, 777);
+        assert_eq!(ident.name, "rm-runner-cnb-01");
+        assert_eq!(ident.address, "https://git.curioforge.top");
+
+        // Zero ID is rejected as invalid
+        std::fs::write(dir.join(".runner"), r#"{"id":0,"name":"rm-bad"}"#).unwrap();
+        assert!(inspect_local_runner_identity_in_dir(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -62,10 +62,11 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         await self.provider.bootstrap()
 
     async def test_auto_detects_local_host_and_enforces_slot_capacity(self):
-        self.assertEqual(self.provider.meta["status"], "ready")
-        self.assertEqual(len(self.provider.specs), 1)
-        sid = next(iter(self.provider.specs.keys()))
-        self.assertEqual(self.provider.specs[sid]["capacity"], 2)
+        self.assertEqual(self.sdk.store["state"]["data"]["status"], "ready")
+        specs = {k.removeprefix("spec:"): v["data"] for k, v in self.sdk.store.items() if k.startswith("spec:")}
+        self.assertEqual(len(specs), 1)
+        sid = next(iter(specs.keys()))
+        self.assertEqual(specs[sid]["capacity"], 2)
 
         r1 = await self.provider.create_resource({"operation_id": "op-l1", "client_ref": "a1", "spec_id": sid})
         r2 = await self.provider.create_resource({"operation_id": "op-l2", "client_ref": "a2", "spec_id": sid})
@@ -81,7 +82,7 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
 
         rel = await self.provider.release_resource({"operation_id": "op-rl1", "resource_id": r1["resource_id"]})
         self.assertEqual(rel["state"], "released")
-        self.assertEqual(self.provider.specs[sid]["active_count"], 1)
+        self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 1)
 
 
 if __name__ == "__main__":

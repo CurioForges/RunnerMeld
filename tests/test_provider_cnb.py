@@ -129,8 +129,9 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unconfigured_blocks_allocation_then_config_reconciles_authoritative_quota(self):
         # Unconfigured provider starts degraded with no specs until real free quotas are discovered
-        self.assertEqual(self.provider.specs, {})
-        self.assertEqual(self.provider.meta["status"], "degraded")
+        specs_before = {k: v for k, v in self.sdk.store.items() if k.startswith("spec:")}
+        self.assertEqual(specs_before, {})
+        self.assertEqual(self.sdk.store["state"]["data"]["status"], "degraded")
 
         res = await self.provider.set_config(
             {
@@ -148,19 +149,20 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["values"]["api_token_hint"], "••••9876")
 
         # Authoritative quota reconciled from CNB (1600 - 210 = 1390 core_hour remaining)
-        self.assertEqual(self.provider.quota["status"], "authoritative")
-        cpu_dim = next(d for d in self.provider.quota["dimensions"] if d["name"] == "dev_cpu_core_hours")
+        quota = self.sdk.store["current"]["data"]
+        self.assertEqual(quota["status"], "authoritative")
+        cpu_dim = next(d for d in quota["dimensions"] if d["name"] == "dev_cpu_core_hours")
         self.assertEqual(cpu_dim["limit"], 1600.0)
         self.assertEqual(cpu_dim["used"], 210.0)
         self.assertEqual(cpu_dim["remaining"], 1390.0)
         self.assertEqual(cpu_dim["spec_ids"], ["linux-arm64", "linux-x64"])
-        self.assertTrue(self.provider.specs["linux-x64"]["allocatable"])
-        self.assertTrue(self.provider.specs["linux-arm64"]["allocatable"])
-        self.assertEqual(self.provider.meta["status"], "ready")
+        self.assertTrue(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
+        self.assertTrue(self.sdk.store["spec:linux-arm64"]["data"]["allocatable"])
+        self.assertEqual(self.sdk.store["state"]["data"]["status"], "ready")
 
         # Leaving api_token blank preserves existing secret
         await self.provider.set_config({"operation_id": "op-cnb-cfg-2", "values": {"api_token": ""}})
-        self.assertEqual(self.provider.config["api_token"], "cnb_tok_secret9876")
+        self.assertEqual(self.sdk.store["global"]["data"]["api_token"], "cnb_tok_secret9876")
 
     async def test_workspace_create_ready_access_and_release(self):
         await self.provider.set_config(
@@ -178,11 +180,11 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         )
         res_id = created["resource_id"]
         self.assertEqual(created["provider_instance_ref"], "cnb-sn-9988")
-        self.assertEqual(self.provider.specs["linux-x64"]["active_count"], 1)
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
 
         # Reconcile promotes creating -> ready based on CNB workspace list
         await self.provider.reconcile({"quota_only": False})
-        self.assertEqual(self.provider.resources[res_id]["state"], "ready")
+        self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "ready")
 
         acc = await self.provider.acquire_access({"resource_id": res_id})
         self.assertEqual(acc["access"]["host"], "ssh.cnb.cool")
@@ -193,12 +195,12 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(DomainExecutionFailed):
                 await self.provider.release_resource(release)
         self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "releasing")
-        self.assertEqual(self.provider.specs["linux-x64"]["active_count"], 1)
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
         self.assertNotIn("op:op-rel-1", self.sdk.store)
 
         rel = await self.provider.release_resource(release)
         self.assertEqual(rel["state"], "released")
-        self.assertEqual(self.provider.specs["linux-x64"]["active_count"], 0)
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 0)
         self.assertTrue(any(c[0] == "delete_workspace" for client in self.clients for c in client.calls))
 
         # Ephemeral spec rejects start_resource
@@ -213,17 +215,22 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
             "values": {"org_slug": "curioforge", "workspace_repo": "curioforge/runner-env",
                        "api_token": "fixture_token"},
         })
-        self.provider.resources["build"] = {
-            "resource_id": "build", "spec_id": "linux-x64", "state": "ready",
-            "mode": "build", "provider_instance_ref": "fixture-sn",
-        }
+        await self.sdk.storage_insert(
+            "res:build",
+            "resource",
+            {
+                "resource_id": "build", "spec_id": "linux-x64", "state": "ready",
+                "mode": "build", "provider_instance_ref": "fixture-sn",
+            },
+            upsert=True,
+        )
         request = {"operation_id": "op-cnb-build-release", "resource_id": "build"}
         wrong_status = CnbApiError("STOP_FAIL_WRONG_STATUS", status_code=422)
         with patch.object(FakeCnbClient, "stop_build", create=True, side_effect=wrong_status):
             with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "running"}), create=True):
                 with self.assertRaises(DomainExecutionFailed):
                     await self.provider.release_resource(request)
-            self.assertEqual(self.provider.resources["build"]["state"], "releasing")
+            self.assertEqual(self.sdk.store["res:build"]["data"]["state"], "releasing")
             with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "success"}), create=True):
                 result = await self.provider.release_resource(request)
         self.assertEqual(result["state"], "released")

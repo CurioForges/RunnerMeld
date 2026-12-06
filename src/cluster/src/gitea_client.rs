@@ -231,56 +231,30 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
     Ok(jobs)
 }
 
-/// Build an ephemeral `act_runner --ephemeral` bootstrap script for cloud compute targets.
-/// Reads `RM_ENDPOINT`, `RM_TOKEN`, `RM_LABELS`, and `RM_INSTANCE_NAME` from environment.
+pub const RUNNER_ENVIRONMENT: &str = include_str!("runner_environment.py");
+
+/// Cloud transports run this wrapper in the same host execution environment as the daemon.
 pub fn build_ephemeral_bootstrap_script(os: &str, arch: &str) -> String {
-    let os_l = os.to_ascii_lowercase();
-    let arch_l = arch.to_ascii_lowercase();
-    if os_l == "windows" {
-        return r#"$ErrorActionPreference = 'Stop'
-$ver = '0.2.13'
-$work = Join-Path $env:TEMP ("rm-runner-" + [guid]::NewGuid().ToString('N').Substring(0,8))
-New-Item -ItemType Directory -Force -Path $work | Out-Null
-Set-Location $work
-$bin = Join-Path $work 'act_runner.exe'
-$url = "https://dl.gitea.com/act_runner/$ver/act_runner-$ver-windows-amd64.exe"
-$ok = $false
-for ($i = 1; $i -le 3; $i++) {
-  try {
-    Invoke-WebRequest -Uri $url -OutFile $bin -TimeoutSec 180
-    $ok = $true
-    break
-  } catch {
-    Write-Warning "Download attempt $i failed: $_"
-    if ($i -lt 3) { Start-Sleep -Seconds 5 }
-  }
-}
-if (-not $ok) { throw "Failed to download act_runner after 3 attempts" }
-$labelsHost = (($env:RM_LABELS -split ',') | ForEach-Object { "$($_.Trim()):host" }) -join ','
-& $bin register --no-interactive --instance $env:RM_ENDPOINT --token $env:RM_TOKEN --name $env:RM_INSTANCE_NAME --labels $labelsHost --ephemeral
-& $bin daemon
+    if os == "windows" {
+        format!(
+            r#"$work = Join-Path $env:TEMP ("rm-runner-" + [guid]::NewGuid().ToString('N'))
+@'
+{RUNNER_ENVIRONMENT}
+'@ | python - bootstrap {os} {arch} $work
+exit $LASTEXITCODE
 "#
-        .to_string();
-    }
-    let dl_os = if os_l == "macos" { "darwin" } else { "linux" };
-    let _ = arch_l;
-    format!(
-        r#"#!/usr/bin/env bash
+        )
+    } else {
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
-VER="0.2.13"
-WORK="$(mktemp -d /tmp/rm-runner-XXXXXX)"
-cd "$WORK"
-BIN="$WORK/act_runner"
-ARCH="$(uname -m)"
-if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then DL_ARCH="arm64"; else DL_ARCH="amd64"; fi
-echo "[runnermeld] host=$(uname -s)/$ARCH -> act_runner-$VER-{dl_os}-$DL_ARCH"
-curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 180 "https://dl.gitea.com/act_runner/$VER/act_runner-$VER-{dl_os}-$DL_ARCH" -o "$BIN"
-chmod +x "$BIN"
-LABELS_HOST="$(echo "$RM_LABELS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sed 's/$/:host/' | paste -sd ',' -)"
-"$BIN" register --no-interactive --instance "$RM_ENDPOINT" --token "$RM_TOKEN" --name "$RM_INSTANCE_NAME" --labels "$LABELS_HOST" --ephemeral
-"$BIN" daemon
+work="$(mktemp -d)"
+exec python3 - bootstrap {os} {arch} "$work" <<'RM_ENVIRONMENT'
+{RUNNER_ENVIRONMENT}
+RM_ENVIRONMENT
 "#
-    )
+        )
+    }
 }
 
 #[cfg(test)]

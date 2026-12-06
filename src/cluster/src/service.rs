@@ -1,22 +1,40 @@
-//! Core `ClusterService` state container, bootstrap recovery, and single-source
-//! kernel storage/notification helpers.
+//! Core `ClusterService` runtime container and direct `store_cluster` SSOT access layer.
 //!
-//! All reads and writes to `store_cluster` (and read-only queries to `store_provider_*`)
-//! flow through this module so error handling, `limit` bounds, and record schemas stay
-//! strictly consistent across handlers and background loops.
+//! Architecture rule (Single Source of Truth):
+//! - `store_cluster` is the sole authoritative store for `config`, `runner`, `allocation`,
+//!   `op_dedup`, and `pending_cleanup` records. NO resident in-memory business replicas are kept.
+//! - `ClusterRuntime` holds ONLY non-persistable process runtime objects (local `act_runner`
+//!   child handles and short-lived failure cooldown timers).
 
 use crate::allocation::AllocationRecord;
 use crate::daemon_manager::{DaemonEvent, DaemonManager};
-use crate::peer_watcher::{extract_observed_domain_states, PeerRegistrationTracker, PeerTransition};
+use crate::peer_watcher::{
+    extract_observation_envelope, extract_observed_domain_states, PeerRegistrationTracker, PeerTransition,
+};
 use crate::reconciler::{build_settings_schema, ClusterConfig, RunnerRecord};
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-    Mutex,
+    Mutex, Notify,
 };
+
+pub const OPEN_ALLOCATION_PHASES: [&str; 5] = [
+    "requesting",
+    "waiting_capacity",
+    "executing",
+    "uncertain",
+    "releasing",
+];
 
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -33,39 +51,87 @@ pub fn fail(code: &str, message: impl Into<String>, retryable: bool) -> DomainEx
     }))
 }
 
-pub fn extract_rows(val: &Value) -> Vec<Value> {
-    let raw = val
+/// Strictly extracts JSON object rows from a kernel `storage_query` response (R14).
+/// Distinguishes a valid empty list from malformed payloads, non-object rows, and
+/// (when `require_complete` is true) truncated/paginated collections.
+pub fn extract_rows_strict(val: &Value, context: &str, require_complete: bool) -> Result<Vec<Value>, String> {
+    let arr = val
         .get("records")
         .or_else(|| val.get("rows"))
         .or_else(|| val.get("items"))
-        .and_then(Value::as_array);
-    let Some(arr) = raw else { return Vec::new() };
-    arr.iter()
-        .filter_map(|item| {
-            if let Some(d) = item.get("data").filter(|d| d.is_object()) {
-                Some(d.clone())
-            } else if item.is_object() {
-                Some(item.clone())
-            } else {
-                None
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{context}: 存储查询响应缺少记录数组"))?;
+    if require_complete {
+        if val.get("truncated").and_then(Value::as_bool) == Some(true)
+            || val.get("has_more").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(format!("{context}: 存储查询响应被截断，拒绝按不完整快照决策"));
+        }
+        if let Some(total) = val.get("total").and_then(Value::as_u64) {
+            if (arr.len() as u64) < total {
+                return Err(format!(
+                    "{context}: 存储查询仅返回 {}/{} 条记录，拒绝按不完整快照决策",
+                    arr.len(),
+                    total
+                ));
             }
-        })
-        .collect()
+        }
+    }
+    let mut rows = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = if let Some(data) = item.get("data") {
+            if !data.is_object() {
+                return Err(format!("{context}: 第 {idx} 条记录的 data 字段不是 JSON 对象"));
+            }
+            data.clone()
+        } else if item.is_object() {
+            item.clone()
+        } else {
+            return Err(format!("{context}: 第 {idx} 条记录不是 JSON 对象"));
+        };
+        rows.push(obj);
+    }
+    Ok(rows)
 }
 
-pub struct ClusterState {
-    pub config: ClusterConfig,
-    pub runners: HashMap<String, RunnerRecord>,
-    pub allocations: HashMap<String, AllocationRecord>,
-    pub op_dedup: HashMap<String, Value>,
-    pub failed_job_cooldowns: HashMap<(u64, String), tokio::time::Instant>,
+pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
+    val: &Value,
+    context: &str,
+    require_complete: bool,
+) -> Result<Vec<T>, String> {
+    let rows = extract_rows_strict(val, context, require_complete)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.into_iter().enumerate() {
+        let parsed = serde_json::from_value::<T>(row)
+            .map_err(|e| format!("{context}: 第 {idx} 条记录反序列化失败: {e}"))?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+/// Pure non-persistable runtime objects (never a second copy of business state).
+pub struct ClusterRuntime {
     pub daemons: DaemonManager,
+    pub failed_job_cooldowns: HashMap<(u64, String), tokio::time::Instant>,
+}
+
+pub enum OpDedupLookup {
+    Hit(Value),
+    InProgress,
+    Miss,
+    Conflict,
 }
 
 pub struct ClusterService {
     pub sdk: AtelierDomain,
-    pub state: Mutex<ClusterState>,
+    pub runtime: Mutex<ClusterRuntime>,
+    /// Serializes read-modify-write mutations against `store_cluster`.
+    pub state_lock: Mutex<()>,
     pub reconcile_lock: Mutex<()>,
+    pub reconcile_dirty: AtomicBool,
+    /// Explicitly tracks an `accepted` reconcile intent whose fast retries exhausted (R13/FI-18).
+    pub reconcile_unconverged: AtomicBool,
+    pub reconcile_wakeup: Notify,
     pub peers: Mutex<PeerRegistrationTracker>,
     pub daemon_tx: UnboundedSender<DaemonEvent>,
 }
@@ -76,15 +142,15 @@ impl ClusterService {
         (
             Self {
                 sdk,
-                state: Mutex::new(ClusterState {
-                    config: ClusterConfig::default(),
-                    runners: HashMap::new(),
-                    allocations: HashMap::new(),
-                    op_dedup: HashMap::new(),
-                    failed_job_cooldowns: HashMap::new(),
+                runtime: Mutex::new(ClusterRuntime {
                     daemons: DaemonManager::new(),
+                    failed_job_cooldowns: HashMap::new(),
                 }),
+                state_lock: Mutex::new(()),
                 reconcile_lock: Mutex::new(()),
+                reconcile_dirty: AtomicBool::new(false),
+                reconcile_unconverged: AtomicBool::new(false),
+                reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
                 daemon_tx,
             },
@@ -92,29 +158,110 @@ impl ClusterService {
         )
     }
 
-    /// Hydrates authoritative cluster state from `store_cluster`.
-    /// Propagates kernel storage errors for `global`, `allocation`, and `runner` so a transient
-    /// storage failure can never silently overwrite saved configuration or runner identities.
+    /// Signals the event-driven reconcile worker to run (coalescing bursts, zero steady-state polling).
+    pub fn request_reconcile(&self) {
+        self.reconcile_dirty.store(true, Ordering::Release);
+        self.reconcile_wakeup.notify_one();
+    }
+
+    /// Pure event-driven serial reconcile worker: sleeps on `Notify` until woken.
+    /// If a reconcile pass fails transiently, retains dirty intent and applies bounded backoff
+    /// so an `accepted` reconcile intent is never silently dropped (fixes R03/R04).
+    pub async fn run_reconcile_worker(self: Arc<Self>) {
+        let retry_delays_ms = [1000u64, 2000, 4000, 8000];
+        loop {
+            self.reconcile_wakeup.notified().await;
+            let mut consecutive_failures = 0usize;
+            while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
+                let outcome = match self.run_reconcile().await {
+                    Ok(val) if val.get("reconciled").and_then(Value::as_bool) == Some(true) => Ok(()),
+                    Ok(val) => {
+                        let incomplete = val
+                            .get("incomplete_actions")
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        Err(format!("partial convergence: incomplete_actions={incomplete}"))
+                    }
+                    Err(err) => Err(err.0.to_string()),
+                };
+                match outcome {
+                    Ok(()) => {
+                        consecutive_failures = 0;
+                        if self.reconcile_unconverged.swap(false, Ordering::AcqRel) {
+                            if let Ok(cfg) = self.load_config().await {
+                                let _ = self.persist_meta(&cfg).await;
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        let _ = self
+                            .sdk
+                            .log(
+                                "WARN",
+                                &format!("Event-driven reconcile unconverged (attempt {}): {err_msg}", consecutive_failures + 1),
+                                json!({}),
+                            )
+                            .await;
+                        if consecutive_failures < retry_delays_ms.len() {
+                            let delay = retry_delays_ms[consecutive_failures];
+                            consecutive_failures += 1;
+                            self.reconcile_dirty.store(true, Ordering::Release);
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        } else {
+                            // R13/FI-18: Fast backoff exhausted — retain dirty intent, explicitly
+                            // expose `degraded_unconverged` status, and let slow supervision tick recover.
+                            self.reconcile_dirty.store(true, Ordering::Release);
+                            self.reconcile_unconverged.store(true, Ordering::Release);
+                            if let Ok(cfg) = self.load_config().await {
+                                let _ = self
+                                    .sdk
+                                    .storage_insert(
+                                        "state",
+                                        "cluster_meta",
+                                        json!({
+                                            "cluster_status": "degraded_unconverged",
+                                            "gitea_url": cfg.gitea_url,
+                                            "last_reconcile_error": err_msg,
+                                            "updated_at": now_iso(),
+                                        }),
+                                        true,
+                                    )
+                                    .await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Startup initialization against `store_cluster`:
+    /// - Ensures initial `global` config exists only when truly absent (never overwrites saved config).
+    /// - Resets non-active-cloud runner daemon states from previous process lifetime back to `offline`
+    ///   directly in `store_cluster`.
     pub async fn bootstrap(&self) -> Result<(), DomainRequestError> {
-        let mut st = self.state.lock().await;
+        let _guard = self.state_lock.lock().await;
+        let to_err = |e: String| DomainRequestError {
+            status: "storage_error".into(),
+            data: json!({ "error": e }),
+            message_id: None,
+        };
 
         let cfg_res = self
             .sdk
             .storage_query(json!({ "record_id": "global", "limit": 1 }))
             .await?;
-        let has_saved_config = if let Some(first) = extract_rows(&cfg_res).into_iter().next() {
-            if let Ok(cfg) = serde_json::from_value::<ClusterConfig>(first) {
-                st.config = cfg;
-                true
-            } else {
-                false
-            }
+        let cfg_rows = parse_rows_strict::<ClusterConfig>(&cfg_res, "bootstrap global config", false)
+            .map_err(to_err)?;
+        let (cfg, has_saved_config) = if let Some(saved) = cfg_rows.into_iter().next() {
+            (saved, true)
         } else {
-            false
+            (ClusterConfig::default(), false)
         };
 
-        // Kernel's storage filter is exact-match. Load each outstanding phase without history.
-        for phase in ["requesting", "waiting_capacity", "executing", "uncertain", "releasing"] {
+        let mut open_allocs: HashMap<String, AllocationRecord> = HashMap::new();
+        for phase in OPEN_ALLOCATION_PHASES {
             let res = self
                 .sdk
                 .storage_query(json!({
@@ -123,10 +270,10 @@ impl ClusterService {
                     "limit": u32::MAX,
                 }))
                 .await?;
-            for row in extract_rows(&res) {
-                if let Ok(alloc) = serde_json::from_value::<AllocationRecord>(row) {
-                    st.allocations.insert(alloc.allocation_id.clone(), alloc);
-                }
+            let parsed = parse_rows_strict::<AllocationRecord>(&res, &format!("bootstrap alloc phase={phase}"), true)
+                .map_err(to_err)?;
+            for alloc in parsed {
+                open_allocs.insert(alloc.allocation_id.clone(), alloc);
             }
         }
 
@@ -134,60 +281,130 @@ impl ClusterService {
             .sdk
             .storage_query(json!({ "category": "runner", "limit": u32::MAX }))
             .await?;
-        for row in extract_rows(&runners_res) {
-            if let Ok(mut rec) = serde_json::from_value::<RunnerRecord>(row) {
-                let active_cloud_job = rec.provider_id != "provider_local"
-                    && rec
-                        .active_allocation_id
-                        .as_ref()
-                        .and_then(|id| st.allocations.get(id))
-                        .is_some_and(|allocation| {
-                            allocation.gitea_job_id.is_some()
-                                && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
-                        });
-                // A cloud job can outlive Cluster. Keep its binding until Gitea can be queried.
-                if !active_cloud_job
-                    && matches!(
-                        rec.daemon_state.as_str(),
-                        "online_idle" | "online_busy" | "starting" | "draining"
-                    )
-                {
-                    rec.daemon_state = "offline".to_string();
-                    rec.active_allocation_id = None;
-                }
-                st.runners.insert(rec.runner_id.clone(), rec);
+        let runners = parse_rows_strict::<RunnerRecord>(&runners_res, "bootstrap runners", true)
+            .map_err(to_err)?;
+        for mut rec in runners {
+            let active_cloud_job = rec.provider_id != "provider_local"
+                && rec
+                    .active_allocation_id
+                    .as_ref()
+                    .and_then(|id| open_allocs.get(id))
+                    .is_some_and(|allocation| {
+                        allocation.gitea_job_id.is_some()
+                            && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
+                    });
+            if !active_cloud_job
+                && matches!(
+                    rec.daemon_state.as_str(),
+                    "online_idle" | "online_busy" | "starting" | "draining"
+                )
+            {
+                rec.daemon_state = "offline".to_string();
+                rec.active_allocation_id = None;
+                rec.updated_at = now_iso();
+                let _ = self
+                    .sdk
+                    .storage_insert(&format!("runner:{}", rec.runner_id), "runner", json!(rec), true)
+                    .await;
             }
         }
 
-        if let Ok(res) = self
-            .sdk
-            .storage_query(json!({ "category": "op_dedup", "limit": 500 }))
-            .await
-        {
-            for row in extract_rows(&res) {
-                if let (Some(op_id), Some(result)) = (
-                    row.get("operation_id").and_then(Value::as_str),
-                    row.get("result"),
-                ) {
-                    st.op_dedup.insert(op_id.to_string(), result.clone());
-                }
-            }
-        }
-
-        let _ = self.persist_meta_locked(&st).await;
+        let _ = self.persist_meta(&cfg).await;
         if !has_saved_config {
             let _ = self
                 .sdk
-                .storage_insert("global", "config", json!(st.config), true)
+                .storage_insert("global", "config", json!(cfg), true)
                 .await;
         }
         Ok(())
     }
 
-    pub async fn persist_meta_locked(&self, st: &ClusterState) -> Result<(), DomainExecutionFailed> {
+    // -------------------------------------------------------------------------
+    // Direct `store_cluster` SSOT read/write helpers (zero resident replicas)
+    // -------------------------------------------------------------------------
+
+    pub async fn load_config(&self) -> Result<ClusterConfig, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "record_id": "global", "limit": 1 }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取集群配置失败: {e}"), true))?;
+        let mut rows = parse_rows_strict::<ClusterConfig>(&res, "load_config", false)
+            .map_err(|e| fail("storage_error", e, false))?;
+        Ok(rows.pop().unwrap_or_default())
+    }
+
+    pub async fn load_runner(&self, runner_id: &str) -> Result<Option<RunnerRecord>, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "record_id": format!("runner:{runner_id}"), "limit": 1 }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取运行器 {runner_id} 失败: {e}"), true))?;
+        let mut rows = parse_rows_strict::<RunnerRecord>(&res, &format!("load_runner({runner_id})"), false)
+            .map_err(|e| fail("storage_error", e, false))?;
+        Ok(rows.pop())
+    }
+
+    pub async fn load_all_runners(&self) -> Result<HashMap<String, RunnerRecord>, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "category": "runner", "limit": u32::MAX }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取运行器列表失败: {e}"), true))?;
+        let records = parse_rows_strict::<RunnerRecord>(&res, "load_all_runners", true)
+            .map_err(|e| fail("storage_error", e, false))?;
+        let mut map = HashMap::with_capacity(records.len());
+        for rec in records {
+            map.insert(rec.runner_id.clone(), rec);
+        }
+        Ok(map)
+    }
+
+    pub async fn load_allocation(&self, allocation_id: &str) -> Result<Option<AllocationRecord>, DomainExecutionFailed> {
+        let res = self
+            .sdk
+            .storage_query(json!({ "record_id": format!("alloc:{allocation_id}"), "limit": 1 }))
+            .await
+            .map_err(|e| fail("storage_error", format!("读取分配记录 {allocation_id} 失败: {e}"), true))?;
+        let mut rows = parse_rows_strict::<AllocationRecord>(&res, &format!("load_allocation({allocation_id})"), false)
+            .map_err(|e| fail("storage_error", e, false))?;
+        Ok(rows.pop())
+    }
+
+    pub async fn load_allocations_by_phases(
+        &self,
+        phases: &[&str],
+    ) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        let mut out = Vec::new();
+        for phase in phases {
+            let res = self
+                .sdk
+                .storage_query(json!({
+                    "category": "allocation",
+                    "filter": { "session_phase": phase },
+                    "limit": u32::MAX,
+                }))
+                .await
+                .map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
+            let records = parse_rows_strict::<AllocationRecord>(
+                &res,
+                &format!("load_allocations_by_phases({phase})"),
+                true,
+            )
+            .map_err(|e| fail("storage_error", e, false))?;
+            out.extend(records);
+        }
+        Ok(out)
+    }
+
+    pub async fn load_open_allocations(&self) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        self.load_allocations_by_phases(&OPEN_ALLOCATION_PHASES).await
+    }
+
+    pub async fn persist_meta(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
         let meta = json!({
             "cluster_status": "ready",
-            "gitea_url": st.config.gitea_url,
+            "gitea_url": cfg.gitea_url,
             "updated_at": now_iso(),
         });
         self.sdk
@@ -197,7 +414,7 @@ impl ClusterService {
         Ok(())
     }
 
-    pub async fn persist_config_locked(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
+    pub async fn persist_config(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
         self.sdk
             .storage_insert("global", "config", json!(cfg), true)
             .await
@@ -213,20 +430,24 @@ impl ClusterService {
         Ok(())
     }
 
-    pub async fn persist_runner_best_effort(&self, runner: &RunnerRecord) {
-        if let Err(err) = self
+    pub async fn persist_runner_checked(&self, runner: &RunnerRecord) -> bool {
+        match self
             .sdk
             .storage_insert(&format!("runner:{}", runner.runner_id), "runner", json!(runner), true)
             .await
         {
-            let _ = self
-                .sdk
-                .log(
-                    "WARN",
-                    &format!("Could not persist runner {}: {err}", runner.runner_id),
-                    json!({}),
-                )
-                .await;
+            Ok(_) => true,
+            Err(err) => {
+                let _ = self
+                    .sdk
+                    .log(
+                        "WARN",
+                        &format!("Failed to persist runner {}: {err}", runner.runner_id),
+                        json!({}),
+                    )
+                    .await;
+                false
+            }
         }
     }
 
@@ -264,38 +485,108 @@ impl ClusterService {
         }
     }
 
-    pub async fn lookup_op_dedup_locked(&self, st: &mut ClusterState, op_id: &str) -> Option<Value> {
+    /// Directly queries `store_cluster/op:{op_id}` (no memory cache).
+    /// Distinguishes `Hit` / `InProgress` / `Miss` / `Conflict` / `StorageError` (fixes R08).
+    pub async fn lookup_op_dedup(
+        &self,
+        op_id: &str,
+        action: &str,
+        fingerprint: &str,
+    ) -> Result<OpDedupLookup, DomainExecutionFailed> {
         if op_id.is_empty() {
-            return None;
-        }
-        if let Some(cached) = st.op_dedup.get(op_id) {
-            return Some(cached.clone());
+            return Ok(OpDedupLookup::Miss);
         }
         let res = self
             .sdk
             .storage_query(json!({ "record_id": format!("op:{op_id}"), "limit": 1 }))
             .await
-            .ok()?;
-        let row = extract_rows(&res).into_iter().next()?;
-        let result = row.get("result")?.clone();
-        st.op_dedup.insert(op_id.to_string(), result.clone());
-        Some(result)
+            .map_err(|e| {
+                fail(
+                    "storage_error",
+                    format!("查询操作幂等记录 op:{op_id} 失败，拒绝按新操作执行: {e}"),
+                    true,
+                )
+            })?;
+        let rows = extract_rows_strict(&res, &format!("lookup_op_dedup({op_id})"), false)
+            .map_err(|e| fail("storage_error", e, true))?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(OpDedupLookup::Miss);
+        };
+        let stored_action = row.get("action").and_then(Value::as_str).unwrap_or("");
+        let stored_fp = row.get("fingerprint").and_then(Value::as_str).unwrap_or("");
+        let matches = (stored_action.is_empty() || stored_action == action)
+            && (stored_fp.is_empty() || stored_fp == fingerprint);
+        if !matches {
+            return Ok(OpDedupLookup::Conflict);
+        }
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("completed");
+        if status == "in_progress" {
+            return Ok(OpDedupLookup::InProgress);
+        }
+        match row.get("result").cloned() {
+            Some(result) => Ok(OpDedupLookup::Hit(result)),
+            None => Ok(OpDedupLookup::InProgress),
+        }
     }
 
-    pub async fn record_op_dedup_locked(&self, st: &mut ClusterState, op_id: &str, action: &str, result: &Value) {
+    /// Records an `in_progress` idempotency marker BEFORE executing external side effects (R08).
+    pub async fn mark_op_in_progress(
+        &self,
+        op_id: &str,
+        action: &str,
+        fingerprint: &str,
+        metadata: &Value,
+    ) -> Result<(), DomainExecutionFailed> {
         if op_id.is_empty() {
-            return;
+            return Ok(());
         }
-        st.op_dedup.insert(op_id.to_string(), result.clone());
-        let _ = self
-            .sdk
+        self.sdk
             .storage_insert(
                 &format!("op:{op_id}"),
                 "op_dedup",
-                json!({ "operation_id": op_id, "action": action, "result": result, "updated_at": now_iso() }),
+                json!({
+                    "operation_id": op_id,
+                    "action": action,
+                    "fingerprint": fingerprint,
+                    "status": "in_progress",
+                    "metadata": metadata,
+                    "updated_at": now_iso(),
+                }),
                 true,
             )
-            .await;
+            .await
+            .map_err(|e| fail("storage_error", format!("写入进行中幂等记录 op:{op_id} 失败: {e}"), true))?;
+        Ok(())
+    }
+
+    /// Persists the final `completed` idempotency result directly to `store_cluster` (R08).
+    pub async fn record_op_completed(
+        &self,
+        op_id: &str,
+        action: &str,
+        fingerprint: &str,
+        result: &Value,
+    ) -> Result<(), DomainExecutionFailed> {
+        if op_id.is_empty() {
+            return Ok(());
+        }
+        self.sdk
+            .storage_insert(
+                &format!("op:{op_id}"),
+                "op_dedup",
+                json!({
+                    "operation_id": op_id,
+                    "action": action,
+                    "fingerprint": fingerprint,
+                    "status": "completed",
+                    "result": result,
+                    "updated_at": now_iso(),
+                }),
+                true,
+            )
+            .await
+            .map_err(|e| fail("storage_error", format!("持久化操作幂等记录 op:{op_id} 失败: {e}"), true))?;
+        Ok(())
     }
 
     /// Read the authoritative `state` field of a provider resource from `store_<provider_id>`.
@@ -309,7 +600,10 @@ impl ClusterService {
             }))
             .await
             .ok()?;
-        let row = extract_rows(&res).into_iter().next()?;
+        let row = extract_rows_strict(&res, &format!("read_provider_resource_state({provider_id}/{resource_id})"), false)
+            .ok()?
+            .into_iter()
+            .next()?;
         row.get("state")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
@@ -318,7 +612,7 @@ impl ClusterService {
     pub async fn find_created_resource(
         &self,
         allocation: &AllocationRecord,
-    ) -> Result<Option<Value>, DomainRequestError> {
+    ) -> Result<Option<Value>, String> {
         let result = self
             .sdk
             .storage_query(json!({
@@ -329,7 +623,8 @@ impl ClusterService {
             }))
             .await;
         match result {
-            Ok(rows) => Ok(extract_rows(&rows).pop()),
+            Ok(rows) => extract_rows_strict(&rows, &format!("find_created_resource({})", allocation.allocation_id), false)
+                .map(|mut r| r.pop()),
             Err(err) => {
                 let _ = self
                     .sdk
@@ -339,7 +634,7 @@ impl ClusterService {
                         json!({}),
                     )
                     .await;
-                Err(err)
+                Err(err.to_string())
             }
         }
     }
@@ -356,33 +651,73 @@ impl ClusterService {
             .await;
     }
 
+    pub async fn ensure_observer_subscribed(&self) -> bool {
+        let delays = [500u64, 1000, 2000, 4000, 8000];
+        for (attempt, delay_ms) in std::iter::once(0u64).chain(delays).enumerate() {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            match self.sdk.subscribe_observer().await {
+                Ok(_) => return true,
+                Err(err) => {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!("subscribe_observer attempt {} failed: {err}", attempt + 1),
+                            json!({}),
+                        )
+                        .await;
+                }
+            }
+        }
+        false
+    }
+
     pub async fn register_settings_with_ui(&self, generation: Option<u64>) -> bool {
         let gen = match generation {
             Some(g) => g,
-            None => self.lookup_domain_generation("web").await.unwrap_or(0),
+            None => match self.lookup_domain_generation("web").await {
+                Some(g) => g,
+                None => return false,
+            },
         };
-        if self
-            .sdk
-            .request(
-                "web.register_settings_schema",
-                "RegisterSettingsSchema",
-                json!({}),
-                build_settings_schema(),
-                Some(Duration::from_secs(3)),
-            )
-            .await
-            .is_ok()
-        {
-            self.peers.lock().await.mark_registered("web", gen);
-            let _ = self
+        let delays = [0u64, 500, 1000, 2000, 4000];
+        for delay_ms in delays {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let tracker = self.peers.lock().await;
+                if tracker.is_registered("web", gen) {
+                    return true;
+                }
+                if tracker.current_active_generation("web") != Some(gen) {
+                    return false;
+                }
+            }
+            if self
                 .sdk
-                .log("INFO", "Registered cluster settings schema with web host", json!({}))
-                .await;
-            true
-        } else {
+                .request(
+                    "web.register_settings_schema",
+                    "RegisterSettingsSchema",
+                    json!({}),
+                    build_settings_schema(),
+                    Some(Duration::from_secs(3)),
+                )
+                .await
+                .is_ok()
+            {
+                let committed = self.peers.lock().await.mark_registered_if_current("web", gen);
+                if committed {
+                    let _ = self
+                        .sdk
+                        .log("INFO", "Registered cluster settings schema with web host", json!({}))
+                        .await;
+                }
+                return committed;
+            }
             self.peers.lock().await.mark_unregistered("web");
-            false
         }
+        false
     }
 
     async fn lookup_domain_generation(&self, target_domain: &str) -> Option<u64> {
@@ -393,20 +728,24 @@ impl ClusterService {
             .map(|s| s.generation)
     }
 
-    /// Handles `KernelObserver` lifecycle events (`DomainStatusChanged` / `DomainStateSnapshot`):
-    /// - Re-registers cluster settings whenever `web` comes online or restarts (new `generation`).
-    /// - Reconciles supply whenever any `provider_*` goes offline or restarts.
     pub async fn handle_observer_event(&self, payload: Value) {
-        let states = extract_observed_domain_states(&payload);
-        if states.is_empty() {
+        let env = extract_observation_envelope(&payload);
+        if env.states.is_empty() && !env.is_snapshot {
             return;
         }
         let mut need_web_register: Option<u64> = None;
         let mut need_reconcile = false;
         let mut provider_online_gens: Vec<(String, u64)> = Vec::new();
+        let accepted_stream: Option<String>;
         {
             let mut tracker = self.peers.lock().await;
-            for st in &states {
+            if !tracker.accept_envelope(&env) {
+                return;
+            }
+            accepted_stream = tracker.current_stream_id();
+            let mut present_domains: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for st in &env.states {
+                present_domains.insert(st.domain_id.as_str());
                 if st.domain_id == "web" {
                     if let Some(PeerTransition::NeedsRegister { generation }) = tracker.observe(st) {
                         need_web_register = Some(generation);
@@ -424,21 +763,29 @@ impl ClusterService {
                     }
                 }
             }
+            if env.is_snapshot {
+                let pruned = tracker.prune_missing_from_snapshot(&present_domains);
+                if pruned.iter().any(|id| id.starts_with("provider_")) {
+                    need_reconcile = true;
+                }
+            }
         }
         if let Some(gen) = need_web_register {
             let _ = self.register_settings_with_ui(Some(gen)).await;
         }
         if need_reconcile {
-            if self.run_reconcile().await.is_ok() {
+            {
                 let mut tracker = self.peers.lock().await;
-                for (pid, gen) in provider_online_gens {
-                    tracker.mark_registered(&pid, gen);
+                if tracker.current_stream_id() == accepted_stream {
+                    for (pid, gen) in provider_online_gens {
+                        let _ = tracker.mark_registered_if_current(&pid, gen);
+                    }
                 }
             }
+            self.request_reconcile();
         }
     }
 
-    /// Standard handler invoked by provider domains upon startup or cluster restart.
     pub async fn register_provider(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let provider_id = data
             .get("provider_id")
@@ -453,12 +800,15 @@ impl ClusterService {
             .sdk
             .log("INFO", &format!("Provider {provider_id} registered with cluster"), json!({}))
             .await;
-        let _ = self.run_reconcile().await;
-        Ok(json!({ "registered": true, "provider_id": provider_id }))
+        self.request_reconcile();
+        Ok(json!({
+            "accepted": true,
+            "registered": true,
+            "reconcile_queued": true,
+            "provider_id": provider_id,
+        }))
     }
 
-    /// Standard reliable handler invoked by provider domains on authoritative state/quota changes
-    /// (including `hard_limit` transitions), replacing best-effort `kernel.notify` subscriptions.
     pub async fn notify_provider_changed(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let provider_id = data
             .get("provider_id")
@@ -469,7 +819,44 @@ impl ClusterService {
         if !provider_id.starts_with("provider_") {
             return Err(fail("invalid_request", "notify_provider_changed 必须提供合法的 provider_id", false));
         }
-        let _ = self.run_reconcile().await;
-        Ok(json!({ "acknowledged": true, "provider_id": provider_id }))
+        self.request_reconcile();
+        Ok(json!({
+            "accepted": true,
+            "acknowledged": true,
+            "reconcile_queued": true,
+            "provider_id": provider_id,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fi19_strict_storage_readers_reject_malformed_non_object_truncated_and_corrupt_records() {
+        // 1. Valid empty collection succeeds
+        assert!(extract_rows_strict(&json!({"records": []}), "empty", true).unwrap().is_empty());
+
+        // 2. Missing records array fails (never silently treated as empty)
+        assert!(extract_rows_strict(&json!({}), "missing", false).is_err());
+        assert!(extract_rows_strict(&json!({"records": "bad"}), "non_array", false).is_err());
+
+        // 3. Non-object rows fail
+        assert!(extract_rows_strict(&json!({"records": [123]}), "primitive", false).is_err());
+        assert!(extract_rows_strict(&json!({"records": [{"data": "not_obj"}]}), "bad_data", false).is_err());
+
+        // 4. Truncated/paginated full-collection reads fail
+        assert!(extract_rows_strict(&json!({"records": [], "truncated": true}), "trunc", true).is_err());
+        assert!(extract_rows_strict(&json!({"records": [], "has_more": true}), "more", true).is_err());
+        assert!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "short", true).is_err());
+        // Single-record lookup (require_complete = false) allows total > 1
+        assert_eq!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "one", false).unwrap().len(), 1);
+
+        // 5. Corrupt RunnerRecord / ClusterConfig deserialization fails instead of skipping or defaulting
+        let bad_runner = json!({"records": [{"data": {"runner_id": "r1"}}]});
+        assert!(parse_rows_strict::<RunnerRecord>(&bad_runner, "runners", true).is_err());
+        let bad_cfg = json!({"records": [{"data": {"reconcile_interval_seconds": "not_a_number"}}]});
+        assert!(parse_rows_strict::<ClusterConfig>(&bad_cfg, "config", false).is_err());
     }
 }

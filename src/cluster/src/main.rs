@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let s = svc.clone();
         domain.handler("get_config", "Return redacted cluster configuration", move |_msg| {
             let s = s.clone();
-            async move { Ok(s.get_config().await) }
+            async move { s.get_config().await }
         });
     }
     {
@@ -124,15 +124,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Watch KernelObserver domain lifecycle events (online / offline / restart generation)
-    // instead of relying on best-effort kernel.notify for business coordination.
+    // Watch KernelObserver domain lifecycle events serially through a bounded/unbounded channel
+    // so stream_id + revision ordering is strictly preserved (fixes R05).
+    {
+        let (obs_tx, mut obs_rx) = tokio::sync::mpsc::unbounded_channel();
+        let s = svc.clone();
+        tokio::spawn(async move {
+            while let Some(payload) = obs_rx.recv().await {
+                s.handle_observer_event(payload).await;
+            }
+        });
+        domain.on_observation(move |payload| {
+            let _ = obs_tx.send(payload);
+        });
+    }
+
+    // Pure event-driven serial reconcile worker (wakes only on Notify, zero polling; fixes R04).
     {
         let s = svc.clone();
-        domain.on_observation(move |payload| {
-            let s = s.clone();
-            tokio::spawn(async move {
-                s.handle_observer_event(payload).await;
-            });
+        tokio::spawn(async move {
+            s.run_reconcile_worker().await;
         });
     }
 
@@ -146,13 +157,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let s_bg = svc_start.clone();
                 let d_bg = d_start.clone();
                 tokio::spawn(async move {
-                    let _ = d_bg.subscribe_observer().await;
+                    let _ = s_bg.ensure_observer_subscribed().await;
                     let _ = s_bg.register_settings_with_ui(None).await;
-                    let mut recover_jobs = s_bg.state.lock().await.allocations.values().any(|allocation| {
-                        allocation.provider_id != "provider_local"
-                            && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
-                            && allocation.gitea_job_id.is_some()
-                    });
+                    let mut recover_jobs = s_bg
+                        .load_open_allocations()
+                        .await
+                        .map(|allocs| {
+                            allocs.iter().any(|allocation| {
+                                allocation.provider_id != "provider_local"
+                                    && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
+                                    && allocation.gitea_job_id.is_some()
+                            })
+                        })
+                        .unwrap_or(false);
                     s_bg.recover_inflight_cloud_allocations(None).await;
                     s_bg.retry_pending_releases_and_uncertain().await;
                     if let Err(error) = s_bg.cleanup_retired_cloud_runners().await {
@@ -160,18 +177,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .log("WARN", &format!("启动清理临时 Gitea runner 失败: {error}"), json!({}))
                             .await;
                     }
-                    let _ = s_bg.run_reconcile().await;
+                    // R13: Route initial startup convergence through `reconcile_worker` so
+                    // transient startup failures are retried and never silently dropped.
+                    s_bg.request_reconcile();
+                    let mut slow_recovery_ticks = 0u64;
                     loop {
                         s_bg.retry_pending_releases_and_uncertain().await;
                         s_bg.poll_gitea_cloud_demand(&mut recover_jobs).await;
+                        slow_recovery_ticks += 1;
+                        if s_bg.reconcile_unconverged.load(std::sync::atomic::Ordering::Acquire)
+                            && slow_recovery_ticks % 6 == 0
+                        {
+                            s_bg.reconcile_wakeup.notify_one();
+                        }
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 });
                 Ok(())
             },
             move || async move {
-                let mut st = svc_close.state.lock().await;
-                st.daemons.stop_all().await;
+                let mut rt = svc_close.runtime.lock().await;
+                rt.daemons.stop_all().await;
                 Ok(())
             },
         )
