@@ -7,13 +7,30 @@
 use crate::daemon_manager::{inspect_local_runner_identity, LocalRunnerIdentity};
 use crate::reconciler::{
     normalize_arch, normalize_os, parse_runner_index, redacted_config_json, validate_config_update,
-    RunnerRecord,
+    ClusterConfig, RunnerRecord,
 };
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
 
-/// Explicit external registration decision for `register_runner` (R11).
+/// Entry-point mode for the unified external Runner registration lifecycle (R11/R12/R13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalRegistrationMode {
+    /// Brand-new manual `register_runner` (`op_dedup` miss): rejects any existing `.runner`
+    /// as `Conflict`, proceeds directly when `.runner` is absent.
+    ManualFresh,
+    /// Brand-new auto-derived `to_create`: reuses a verified matching `.runner` (crash recovery
+    /// between `register_native` and `persist_runner`), rejects any mismatched `.runner` as
+    /// `Conflict`, and proceeds when `.runner` is absent.
+    AutoCreate,
+    /// Resuming an interrupted manual `in_progress` op OR retrying an existing unfinished
+    /// `to_register` runner: reuses a verified matching `.runner`, rejects any mismatched
+    /// `.runner` as `Conflict`, and when `.runner` is absent MUST positively confirm remote
+    /// absence via Gitea API (`ConfirmedAbsent` / `Conflict` / `Indeterminate`).
+    ResumeOrRetry,
+}
+
+/// Explicit external registration decision shared by all Cluster registration entry points (R11).
 /// Strictly separates `ConfirmedLocalMatch`, `ConfirmedAbsent`, `Conflict`, and `Indeterminate`
 /// so an unknown external state is NEVER treated as "absent" to blindly re-register.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,8 +41,19 @@ pub(crate) enum ExternalRegistrationDecision {
     Indeterminate(String),
 }
 
-pub(crate) fn decide_external_registration(
-    resuming_in_progress: bool,
+/// Outcome of the unified external native Runner registration lifecycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalRegistrationOutcome {
+    Registered,
+    CleanupPending(String),
+    MissingToken(String),
+    Conflict(String),
+    Indeterminate(String),
+    RegisterFailed(String),
+}
+
+pub(crate) fn decide_external_registration_with_mode(
+    mode: ExternalRegistrationMode,
     runner_id: &str,
     expected_name: &str,
     expected_gitea_url: &str,
@@ -33,7 +61,11 @@ pub(crate) fn decide_external_registration(
     remote_lookup: Option<Result<&[String], &str>>,
 ) -> ExternalRegistrationDecision {
     if let Some(local) = local_identity {
-        if resuming_in_progress && local.matches_target(expected_gitea_url, expected_name) {
+        let allow_reuse = matches!(
+            mode,
+            ExternalRegistrationMode::AutoCreate | ExternalRegistrationMode::ResumeOrRetry
+        );
+        if allow_reuse && local.matches_target(expected_gitea_url, expected_name) {
             return ExternalRegistrationDecision::ConfirmedLocalMatch;
         }
         return ExternalRegistrationDecision::Conflict(format!(
@@ -42,12 +74,12 @@ pub(crate) fn decide_external_registration(
         ));
     }
 
-    if !resuming_in_progress {
+    if !matches!(mode, ExternalRegistrationMode::ResumeOrRetry) {
         return ExternalRegistrationDecision::ConfirmedAbsent;
     }
 
-    // Resuming an `in_progress` operation without a local `.runner` file:
-    // we MUST positively confirm remote absence before executing `register_native`.
+    // Resuming an `in_progress` operation or retrying an unfinished local registration without a
+    // local `.runner` file: we MUST positively confirm remote absence before `register_native`.
     match remote_lookup {
         None => ExternalRegistrationDecision::Indeterminate(format!(
             "恢复未决注册 '{runner_id}' 时缺少本地 .runner 且未配置 Gitea 管理凭据，无法确认远端是否已注册，拒绝盲目重复注册"
@@ -67,11 +99,115 @@ pub(crate) fn decide_external_registration(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn decide_external_registration(
+    resuming_in_progress: bool,
+    runner_id: &str,
+    expected_name: &str,
+    expected_gitea_url: &str,
+    local_identity: Option<&LocalRunnerIdentity>,
+    remote_lookup: Option<Result<&[String], &str>>,
+) -> ExternalRegistrationDecision {
+    let mode = if resuming_in_progress {
+        ExternalRegistrationMode::ResumeOrRetry
+    } else {
+        ExternalRegistrationMode::ManualFresh
+    };
+    decide_external_registration_with_mode(
+        mode,
+        runner_id,
+        expected_name,
+        expected_gitea_url,
+        local_identity,
+        remote_lookup,
+    )
+}
+
 fn canonical_fingerprint(val: &Value) -> String {
     serde_json::to_string(val).unwrap_or_default()
 }
 
 impl ClusterService {
+    /// Single unified external native Runner registration lifecycle shared by ALL registration
+    /// entry points: manual `register_runner`, auto `to_create`, and auto `to_register`.
+    ///
+    /// Caller MUST hold `self.state_lock`, enforcing identical concurrency serialization,
+    /// `pending_cleanup` lifecycle mutex, full local `.runner` identity validation, and R11
+    /// three-state remote recovery across every registration path.
+    pub(crate) async fn ensure_external_runner_registered_locked(
+        &self,
+        mode: ExternalRegistrationMode,
+        cfg: &ClusterConfig,
+        registration_token: &str,
+        runner_id: &str,
+        gitea_runner_name: &str,
+        labels: &[String],
+    ) -> Result<ExternalRegistrationOutcome, DomainExecutionFailed> {
+        let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
+        if pending_cleanup_rids.contains(runner_id) {
+            return Ok(ExternalRegistrationOutcome::CleanupPending(format!(
+                "逻辑 Runner '{runner_id}' 存在未完成的远端/本地清理义务，拒绝在清理完成前注册或复用"
+            )));
+        }
+
+        let local_identity = inspect_local_runner_identity(runner_id);
+        let remote_names_storage: Option<Result<Vec<String>, String>> =
+            if matches!(mode, ExternalRegistrationMode::ResumeOrRetry) && local_identity.is_none() {
+                if cfg.gitea_url.trim().is_empty() || cfg.admin_api_token.trim().is_empty() {
+                    None
+                } else {
+                    Some(
+                        crate::gitea_client::list_gitea_runners(&cfg.gitea_url, &cfg.admin_api_token)
+                            .await
+                            .map(|list| list.into_iter().map(|r| r.name).collect()),
+                    )
+                }
+            } else {
+                None
+            };
+        let remote_ref = remote_names_storage.as_ref().map(|res| match res {
+            Ok(names) => Ok(names.as_slice()),
+            Err(err) => Err(err.as_str()),
+        });
+
+        match decide_external_registration_with_mode(
+            mode,
+            runner_id,
+            gitea_runner_name,
+            &cfg.gitea_url,
+            local_identity.as_ref(),
+            remote_ref,
+        ) {
+            ExternalRegistrationDecision::ConfirmedLocalMatch => Ok(ExternalRegistrationOutcome::Registered),
+            ExternalRegistrationDecision::Conflict(msg) => Ok(ExternalRegistrationOutcome::Conflict(msg)),
+            ExternalRegistrationDecision::Indeterminate(msg) => Ok(ExternalRegistrationOutcome::Indeterminate(msg)),
+            ExternalRegistrationDecision::ConfirmedAbsent => {
+                if registration_token.trim().is_empty() {
+                    return Ok(ExternalRegistrationOutcome::MissingToken(
+                        "请在 Cluster 设置中配置默认 Gitea 注册令牌，或在注册请求中提供注册令牌".to_string(),
+                    ));
+                }
+                let rt = self.runtime.lock().await;
+                match rt
+                    .daemons
+                    .register_native(
+                        &self.sdk,
+                        &cfg.runner_binary,
+                        &cfg.gitea_url,
+                        runner_id,
+                        gitea_runner_name,
+                        labels,
+                        registration_token,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(ExternalRegistrationOutcome::Registered),
+                    Err(err) => Ok(ExternalRegistrationOutcome::RegisterFailed(err)),
+                }
+            }
+        }
+    }
+
     pub async fn get_config(&self) -> Result<Value, DomainExecutionFailed> {
         let cfg = self.load_config().await?;
         Ok(json!({ "values": redacted_config_json(&cfg) }))
@@ -279,30 +415,12 @@ impl ClusterService {
             } else {
                 cfg.default_registration_token.clone()
             };
-            if native_mode && effective_token.is_empty() {
+            if native_mode && !resuming_in_progress && effective_token.is_empty() {
                 return Err(fail(
                     "invalid_request",
                     "native 模式需要提供 Gitea Runner 注册令牌（可在注册弹窗填写，或在 cluster 设置中配置默认注册令牌）",
                     false,
                 ));
-            }
-
-            // R12: Enforce the exact same `pending_cleanup` lifecycle mutex for manual registration
-            // as auto-reconciliation, and never treat a storage query failure as an empty set.
-            if native_mode {
-                let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
-                for rec in &to_insert {
-                    if pending_cleanup_rids.contains(&rec.runner_id) {
-                        return Err(fail(
-                            "cleanup_pending",
-                            format!(
-                                "逻辑 Runner '{}' 存在未完成的远端/本地清理义务，拒绝在清理完成前注册或复用",
-                                rec.runner_id
-                            ),
-                            true,
-                        ));
-                    }
-                }
             }
 
             // Write `in_progress` marker BEFORE external registration side effects (R08).
@@ -316,56 +434,40 @@ impl ClusterService {
                 .await?;
             }
 
+            let reg_mode = if resuming_in_progress {
+                ExternalRegistrationMode::ResumeOrRetry
+            } else {
+                ExternalRegistrationMode::ManualFresh
+            };
+
             for rec in to_insert {
                 if native_mode {
-                    let local_identity = inspect_local_runner_identity(&rec.runner_id);
-                    let remote_names_storage: Option<Result<Vec<String>, String>> =
-                        if resuming_in_progress && local_identity.is_none() {
-                            if cfg.gitea_url.trim().is_empty() || cfg.admin_api_token.trim().is_empty() {
-                                None
-                            } else {
-                                Some(
-                                    crate::gitea_client::list_gitea_runners(&cfg.gitea_url, &cfg.admin_api_token)
-                                        .await
-                                        .map(|list| list.into_iter().map(|r| r.name).collect()),
-                                )
-                            }
-                        } else {
-                            None
-                        };
-                    let remote_ref = remote_names_storage.as_ref().map(|res| match res {
-                        Ok(names) => Ok(names.as_slice()),
-                        Err(err) => Err(err.as_str()),
-                    });
-                    match decide_external_registration(
-                        resuming_in_progress,
-                        &rec.runner_id,
-                        &rec.gitea_runner_name,
-                        &cfg.gitea_url,
-                        local_identity.as_ref(),
-                        remote_ref,
-                    ) {
-                        ExternalRegistrationDecision::ConfirmedLocalMatch => {}
-                        ExternalRegistrationDecision::ConfirmedAbsent => {
-                            let rt = self.runtime.lock().await;
-                            rt.daemons
-                                .register_native(
-                                    &self.sdk,
-                                    &cfg.runner_binary,
-                                    &cfg.gitea_url,
-                                    &rec.runner_id,
-                                    &rec.gitea_runner_name,
-                                    &rec.labels,
-                                    &effective_token,
-                                )
-                                .await
-                                .map_err(|e| fail("provider_error", e, false))?;
+                    match self
+                        .ensure_external_runner_registered_locked(
+                            reg_mode,
+                            &cfg,
+                            &effective_token,
+                            &rec.runner_id,
+                            &rec.gitea_runner_name,
+                            &rec.labels,
+                        )
+                        .await?
+                    {
+                        ExternalRegistrationOutcome::Registered => {}
+                        ExternalRegistrationOutcome::CleanupPending(msg) => {
+                            return Err(fail("cleanup_pending", msg, true));
                         }
-                        ExternalRegistrationDecision::Conflict(msg) => {
+                        ExternalRegistrationOutcome::MissingToken(msg) => {
+                            return Err(fail("invalid_request", msg, false));
+                        }
+                        ExternalRegistrationOutcome::Conflict(msg) => {
                             return Err(fail("conflict", msg, false));
                         }
-                        ExternalRegistrationDecision::Indeterminate(msg) => {
+                        ExternalRegistrationOutcome::Indeterminate(msg) => {
                             return Err(fail("uncertain_external_state", msg, true));
+                        }
+                        ExternalRegistrationOutcome::RegisterFailed(msg) => {
+                            return Err(fail("provider_error", msg, false));
                         }
                     }
                 }
@@ -597,6 +699,42 @@ mod tests {
         let other_remote = vec!["rm-other".to_string()];
         assert_eq!(
             decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, Some(Ok(&other_remote))),
+            ExternalRegistrationDecision::ConfirmedAbsent
+        );
+
+        // 7. AutoCreate mode: reuses verified matching local .runner, rejects mismatched .runner as Conflict,
+        //    and proceeds when .runner is absent.
+        assert_eq!(
+            decide_external_registration_with_mode(
+                ExternalRegistrationMode::AutoCreate,
+                "r1",
+                "rm-r1",
+                "https://git.a.test",
+                Some(&valid_local),
+                None
+            ),
+            ExternalRegistrationDecision::ConfirmedLocalMatch
+        );
+        assert!(matches!(
+            decide_external_registration_with_mode(
+                ExternalRegistrationMode::AutoCreate,
+                "r1",
+                "rm-r1",
+                "https://git.a.test",
+                Some(&wrong_url_local),
+                None
+            ),
+            ExternalRegistrationDecision::Conflict(_)
+        ));
+        assert_eq!(
+            decide_external_registration_with_mode(
+                ExternalRegistrationMode::AutoCreate,
+                "r1",
+                "rm-r1",
+                "https://git.a.test",
+                None,
+                None
+            ),
             ExternalRegistrationDecision::ConfirmedAbsent
         );
     }

@@ -6,11 +6,13 @@
 
 use crate::daemon_manager::{
     inspect_local_runner_identity, inspect_local_runner_identity_in_dir, normalize_gitea_url,
-    runner_work_dir, DaemonManager,
+    runner_work_dir,
 };
 use crate::gitea_client::delete_gitea_runner_if_exists;
+use crate::management::{ExternalRegistrationMode, ExternalRegistrationOutcome};
 use crate::reconciler::{
-    normalize_arch, normalize_os, reconcile_runners, RunnerRecord, SharedPoolSnapshot, SpecSupply,
+    normalize_arch, normalize_os, reconcile_runners, ClusterConfig, RunnerRecord,
+    SharedPoolSnapshot, SpecSupply,
 };
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
@@ -321,10 +323,7 @@ impl ClusterService {
                 to_register_records,
                 to_remove,
                 initial_changed,
-                native_mode,
-                runner_bin,
-                gitea_url,
-                default_token,
+                cfg_phase1,
             ) = {
                 let _guard = self.state_lock.lock().await;
                 let cfg_snap = self.load_config().await?;
@@ -347,85 +346,32 @@ impl ClusterService {
                     to_register_records,
                     outcome.to_remove,
                     outcome.changed,
-                    cfg_snap.runner_mode == "native",
-                    cfg_snap.runner_binary,
-                    cfg_snap.gitea_url,
-                    cfg_snap.default_registration_token,
+                    cfg_snap,
                 )
             };
+            let native_mode = cfg_phase1.runner_mode == "native";
+            let runner_bin = cfg_phase1.runner_binary.clone();
+            let gitea_url = cfg_phase1.gitea_url.clone();
 
-            // Phase 2: Register newly derived AND existing unfinished local runners with strict
-            // `pending_cleanup` gating and unified external identity verification (R12/R13)
+            // Phase 2: Drive newly derived (`to_create`) AND existing unfinished (`to_register`)
+            // local runners through the single unified R11/R12/R13 external registration lifecycle.
             let mut created_records: Vec<RunnerRecord> = Vec::new();
             let mut reregistered_records: Vec<RunnerRecord> = Vec::new();
             let mut incomplete_actions: Vec<String> = Vec::new();
-            let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
 
             for mut rec in to_create {
                 let is_local = rec.provider_id == "provider_local";
                 if native_mode && is_local {
-                    if pending_cleanup_rids.contains(&rec.runner_id) {
-                        // R12: Never adopt or overwrite `.runner` while a delayed cleanup for the
-                        // same logical runner ID is still pending. Defer until cleanup completes.
-                        incomplete_actions.push(format!("defer_create_pending_cleanup:{}", rec.runner_id));
+                    if !self
+                        .drive_reconcile_local_registration(
+                            ExternalRegistrationMode::AutoCreate,
+                            &cfg_phase1,
+                            &mut rec,
+                            &mut incomplete_actions,
+                        )
+                        .await?
+                    {
                         continue;
-                    }
-                    let verified_local_identity = {
-                        let _guard = self.state_lock.lock().await;
-                        inspect_local_runner_identity(&rec.runner_id)
-                            .is_some_and(|local| local.matches_target(&gitea_url, &rec.gitea_runner_name))
-                    };
-                    if verified_local_identity {
-                        rec.registration_state = "registered".to_string();
-                        rec.constrained_reason = None;
-                        rec.last_error = None;
-                    } else if default_token.trim().is_empty() {
-                        rec.registration_state = "unregistered".to_string();
-                        rec.daemon_state = "offline".to_string();
-                        rec.matrix_state = "offline".to_string();
-                        rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
-                        rec.last_error = Some("请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string());
-                        incomplete_actions.push(format!("missing_registration_token:{}", rec.runner_id));
-                    } else {
-                        let tmp_mgr = DaemonManager::new();
-                        match tmp_mgr
-                            .register_native(
-                                &self.sdk,
-                                &runner_bin,
-                                &gitea_url,
-                                &rec.runner_id,
-                                &rec.gitea_runner_name,
-                                &rec.labels,
-                                &default_token,
-                            )
-                            .await
-                        {
-                            Ok(()) => {
-                                rec.registration_state = "registered".to_string();
-                                rec.constrained_reason = None;
-                                rec.last_error = None;
-                                let _ = self
-                                    .sdk
-                                    .log(
-                                        "INFO",
-                                        &format!("Auto-registered local runner {} ({}/{})", rec.runner_id, rec.provider_id, rec.spec_id),
-                                        json!({}),
-                                    )
-                                    .await;
-                            }
-                            Err(err_msg) => {
-                                rec.registration_state = "failed".to_string();
-                                rec.daemon_state = "error".to_string();
-                                rec.matrix_state = "offline".to_string();
-                                rec.constrained_reason = Some("自动注册失败".to_string());
-                                rec.last_error = Some(err_msg.clone());
-                                incomplete_actions.push(format!("auto_register_failed:{}", rec.runner_id));
-                                let _ = self
-                                    .sdk
-                                    .log("WARN", &format!("Auto-register {} failed: {err_msg}", rec.runner_id), json!({}))
-                                    .await;
-                            }
-                        }
                     }
                 } else {
                     rec.registration_state = "registered".to_string();
@@ -433,70 +379,18 @@ impl ClusterService {
                 created_records.push(rec);
             }
 
-            // R13: Continue registration lifecycle for existing enabled local runners whose
-            // previous registration attempt failed or was not yet completed (no false convergence).
             if native_mode {
                 for mut rec in to_register_records {
-                    if pending_cleanup_rids.contains(&rec.runner_id) {
-                        incomplete_actions.push(format!("defer_register_pending_cleanup:{}", rec.runner_id));
+                    if !self
+                        .drive_reconcile_local_registration(
+                            ExternalRegistrationMode::ResumeOrRetry,
+                            &cfg_phase1,
+                            &mut rec,
+                            &mut incomplete_actions,
+                        )
+                        .await?
+                    {
                         continue;
-                    }
-                    let verified_local_identity = {
-                        let _guard = self.state_lock.lock().await;
-                        inspect_local_runner_identity(&rec.runner_id)
-                            .is_some_and(|local| local.matches_target(&gitea_url, &rec.gitea_runner_name))
-                    };
-                    if verified_local_identity {
-                        rec.registration_state = "registered".to_string();
-                        rec.constrained_reason = None;
-                        rec.last_error = None;
-                    } else if default_token.trim().is_empty() {
-                        rec.registration_state = "unregistered".to_string();
-                        rec.daemon_state = "offline".to_string();
-                        rec.matrix_state = "offline".to_string();
-                        rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
-                        rec.last_error = Some("请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string());
-                        incomplete_actions.push(format!("missing_registration_token:{}", rec.runner_id));
-                    } else {
-                        let tmp_mgr = DaemonManager::new();
-                        match tmp_mgr
-                            .register_native(
-                                &self.sdk,
-                                &runner_bin,
-                                &gitea_url,
-                                &rec.runner_id,
-                                &rec.gitea_runner_name,
-                                &rec.labels,
-                                &default_token,
-                            )
-                            .await
-                        {
-                            Ok(()) => {
-                                rec.registration_state = "registered".to_string();
-                                rec.constrained_reason = None;
-                                rec.last_error = None;
-                                let _ = self
-                                    .sdk
-                                    .log(
-                                        "INFO",
-                                        &format!("Completed deferred registration for local runner {}", rec.runner_id),
-                                        json!({}),
-                                    )
-                                    .await;
-                            }
-                            Err(err_msg) => {
-                                rec.registration_state = "failed".to_string();
-                                rec.daemon_state = "error".to_string();
-                                rec.matrix_state = "offline".to_string();
-                                rec.constrained_reason = Some("自动注册失败".to_string());
-                                rec.last_error = Some(err_msg.clone());
-                                incomplete_actions.push(format!("auto_register_failed:{}", rec.runner_id));
-                                let _ = self
-                                    .sdk
-                                    .log("WARN", &format!("Retry register {} failed: {err_msg}", rec.runner_id), json!({}))
-                                    .await;
-                            }
-                        }
                     }
                     reregistered_records.push(rec);
                 }
@@ -698,6 +592,118 @@ impl ClusterService {
             "changed_runners": changed_vec,
             "observed_at": now,
         }))
+    }
+
+    /// Executes one local runner registration step for `run_reconcile` (`to_create` or `to_register`)
+    /// through the unified `ensure_external_runner_registered_locked` lifecycle under `state_lock`.
+    /// Returns `Ok(true)` if `rec` should be committed, or `Ok(false)` if deferred by pending cleanup.
+    async fn drive_reconcile_local_registration(
+        &self,
+        mode: ExternalRegistrationMode,
+        cfg: &ClusterConfig,
+        rec: &mut RunnerRecord,
+        incomplete_actions: &mut Vec<String>,
+    ) -> Result<bool, DomainExecutionFailed> {
+        let outcome = {
+            let _guard = self.state_lock.lock().await;
+            self.ensure_external_runner_registered_locked(
+                mode,
+                cfg,
+                &cfg.default_registration_token,
+                &rec.runner_id,
+                &rec.gitea_runner_name,
+                &rec.labels,
+            )
+            .await?
+        };
+        match outcome {
+            ExternalRegistrationOutcome::Registered => {
+                rec.registration_state = "registered".to_string();
+                rec.constrained_reason = None;
+                rec.last_error = None;
+                let _ = self
+                    .sdk
+                    .log(
+                        "INFO",
+                        &format!(
+                            "Converged local runner registration {} ({}/{})",
+                            rec.runner_id, rec.provider_id, rec.spec_id
+                        ),
+                        json!({}),
+                    )
+                    .await;
+                Ok(true)
+            }
+            ExternalRegistrationOutcome::CleanupPending(_) => {
+                let tag = if matches!(mode, ExternalRegistrationMode::AutoCreate) {
+                    "defer_create_pending_cleanup"
+                } else {
+                    "defer_register_pending_cleanup"
+                };
+                incomplete_actions.push(format!("{tag}:{}", rec.runner_id));
+                Ok(false)
+            }
+            ExternalRegistrationOutcome::MissingToken(msg) => {
+                rec.registration_state = "unregistered".to_string();
+                rec.daemon_state = "offline".to_string();
+                rec.matrix_state = "offline".to_string();
+                rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
+                rec.last_error = Some(msg);
+                incomplete_actions.push(format!("missing_registration_token:{}", rec.runner_id));
+                Ok(true)
+            }
+            ExternalRegistrationOutcome::Conflict(msg) => {
+                rec.registration_state = "failed".to_string();
+                rec.daemon_state = "error".to_string();
+                rec.matrix_state = "offline".to_string();
+                rec.constrained_reason = Some("外部注册身份冲突".to_string());
+                rec.last_error = Some(msg.clone());
+                incomplete_actions.push(format!("registration_conflict:{}", rec.runner_id));
+                let _ = self
+                    .sdk
+                    .log(
+                        "WARN",
+                        &format!("Local runner {} registration conflict: {msg}", rec.runner_id),
+                        json!({}),
+                    )
+                    .await;
+                Ok(true)
+            }
+            ExternalRegistrationOutcome::Indeterminate(msg) => {
+                rec.registration_state = "failed".to_string();
+                rec.daemon_state = "error".to_string();
+                rec.matrix_state = "offline".to_string();
+                rec.constrained_reason = Some("外部注册状态待确认".to_string());
+                rec.last_error = Some(msg.clone());
+                incomplete_actions.push(format!("uncertain_external_state:{}", rec.runner_id));
+                let _ = self
+                    .sdk
+                    .log(
+                        "WARN",
+                        &format!("Local runner {} registration indeterminate: {msg}", rec.runner_id),
+                        json!({}),
+                    )
+                    .await;
+                Ok(true)
+            }
+            ExternalRegistrationOutcome::RegisterFailed(err_msg) => {
+                rec.registration_state = "failed".to_string();
+                rec.daemon_state = "error".to_string();
+                rec.matrix_state = "offline".to_string();
+                rec.constrained_reason = Some("自动注册失败".to_string());
+                rec.last_error = Some(err_msg.clone());
+                incomplete_actions.push(format!("auto_register_failed:{}", rec.runner_id));
+                let _ = self
+                    .sdk
+                    .log(
+                        "WARN",
+                        &format!("Auto-register {} failed: {err_msg}", rec.runner_id),
+                        json!({}),
+                    )
+                    .await;
+                Ok(true)
+            }
+        }
     }
 
     /// Strictly reads all logical `runner_id`s that currently have an unfinished `pending_cleanup`
