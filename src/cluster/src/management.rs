@@ -4,6 +4,7 @@
 //! with zero resident in-memory business replicas (eliminates R07 memory/storage drift)
 //! and supports `in_progress` idempotency reconciliation for external side effects (R08).
 
+use crate::daemon_manager::{inspect_local_runner_identity, LocalRunnerIdentity};
 use crate::reconciler::{
     normalize_arch, normalize_os, parse_runner_index, redacted_config_json, validate_config_update,
     RunnerRecord,
@@ -11,6 +12,63 @@ use crate::reconciler::{
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
+
+/// Explicit external registration decision for `register_runner` (R11).
+/// Strictly separates `ConfirmedLocalMatch`, `ConfirmedAbsent`, `Conflict`, and `Indeterminate`
+/// so an unknown external state is NEVER treated as "absent" to blindly re-register.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalRegistrationDecision {
+    ConfirmedLocalMatch,
+    ConfirmedAbsent,
+    Conflict(String),
+    Indeterminate(String),
+}
+
+pub(crate) fn decide_external_registration(
+    resuming_in_progress: bool,
+    runner_id: &str,
+    expected_name: &str,
+    expected_gitea_url: &str,
+    local_identity: Option<&LocalRunnerIdentity>,
+    remote_lookup: Option<Result<&[String], &str>>,
+) -> ExternalRegistrationDecision {
+    let target_url = crate::reconcile_service::normalize_gitea_url(expected_gitea_url);
+    if let Some(local) = local_identity {
+        let local_url = crate::reconcile_service::normalize_gitea_url(&local.address);
+        let url_matches = !target_url.is_empty() && !local_url.is_empty() && local_url == target_url;
+        if resuming_in_progress && local.name == expected_name && url_matches {
+            return ExternalRegistrationDecision::ConfirmedLocalMatch;
+        }
+        return ExternalRegistrationDecision::Conflict(format!(
+            "注册 '{runner_id}' 时发现已存在本地 .runner 身份 (id={}, name='{}', address='{}')，与当前操作目标不匹配或非可确认复用状态，拒绝盲目覆盖",
+            local.id, local.name, local.address
+        ));
+    }
+
+    if !resuming_in_progress {
+        return ExternalRegistrationDecision::ConfirmedAbsent;
+    }
+
+    // Resuming an `in_progress` operation without a local `.runner` file:
+    // we MUST positively confirm remote absence before executing `register_native`.
+    match remote_lookup {
+        None => ExternalRegistrationDecision::Indeterminate(format!(
+            "恢复未决注册 '{runner_id}' 时缺少本地 .runner 且未配置 Gitea 管理凭据，无法确认远端是否已注册，拒绝盲目重复注册"
+        )),
+        Some(Err(err)) => ExternalRegistrationDecision::Indeterminate(format!(
+            "恢复未决注册 '{runner_id}' 时远端 Gitea 查询失败 ({err})，无法确认外部注册状态，拒绝盲目重复注册"
+        )),
+        Some(Ok(remote_names)) => {
+            if remote_names.iter().any(|name| name == expected_name) {
+                ExternalRegistrationDecision::Conflict(format!(
+                    "恢复未决注册 '{runner_id}' 时远端 Gitea 已存在同名运行器 '{expected_name}' 但本地缺少 .runner，无法确认归属，拒绝覆盖或重复注册"
+                ))
+            } else {
+                ExternalRegistrationDecision::ConfirmedAbsent
+            }
+        }
+    }
+}
 
 fn canonical_fingerprint(val: &Value) -> String {
     serde_json::to_string(val).unwrap_or_default()
@@ -245,59 +303,55 @@ impl ClusterService {
 
             for rec in to_insert {
                 if native_mode {
-                    let mut already_registered = false;
-                    if resuming_in_progress {
-                        // R11: Before re-executing external `register_native`, verify local `.runner`
-                        // identity (name + Gitea URL) and, if absent, check remote Gitea for an
-                        // already-created runner with the same name so we never blindly duplicate.
-                        let target_url = crate::reconcile_service::normalize_gitea_url(&cfg.gitea_url);
-                        if let Some(local_id) = crate::daemon_manager::inspect_local_runner_identity(&rec.runner_id) {
-                            let local_url = crate::reconcile_service::normalize_gitea_url(&local_id.address);
-                            if local_id.name == rec.gitea_runner_name
-                                && (local_url.is_empty() || local_url == target_url)
-                            {
-                                already_registered = true;
+                    let local_identity = inspect_local_runner_identity(&rec.runner_id);
+                    let remote_names_storage: Option<Result<Vec<String>, String>> =
+                        if resuming_in_progress && local_identity.is_none() {
+                            if cfg.gitea_url.trim().is_empty() || cfg.admin_api_token.trim().is_empty() {
+                                None
                             } else {
-                                return Err(fail(
-                                    "conflict",
-                                    format!(
-                                        "恢复注册 '{}' 时发现本地 .runner 身份不匹配 (name='{}', address='{}')，拒绝盲目覆盖",
-                                        rec.runner_id, local_id.name, local_id.address
-                                    ),
-                                    false,
-                                ));
+                                Some(
+                                    crate::gitea_client::list_gitea_runners(&cfg.gitea_url, &cfg.admin_api_token)
+                                        .await
+                                        .map(|list| list.into_iter().map(|r| r.name).collect()),
+                                )
                             }
-                        } else if !cfg.gitea_url.trim().is_empty() && !cfg.admin_api_token.trim().is_empty() {
-                            if let Ok(remote_runners) =
-                                crate::gitea_client::list_gitea_runners(&cfg.gitea_url, &cfg.admin_api_token).await
-                            {
-                                if remote_runners.iter().any(|r| r.name == rec.gitea_runner_name) {
-                                    return Err(fail(
-                                        "conflict",
-                                        format!(
-                                            "恢复注册 '{}' 时远端 Gitea 已存在同名运行器 '{}' 但本地缺少 .runner，状态不确定，请核查后清理再重试",
-                                            rec.runner_id, rec.gitea_runner_name
-                                        ),
-                                        false,
-                                    ));
-                                }
-                            }
+                        } else {
+                            None
+                        };
+                    let remote_ref = remote_names_storage.as_ref().map(|res| match res {
+                        Ok(names) => Ok(names.as_slice()),
+                        Err(err) => Err(err.as_str()),
+                    });
+                    match decide_external_registration(
+                        resuming_in_progress,
+                        &rec.runner_id,
+                        &rec.gitea_runner_name,
+                        &cfg.gitea_url,
+                        local_identity.as_ref(),
+                        remote_ref,
+                    ) {
+                        ExternalRegistrationDecision::ConfirmedLocalMatch => {}
+                        ExternalRegistrationDecision::ConfirmedAbsent => {
+                            let rt = self.runtime.lock().await;
+                            rt.daemons
+                                .register_native(
+                                    &self.sdk,
+                                    &cfg.runner_binary,
+                                    &cfg.gitea_url,
+                                    &rec.runner_id,
+                                    &rec.gitea_runner_name,
+                                    &rec.labels,
+                                    &effective_token,
+                                )
+                                .await
+                                .map_err(|e| fail("provider_error", e, false))?;
                         }
-                    }
-                    if !already_registered {
-                        let rt = self.runtime.lock().await;
-                        rt.daemons
-                            .register_native(
-                                &self.sdk,
-                                &cfg.runner_binary,
-                                &cfg.gitea_url,
-                                &rec.runner_id,
-                                &rec.gitea_runner_name,
-                                &rec.labels,
-                                &effective_token,
-                            )
-                            .await
-                            .map_err(|e| fail("provider_error", e, false))?;
+                        ExternalRegistrationDecision::Conflict(msg) => {
+                            return Err(fail("conflict", msg, false));
+                        }
+                        ExternalRegistrationDecision::Indeterminate(msg) => {
+                            return Err(fail("uncertain_external_state", msg, true));
+                        }
                     }
                 }
                 self.persist_runner_strict(&rec).await?;
@@ -474,5 +528,61 @@ impl ClusterService {
         }
 
         Ok(json!({ "updated": true, "enabled": enabled, "runner_ids": committed }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r11_external_registration_three_state_matrix() {
+        let valid_local = LocalRunnerIdentity {
+            id: 42,
+            name: "rm-r1".into(),
+            address: "https://git.a.test/".into(),
+        };
+        let wrong_url_local = LocalRunnerIdentity {
+            id: 42,
+            name: "rm-r1".into(),
+            address: "https://git.other.test".into(),
+        };
+
+        // 1. Resuming with matching local .runner -> reuse without re-registering
+        assert_eq!(
+            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", Some(&valid_local), None),
+            ExternalRegistrationDecision::ConfirmedLocalMatch
+        );
+        // 2. Mismatched local .runner (different URL or non-resuming existing file) -> Conflict
+        assert!(matches!(
+            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", Some(&wrong_url_local), None),
+            ExternalRegistrationDecision::Conflict(_)
+        ));
+        assert!(matches!(
+            decide_external_registration(false, "r1", "rm-r1", "https://git.a.test", Some(&valid_local), None),
+            ExternalRegistrationDecision::Conflict(_)
+        ));
+        // 3. Resuming without local .runner + missing admin credentials -> Indeterminate (NEVER register!)
+        assert!(matches!(
+            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, None),
+            ExternalRegistrationDecision::Indeterminate(_)
+        ));
+        // 4. Resuming without local .runner + remote lookup failed -> Indeterminate (NEVER register!)
+        assert!(matches!(
+            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, Some(Err("timeout"))),
+            ExternalRegistrationDecision::Indeterminate(_)
+        ));
+        // 5. Resuming without local .runner + remote already has same name -> Conflict
+        let existing_remote = vec!["rm-r1".to_string()];
+        assert!(matches!(
+            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, Some(Ok(&existing_remote))),
+            ExternalRegistrationDecision::Conflict(_)
+        ));
+        // 6. Resuming without local .runner + remote confirmed absent -> ConfirmedAbsent (allowed to register)
+        let other_remote = vec!["rm-other".to_string()];
+        assert_eq!(
+            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, Some(Ok(&other_remote))),
+            ExternalRegistrationDecision::ConfirmedAbsent
+        );
     }
 }

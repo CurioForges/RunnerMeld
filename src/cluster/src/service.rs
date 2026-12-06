@@ -173,8 +173,19 @@ impl ClusterService {
             self.reconcile_wakeup.notified().await;
             let mut consecutive_failures = 0usize;
             while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
-                match self.run_reconcile().await {
-                    Ok(_) => {
+                let outcome = match self.run_reconcile().await {
+                    Ok(val) if val.get("reconciled").and_then(Value::as_bool) == Some(true) => Ok(()),
+                    Ok(val) => {
+                        let incomplete = val
+                            .get("incomplete_actions")
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        Err(format!("partial convergence: incomplete_actions={incomplete}"))
+                    }
+                    Err(err) => Err(err.0.to_string()),
+                };
+                match outcome {
+                    Ok(()) => {
                         consecutive_failures = 0;
                         if self.reconcile_unconverged.swap(false, Ordering::AcqRel) {
                             if let Ok(cfg) = self.load_config().await {
@@ -182,12 +193,12 @@ impl ClusterService {
                             }
                         }
                     }
-                    Err(err) => {
+                    Err(err_msg) => {
                         let _ = self
                             .sdk
                             .log(
                                 "WARN",
-                                &format!("Event-driven reconcile failed (attempt {}): {}", consecutive_failures + 1, err.0),
+                                &format!("Event-driven reconcile unconverged (attempt {}): {err_msg}", consecutive_failures + 1),
                                 json!({}),
                             )
                             .await;
@@ -210,7 +221,7 @@ impl ClusterService {
                                         json!({
                                             "cluster_status": "degraded_unconverged",
                                             "gitea_url": cfg.gitea_url,
-                                            "last_reconcile_error": err.0.to_string(),
+                                            "last_reconcile_error": err_msg,
                                             "updated_at": now_iso(),
                                         }),
                                         true,
