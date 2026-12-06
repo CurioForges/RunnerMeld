@@ -124,15 +124,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Watch KernelObserver domain lifecycle events (online / offline / restart generation)
-    // instead of relying on best-effort kernel.notify for business coordination.
+    // Watch KernelObserver domain lifecycle events serially through a bounded/unbounded channel
+    // so stream_id + revision ordering is strictly preserved (fixes R05).
+    {
+        let (obs_tx, mut obs_rx) = tokio::sync::mpsc::unbounded_channel();
+        let s = svc.clone();
+        tokio::spawn(async move {
+            while let Some(payload) = obs_rx.recv().await {
+                s.handle_observer_event(payload).await;
+            }
+        });
+        domain.on_observation(move |payload| {
+            let _ = obs_tx.send(payload);
+        });
+    }
+
+    // Pure event-driven serial reconcile worker (wakes only on Notify, zero polling; fixes R04).
     {
         let s = svc.clone();
-        domain.on_observation(move |payload| {
-            let s = s.clone();
-            tokio::spawn(async move {
-                s.handle_observer_event(payload).await;
-            });
+        tokio::spawn(async move {
+            s.run_reconcile_worker().await;
         });
     }
 
@@ -146,7 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let s_bg = svc_start.clone();
                 let d_bg = d_start.clone();
                 tokio::spawn(async move {
-                    let _ = d_bg.subscribe_observer().await;
+                    let _ = s_bg.ensure_observer_subscribed().await;
                     let _ = s_bg.register_settings_with_ui(None).await;
                     let mut recover_jobs = s_bg.state.lock().await.allocations.values().any(|allocation| {
                         allocation.provider_id != "provider_local"

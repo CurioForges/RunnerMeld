@@ -101,7 +101,8 @@ pub fn read_gitea_runner_numeric_id(runner_id: &str) -> Option<u64> {
 }
 
 /// On permanent runner scale-down/removal, delete the runner record from Gitea (if configured)
-/// and remove the local `.runner` identity file.
+/// and remove the local `.runner` identity file ONLY after remote cleanup succeeds (or is unconfigured).
+/// If remote deletion fails, preserves `.runner` so the numeric Gitea ID remains recoverable for retry.
 pub async fn cleanup_permanent_runner_identity(
     gitea_url: &str,
     admin_api_token: &str,

@@ -465,13 +465,8 @@ impl ClusterService {
         }
         let waiting_jobs = queued_jobs;
 
-        let provider_priority = |pid: &str| match pid {
-            "provider_cnb" => 0,
-            "provider_circleci" => 2,
-            "provider_azure_pipelines" => 4,
-            _ => 9,
-        };
-
+        // Zero secondary scheduling: no cross-provider priority queue.
+        // Cluster only enforces per-runner concurrency/supply admission (`matrix_state == "idle"`).
         let mut to_dispatch: Vec<(String, GiteaActionJob)> = Vec::new();
         {
             let mut st = self.state.lock().await;
@@ -504,12 +499,7 @@ impl ClusterService {
                             && job.matches_runner(&r.labels)
                     })
                     .collect();
-                candidates.sort_by(|a, b| {
-                    provider_priority(&a.provider_id)
-                        .cmp(&provider_priority(&b.provider_id))
-                        .then_with(|| a.index.cmp(&b.index))
-                        .then_with(|| a.runner_id.cmp(&b.runner_id))
-                });
+                candidates.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.runner_id.cmp(&b.runner_id)));
                 if let Some(chosen) = candidates.first() {
                     claimed_runners.insert(chosen.runner_id.clone());
                     to_dispatch.push((chosen.runner_id.clone(), job));
