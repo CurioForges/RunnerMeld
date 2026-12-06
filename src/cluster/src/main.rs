@@ -67,6 +67,28 @@ fn is_uncertain_create_error(error: &DomainRequestError) -> bool {
     true
 }
 
+/// Guards against Gitea `in_progress` pagination drift: if the unique ephemeral runner is still
+/// reported as `busy` by Gitea, do NOT treat the missing job ID in a paginated snapshot as finished.
+fn runner_confirms_job_still_busy(
+    registered_name: Option<&str>,
+    runners_by_name: &HashMap<&str, &GiteaRunner>,
+) -> bool {
+    registered_name
+        .and_then(|name| runners_by_name.get(name))
+        .is_some_and(|runner| runner.busy)
+}
+
+/// Detects an ephemeral cloud runner that registered, executed an ultra-short job (< poll interval),
+/// and already exited (`status == "offline"` and `!busy`) while queued demand still exists.
+fn ephemeral_runner_already_retired(
+    registered_name: &str,
+    runners_by_name: &HashMap<&str, &GiteaRunner>,
+) -> bool {
+    runners_by_name
+        .get(registered_name)
+        .is_some_and(|runner| !runner.busy && runner.status.eq_ignore_ascii_case("offline"))
+}
+
 fn extract_rows(val: &Value) -> Vec<Value> {
     let raw = val
         .get("records")
@@ -279,6 +301,77 @@ mod allocation_tests {
             base + chrono::Duration::seconds(300),
             UNCERTAIN_CREATE_GRACE_SECS
         ));
+    }
+
+    #[test]
+    fn busy_gitea_runner_blocks_false_completion_on_pagination_drift() {
+        let busy_runner: GiteaRunner = serde_json::from_value(json!({
+            "id": 11,
+            "name": "rm-runner-cnb-linux-x64-01-j135-alloc-a",
+            "busy": true,
+            "status": "online",
+            "disabled": false,
+        }))
+        .unwrap();
+        let idle_runner: GiteaRunner = serde_json::from_value(json!({
+            "id": 12,
+            "name": "rm-runner-cnb-linux-x64-01-j136-alloc-b",
+            "busy": false,
+            "status": "offline",
+            "disabled": false,
+        }))
+        .unwrap();
+        let map = HashMap::from([
+            (busy_runner.name.as_str(), &busy_runner),
+            (idle_runner.name.as_str(), &idle_runner),
+        ]);
+        // Busy runner -> must NOT release even if job was missed in paginated in_progress list
+        assert!(runner_confirms_job_still_busy(Some(busy_runner.name.as_str()), &map));
+        // Offline non-busy or deleted runner -> safe to release
+        assert!(!runner_confirms_job_still_busy(Some(idle_runner.name.as_str()), &map));
+        assert!(!runner_confirms_job_still_busy(Some("rm-deleted-runner"), &map));
+        assert!(!runner_confirms_job_still_busy(None, &map));
+    }
+
+    #[test]
+    fn ultra_short_job_ephemeral_runner_is_detected_as_retired_only_after_registration() {
+        let online_runner: GiteaRunner = serde_json::from_value(json!({
+            "id": 21,
+            "name": "rm-runner-cnb-linux-x64-01-j201-alloc-a",
+            "busy": false,
+            "status": "online",
+            "disabled": false,
+        }))
+        .unwrap();
+        let retired_runner: GiteaRunner = serde_json::from_value(json!({
+            "id": 22,
+            "name": "rm-runner-cnb-linux-x64-01-j202-alloc-b",
+            "busy": false,
+            "status": "offline",
+            "disabled": false,
+        }))
+        .unwrap();
+        let busy_offline_edge: GiteaRunner = serde_json::from_value(json!({
+            "id": 23,
+            "name": "rm-runner-cnb-linux-x64-01-j203-alloc-c",
+            "busy": true,
+            "status": "offline",
+            "disabled": false,
+        }))
+        .unwrap();
+        let map = HashMap::from([
+            (online_runner.name.as_str(), &online_runner),
+            (retired_runner.name.as_str(), &retired_runner),
+            (busy_offline_edge.name.as_str(), &busy_offline_edge),
+        ]);
+        // Not yet registered in Gitea -> still booting, must NOT treat as retired
+        assert!(!ephemeral_runner_already_retired("rm-booting-runner", &map));
+        // Online waiting for job -> must NOT treat as retired
+        assert!(!ephemeral_runner_already_retired(online_runner.name.as_str(), &map));
+        // Still busy -> must NOT treat as retired
+        assert!(!ephemeral_runner_already_retired(busy_offline_edge.name.as_str(), &map));
+        // Registered and already offline & not busy -> ephemeral job finished in < poll interval
+        assert!(ephemeral_runner_already_retired(retired_runner.name.as_str(), &map));
     }
 }
 
@@ -792,16 +885,32 @@ impl ClusterService {
         json!({ "values": redacted_config_json(&st.config) })
     }
 
+    async fn lookup_op_dedup_locked(&self, st: &mut ClusterState, op_id: &str) -> Option<Value> {
+        if op_id.is_empty() {
+            return None;
+        }
+        if let Some(cached) = st.op_dedup.get(op_id) {
+            return Some(cached.clone());
+        }
+        let res = self
+            .sdk
+            .storage_query(json!({ "record_id": format!("op:{op_id}"), "limit": 1 }))
+            .await
+            .ok()?;
+        let row = extract_rows(&res).into_iter().next()?;
+        let result = row.get("result")?.clone();
+        st.op_dedup.insert(op_id.to_string(), result.clone());
+        Some(result)
+    }
+
     async fn set_config(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let op_id = data.get("operation_id").and_then(Value::as_str).unwrap_or("").to_string();
         let values = data.get("values").unwrap_or(&data);
 
         let (result, mode_changed) = {
             let mut st = self.state.lock().await;
-            if !op_id.is_empty() {
-                if let Some(cached) = st.op_dedup.get(&op_id) {
-                    return Ok(cached.clone());
-                }
+            if let Some(cached) = self.lookup_op_dedup_locked(&mut st, &op_id).await {
+                return Ok(cached);
             }
             let prev_mode = st.config.runner_mode.clone();
             let next_cfg = validate_config_update(&st.config, values)
@@ -892,10 +1001,8 @@ impl ClusterService {
 
         let created_ids = {
             let mut st = self.state.lock().await;
-            if !op_id.is_empty() {
-                if let Some(cached) = st.op_dedup.get(&op_id) {
-                    return Ok(cached.clone());
-                }
+            if let Some(cached) = self.lookup_op_dedup_locked(&mut st, &op_id).await {
+                return Ok(cached);
             }
 
             let acquire_timeout = data
@@ -2169,13 +2276,14 @@ impl ClusterService {
         };
 
         let now_utc = Utc::now();
+        let mut finished_candidates: Vec<(AllocationRecord, Option<String>, u64)> = Vec::new();
+        let mut unobserved_active: Vec<(AllocationRecord, String)> = Vec::new();
         let mut idle_candidates = Vec::new();
         for (alloc, registered_name, labels) in active_cloud_runners {
             let rid = &alloc.runner_id;
             let pid = &alloc.provider_id;
             if let Some(job_id) = alloc.finished_assignment(&running_job_ids) {
-                self.handle_task_finished(rid, Some(&alloc.allocation_id), &format!("gitea job #{job_id} completed"))
-                    .await;
+                finished_candidates.push((alloc, registered_name, job_id));
                 continue;
             }
             // Before Gitea assigns a job, provider terminal state or the idle timeout ends the lease.
@@ -2211,7 +2319,55 @@ impl ClusterService {
                         .any(|job| job.id == jid || job.matches_runner(&labels));
                     if timed_out || !demand_exists {
                         idle_candidates.push((alloc, name, timed_out));
+                    } else {
+                        unobserved_active.push((alloc, name));
                     }
+                }
+            }
+        }
+
+        if !finished_candidates.is_empty() || !unobserved_active.is_empty() {
+            match list_gitea_runners(&gitea_url, &admin_tok).await {
+                Ok(runners) => {
+                    let runners_by_name: HashMap<_, _> =
+                        runners.iter().map(|runner| (runner.name.as_str(), runner)).collect();
+                    for (alloc, registered_name, job_id) in finished_candidates {
+                        if runner_confirms_job_still_busy(registered_name.as_deref(), &runners_by_name) {
+                            let _ = self
+                                .sdk
+                                .log(
+                                    "WARN",
+                                    &format!(
+                                        "[{}] Gitea job #{job_id} absent from paginated in_progress list, but runner {:?} is still busy; skipping release",
+                                        alloc.runner_id, registered_name
+                                    ),
+                                    json!({}),
+                                )
+                                .await;
+                            continue;
+                        }
+                        self.handle_task_finished(
+                            &alloc.runner_id,
+                            Some(&alloc.allocation_id),
+                            &format!("gitea job #{job_id} completed"),
+                        )
+                        .await;
+                    }
+                    for (alloc, name) in unobserved_active {
+                        if ephemeral_runner_already_retired(&name, &runners_by_name) {
+                            idle_candidates.push((alloc, name, false));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!("Could not verify Gitea runner busy states before release: {error}"),
+                            json!({}),
+                        )
+                        .await;
                 }
             }
         }
