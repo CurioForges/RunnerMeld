@@ -175,6 +175,25 @@ pub(crate) async fn remove_local_runner_identity_if_matches(
     .await
 }
 
+/// Enforces durable registration intent persistence BEFORE any external registration side effect.
+/// If persisting the `pending` runner record fails, external registration MUST NOT execute.
+pub(crate) async fn execute_with_durable_intent<F, Fut, G, GFut, Out, E>(
+    needs_intent_persist: bool,
+    persist_intent: F,
+    run_external: G,
+) -> Result<Out, E>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    G: FnOnce() -> GFut,
+    GFut: std::future::Future<Output = Result<Out, E>>,
+{
+    if needs_intent_persist {
+        persist_intent().await?;
+    }
+    run_external().await
+}
+
 /// Stable 64-bit FNV-1a hash used to namespace cleanup obligations by Gitea instance URL (R12).
 fn url_namespace_hash(gitea_url: &str) -> String {
     let norm = normalize_gitea_url(gitea_url);
@@ -405,7 +424,22 @@ impl ClusterService {
                 let mut removed_count: usize = 0;
 
                 for rec in created_records {
-                    if !runners.contains_key(&rec.runner_id) {
+                    if let Some(existing) = runners.get_mut(&rec.runner_id) {
+                        if existing.registration_state != rec.registration_state
+                            || existing.last_error != rec.last_error
+                            || existing.constrained_reason != rec.constrained_reason
+                            || existing.daemon_state != rec.daemon_state
+                            || existing.matrix_state != rec.matrix_state
+                        {
+                            existing.registration_state = rec.registration_state;
+                            existing.last_error = rec.last_error;
+                            existing.constrained_reason = rec.constrained_reason;
+                            existing.daemon_state = rec.daemon_state;
+                            existing.matrix_state = rec.matrix_state;
+                            existing.updated_at = now.clone();
+                            changed_ids.insert(rec.runner_id.clone());
+                        }
+                    } else {
                         changed_ids.insert(rec.runner_id.clone());
                         runners.insert(rec.runner_id.clone(), rec);
                     }
@@ -596,7 +630,11 @@ impl ClusterService {
 
     /// Executes one local runner registration step for `run_reconcile` (`to_create` or `to_register`)
     /// through the unified `ensure_external_runner_registered_locked` lifecycle under `state_lock`.
-    /// Returns `Ok(true)` if `rec` should be committed, or `Ok(false)` if deferred by pending cleanup.
+    ///
+    /// For `AutoCreate`, durably persists the `RunnerRecord` with `registration_state = "pending"`
+    /// BEFORE invoking external registration so a crash after remote registration is always
+    /// recovered via `ResumeOrRetry` instead of being misidentified as a fresh `AutoCreate`.
+    /// Returns `Ok(true)` if `rec` should be committed, or `Ok(false)` if deferred/aborted.
     async fn drive_reconcile_local_registration(
         &self,
         mode: ExternalRegistrationMode,
@@ -606,15 +644,69 @@ impl ClusterService {
     ) -> Result<bool, DomainExecutionFailed> {
         let outcome = {
             let _guard = self.state_lock.lock().await;
-            self.ensure_external_runner_registered_locked(
-                mode,
-                cfg,
-                &cfg.default_registration_token,
-                &rec.runner_id,
-                &rec.gitea_runner_name,
-                &rec.labels,
+            let (effective_mode, needs_intent_persist) = if matches!(mode, ExternalRegistrationMode::AutoCreate) {
+                let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
+                if pending_cleanup_rids.contains(&rec.runner_id) {
+                    incomplete_actions.push(format!("defer_create_pending_cleanup:{}", rec.runner_id));
+                    return Ok(false);
+                }
+                if self.load_runner(&rec.runner_id).await?.is_some() {
+                    // Already persisted by an earlier attempt or concurrent path: MUST recover via ResumeOrRetry.
+                    (ExternalRegistrationMode::ResumeOrRetry, false)
+                } else {
+                    (ExternalRegistrationMode::AutoCreate, true)
+                }
+            } else {
+                (mode, false)
+            };
+
+            let mut intent_rec = rec.clone();
+            intent_rec.registration_state = "pending".to_string();
+            intent_rec.daemon_state = "offline".to_string();
+            intent_rec.matrix_state = "offline".to_string();
+            intent_rec.updated_at = now_iso();
+
+            let mut intent_persisted = !needs_intent_persist;
+            let exec_res = execute_with_durable_intent(
+                needs_intent_persist,
+                || async {
+                    self.persist_runner_strict(&intent_rec).await?;
+                    intent_persisted = true;
+                    Ok(())
+                },
+                || async {
+                    self.ensure_external_runner_registered_locked(
+                        effective_mode,
+                        cfg,
+                        &cfg.default_registration_token,
+                        &rec.runner_id,
+                        &rec.gitea_runner_name,
+                        &rec.labels,
+                    )
+                    .await
+                },
             )
-            .await?
+            .await;
+
+            match exec_res {
+                Ok(outcome) => outcome,
+                Err(err) if !intent_persisted => {
+                    incomplete_actions.push(format!("persist_registration_intent_failed:{}", rec.runner_id));
+                    let _ = self
+                        .sdk
+                        .log(
+                            "WARN",
+                            &format!(
+                                "Failed to persist pending registration intent for {}: {}; skipping external registration",
+                                rec.runner_id, err.0
+                            ),
+                            json!({}),
+                        )
+                        .await;
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
         };
         match outcome {
             ExternalRegistrationOutcome::Registered => {
@@ -1107,5 +1199,43 @@ mod tests {
             resolve_cleanup_record_id(&json!({"gitea_runner_id": 42}), 42),
             "cleanup:42"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_create_durable_intent_failure_blocks_external_registration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let external_calls = AtomicUsize::new(0);
+
+        // 1. When persisting the pending registration intent fails, external registration MUST NOT run
+        let res: Result<&str, &str> = execute_with_durable_intent(
+            true,
+            || async { Err("storage_unavailable") },
+            || async {
+                external_calls.fetch_add(1, Ordering::SeqCst);
+                Ok("registered")
+            },
+        )
+        .await;
+        assert_eq!(res, Err("storage_unavailable"));
+        assert_eq!(external_calls.load(Ordering::SeqCst), 0);
+
+        // 2. When intent persistence succeeds, external registration executes strictly afterwards
+        let order = std::sync::Mutex::new(Vec::<&str>::new());
+        let ok_res: Result<&str, &str> = execute_with_durable_intent(
+            true,
+            || async {
+                order.lock().unwrap().push("persist_intent");
+                Ok(())
+            },
+            || async {
+                order.lock().unwrap().push("external_register");
+                external_calls.fetch_add(1, Ordering::SeqCst);
+                Ok("registered")
+            },
+        )
+        .await;
+        assert_eq!(ok_res, Ok("registered"));
+        assert_eq!(external_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*order.lock().unwrap(), vec!["persist_intent", "external_register"]);
     }
 }
