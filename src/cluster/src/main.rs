@@ -48,12 +48,23 @@ fn fail(code: &str, message: impl Into<String>, retryable: bool) -> DomainExecut
     }))
 }
 
+const UNCERTAIN_CREATE_GRACE_SECS: i64 = 120;
+
 fn create_failure_cooldown(error: &DomainRequestError) -> Duration {
     if error.status == "execution_failed" && error.data["error"]["retryable"].as_bool() == Some(true) {
         Duration::from_secs(15)
     } else {
         Duration::from_secs(600)
     }
+}
+
+/// Returns true when a `create_resource` error cannot prove the provider never created a remote instance
+/// (e.g. local timeout, transport drop, or provider explicitly reporting an uncertain state).
+fn is_uncertain_create_error(error: &DomainRequestError) -> bool {
+    if error.status == "execution_failed" {
+        return error.data["error"]["code"].as_str() == Some("uncertain");
+    }
+    true
 }
 
 fn extract_rows(val: &Value) -> Vec<Value> {
@@ -117,6 +128,12 @@ impl AllocationRecord {
     fn finished_assignment(&self, running_job_ids: &HashSet<u64>) -> Option<u64> {
         self.assigned_gitea_job_id
             .filter(|job_id| !running_job_ids.contains(job_id))
+    }
+
+    fn is_uncertain_expired(&self, now: chrono::DateTime<Utc>, grace_secs: i64) -> bool {
+        chrono::DateTime::parse_from_rfc3339(&self.started_at)
+            .map(|started| (now - started.with_timezone(&Utc)).num_seconds() >= grace_secs)
+            .unwrap_or(true)
     }
 }
 
@@ -197,6 +214,72 @@ mod allocation_tests {
         assert_eq!(recovered.finished_assignment(&HashSet::from([128])), None);
         assert_eq!(recovered.finished_assignment(&HashSet::from([135])), Some(128));
     }
+
+    #[test]
+    fn create_error_classification_separates_definitive_rejections_from_uncertain_failures() {
+        let err = |status: &str, data| DomainRequestError {
+            status: status.into(),
+            data,
+            message_id: None,
+        };
+        // Explicit provider rejections never created a remote instance
+        assert!(!is_uncertain_create_error(&err(
+            "execution_failed",
+            json!({"error": {"code": "quota_exceeded", "retryable": false}}),
+        )));
+        assert!(!is_uncertain_create_error(&err(
+            "execution_failed",
+            json!({"error": {"code": "provider_error", "retryable": true}}),
+        )));
+        // Provider-reported uncertain or transport/timeout errors may have created a remote instance
+        assert!(is_uncertain_create_error(&err(
+            "execution_failed",
+            json!({"error": {"code": "uncertain", "retryable": true}}),
+        )));
+        assert!(is_uncertain_create_error(&err(
+            "local_timeout",
+            json!({"submitted": true}),
+        )));
+        assert!(is_uncertain_create_error(&err("transport_closed", json!({}))));
+    }
+
+    #[test]
+    fn uncertain_allocation_respects_grace_window_before_closing() {
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let alloc: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id": "alloc-uncertain",
+            "runner_id": "runner-cnb-linux-x64-01",
+            "provider_id": "provider_cnb",
+            "spec_id": "linux-x64",
+            "resource_id": null,
+            "gitea_job_id": 201,
+            "create_op_id": "op-cr-alloc-uncertain",
+            "session_phase": "uncertain",
+            "started_at": "2026-12-06T12:00:00Z",
+        }))
+        .unwrap();
+        // Still within 120s grace window (0s, 1s, 119s) -> must NOT close prematurely
+        assert!(!alloc.is_uncertain_expired(base, UNCERTAIN_CREATE_GRACE_SECS));
+        assert!(!alloc.is_uncertain_expired(
+            base + chrono::Duration::seconds(1),
+            UNCERTAIN_CREATE_GRACE_SECS
+        ));
+        assert!(!alloc.is_uncertain_expired(
+            base + chrono::Duration::seconds(119),
+            UNCERTAIN_CREATE_GRACE_SECS
+        ));
+        // At/after 120s grace window -> safe to close if provider still has no resource
+        assert!(alloc.is_uncertain_expired(
+            base + chrono::Duration::seconds(120),
+            UNCERTAIN_CREATE_GRACE_SECS
+        ));
+        assert!(alloc.is_uncertain_expired(
+            base + chrono::Duration::seconds(300),
+            UNCERTAIN_CREATE_GRACE_SECS
+        ));
+    }
 }
 
 struct ClusterState {
@@ -248,7 +331,7 @@ impl ClusterService {
         }
 
         // Kernel's storage filter is exact-match. Load each outstanding phase without history.
-        for phase in ["requesting", "waiting_capacity", "executing", "releasing"] {
+        for phase in ["requesting", "waiting_capacity", "executing", "uncertain", "releasing"] {
             let res = self.sdk.storage_query(json!({
                 "category": "allocation",
                 "filter": { "session_phase": phase },
@@ -268,7 +351,7 @@ impl ClusterService {
                         && rec.active_allocation_id.as_ref()
                             .and_then(|id| st.allocations.get(id))
                             .is_some_and(|allocation| allocation.gitea_job_id.is_some()
-                                && allocation.session_phase != "releasing");
+                                && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain"));
                     // A cloud job can outlive Cluster. Keep its binding until Gitea can be queried.
                     if !active_cloud_job && matches!(
                         rec.daemon_state.as_str(),
@@ -1085,24 +1168,32 @@ impl ClusterService {
                 started_at: now_iso(),
                 finished_at: None,
             };
+            let pid = rec.provider_id.clone();
+            let sid = rec.spec_id.clone();
+            let acq_timeout = rec.acquire_timeout_seconds.max(30);
+
+            if !self.persist_allocation(&alloc).await {
+                let _ = self
+                    .sdk
+                    .log(
+                        "ERROR",
+                        &format!("[{runner_id}] Aborting create_resource: failed to persist allocation {alloc_id}"),
+                        json!({}),
+                    )
+                    .await;
+                return;
+            }
             rec.daemon_state = "online_busy".to_string();
             rec.matrix_state = "busy".to_string();
             rec.constrained_reason = None;
             rec.active_allocation_id = Some(alloc_id.clone());
             rec.updated_at = now_iso();
             let rec_snap = rec.clone();
-            let pid = rec.provider_id.clone();
-            let sid = rec.spec_id.clone();
-            let acq_timeout = rec.acquire_timeout_seconds.max(30);
             st.allocations.insert(alloc_id.clone(), alloc.clone());
 
             let _ = self
                 .sdk
                 .storage_insert(&format!("runner:{runner_id}"), "runner", json!(rec_snap), true)
-                .await;
-            let _ = self
-                .sdk
-                .storage_insert(&format!("alloc:{alloc_id}"), "allocation", json!(alloc), true)
                 .await;
             (alloc, pid, sid, acq_timeout)
         };
@@ -1122,11 +1213,12 @@ impl ClusterService {
         // Safe-wait loop for shared-pool / capacity contention windows
         let deadline = tokio::time::Instant::now() + Duration::from_secs(acquire_timeout);
         let mut resource_id: Option<String> = None;
+        let mut create_uncertain = false;
         loop {
             {
                 let st = self.state.lock().await;
                 if let Some(a) = st.allocations.get(&alloc.allocation_id) {
-                    if a.session_phase == "releasing" || a.session_phase == "closed" {
+                    if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
                         return;
                     }
                 }
@@ -1163,15 +1255,12 @@ impl ClusterService {
                         {
                             let mut st = self.state.lock().await;
                             if let Some(a) = st.allocations.get_mut(&alloc.allocation_id) {
-                                if a.session_phase != "waiting_capacity"
-                                    && a.session_phase != "releasing"
-                                    && a.session_phase != "closed"
-                                {
+                                if !matches!(
+                                    a.session_phase.as_str(),
+                                    "waiting_capacity" | "releasing" | "uncertain" | "closed"
+                                ) {
                                     a.session_phase = "waiting_capacity".to_string();
-                                    let _ = self
-                                        .sdk
-                                        .storage_insert(&format!("alloc:{}", a.allocation_id), "allocation", json!(a), true)
-                                        .await;
+                                    let _ = self.persist_allocation(a).await;
                                 }
                             }
                         }
@@ -1180,6 +1269,7 @@ impl ClusterService {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
+                    create_uncertain = is_uncertain_create_error(&e);
                     let _ = self
                         .sdk
                         .log("WARN", &format!("[{runner_id}] create_resource failed: {err_text}"), json!({}))
@@ -1190,6 +1280,17 @@ impl ClusterService {
         }
 
         let Some(res_id) = resource_id else {
+            if create_uncertain {
+                self.handle_uncertain_create_failure(
+                    runner_id,
+                    &alloc.allocation_id,
+                    "create_resource timed out or returned uncertain error",
+                )
+                .await;
+            } else {
+                self.handle_task_finished(runner_id, Some(&alloc.allocation_id), "create_resource failed")
+                    .await;
+            }
             return;
         };
 
@@ -1360,7 +1461,7 @@ impl ClusterService {
             let Some(allocation) = st.allocations.get_mut(allocation_id) else {
                 return false;
             };
-            if matches!(allocation.session_phase.as_str(), "releasing" | "closed") {
+            if matches!(allocation.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
                 self.prepare_allocation_release(allocation, Some(resource_id)).await
             } else {
                 let mut next = allocation.clone();
@@ -1379,6 +1480,189 @@ impl ClusterService {
             self.release_allocation_resource(allocation).await;
         }
         false
+    }
+
+    /// Transitions an allocation whose `create_resource` timed out / dropped into `uncertain`
+    /// (or straight into `releasing` if the provider already persisted a resource), releasing the
+    /// logical runner slot while guaranteeing background recovery will track down any late-created resource.
+    async fn handle_uncertain_create_failure(&self, runner_id: &str, allocation_id: &str, reason: &str) {
+        let pending_release = {
+            let mut st = self.state.lock().await;
+            if let Some(runner) = st.runners.get_mut(runner_id) {
+                self.detach_runner_allocation(runner, allocation_id).await;
+            }
+            let Some(allocation) = st.allocations.get_mut(allocation_id) else {
+                return;
+            };
+            if matches!(allocation.session_phase.as_str(), "releasing" | "closed") {
+                return;
+            }
+            match self.find_created_resource(allocation).await {
+                Ok(Some(resource)) => {
+                    let recovered_id = resource.get("resource_id").and_then(Value::as_str);
+                    if let Some(rid) = recovered_id {
+                        self.prepare_allocation_release(allocation, Some(rid)).await
+                    } else {
+                        let mut next = allocation.clone();
+                        next.session_phase = "uncertain".to_string();
+                        next.finished_at = None;
+                        if self.persist_allocation(&next).await {
+                            *allocation = next;
+                        }
+                        None
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    let mut next = allocation.clone();
+                    next.session_phase = "uncertain".to_string();
+                    next.finished_at = None;
+                    if self.persist_allocation(&next).await {
+                        *allocation = next;
+                    }
+                    None
+                }
+            }
+        };
+
+        if let Some(allocation) = pending_release {
+            let _ = self
+                .sdk
+                .log(
+                    "WARN",
+                    &format!(
+                        "[{runner_id}] {reason}; found created resource {:?}, releasing allocation {}",
+                        allocation.resource_id, allocation.allocation_id
+                    ),
+                    json!({}),
+                )
+                .await;
+            self.release_allocation_resource(allocation).await;
+        } else {
+            let _ = self
+                .sdk
+                .log(
+                    "WARN",
+                    &format!(
+                        "[{runner_id}] {reason}; marking allocation {allocation_id} as uncertain for background recovery"
+                    ),
+                    json!({}),
+                )
+                .await;
+            self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
+        }
+
+        let _ = self.run_reconcile().await;
+        self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
+    }
+
+    /// Periodically retries allocations stuck in `releasing` (preserving the same `release_op_id`)
+    /// and reconciles `uncertain` creations against `store_provider_*` until a terminal state is proven.
+    async fn retry_pending_releases_and_uncertain(&self) {
+        let pending: Vec<AllocationRecord> = {
+            let st = self.state.lock().await;
+            st.allocations
+                .values()
+                .filter(|a| matches!(a.session_phase.as_str(), "releasing" | "uncertain"))
+                .cloned()
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+
+        let now = Utc::now();
+        for alloc in pending {
+            if alloc.session_phase == "releasing" {
+                if alloc.resource_id.is_some() {
+                    self.release_allocation_resource(alloc).await;
+                    continue;
+                }
+                let recovered = match self.find_created_resource(&alloc).await {
+                    Ok(resource) => resource,
+                    Err(_) => continue,
+                };
+                let recovered_id = recovered.as_ref().and_then(|r| r.get("resource_id")).and_then(Value::as_str);
+                let pending_release = {
+                    let mut st = self.state.lock().await;
+                    match st.allocations.get_mut(&alloc.allocation_id) {
+                        Some(current) if current.session_phase == "releasing" => {
+                            self.prepare_allocation_release(current, recovered_id).await
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(to_release) = pending_release {
+                    self.release_allocation_resource(to_release).await;
+                }
+            } else if alloc.session_phase == "uncertain" {
+                let recovered = match self.find_created_resource(&alloc).await {
+                    Ok(resource) => resource,
+                    Err(_) => continue,
+                };
+                if let Some(rid) = recovered.as_ref().and_then(|r| r.get("resource_id")).and_then(Value::as_str) {
+                    let pending_release = {
+                        let mut st = self.state.lock().await;
+                        if let Some(runner) = st.runners.get_mut(&alloc.runner_id) {
+                            self.detach_runner_allocation(runner, &alloc.allocation_id).await;
+                        }
+                        match st.allocations.get_mut(&alloc.allocation_id) {
+                            Some(current) if current.session_phase == "uncertain" => {
+                                self.prepare_allocation_release(current, Some(rid)).await
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(to_release) = pending_release {
+                        let _ = self
+                            .sdk
+                            .log(
+                                "WARN",
+                                &format!(
+                                    "Recovered late-created resource {rid} for uncertain allocation {}; releasing",
+                                    to_release.allocation_id
+                                ),
+                                json!({}),
+                            )
+                            .await;
+                        self.release_allocation_resource(to_release).await;
+                    }
+                } else if alloc.is_uncertain_expired(now, UNCERTAIN_CREATE_GRACE_SECS) {
+                    let closed_id = {
+                        let mut st = self.state.lock().await;
+                        if let Some(current) = st.allocations.get_mut(&alloc.allocation_id) {
+                            if current.session_phase == "uncertain" {
+                                let mut closed = current.clone();
+                                closed.session_phase = "closed".to_string();
+                                closed.finished_at = Some(now_iso());
+                                if self.persist_allocation(&closed).await {
+                                    *current = closed;
+                                    Some(alloc.allocation_id.clone())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(aid) = closed_id {
+                        let _ = self
+                            .sdk
+                            .log(
+                                "INFO",
+                                &format!(
+                                    "Uncertain allocation {aid} expired after {UNCERTAIN_CREATE_GRACE_SECS}s with no provider resource; closed"
+                                ),
+                                json!({}),
+                            )
+                            .await;
+                        self.notify_changed("allocation", Some(&format!("alloc:{aid}"))).await;
+                    }
+                }
+            }
+        }
     }
 
     async fn detach_runner_allocation(&self, runner: &mut RunnerRecord, allocation_id: &str) {
@@ -1517,6 +1801,9 @@ impl ClusterService {
                 .allocations
                 .values()
                 .filter(|a| {
+                    if a.session_phase == "uncertain" {
+                        return false;
+                    }
                     let releasing = a.session_phase == "releasing";
                     let needs_job_snapshot = !releasing && a.gitea_job_id.is_some();
                     (releasing || a.provider_id != "provider_local")
@@ -1857,7 +2144,7 @@ impl ClusterService {
             let active_job_ids: HashSet<u64> = st
                 .allocations
                 .values()
-                .filter(|a| !matches!(a.session_phase.as_str(), "releasing" | "closed"))
+                .filter(|a| !matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed"))
                 .filter_map(|a| a.assigned_gitea_job_id.or(a.gitea_job_id))
                 .collect();
             let mut claimed_runners: HashSet<String> = HashSet::new();
@@ -1906,6 +2193,8 @@ impl ClusterService {
     async fn dispatch_cloud_job(&self, runner_id: &str, job: GiteaActionJob) {
         let (alloc, provider_id, spec_id, os, arch, labels, gitea_url, reg_tok, gitea_name, acquire_timeout) = {
             let mut st = self.state.lock().await;
+            let gurl = st.config.gitea_url.clone();
+            let rtok = st.config.default_registration_token.clone();
             let Some(rec) = st.runners.get_mut(runner_id) else {
                 return;
             };
@@ -1930,29 +2219,38 @@ impl ClusterService {
                 started_at: now_iso(),
                 finished_at: None,
             };
-            rec.daemon_state = "online_busy".to_string();
-            rec.matrix_state = "busy".to_string();
-            rec.constrained_reason = None;
-            rec.active_allocation_id = Some(alloc_id.clone());
-            rec.updated_at = now_iso();
-            let rec_snap = rec.clone();
             let pid = rec.provider_id.clone();
             let sid = rec.spec_id.clone();
             let os = rec.os.clone();
             let arch = rec.arch.clone();
             let labels = rec.labels.clone();
             let acq_timeout = rec.acquire_timeout_seconds.max(60);
-            let gurl = st.config.gitea_url.clone();
-            let rtok = st.config.default_registration_token.clone();
+
+            if !self.persist_allocation(&alloc).await {
+                let _ = self
+                    .sdk
+                    .log(
+                        "ERROR",
+                        &format!(
+                            "[{runner_id}] Aborting cloud create_resource for job #{}: failed to persist allocation {alloc_id}",
+                            job.id
+                        ),
+                        json!({}),
+                    )
+                    .await;
+                return;
+            }
+            rec.daemon_state = "online_busy".to_string();
+            rec.matrix_state = "busy".to_string();
+            rec.constrained_reason = None;
+            rec.active_allocation_id = Some(alloc_id.clone());
+            rec.updated_at = now_iso();
+            let rec_snap = rec.clone();
             st.allocations.insert(alloc_id.clone(), alloc.clone());
 
             let _ = self
                 .sdk
                 .storage_insert(&format!("runner:{runner_id}"), "runner", json!(rec_snap), true)
-                .await;
-            let _ = self
-                .sdk
-                .storage_insert(&format!("alloc:{alloc_id}"), "allocation", json!(alloc), true)
                 .await;
             (alloc, pid, sid, os, arch, labels, gurl, rtok, gname, acq_timeout)
         };
@@ -1980,11 +2278,11 @@ impl ClusterService {
         });
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(acquire_timeout);
-        let (resource_id, cooldown) = loop {
+        let (resource_id, cooldown, create_uncertain) = loop {
             {
                 let st = self.state.lock().await;
                 if let Some(a) = st.allocations.get(&alloc.allocation_id) {
-                    if a.session_phase == "releasing" || a.session_phase == "closed" {
+                    if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
                         return;
                     }
                 }
@@ -2012,7 +2310,7 @@ impl ClusterService {
                         .get("resource_id")
                         .and_then(Value::as_str)
                         .map(ToString::to_string);
-                    break (resource_id, Duration::from_secs(600));
+                    break (resource_id, Duration::from_secs(600), false);
                 }
                 Err(e) => {
                     let err_text = e.to_string();
@@ -2020,29 +2318,27 @@ impl ClusterService {
                         {
                             let mut st = self.state.lock().await;
                             if let Some(a) = st.allocations.get_mut(&alloc.allocation_id) {
-                                if matches!(a.session_phase.as_str(), "releasing" | "closed") {
+                                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
                                     return;
                                 }
                                 a.session_phase = "waiting_capacity".to_string();
-                                let _ = self
-                                    .sdk
-                                    .storage_insert(&format!("alloc:{}", a.allocation_id), "allocation", json!(a), true)
-                                    .await;
+                                let _ = self.persist_allocation(a).await;
                             }
                         }
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
                     let cooldown = create_failure_cooldown(&e);
+                    let uncertain = is_uncertain_create_error(&e);
                     let _ = self.sdk.log(
                         "WARN",
                         &format!(
-                            "[{runner_id}] cloud create_resource failed for job #{}: {err_text}; provider cooldown {}s",
+                            "[{runner_id}] cloud create_resource failed for job #{}: {err_text}; provider cooldown {}s (uncertain={uncertain})",
                             job.id, cooldown.as_secs()
                         ),
                         json!({}),
                     ).await;
-                    break (None, cooldown);
+                    break (None, cooldown, uncertain);
                 }
             }
         };
@@ -2055,7 +2351,16 @@ impl ClusterService {
                     tokio::time::Instant::now() + cooldown,
                 );
             }
-            self.handle_task_finished(runner_id, Some(&alloc.allocation_id), "cloud create_resource failed").await;
+            if create_uncertain {
+                self.handle_uncertain_create_failure(
+                    runner_id,
+                    &alloc.allocation_id,
+                    "cloud create_resource timed out or returned uncertain error",
+                )
+                .await;
+            } else {
+                self.handle_task_finished(runner_id, Some(&alloc.allocation_id), "cloud create_resource failed").await;
+            }
             return;
         };
 
@@ -2181,15 +2486,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     s_bg.register_settings_with_ui().await;
                     let mut recover_jobs = s_bg.state.lock().await.allocations.values().any(|allocation| {
                         allocation.provider_id != "provider_local"
-                            && allocation.session_phase != "releasing"
+                            && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
                             && allocation.gitea_job_id.is_some()
                     });
                     s_bg.recover_inflight_cloud_allocations(None).await;
+                    s_bg.retry_pending_releases_and_uncertain().await;
                     if let Err(error) = s_bg.cleanup_retired_cloud_runners().await {
                         let _ = d_bg.log("WARN", &format!("启动清理临时 Gitea runner 失败: {error}"), json!({})).await;
                     }
                     let _ = s_bg.run_reconcile().await;
                     loop {
+                        s_bg.retry_pending_releases_and_uncertain().await;
                         s_bg.poll_gitea_cloud_demand(&mut recover_jobs).await;
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
