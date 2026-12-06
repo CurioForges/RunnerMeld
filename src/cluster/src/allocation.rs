@@ -101,6 +101,16 @@ impl AllocationRecord {
     }
 }
 
+pub(crate) fn runner_has_blocking_open_allocation(open_allocs: &[AllocationRecord], runner_id: &str) -> bool {
+    open_allocs.iter().any(|a| {
+        a.runner_id == runner_id
+            && !matches!(
+                a.session_phase.as_str(),
+                "releasing" | "uncertain" | "unresolved_uncertain" | "closed"
+            )
+    })
+}
+
 impl ClusterService {
     /// Invoked when a native `act_runner` picks up a Gitea Actions job.
     pub async fn handle_task_started(&self, runner_id: &str, trigger_line: &str) {
@@ -115,10 +125,7 @@ impl ClusterService {
             // Guard against partial-commit crashes where an open allocation exists even if runner
             // binding was not persisted yet (R10).
             if let Ok(open_allocs) = self.load_open_allocations().await {
-                if open_allocs.iter().any(|a| {
-                    a.runner_id == runner_id
-                        && !matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "unresolved_uncertain" | "closed")
-                }) {
+                if runner_has_blocking_open_allocation(&open_allocs, runner_id) {
                     return;
                 }
             } else {
@@ -950,5 +957,37 @@ mod allocation_tests {
         assert!(!ephemeral_runner_already_retired(online_runner.name.as_str(), &map));
         assert!(!ephemeral_runner_already_retired(busy_offline_edge.name.as_str(), &map));
         assert!(ephemeral_runner_already_retired(retired_runner.name.as_str(), &map));
+    }
+
+    #[test]
+    fn fi14_open_allocation_blocks_double_allocation_even_if_runner_binding_missing() {
+        let mk = |id: &str, phase: &str| AllocationRecord {
+            allocation_id: id.into(),
+            runner_id: "runner-cnb-linux-x64-01".into(),
+            provider_id: "provider_cnb".into(),
+            spec_id: "linux-x64".into(),
+            resource_id: None,
+            gitea_job_id: Some(1),
+            gitea_runner_name: None,
+            assigned_gitea_job_id: None,
+            create_op_id: format!("op-{id}"),
+            release_op_id: None,
+            session_phase: phase.into(),
+            started_at: now_iso(),
+            finished_at: None,
+        };
+        let requesting = mk("alloc-1", "requesting");
+        let executing = mk("alloc-2", "executing");
+        let releasing = mk("alloc-3", "releasing");
+        let unresolved = mk("alloc-4", "unresolved_uncertain");
+
+        // Active requesting/executing allocation blocks a second allocation on the same runner
+        assert!(runner_has_blocking_open_allocation(&[requesting], "runner-cnb-linux-x64-01"));
+        assert!(runner_has_blocking_open_allocation(&[executing], "runner-cnb-linux-x64-01"));
+        // Releasing / unresolved_uncertain allocations do NOT permanently lock the runner
+        assert!(!runner_has_blocking_open_allocation(
+            &[releasing, unresolved],
+            "runner-cnb-linux-x64-01"
+        ));
     }
 }

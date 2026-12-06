@@ -523,10 +523,7 @@ impl ClusterService {
                 return;
             }
             if let Ok(open_allocs) = self.load_open_allocations().await {
-                if open_allocs.iter().any(|a| {
-                    a.runner_id == runner_id
-                        && !matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "unresolved_uncertain" | "closed")
-                }) {
+                if crate::allocation::runner_has_blocking_open_allocation(&open_allocs, runner_id) {
                     return;
                 }
             } else {

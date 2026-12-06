@@ -159,6 +159,29 @@ pub(crate) fn normalize_gitea_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+/// Evaluates whether a `pending_cleanup` obligation must be retained before attempting
+/// remote Gitea deletion (R12/FI-16). Once `remote_deleted == true`, remote credentials
+/// are no longer required to finish local `.runner` cleanup.
+pub(crate) fn cleanup_remote_precondition_block(
+    expected_url: &str,
+    current_url: &str,
+    admin_token: &str,
+    remote_deleted: bool,
+) -> Option<&'static str> {
+    if remote_deleted {
+        return None;
+    }
+    let norm_current = normalize_gitea_url(current_url);
+    if norm_current.is_empty() || admin_token.trim().is_empty() {
+        return Some("missing_credentials");
+    }
+    let norm_expected = normalize_gitea_url(expected_url);
+    if !norm_expected.is_empty() && norm_expected != norm_current {
+        return Some("gitea_url_mismatch");
+    }
+    None
+}
+
 impl ClusterService {
     /// Read authoritative supply status & shared concurrency pools directly from each active `store_provider_*` table.
     pub async fn read_live_supply(&self) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
@@ -532,33 +555,22 @@ impl ClusterService {
                 }
             }
 
+            if let Some(reason) =
+                cleanup_remote_precondition_block(&expected_url, &current_url, admin_token, remote_deleted)
+            {
+                let _ = self
+                    .sdk
+                    .log(
+                        "WARN",
+                        &format!(
+                            "Retaining pending cleanup #{gid} ({rid}): {reason} (target='{expected_url}', current='{current_url}')"
+                        ),
+                        json!({}),
+                    )
+                    .await;
+                continue;
+            }
             if !remote_deleted {
-                if current_url.is_empty() || admin_token.trim().is_empty() {
-                    let _ = self
-                        .sdk
-                        .log(
-                            "WARN",
-                            &format!(
-                                "Retaining pending cleanup #{gid} ({rid}): missing Gitea URL or admin_api_token"
-                            ),
-                            json!({}),
-                        )
-                        .await;
-                    continue;
-                }
-                if !expected_url.is_empty() && expected_url != current_url {
-                    let _ = self
-                        .sdk
-                        .log(
-                            "WARN",
-                            &format!(
-                                "Retaining pending cleanup #{gid} ({rid}): configured Gitea URL '{current_url}' does not match obligation target '{expected_url}'"
-                            ),
-                            json!({}),
-                        )
-                        .await;
-                    continue;
-                }
                 if let Err(err) = delete_gitea_runner_if_exists(gitea_url, admin_token, gid).await {
                     let _ = self
                         .sdk
@@ -684,5 +696,33 @@ mod tests {
         // Idempotent when already removed
         assert_eq!(remove_local_runner_identity_in_dir_if_matches(&dir, 2002).await.unwrap(), false);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn fi16_cleanup_obligation_retains_on_missing_creds_url_mismatch_and_completes_after_remote_deleted() {
+        // Missing token or URL -> MUST retain obligation
+        assert_eq!(
+            cleanup_remote_precondition_block("https://git.a.test", "https://git.a.test", "", false),
+            Some("missing_credentials")
+        );
+        assert_eq!(
+            cleanup_remote_precondition_block("https://git.a.test", "", "tok", false),
+            Some("missing_credentials")
+        );
+        // Switched to a different Gitea instance -> MUST NOT delete numeric ID on wrong instance
+        assert_eq!(
+            cleanup_remote_precondition_block("https://git.old.test/", "https://git.new.test", "tok", false),
+            Some("gitea_url_mismatch")
+        );
+        // Normalized matching URL + token -> allowed
+        assert_eq!(
+            cleanup_remote_precondition_block("https://git.a.test/", "https://git.a.test", "tok", false),
+            None
+        );
+        // Once remote_deleted == true, local cleanup may finish even if credentials are now absent
+        assert_eq!(
+            cleanup_remote_precondition_block("https://git.a.test", "", "", true),
+            None
+        );
     }
 }
