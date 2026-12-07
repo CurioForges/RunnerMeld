@@ -85,7 +85,7 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
             await self.provider.store.save_resource(res)
             host = Mock()
             host.control.side_effect = lambda action: {"inspect": "unverified", "fence": "false", "graceful": ""}[action]
-            with patch.object(self.provider.managed, "host", return_value=host):
+            with patch.object(self.provider.managed.adapter, "host", return_value=host):
                 self.assertEqual((await self.provider.release_resource(release))["state"], "ready")
                 with self.assertRaises(DomainExecutionFailed):
                     await self.provider.release_resource({**release, "client_ref": "not-owner"})
@@ -123,8 +123,8 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
             notify = AsyncMock()
             with patch.object(self.provider, "_notify_changed", notify), patch.object(
                     self.provider.store, "publish_supply", wraps=self.provider.store.publish_supply) as publish, patch.object(
-                    self.provider.managed, "host", return_value=host), patch(
-                    "provider_local.managed_runner.gitea_runner", return_value={"status":"online","busy":True}) as gitea:
+                    self.provider.managed.adapter, "host", return_value=host), patch(
+                    "provider_local.adapter.gitea_runner", return_value={"status":"online","busy":True}) as gitea:
                 closed = await self.provider.release_resource(release)
                 self.assertEqual(closed["state"], "released")
                 for _ in range(3):
@@ -167,9 +167,9 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
                 return Mock()
             host.spawn.side_effect = slow
             target = {"mode":"ephemeral", "url":"http://localhost", "name":"fixture", "labels":[sid]}
-            with patch.object(self.provider.managed, "host", side_effect=lambda _c, r:
+            with patch.object(self.provider.managed.adapter, "host", side_effect=lambda _c, r:
                     host if r["resource_id"] == incoming["resource_id"] else other_host), patch(
-                    "provider_local.managed_runner.gitea_runner", return_value={"busy":False}):
+                    "provider_local.adapter.gitea_runner", return_value={"busy":False}):
                 task = asyncio.create_task(self.provider.start_resource({**incoming, "operation_id":"start-slow",
                     "runner":target, "admin_api_token":"lab", "registration_token":"lab"}))
                 try:

@@ -531,9 +531,14 @@ if Path("slow-preparation").exists():
         return real_spawn(self, *args)
     HostRuntime.spawn = slow_spawn
 
+# Wrap the real SDK wire handlers, preserving envelope authorization.
+create_original = local.domain._handlers["create_resource"]
+stop_original = local.domain._handlers["stop_resource"]
+release_original = local.domain._handlers["release_resource"]
+
 @local.domain.handler("create_resource")
 async def create_with_held_reply(msg):
-    row = await local.create_resource(msg)
+    row = await create_original(msg)
     if Path("prestart").exists():
         Path("provider-reserved").touch()
         for _ in range(150):
@@ -556,7 +561,7 @@ async def stop_after_controlled_claim(msg):
             await asyncio.sleep(.1)
         else:
             raise RuntimeError("fixture did not start a new job on the selected Runner")
-    return await local.stop_resource(msg)
+    return await stop_original(msg)
 
 def count(name):
     with Path(name).open("a", encoding="utf-8") as out:
@@ -574,7 +579,7 @@ if Path("observe-pending").exists():
 async def release_with_lost_reply(msg):
     if Path("observe-pending").exists():
         count("release-calls")
-    row = await local.release_resource(msg)
+    row = await release_original(msg)
     target = Path("idle-gitea-id")
     if Path("lose-release-reply").exists() and target.exists() and row.get("state") == "released" and row["runner_runtime"].get("gitea_runner_id") == int(target.read_text()):
         file = Path("lost-release.json")

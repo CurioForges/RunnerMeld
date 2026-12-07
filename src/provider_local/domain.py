@@ -17,12 +17,14 @@ import uuid
 from weakref import WeakValueDictionary
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
+from runnermeld_provider_base.admission import AdmissionDenied, require_capacity
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.peer_link import create_provider_peer_link
 from runnermeld_provider_base.store import ProviderStore, StorageReadError, extract_rows_strict
 
-from .managed_runner import ManagedRunner, ManagedError, result as managed_result
-from .runtime import VERSION
+from runnermeld_provider_base.lifecycle import ManagedRunner, ManagedError, VERSION, result as managed_result
+
+from .adapter import LocalRunnerAdapter
 
 from .state import (
     ACTIVE_RESOURCE_STATES,
@@ -82,7 +84,7 @@ class LocalComputeProvider:
     def __init__(self, sdk_domain: Any) -> None:
         self.sdk = sdk_domain
         self.store = ProviderStore(sdk_domain, PROVIDER_ID)
-        self.managed = ManagedRunner(self.store)
+        self.managed = ManagedRunner(self.store, LocalRunnerAdapter())
         self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self.lock = asyncio.Lock()
         self._runtime_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -323,25 +325,10 @@ class LocalComputeProvider:
             spec = specs[spec_id]
             if version == VERSION and spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
                 _fail("not_supported", "Managed Runner unavailable for this specification")
-            if not config.get("enabled", True) or not spec.get("enabled", True):
-                _fail("disabled", f"本机算力池或规格 '{spec_id}' 已停用")
-            if int(spec["active_count"]) >= int(spec["capacity"]):
-                _fail(
-                    "capacity_unavailable",
-                    f"规格 '{spec_id}' 并发槽位已满 ({spec['active_count']}/{spec['capacity']})",
-                    retryable=True,
-                )
-            for pool in meta.get("shared_pools") or []:
-                if spec_id in (pool.get("spec_ids") or []):
-                    occupied = int(pool.get("active", 0)) + int(pool.get("reserved", 0))
-                    limit = int(pool.get("limit", 1))
-                    if occupied >= limit:
-                        _fail(
-                            "capacity_unavailable",
-                            f"本机共享并发槽池 '{pool.get('pool_id')}' 已满 ({occupied}/{limit})",
-                            retryable=True,
-                            details={"pool_id": pool.get("pool_id"), "limit": limit, "occupied": occupied},
-                        )
+            try:
+                require_capacity(config, spec, meta)
+            except AdmissionDenied as exc:
+                _fail(exc.code, str(exc), retryable=exc.retryable, details=exc.details)
 
             res_id = f"loc-{uuid.uuid4().hex}"
             now = utc_now()

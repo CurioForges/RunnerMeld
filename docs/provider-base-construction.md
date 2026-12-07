@@ -45,3 +45,11 @@ python -m runnermeld_provider_base.runner_environment --help
 - Windows x64：使用真实 Gitea CE 1.27.3 / act_runner 0.2.13，两个任务使用不同的一次性 Runner，两个 Allocation 均收尾；第二单由真实系统 webhook 经 Web (HTTP 202) 触发，没有模拟唤醒。
 - Linux x64 (WSL)：T23 通过，四个原生 Allocation 全部关闭，被撤销的空闲 Runner 通过 SIGTERM 退出。
 - 本轮环境缺少 CI 专用的 `atelier_provider_http` wheel，跨厂商 SSOT 测试未收集，不能计为通过。以上是首批迁移的定向实链回归，不代替完整 A01–A12；异步适配及真实云仍未验证。
+
+## 第二批：生命周期、准入与异步适配
+
+- `runnermeld_provider_base.lifecycle.ManagedRunner` 是迁移后的唯一受管 Runner 编排：匹配资源/操作身份，先落库再注册、启动、停止或释放，按事实恢复；Local 不再保存副本。规范缓存、凭据和 Kernel 存储边界不变。
+- `RuntimeAdapter` / `RuntimeResource` 是可重建的异步调用边界。逻辑资源始终持有原有 ID；算力释放、Runner 退出和 Gitea 身份清理各自确认。异步释放未确认时保留占用，重放使用同一持久 operation ID；Local 的槽位本身由权威记录归还，因此无外部释放调用。
+- `provider_local.adapter` 把 native supervisor 信号与证据映射成公共事实，管理本地工作目录和进程等待。编排本身没有 PID、子进程、文件路径、厂商名或操作系统分支。通用 Runner 参数验证、Gitea 精确身份核验归入公共包。
+- `admission.require_capacity` 对已投影的供给事实执行禁用、未知/阻断、规格容量和所有适用共享池的准入门槛。配额事实采集、规格投影、资源预留和实际厂商装配仍待进一步提取；本批未切换三个云厂商。
+- 无主机文件的异步适配测试覆盖：注册延迟、启动回执丢失后不再次启动、停止请求丢回执后用同 ID 恢复、已退出但资源未释放时继续占用、释放回执丢失后可安全重放、身份清理晚于资源关账。定向 Python 32 个测试、336 个子测试通过；独立 wheel 构建并核对了新增公共模块，未打入 Local 适配器。

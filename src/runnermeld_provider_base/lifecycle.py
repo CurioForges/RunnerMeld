@@ -1,0 +1,270 @@
+"""Managed Runner lifecycle. Only adapters touch hosts or external resources."""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+from .runner import parameters
+from .store import fingerprint_payload
+
+VERSION = 1
+TERMINAL = frozenset({"exited", "never_started"})
+PRE_LAUNCH = frozenset({"reserved", "registering", "registration_unknown"})
+STOP_MODES = frozenset({"graceful", "hard_limit"})
+
+
+class ManagedError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class AdapterUnavailable(Exception):
+    """The result of an adapter operation is not known; do not infer success."""
+
+
+class IdentityConflict(Exception):
+    """An identity could not be verified exactly; do not guess or clean it up."""
+
+
+@dataclass(frozen=True)
+class RunnerFact:
+    phase: Literal["running", "stopping", "exited", "never_started", "unknown"]
+    diagnostic: str | None = None
+
+
+class RuntimeResource(Protocol):
+    """One stable resource, reconstructed from the persisted resource record."""
+
+    async def register(self, target: dict, token: str, operation_id: str) -> None: ...
+    async def identity(self, target: dict) -> int | None: ...
+    async def prepare_launch(self) -> None: ...
+    async def launch(self, spec: dict, operation_id: str) -> None: ...
+    async def inspect(self) -> RunnerFact: ...
+    async def fence_launch(self) -> bool:
+        """True only after preventing the previously authorized launch."""
+        ...
+    async def request_stop(self, mode: str, operation_id: str) -> None:
+        """Apply or resume the same stop intent; acknowledgement is not exit."""
+        ...
+    async def finish_identity_cleanup(self) -> None: ...
+
+
+class RuntimeAdapter(Protocol):
+    def open_resource(self, config: dict, resource: dict) -> RuntimeResource: ...
+
+    async def release_compute(self, config: dict, resource: dict, operation_id: str) -> bool:
+        """Retry/observe by stable operation ID. True only for confirmed release."""
+        ...
+
+    async def lookup_runner(self, target: dict, admin: str, runner_id: int) -> dict | None:
+        """Return the exact verified instance identity, or None for confirmed absence."""
+        ...
+    async def delete_runner(self, target: dict, admin: str, runner_id: int) -> None: ...
+
+
+class ResourceStore(Protocol):
+    async def save_resource(self, resource: dict) -> None: ...
+
+
+def result(res: dict) -> dict:
+    return {key: res[key] for key in ("resource_id", "client_ref", "spec_id", "state", "runner_contract", "runner_runtime")}
+
+
+def match_operation(data: dict, res: dict, action: str, body: dict) -> bool:
+    if data.get("client_ref") != res.get("client_ref") or data.get("runner_contract") != VERSION:
+        raise ManagedError("identity_conflict")
+    op = data.get("operation_id")
+    if not isinstance(op, str) or not op.strip() or len(op) > 160:
+        raise ManagedError("invalid_request")
+    operations = res["runner_runtime"].setdefault("operations", {})
+    fingerprint = fingerprint_payload(action, body)
+    prior = operations.get(action)
+    if prior is not None:
+        if prior != {"id": op, "fingerprint": fingerprint}:
+            raise ManagedError("operation_conflict")
+        return False
+    if any(x["id"] == op for x in operations.values()):
+        raise ManagedError("operation_conflict")
+    operations[action] = {"id": op, "fingerprint": fingerprint}
+    return True
+
+
+async def refresh(runtime: dict, resource: RuntimeResource, *, fence: bool = False) -> None:
+    if runtime["phase"] in TERMINAL | PRE_LAUNCH:
+        return
+    fact = await resource.inspect()
+    if fact.phase in TERMINAL:
+        runtime["phase"] = fact.phase
+        runtime.pop("diagnostic", None)
+    elif fence and fact.phase == "unknown" and await resource.fence_launch() is True:
+        runtime["phase"] = "never_started"
+    elif fact.phase == "stopping":
+        runtime["phase"] = "stopping"
+        if fact.diagnostic:
+            runtime["diagnostic"] = fact.diagnostic
+    elif fact.phase == "running" and runtime["phase"] != "stopping":
+        runtime["phase"] = "running"
+        runtime.pop("diagnostic", None)
+    elif fact.phase == "unknown":
+        runtime["diagnostic"] = "runner_exit_unverified"
+
+
+class ManagedRunner:
+    """One durable progression; its caller serializes operations per resource."""
+
+    def __init__(self, store: ResourceStore, adapter: RuntimeAdapter):
+        self.store = store
+        self.adapter = adapter
+
+    async def start(self, data: dict, res: dict, cfg: dict, spec: dict) -> dict:
+        try:
+            target = parameters(data.get("runner"))
+        except (ValueError, TypeError, AttributeError):
+            raise ManagedError("invalid_request") from None
+        token, admin = data.get("registration_token"), data.get("admin_api_token")
+        if not isinstance(token, str) or not token.strip() or not isinstance(admin, str) or not admin.strip():
+            raise ManagedError("invalid_request")
+        runtime = res["runner_runtime"]
+        first = match_operation(data, res, "start", target)
+        if runtime["phase"] in TERMINAL or res["state"] == "released" or "stop" in runtime["operations"]:
+            if not first:
+                return result(res)
+            raise ManagedError("already_stopped")
+        try:
+            resource = self.adapter.open_resource(cfg, res)
+        except AdapterUnavailable:
+            raise ManagedError("runner_runtime_unavailable") from None
+        if first:
+            runtime.update({"target": target, "phase": "registering", "cleanup": "pending"})
+            await self.store.save_resource(res)
+            try:
+                await resource.register(target, token, data["operation_id"])
+            except (AdapterUnavailable, IdentityConflict):
+                # Registration may already have committed. Never retry blind.
+                runtime["phase"] = "registration_unknown"
+        if runtime["phase"] in {"registering", "registration_unknown"}:
+            try:
+                rid = await resource.identity(target)
+                if type(rid) is not int or rid <= 0:
+                    raise IdentityConflict()
+                row = await self.adapter.lookup_runner(target, admin, rid)
+                if not row or row.get("busy") is not False or row.get("disabled", False) is not False:
+                    raise IdentityConflict()
+                runtime.update({"gitea_runner_id": rid, "phase": "start_authorized"})
+                await resource.prepare_launch()
+            except (AdapterUnavailable, IdentityConflict):
+                runtime.update({"phase": "registration_unknown", "diagnostic": "registration_unverified"})
+                await self.store.save_resource(res)
+                return result(res)
+            await self.store.save_resource(res)
+            try:
+                await resource.launch(spec, data["operation_id"])
+            except AdapterUnavailable:
+                await refresh(runtime, resource, fence=True)
+        else:
+            # After a crash or missing launch acknowledgement, observe/fence
+            # the original authorization. Do not start a replacement.
+            await refresh(runtime, resource, fence=True)
+        await self.store.save_resource(res)
+        return result(res)
+
+    async def stop(self, data: dict, res: dict, cfg: dict) -> dict:
+        mode = data.get("mode")
+        if not isinstance(mode, str) or mode not in STOP_MODES:
+            raise ManagedError("invalid_request")
+        runtime = res["runner_runtime"]
+        match_operation(data, res, "stop", {"mode": mode})
+        runtime["stop_mode"] = mode
+        if runtime["phase"] in PRE_LAUNCH:
+            # No durable start authorization exists, so a Runner cannot start.
+            runtime["phase"] = "never_started"
+        if runtime["phase"] not in TERMINAL:
+            runtime["phase"] = "stopping"
+            await self.store.save_resource(res)
+            try:
+                resource = self.adapter.open_resource(cfg, res)
+                await refresh(runtime, resource, fence=True)
+                if runtime["phase"] not in TERMINAL:
+                    await resource.request_stop(mode, data["operation_id"])
+            except AdapterUnavailable:
+                runtime["diagnostic"] = "runner_stop_unverified"
+        await self.store.save_resource(res)
+        return result(res)
+
+    async def observe(self, res: dict, cfg: dict, *, recover: bool = False) -> bool:
+        if res.get("runner_contract") != VERSION or res.get("state") == "released":
+            return False
+        runtime = res["runner_runtime"]
+        before = deepcopy(runtime)
+        if recover and runtime["phase"] == "registering":
+            runtime.update({"phase": "registration_unknown", "diagnostic": "registration_unverified"})
+        try:
+            if runtime["phase"] not in PRE_LAUNCH | TERMINAL:
+                resource = self.adapter.open_resource(cfg, res)
+                await refresh(runtime, resource, fence=recover)
+                stop = runtime.get("operations", {}).get("stop")
+                if (recover and runtime["phase"] == "stopping"
+                    and runtime.get("stop_mode") in STOP_MODES and stop):
+                    await resource.request_stop(runtime["stop_mode"], stop["id"])
+        except AdapterUnavailable:
+            runtime["diagnostic"] = "runner_exit_unverified"
+        if before != runtime:
+            await self.store.save_resource(res)
+            return True
+        return False
+
+    async def release(self, data: dict, res: dict, cfg: dict) -> dict:
+        runtime = res["runner_runtime"]
+        match_operation(data, res, "release", {})
+        await self.observe(res, cfg, recover=True)
+        if runtime["phase"] == "reserved":
+            runtime["phase"] = "never_started"
+        if res["state"] != "released":
+            # Pin the release operation even if the external call or its reply
+            # is interrupted. A pending release stays occupied.
+            await self.store.save_resource(res)
+            if runtime["phase"] not in TERMINAL:
+                return result(res)
+            try:
+                if await self.adapter.release_compute(cfg, res, data["operation_id"]) is not True:
+                    return result(res)
+            except AdapterUnavailable:
+                return result(res)
+            res["state"] = "released"
+            await self.store.save_resource(res)
+        if runtime["phase"] not in TERMINAL or runtime["cleanup"] != "pending":
+            return result(res)
+        admin = data.get("admin_api_token")
+        if not isinstance(admin, str) or not admin.strip():
+            return result(res)
+        target = runtime["target"]
+        try:
+            resource = self.adapter.open_resource(cfg, res)
+            rid = runtime.get("gitea_runner_id")
+            exact = await resource.identity(target)
+            if any(value is not None and (type(value) is not int or value <= 0)
+                   for value in (rid, exact)):
+                raise IdentityConflict()
+            if exact and rid and rid != exact:
+                raise IdentityConflict()
+            rid = rid or exact
+            if not rid:
+                return result(res)
+            runtime["gitea_runner_id"] = rid
+            await self.store.save_resource(res)
+            row = await self.adapter.lookup_runner(target, admin, rid)
+            if row is not None:
+                if row.get("busy") is not False or row.get("status") != "offline":
+                    return result(res)
+                await self.adapter.delete_runner(target, admin, rid)
+            if exact:
+                await resource.finish_identity_cleanup()
+            runtime["cleanup"] = "complete"
+        except IdentityConflict:
+            runtime["diagnostic"] = "runner_cleanup_identity_conflict"
+        except AdapterUnavailable:
+            runtime["diagnostic"] = "runner_cleanup_unverified"
+        await self.store.save_resource(res)
+        return result(res)
