@@ -226,17 +226,6 @@ pub async fn list_gitea_actions_jobs(
 }
 
 #[cfg(test)]
-pub async fn delete_gitea_runner(url: &str, token: &str, id: u64) -> Result<(), String> {
-    let id_seg = id.to_string();
-    let endpoint = build_gitea_api_url(
-        url,
-        &["api", "v1", "admin", "actions", "runners", &id_seg],
-        &[],
-    )?;
-    gitea_request_bytes(Method::DELETE, endpoint, token, None).await?;
-    Ok(())
-}
-
 /// Delete a Gitea runner treating HTTP 404 as already deleted (idempotent scale-down cleanup).
 pub async fn delete_gitea_runner_if_exists(url: &str, token: &str, id: u64) -> Result<bool, String> {
     if url.trim().is_empty() || token.trim().is_empty() {
@@ -313,30 +302,6 @@ pub(crate) async fn get_gitea_runner(url: &str, token: &str, id: u64) -> Result<
     find_gitea_runner(url, token, id).await?.ok_or_else(|| format!("Gitea runner #{id} not found"))
 }
 
-/// Stop future claims, not proof that no older request is still in flight.
-pub async fn pause_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) -> Result<(), String> {
-    if runner.disabled {
-        return Ok(());
-    }
-    set_gitea_runner_disabled(url, token, runner.id, true).await
-}
-
-pub async fn set_gitea_runner_disabled(
-    url: &str,
-    token: &str,
-    runner_id: u64,
-    disabled: bool,
-) -> Result<(), String> {
-    let id_seg = runner_id.to_string();
-    let endpoint = build_gitea_api_url(
-        url,
-        &["api", "v1", "admin", "actions", "runners", &id_seg],
-        &[],
-    )?;
-    let payload = serde_json::json!({ "disabled": disabled });
-    gitea_request_bytes(Method::PATCH, endpoint, token, Some(&payload)).await?;
-    Ok(())
-}
 
 /// Extract `(owner, owner/repo)` from Gitea Actions job JSON (`repository.full_name`, `url`, or `html_url`).
 fn extract_job_repo_scope(item: &serde_json::Value) -> (String, String) {
@@ -560,49 +525,5 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn live_http_gitea_runner_list_pause_and_delete_roundtrip() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let patch_hits = std::sync::Arc::new(AtomicUsize::new(0));
-        let delete_hits = std::sync::Arc::new(AtomicUsize::new(0));
-        let p_clone = patch_hits.clone();
-        let d_clone = delete_hits.clone();
 
-        let (url, server) = spawn_mock_gitea_server(move |method, path| match (method, path) {
-            ("GET", p) if p.contains("/admin/actions/runners") => (
-                200,
-                serde_json::json!({
-                    "runners": [
-                        {"id": 101, "name": "rm-runner-cnb-linux-x64-01-j1-alloc-a", "busy": false, "status": "offline", "disabled": false},
-                        {"id": 102, "name": "rm-runner-cnb-linux-x64-01-j2-alloc-b", "busy": true, "status": "online", "disabled": true}
-                    ]
-                })
-                .to_string(),
-            ),
-            ("PATCH", "/api/v1/admin/actions/runners/101") => {
-                p_clone.fetch_add(1, Ordering::SeqCst);
-                (200, r#"{"id":101,"disabled":true}"#.to_string())
-            }
-            ("DELETE", "/api/v1/admin/actions/runners/101") => {
-                d_clone.fetch_add(1, Ordering::SeqCst);
-                (204, String::new())
-            }
-            _ => (404, "{}".to_string()),
-        })
-        .await;
-
-        let runners = list_gitea_runners(&url, "test-token").await.unwrap();
-        assert_eq!(runners.len(), 2);
-
-        pause_gitea_runner(&url, "test-token", &runners[0]).await.unwrap();
-        assert_eq!(patch_hits.load(Ordering::SeqCst), 1);
-
-        pause_gitea_runner(&url, "test-token", &runners[1]).await.unwrap();
-        assert_eq!(patch_hits.load(Ordering::SeqCst), 1);
-
-        delete_gitea_runner(&url, "test-token", 101).await.unwrap();
-        assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
-
-        server.abort();
-    }
 }

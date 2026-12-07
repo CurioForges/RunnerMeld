@@ -136,6 +136,11 @@ pause/claim race has been fenced. No Provider code or API contract changed.
 
 ## T23: native graceful shutdown is not a claim barrier
 
+> This experiment remains valid. The old decision printed below was superseded by
+> the revised [T23 acceptance](cluster-refactor-acceptance.md): Local graceful
+> shutdown now closes compute ownership after trustworthy process exit; Gitea
+> task completion and safe removal of a busy remote identity stay separate.
+
 The executable tested is **act_runner v0.2.13** against **Gitea CE 1.27.3**, not an emulator.
 Run the native-only fixture with independently verified binaries:
 
@@ -174,7 +179,7 @@ allocate a Provider resource, route real jobs, or contact production.
   workspace SSH information, but that is not a common exact Runner shutdown/exit receipt.
   Resource deletion/cancellation is not Runner shutdown and was not tested here.
 
-**Decision:** do not enable ordinary post-admission shutdown/release using this signal as
+**Decision at the time of the original probe:** do not enable ordinary post-admission shutdown/release using this signal as
 proof. Keep existing pre-spawn withdrawal and known-terminal release. T23 still needs an
 ordering guarantee across the Runner and Gitea claim boundary (finish outstanding claim
 delivery before exit, or an authoritative server cancellation/return of that claim).
@@ -182,3 +187,14 @@ Cloud additionally needs a common Runner-level request and exact exit evidence, 
 from Provider release. Cluster queue polling, a longer timeout and exit status zero
 cannot supply those guarantees. No production lifecycle, Provider API, Kernel or SDK
 changes are part of this evidence commit.
+
+
+### Revised T23 probes
+
+The portable probe can also run with --cluster-supervisor PATH, verifying that
+the production signal adapter writes its exact child-exit evidence. The
+Windows real Kernel/CE/Local probe exposes --t23 for four runners and real
+cancellation of a queued workflow; the Windows isolated-ledger probe
+--supervised-restart interrupts Cluster during ordinary graceful shutdown and
+replays the same release operation through a lost reply. Neither invokes cloud
+destruction or changes how Gitea records the unfinished claim.

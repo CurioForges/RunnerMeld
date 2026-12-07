@@ -41,15 +41,6 @@ pub fn runner_confirms_job_still_busy(
         .is_some_and(|runner| runner.busy)
 }
 
-pub fn ephemeral_runner_already_retired(
-    registered_name: &str,
-    runners_by_name: &HashMap<&str, &GiteaRunner>,
-) -> bool {
-    runners_by_name
-        .get(registered_name)
-        .is_some_and(|runner| !runner.busy && runner.status.eq_ignore_ascii_case("offline"))
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AllocationRecord {
     pub allocation_id: String,
@@ -73,8 +64,6 @@ pub struct AllocationRecord {
     pub local_spawn_granted: Option<bool>,
     #[serde(default)]
     pub local_registration_attempted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_claim_withdrawn: Option<bool>,
     /// Local Provider release requires a durable proof that no daemon can use
     /// the slot. Old releasing rows without that proof remain occupied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +86,7 @@ pub struct AssignmentIdentity {
 #[serde(rename_all = "snake_case")]
 pub enum LocalReleaseGate {
     StopRequired,
+    GracefulStopRequired,
     NeverSpawned,
     ExitObserved,
 }
@@ -167,6 +157,7 @@ impl AllocationRecord {
 pub(crate) enum ReleaseCause {
     VerifiedTerminal,
     ProviderHardLimit,
+    IdleGraceful,
     NeverStarted,
     FencedLaunch,
 }
@@ -175,6 +166,10 @@ impl ReleaseCause {
     fn may_begin(self, allocation: &AllocationRecord) -> bool {
         match self {
             Self::VerifiedTerminal => allocation.session_phase == "executing",
+            Self::IdleGraceful => allocation.is_one_shot_local()
+                && allocation.session_phase == "executing"
+                && allocation.assigned_gitea_job_id.is_none()
+                && allocation.assignment_identity.is_none(),
             Self::NeverStarted => allocation.definitely_before_local_spawn(),
             Self::FencedLaunch => allocation.is_one_shot_local()
                 && allocation.session_phase == "executing"
@@ -298,14 +293,17 @@ impl ClusterService {
     }
 
     async fn release_allocation_resource(&self, mut allocation: AllocationRecord) {
-        if allocation.provider_id == "provider_local"
-            && allocation.local_release_gate == Some(LocalReleaseGate::StopRequired)
-        {
-            // Only the original, tracked child can confirm exit. On restart
-            // a missing handle is unknown, never permission to return the slot.
-            if !self.runtime.lock().await.daemons.stop_and_confirm_exit(&allocation.runner_id).await {
-                return;
-            }
+        if allocation.provider_id == "provider_local" && matches!(
+            allocation.local_release_gate, Some(LocalReleaseGate::StopRequired | LocalReleaseGate::GracefulStopRequired)
+        ) {
+            let mut runtime = self.runtime.lock().await;
+            let exited = if allocation.local_release_gate == Some(LocalReleaseGate::GracefulStopRequired) {
+                runtime.daemons.graceful_stop_and_confirm_exit(&allocation.runner_id)
+            } else {
+                runtime.daemons.stop_and_confirm_exit(&allocation.runner_id).await
+            };
+            drop(runtime);
+            if !exited { return; }
             let _guard = self.state_lock.lock().await;
             let Ok(Some(mut current)) = self.load_allocation(&allocation.allocation_id).await else { return };
             if current.session_phase != "releasing" || current.release_op_id != allocation.release_op_id {
@@ -650,8 +648,8 @@ impl ClusterService {
     }
 
     /// Start one release from the exact Allocation ledger identity. The caller
-    /// has either a verified task-terminal receipt or a Provider hard-limit
-    /// decision. Ordinary idle drain is not release authorization.
+    /// supplies the reason; an idle shutdown is intent, not permission to
+    /// return the slot before the original process exit is observed.
     pub(crate) async fn release_owned_capacity(
         &self, runner_id: &str, allocation_id: &str, cause: ReleaseCause,
     ) -> bool {
@@ -666,6 +664,8 @@ impl ClusterService {
                     Some(LocalReleaseGate::NeverSpawned)
                 } else if cause == ReleaseCause::ProviderHardLimit {
                     Some(LocalReleaseGate::StopRequired)
+                } else if cause == ReleaseCause::IdleGraceful {
+                    Some(LocalReleaseGate::GracefulStopRequired)
                 } else if self.runtime.lock().await.daemons.has_exited(runner_id) {
                     Some(LocalReleaseGate::ExitObserved)
                 } else {
@@ -687,6 +687,27 @@ impl ClusterService {
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
+
+    #[test]
+    fn graceful_release_still_requires_supervisor_exit_proof() {
+        let mut allocation: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"alloc-grace","runner_id":"local-alloc-grace","provider_id":"provider_local",
+            "gitea_runner_name":"rm-local-alloc-grace", "spec_id":"windows-x64","create_op_id":"op-create",
+            "started_at":"2026-12-07T00:00:00Z", "session_phase":"executing","resource_id":"slot"
+        })).unwrap();
+        assert!(ReleaseCause::IdleGraceful.may_begin(&allocation));
+        allocation.assigned_gitea_job_id = Some(7);
+        assert!(!ReleaseCause::IdleGraceful.may_begin(&allocation));
+        allocation.assigned_gitea_job_id = None;
+        allocation.local_release_gate = Some(LocalReleaseGate::GracefulStopRequired);
+        let mut pending = allocation.release_intent(None).unwrap();
+        assert!(!pending.can_release_resource());
+        let same = pending.release_intent(Some("slot")).unwrap();
+        assert_eq!(same.release_op_id, pending.release_op_id);
+        assert!(!same.can_release_resource());
+        pending.local_release_gate = Some(LocalReleaseGate::ExitObserved);
+        assert!(pending.can_release_resource());
+    }
 
     #[test]
     fn recovered_local_intent_is_not_exit_proof() {
@@ -933,43 +954,6 @@ mod allocation_tests {
         assert!(!runner_confirms_job_still_busy(Some(idle_runner.name.as_str()), &map));
         assert!(!runner_confirms_job_still_busy(Some("rm-deleted-runner"), &map));
         assert!(!runner_confirms_job_still_busy(None, &map));
-    }
-
-    #[test]
-    fn ultra_short_job_ephemeral_runner_is_detected_as_retired_only_after_registration() {
-        let online_runner: GiteaRunner = serde_json::from_value(json!({
-            "id": 21,
-            "name": "rm-runner-cnb-linux-x64-01-j201-alloc-a",
-            "busy": false,
-            "status": "online",
-            "disabled": false,
-        }))
-        .unwrap();
-        let retired_runner: GiteaRunner = serde_json::from_value(json!({
-            "id": 22,
-            "name": "rm-runner-cnb-linux-x64-01-j202-alloc-b",
-            "busy": false,
-            "status": "offline",
-            "disabled": false,
-        }))
-        .unwrap();
-        let busy_offline_edge: GiteaRunner = serde_json::from_value(json!({
-            "id": 23,
-            "name": "rm-runner-cnb-linux-x64-01-j203-alloc-c",
-            "busy": true,
-            "status": "offline",
-            "disabled": false,
-        }))
-        .unwrap();
-        let map = HashMap::from([
-            (online_runner.name.as_str(), &online_runner),
-            (retired_runner.name.as_str(), &retired_runner),
-            (busy_offline_edge.name.as_str(), &busy_offline_edge),
-        ]);
-        assert!(!ephemeral_runner_already_retired("rm-booting-runner", &map));
-        assert!(!ephemeral_runner_already_retired(online_runner.name.as_str(), &map));
-        assert!(!ephemeral_runner_already_retired(busy_offline_edge.name.as_str(), &map));
-        assert!(ephemeral_runner_already_retired(retired_runner.name.as_str(), &map));
     }
 
 

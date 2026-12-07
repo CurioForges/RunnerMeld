@@ -2,17 +2,15 @@
 //! adapters only supply the execution resource.
 
 use crate::allocation::{
-    ephemeral_runner_already_retired,
     runner_confirms_job_still_busy, AllocationRecord, AssignmentIdentity, ReleaseCause,
 };
 use crate::gitea_client::{
     build_ephemeral_bootstrap_script, gitea_job_finished, list_gitea_actions_jobs,
-    get_gitea_runner, list_gitea_runners, pause_gitea_runner, recent_actions_jobs, GiteaActionJob, GiteaRunner,
+    get_gitea_runner, list_gitea_runners, recent_actions_jobs, GiteaActionJob, GiteaRunner,
 };
 use crate::daemon_manager::{inspect_local_runner_identity, normalize_gitea_url};
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{extract_rows_strict, now_iso, ClusterService};
-use chrono::Utc;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -169,7 +167,6 @@ impl ClusterService {
         let Ok(open_allocs_vec) = self.load_open_allocations().await else {
             return vec!["allocation_snapshot_unknown".into()];
         };
-        let now_utc = Utc::now();
         let mut incomplete = Vec::new();
         for alloc in open_allocs_vec {
             if (alloc.provider_id == "provider_local" && !alloc.is_one_shot_local()) || alloc.session_phase != "executing"
@@ -229,8 +226,11 @@ impl ClusterService {
                 continue;
             }
 
-            // 2. Executing without observed assignment yet -> check provider failure, ultra-short retirement, or timeout
-            if alloc.assigned_gitea_job_id.is_none() && alloc.session_phase == "executing" {
+            // A terminal Provider receipt is still independent evidence
+            // that an unassigned cloud resource has ended.
+            if alloc.assigned_gitea_job_id.is_none() && alloc.session_phase == "executing"
+                && alloc.provider_id != "provider_local"
+            {
                 let mut failover_reason: Option<String> = None;
                 if let Some(ref res_id) = alloc.resource_id {
                     if let Some(res_state) = self.read_provider_resource_state(&alloc.provider_id, res_id).await {
@@ -241,7 +241,7 @@ impl ClusterService {
                         }
                     }
                 }
-                if let Some(reason) = failover_reason.filter(|_| !alloc.is_one_shot_local()) {
+                if let Some(reason) = failover_reason {
                     self.runtime.lock().await.spec_failure_cooldowns.insert(
                         (alloc.provider_id.clone(), alloc.spec_id.clone()),
                         tokio::time::Instant::now() + Duration::from_secs(600),
@@ -253,12 +253,6 @@ impl ClusterService {
                     if !self.release_owned_capacity(&alloc.runner_id, &alloc.allocation_id, ReleaseCause::VerifiedTerminal).await {
                         incomplete.push(format!("release_intent_unknown:{}", alloc.allocation_id));
                     }
-                } else if let Some(name) = registered_name {
-                    let timed_out = chrono::DateTime::parse_from_rfc3339(&alloc.started_at)
-                        .is_ok_and(|started| (now_utc - started.with_timezone(&Utc)).num_seconds() > 1200);
-                    if timed_out || ephemeral_runner_already_retired(&name, &runners_by_name) {
-                        incomplete.push(format!("first_claim_unverified:{}", alloc.allocation_id));
-                    }
                 }
             }
         }
@@ -266,66 +260,62 @@ impl ClusterService {
         incomplete
     }
 
-    /// Withdraw one excess, exact allocation. A persisted Local pre-spawn
-    /// boundary proves the host slot cannot contain a Runner; a remote pause
-    /// prevents new claims but can never authorize release of an exposed runner.
-    pub(crate) async fn withdraw_first_claim(
+    /// Shrink one excess, exact allocation. Observed idle is a selection
+    /// criterion; only the local supervisor's exit evidence permits release.
+    pub(crate) async fn withdraw_excess(
         &self, aid: &str, cfg: &ClusterConfig,
     ) -> Result<&'static str, &'static str> {
         let url = normalize_gitea_url(&cfg.gitea_url);
-        let (row, before_spawn) = {
+        let row = {
             let _guard = self.state_lock.lock().await;
             if &self.load_config().await.map_err(|_| "withdraw_config_unknown")? != cfg {
                 return Err("withdraw_config_changed");
             }
-            let mut a = self.load_allocation(aid).await.map_err(|_| "withdraw_identity_unknown")?
-                .ok_or("withdraw_identity_unknown")?;
-            if matches!(a.session_phase.as_str(), "closed" | "releasing") {
-                return Ok("withdraw_already_accounted");
-            }
-            if a.gitea_url.as_deref() != Some(url.as_str())
-                || a.assigned_gitea_job_id.is_some() || a.assignment_identity.is_some()
-                || (a.provider_id == "provider_local" && !a.is_one_shot_local()) {
+            self.load_allocation(aid).await.map_err(|_| "withdraw_identity_unknown")?
+                .ok_or("withdraw_identity_unknown")?
+        };
+        if matches!(row.session_phase.as_str(), "closed" | "releasing") {
+            return Ok("withdraw_already_accounted");
+        }
+        if row.gitea_url.as_deref() != Some(url.as_str())
+            || row.assigned_gitea_job_id.is_some() || row.assignment_identity.is_some()
+            || (row.provider_id == "provider_local" && !row.is_one_shot_local()) {
+            return Err("withdraw_identity_unverified");
+        }
+        let cause = if row.definitely_before_local_spawn() {
+            ReleaseCause::NeverStarted
+        } else {
+            let id = row.gitea_runner_id.filter(|id| *id > 0).ok_or("withdraw_identity_unverified")?;
+            let name = row.gitea_runner_name.as_deref().ok_or("withdraw_identity_unverified")?;
+            let remote = get_gitea_runner(&url, &cfg.admin_api_token, id).await
+                .map_err(|_| "withdraw_lookup_failed")?;
+            if remote.id != id || remote.name != name || !remote.ephemeral {
                 return Err("withdraw_identity_unverified");
             }
-            let before_spawn = a.definitely_before_local_spawn();
-            if !before_spawn && a.first_claim_withdrawn != Some(true) {
-                a.first_claim_withdrawn = Some(true);
-                if !self.persist_allocation(&a).await { return Err("withdraw_intent_unknown"); }
+            if remote.busy {
+                return Ok("withdraw_already_accounted");
             }
-            (a, before_spawn)
+            let local_exit = row.is_one_shot_local()
+                && self.runtime.lock().await.daemons.has_exited(&row.runner_id);
+            if remote.status != "online" && !local_exit {
+                return Err("runner_idle_unverified");
+            }
+            if row.provider_id != "provider_local" {
+                return Err("cloud_graceful_exit_unavailable");
+            }
+            if !crate::daemon_manager::graceful_stop_supported(&row.runner_id) {
+                return Err("local_graceful_exit_unavailable");
+            }
+            ReleaseCause::IdleGraceful
         };
-        if before_spawn {
-            if self.release_owned_capacity(&row.runner_id, aid, ReleaseCause::NeverStarted).await {
-                return Ok("withdraw_release_pending");
-            }
-            return Err("withdraw_release_unknown");
+        if &self.load_config().await.map_err(|_| "withdraw_config_unknown")? != cfg {
+            return Err("withdraw_config_changed");
         }
-
-        let id = row.gitea_runner_id.filter(|id| *id > 0).ok_or("first_claim_unverified")?;
-        let name = row.gitea_runner_name.as_deref().ok_or("first_claim_unverified")?;
-        let remote = get_gitea_runner(&url, &cfg.admin_api_token, id).await
-            .map_err(|_| "first_claim_lookup_failed")?;
-        if remote.id != id || remote.name != name || !remote.ephemeral {
-            return Err("first_claim_identity_unverified");
+        if self.release_owned_capacity(&row.runner_id, aid, cause).await {
+            Ok("withdraw_release_pending")
+        } else {
+            Err("withdraw_release_unknown")
         }
-        if remote.busy { return Err("first_claim_unverified"); }
-        if !remote.disabled {
-            if &self.load_config().await.map_err(|_| "withdraw_config_unknown")? != cfg {
-                return Err("withdraw_config_changed");
-            }
-            pause_gitea_runner(&url, &cfg.admin_api_token, &remote).await
-                .map_err(|_| "first_claim_pause_unverified")?;
-            let confirmed = get_gitea_runner(&url, &cfg.admin_api_token, id).await
-                .map_err(|_| "first_claim_pause_unverified")?;
-            if confirmed.id != id || confirmed.name != name || !confirmed.ephemeral
-                || !confirmed.disabled || confirmed.busy {
-                return Err("first_claim_pause_unverified");
-            }
-        }
-        // Do not stop the daemon or free capacity. A FetchTask request may
-        // already have passed the server's pause check and not yet committed.
-        Err("first_claim_unverified")
     }
 
     /// One capacity unit, not a pre-registered logical Runner or expected Gitea job.
@@ -439,7 +429,7 @@ impl ClusterService {
             return Err("local_demand_unverified");
         }
         if !jobs.iter().any(|j| j.matches_runner(labels)) {
-            return match self.withdraw_first_claim(&alloc.allocation_id, cfg).await {
+            return match self.withdraw_excess(&alloc.allocation_id, cfg).await {
                 Ok(_) => Err("withdraw_release_pending"),
                 Err(reason) => Err(reason),
             };
@@ -501,7 +491,6 @@ fn one_shot_intent(spec: &SpecSupply, url: &str, uuid: Uuid) -> AllocationRecord
         gitea_runner_id: None,
         local_spawn_granted: (adapter == "local").then_some(false),
         local_registration_attempted: false,
-        first_claim_withdrawn: None,
         local_release_gate: None,
         create_authorized: false,
         create_op_id: format!("op-cr-{id}"),

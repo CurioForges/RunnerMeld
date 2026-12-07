@@ -5,7 +5,7 @@
 //! to the specific external `gitea_runner_id` BEFORE deleting logical runner records (R06).
 
 use crate::gitea_client::find_gitea_runner;
-use crate::allocation::ReleaseCause;
+use crate::allocation::{LocalReleaseGate, ReleaseCause};
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
@@ -527,7 +527,13 @@ impl ClusterService {
                 let admin_tok = cfg_snap.admin_api_token.clone();
                 for a in &open_allocs {
                     if a.session_phase == "releasing" {
-                        let reason = if a.local_release_unverified() { "local_release_exit_unverified" } else { "allocation_release_pending" };
+                        let reason = if a.local_release_gate == Some(LocalReleaseGate::GracefulStopRequired) {
+                            crate::daemon_manager::graceful_exit_issue(&a.runner_id)
+                        } else if a.local_release_unverified() {
+                            "local_release_exit_unverified"
+                        } else {
+                            "allocation_release_pending"
+                        };
                         incomplete_actions.push(format!("{reason}:{}", a.allocation_id));
                     } else if matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain") {
                         incomplete_actions.push(format!("allocation_ownership_unknown:{}", a.allocation_id));
@@ -588,7 +594,6 @@ impl ClusterService {
                             let busy = observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str()));
                             match a.session_phase.as_str() {
                                 "executing" if busy || a.assigned_gitea_job_id.is_some() => executing += 1,
-                                "requesting" | "executing" if a.first_claim_withdrawn == Some(true) => uncertain += 1,
                                 "requesting" => starting += 1,
                                 "executing" if observed.is_some_and(|r| r.ephemeral && r.status == "online" && !r.disabled) => idle += 1,
                                 "executing" => starting += 1,
@@ -651,8 +656,8 @@ impl ClusterService {
                         })).collect::<Vec<_>>(),
                     });
 
-                    // Same delta for every provider. Timeout/absence is not proof an
-                    // admitted one-shot Runner never accepted its first job.
+                    // Same capacity delta. Only exact observed idle runners or
+                    // pre-spawn Local allocations can be ordinary shrink candidates.
                     for sp in &spec_inputs {
                         let key = (sp.provider_id.clone(), sp.spec_id.clone());
                         let desired = solve_out.target_map.get(&key).copied().unwrap_or(0);
@@ -674,13 +679,16 @@ impl ClusterService {
                             if observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str())) {
                                 continue;
                             }
-                            if a.first_claim_withdrawn == Some(true)
-                                || (queued_jobs.is_empty() && a.definitely_before_local_spawn()
-                                    && matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain"))
+                            if queued_jobs.is_empty() && a.definitely_before_local_spawn()
+                                && matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain")
                             {
                                 deferred_drain.push(a.allocation_id.clone());
                             } else if desired < current
-                                && matches!(a.session_phase.as_str(), "requesting" | "executing")
+                                && (a.definitely_before_local_spawn()
+                                    || (a.session_phase == "executing" && observed.is_some_and(|r|
+                                        r.ephemeral && a.gitea_runner_id == Some(r.id)
+                                        && (r.status == "online" || (a.is_one_shot_local()
+                                            && crate::daemon_manager::local_exit_observed(&a.runner_id))))))
                             {
                                 excess.push((!a.definitely_before_local_spawn(), &a.allocation_id));
                             }
@@ -749,7 +757,7 @@ impl ClusterService {
             }
         }
         for allocation_id in deferred_drain {
-            match self.withdraw_first_claim(&allocation_id, &planned_config).await {
+            match self.withdraw_excess(&allocation_id, &planned_config).await {
                 Ok("withdraw_already_accounted") => {}
                 Ok(reason) | Err(reason) => incomplete_actions.push(format!("{reason}:{allocation_id}")),
             }
@@ -771,7 +779,7 @@ impl ClusterService {
         } else if incomplete_actions.iter().any(|reason| reason.contains("unknown")
             || reason.contains("snapshot_failed") || reason.contains("unverified")) {
             "unknown"
-        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:") || reason.starts_with("withdraw_release_pending:")) {
+        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("runner_graceful_exit_pending:") || reason.starts_with("allocation_release_pending:") || reason.starts_with("withdraw_release_pending:")) {
             "progressing"
         } else {
             "blocked"

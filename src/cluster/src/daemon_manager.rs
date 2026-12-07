@@ -23,6 +23,8 @@ pub enum DaemonEvent {
     LogLine { runner_id: String, line: String },
 }
 
+const NATIVE_SHUTDOWN_SECS: u64 = 3 * 60 * 60;
+
 pub fn classify_daemon_line(line: &str) -> Option<&'static str> {
     let lower = line.to_ascii_lowercase();
     if lower.contains("job succeeded")
@@ -78,7 +80,7 @@ pub async fn ensure_runner_config_vfs(
         })
         .collect();
     let yaml = format!(
-        "log:\n  level: debug\nrunner:\n  file: .runner\n  capacity: 1\n  fetch_interval: 10s\n  fetch_timeout: 15s\n  labels:\n{}\ncache:\n  enabled: false\n",
+        "log:\n  level: debug\nrunner:\n  file: .runner\n  capacity: 1\n  fetch_interval: 10s\n  fetch_timeout: 15s\n  shutdown_timeout: {NATIVE_SHUTDOWN_SECS}s\n  labels:\n{}\ncache:\n  enabled: false\n",
         formatted_labels.join("\n")
     );
     let vpath = format!("vfs://runners/{runner_id}/config.yaml");
@@ -253,6 +255,87 @@ pub(crate) fn fence_unstarted_launch(runner_id: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
+mod native_signal {
+    use std::io;
+    use tokio::process::Command;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AllocConsole() -> i32;
+        fn FreeConsole() -> i32;
+        fn GetConsoleWindow() -> isize;
+        fn GetStdHandle(which: u32) -> isize;
+        fn SetStdHandle(which: u32, handle: isize) -> i32;
+        fn GenerateConsoleCtrlEvent(event: u32, process_group: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(window: isize, cmd: i32) -> i32;
+    }
+
+    pub(super) fn prepare(child: &mut Command) -> io::Result<()> {
+        // Supervisor is created without an inherited console. Allocate one
+        // private to it and restore redirected log handles before spawning.
+        unsafe {
+            let out = GetStdHandle(-11i32 as u32);
+            let err = GetStdHandle(-12i32 as u32);
+            FreeConsole();
+            if AllocConsole() == 0 { return Err(io::Error::last_os_error()); }
+            let window = GetConsoleWindow();
+            if window != 0 { ShowWindow(window, 0); }
+            SetStdHandle(-11i32 as u32, out);
+            SetStdHandle(-12i32 as u32, err);
+        }
+        child.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
+        Ok(())
+    }
+
+    pub(super) fn send(child_pid: u32) -> io::Result<()> {
+        // Never use group 0 (broadcast). The known child is the group leader.
+        if child_pid != 0 && unsafe { GenerateConsoleCtrlEvent(1, child_pid) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(unix)]
+mod native_signal {
+    use std::io;
+    use tokio::process::Command;
+    unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+    pub(super) fn prepare(_: &mut Command) -> io::Result<()> { Ok(()) }
+    pub(super) fn send(pid: u32) -> io::Result<()> {
+        let positive = i32::try_from(pid).ok().filter(|id| *id > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid child PID"))?;
+        if unsafe { kill(positive, 15) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
+pub(crate) fn local_exit_observed(runner_id: &str) -> bool {
+    witness_exists(&launch_dir(runner_id), "exited")
+}
+
+pub(crate) fn graceful_stop_supported(runner_id: &str) -> bool {
+    witness_exists(&launch_dir(runner_id), "graceful_capable")
+        || witness_exists(&launch_dir(runner_id), "exited")
+}
+
+pub(crate) fn graceful_exit_issue(runner_id: &str) -> &'static str {
+    let dir = launch_dir(runner_id);
+    if witness_exists(&dir, "graceful_signal_failed") {
+        "runner_graceful_signal_unverified"
+    } else if dir.join("graceful_signaled").metadata().ok().and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() > NATIVE_SHUTDOWN_SECS)
+    {
+        "runner_graceful_exit_deadline_exceeded"
+    } else {
+        "runner_graceful_exit_pending"
+    }
+}
+
 pub(crate) async fn supervise_local_runner(
     runner_id: &str, executable: std::ffi::OsString, config: std::ffi::OsString,
 ) -> std::io::Result<()> {
@@ -262,18 +345,28 @@ pub(crate) async fn supervise_local_runner(
     if dir.join("entered").try_exists()? || dir.join("never_started").try_exists()? {
         return Ok(());
     }
-    if witness_exists(&dir, "stop_requested") {
+    if witness_exists(&dir, "stop_requested") || witness_exists(&dir, "graceful_requested") {
         return write_marker(&dir, "never_started");
     }
     write_marker(&dir, "entered")?;
-    let mut child = match Command::new(executable).args(["daemon", "-c"]).arg(config)
-        .kill_on_drop(false).spawn() {
+    let mut command = Command::new(executable);
+    command.args(["daemon", "-c"]).arg(config).kill_on_drop(false);
+    let signal_capable = native_signal::prepare(&mut command).map_err(|err| {
+        eprintln!("runner graceful signal adapter unavailable: {err}");
+        err
+    }).is_ok();
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
             write_marker(&dir, "never_started")?;
             return Err(err);
         }
     };
+    if signal_capable {
+        // Marker failure must not abandon the live child or claim support.
+        let _ = write_marker(&dir, "graceful_capable");
+    }
+    let mut sent_graceful = false;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
     loop {
         tokio::select! {
@@ -285,6 +378,14 @@ pub(crate) async fn supervise_local_runner(
             _ = tick.tick() => {
                 if witness_exists(&dir, "stop_requested") {
                     let _ = child.start_kill();
+                } else if !sent_graceful && witness_exists(&dir, "graceful_requested") {
+                    sent_graceful = true;
+                    // try_wait keeps liveness tied to this Child; a stale PID
+                    // from the ledger is never signaled.
+                    if matches!(child.try_wait(), Ok(None)) {
+                        let sent = signal_capable && child.id().is_some_and(|pid| native_signal::send(pid).is_ok());
+                        let _ = write_marker(&dir, if sent { "graceful_signaled" } else { "graceful_signal_failed" });
+                    }
                 }
             }
         }
@@ -395,6 +496,8 @@ impl DaemonManager {
         let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
 
         let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW; child owns its private console
         if let Some(pythonpath) = environment.pythonpath {
             command.env("PYTHONPATH", pythonpath);
         }
@@ -439,13 +542,26 @@ impl DaemonManager {
     }
 
     pub fn has_exited(&mut self, runner_id: &str) -> bool {
-        witness_exists(&launch_dir(runner_id), "exited")
+        local_exit_observed(runner_id)
     }
 
     pub fn forget_exited(&mut self, runner_id: &str) {
         if self.has_exited(runner_id) || spawn_was_fenced(runner_id) {
             self.children.remove(runner_id);
         }
+    }
+
+    pub fn graceful_stop_and_confirm_exit(&mut self, runner_id: &str) -> bool {
+        if self.has_exited(runner_id) || spawn_was_fenced(runner_id) {
+            return true;
+        }
+        let dir = launch_dir(runner_id);
+        if !witness_exists(&dir, "lock") || write_marker(&dir, "graceful_requested").is_err() {
+            return false;
+        }
+        // The recovery tick revisits the same ledger intent. It never
+        // converts a signal or a timeout into proof of process exit.
+        self.has_exited(runner_id) || spawn_was_fenced(runner_id)
     }
 
     pub async fn stop_and_confirm_exit(&mut self, runner_id: &str) -> bool {

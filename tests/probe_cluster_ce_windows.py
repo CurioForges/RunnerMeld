@@ -8,6 +8,11 @@ import argparse
 from contextlib import closing
 import ctypes
 import base64
+import http.cookiejar
+import http.server
+import re
+import threading
+import urllib.parse
 import json
 import os
 import pathlib
@@ -31,6 +36,7 @@ options.add_argument("--sdk-python", type=pathlib.Path, required=True)
 options.add_argument("--work-root", type=pathlib.Path, required=True)
 options.add_argument("--real-local-provider-src", required=True, type=pathlib.Path,
                      help="Repository src directory; exercises unmodified Local Provider and signed ingress")
+options.add_argument("--t23", action="store_true", help="Four native Local runners, three succeeded jobs and one idle withdrawal")
 args = options.parse_args()
 if os.name != "nt":
     options.error("this fixture requires Windows")
@@ -105,6 +111,58 @@ def wait_for(func):
         time.sleep(0.25)
     raise RuntimeError("timed out")
 
+gateway = None
+allow_fetch = threading.Event()
+normal_runner_uuids = set()
+
+class Gate(http.server.BaseHTTPRequestHandler):
+    """Stage native FetchTask before it reaches only the disposable loopback CE."""
+    def log_message(self, *_):
+        pass
+
+    def proxy(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command != "GET" else None
+        headers = {k:v for k,v in self.headers.items() if k.lower() in {
+            "authorization", "content-type", "accept", "connect-protocol-version",
+            "connect-timeout-ms", "x-runner-uuid", "x-runner-token", "x-runner-version",
+        }}
+        if self.path.endswith("/FetchTask"):
+            if not allow_fetch.is_set() or self.headers.get("x-runner-uuid") not in normal_runner_uuids:
+                self.send_error(503)
+                return
+        target = urllib.request.Request(url+self.path, data=body, headers=headers, method=self.command)
+        try:
+            with urllib.request.urlopen(target, timeout=8) as response:
+                payload, status, ctype = response.read(), response.status, response.headers.get("Content-Type")
+        except urllib.error.HTTPError as error:
+            payload, status, ctype = error.read(), error.code, error.headers.get("Content-Type")
+        try:
+            self.send_response(status)
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except OSError:
+            pass
+
+    do_GET = do_POST = do_DELETE = do_PATCH = proxy
+
+def cancel_run(path, password):
+    cookies = http.cookiejar.CookieJar()
+    web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    login_url = url+"/user/login"
+    web.open(login_url, timeout=8).read()
+    data = urllib.parse.urlencode({"user_name":"rmprobe","password":password}).encode()
+    web.open(urllib.request.Request(login_url, data=data,
+        headers={"Origin":url,"Referer":login_url}), timeout=8).read()
+    run_page = web.open(url+path, timeout=8)
+    if "/user/login" in run_page.geturl():
+        raise RuntimeError("isolated administrator did not sign in")
+    run_page.read()
+    web.open(urllib.request.Request(url+path+"/cancel", data=b"",
+        headers={"Origin":url,"Referer":url+path}), timeout=8).read()
+
 driver = r"""
 import asyncio
 import hmac
@@ -132,6 +190,10 @@ async def test():
             try:
                 await call("provider_local.get_config", {})
                 await call("cluster.set_config", {"values": cfg})
+                if Path("t23").exists():
+                    await call("provider_local.set_config", {"values":{"spec_capacities":[
+                        {"spec_id":"windows-x64","host":"localhost","capacity":4,"enabled":True}
+                    ]}})
                 break
             except Exception:
                 await asyncio.sleep(.4)
@@ -151,6 +213,32 @@ async def test():
         assert "instance_token_mismatch" in rejected["incomplete_actions"], rejected
         assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
         await call("cluster.set_config", {"values":{"default_registration_token":os.environ["RM_REG"]}})
+        if Path("t23").exists():
+            plan = await call("cluster.reconcile", {})
+            assert len(await rows("cluster", "allocation")) == 4, plan
+            Path("four-allocated").touch()
+            while not Path("work-cancelled").exists():
+                await asyncio.sleep(.1)
+            rid = int(Path("idle-gitea-id").read_text())
+            for _ in range(500):
+                await call("cluster.reconcile", {})
+                allocations = await rows("cluster", "allocation")
+                resources = await rows("provider_local", "resource")
+                cleanups = await rows("cluster", "pending_cleanup")
+                if len(allocations) == 4 and all(a["session_phase"] == "closed" for a in allocations) and not cleanups:
+                    break
+                await asyncio.sleep(.2)
+            else:
+                raise AssertionError((allocations, resources, cleanups))
+            assert len(resources) == 4 and all(r["state"] == "released" for r in resources)
+            assert len({r["client_ref"] for r in resources}) == 4
+            idle = next(a for a in allocations if a.get("gitea_runner_id") == rid)
+            assert idle.get("assigned_gitea_job_id") is None and idle["local_release_gate"] == "exit_observed", idle
+            witness = Path("runtime")/"runners"/(idle["runner_id"]+".launch")
+            assert (witness/"graceful_signaled").is_file() and (witness/"exited").is_file()
+            assert not (witness/"stop_requested").exists(), "ordinary shrink used a hard kill"
+            result.write_text("passed")
+            return
         seen = set()
         for ordinal, marker in enumerate(("job-finished", "second-job-finished"), 1):
             if ordinal == 2:
@@ -224,8 +312,9 @@ try:
         except OSError:
             return False
     wait_for(ready)
+    password = secrets.token_urlsafe(28)
     run(gitea+["admin","user","create","--username","rmprobe","--email","runner@example.invalid",
-        "--admin","--random-password","--must-change-password=false"])
+        "--admin","--password",password,"--must-change-password=false"])
     token = run(gitea+["admin","user","generate-access-token","--username","rmprobe",
                       "--token-name","disposable","--scopes","all","--raw"]).splitlines()[-1]
     registration = run(gitea+["actions","generate-runner-token"]).splitlines()[-1]
@@ -241,7 +330,13 @@ try:
     def d(name, executable, args, env):
         return dict(domain_id=name,command=str(executable),args=args,working_dir=str(root),auto_restart=False,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
-    driver_env = dict(PYTHONPATH=sdk_path, RM_URL=url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
+    runner_url = url
+    if args.t23:
+        (root/"t23").touch()
+        gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        runner_url = f"http://127.0.0.1:{gateway.server_port}"
+    driver_env = dict(PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_HOOK=secrets.token_hex(32))
     domains = [
         d("cluster", args.cluster.resolve(strict=True), [], {"RUNNERMELD_CLUSTER_RUNTIME_DIR": str(root/"runtime")}),
@@ -278,6 +373,18 @@ jobs:
       - shell: pwsh
         run: Start-Sleep -Seconds 4
 """,encoding="ascii")
+    if args.t23:
+        (workflow/"acceptance.yml").unlink()
+        for n in range(4):
+            (workflow/f"t23-{n}.yml").write_text(f"""name: T23 {n}
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-x64
+    steps:
+      - shell: pwsh
+        run: Start-Sleep -Seconds 60
+""", encoding="ascii")
     git=["git","-C",str(source)]
     run(git+["init","-b","master"])
     run(git+["add","."])
@@ -289,6 +396,38 @@ jobs:
     jobs="/api/v1/admin/actions/jobs"
     wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
     (root/"trigger").touch()
+    if args.t23:
+        wait_for(lambda: marker("four-allocated"))
+        def registrations():
+            with closing(sqlite3.connect(root/"lab.sqlite")) as db:
+                return db.execute("select id,uuid from action_runner order by id").fetchall()
+        runners = wait_for(lambda: registrations() if len(registrations()) == 4 else None)
+        idle_id = runners[-1][0]
+        normal_runner_uuids.update(uid for _,uid in runners[:3])
+        allow_fetch.set()
+        def three_started():
+            live = request(jobs+"?status=in_progress")[1].get("jobs",[])
+            return len(live)==3 and idle_id not in [j["runner_id"] for j in live]
+        wait_for(three_started)
+        pending = request(jobs+"?status=queued")[1].get("jobs",[])
+        assert len(pending) == 1, pending
+        queued_id = pending[0]["id"]
+        run_path = urllib.parse.urlparse(pending[0]["run_url"]).path
+        match = re.search(r"^(?:/api/v1)?(/(?:repos/)?rmprobe/rmprobe/actions/runs/\d+)", run_path)
+        assert match, run_path
+        cancel_run(match[1].removeprefix("/repos"), password)
+        def cancelled():
+            status, job = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued_id}")
+            return status==200 and job.get("conclusion") in {"cancelled", "canceled"}
+        wait_for(cancelled)
+        (root/"idle-gitea-id").write_text(str(idle_id), encoding="ascii")
+        (root/"work-cancelled").touch()
+        wait_for(lambda: marker("result-check") or result.exists())
+        success = request(jobs+"?status=success")[1].get("jobs",[])
+        assert len(success)==3 and idle_id not in [j["runner_id"] for j in success]
+        print("T23: four native allocations closed; three jobs succeeded and one queued job canceled; idle Runner exited via Ctrl-Break",flush=True)
+        raise SystemExit(0)
+
     def done():
         if result.exists():
             raise AssertionError(result.read_text())
@@ -333,6 +472,10 @@ except Exception:
                 print(comp,clean,file=sys.stderr)
     raise
 finally:
+    if gateway is not None:
+        allow_fetch.set()
+        gateway.shutdown()
+        gateway.server_close()
     if kernel is not None and kernel.poll() is None:
         shutdown_kernel(kernel)
     if server is not None and server.poll() is None:

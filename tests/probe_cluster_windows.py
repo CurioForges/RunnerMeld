@@ -220,20 +220,28 @@ async def run_probe():
             else:
                 raise AssertionError("Demand withdrawal was not injected")
             after = (await call("cluster.reconcile", {}))["data"]
-            assert any(x.startswith("first_claim_unverified:") for x in after["incomplete_actions"]), after
-            assert Path("runner-paused").exists(), after
-            assert not Path("slot-released").exists()
-            found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
-            assert len(found) == 1 and found[0]["session_phase"] == "executing" and found[0].get("assigned_gitea_job_id") is None
+            assert any(x.startswith("withdraw_release_pending:") for x in after["incomplete_actions"]), after
+            for _ in range(100):
+                if Path("native-graceful-signal").exists():
+                    break
+                await asyncio.sleep(.05)
+            assert Path("native-graceful-signal").exists(), "native Ctrl-Break not observed"
             if Path("supervised-restart").exists():
+                pending = await rows_cluster()
+                assert pending[0]["local_release_gate"] == "graceful_stop_required", pending
+                Path("unreceived-upstream-assignment").touch()
+                assert not Path("slot-released").exists()
+                # Persisted graceful stop must survive a Cluster restart and
+                # remain occupied while the fixture is in its graceful wait.
                 Path("ready-to-cut-cluster").touch()
                 for _ in range(230):
                     if Path("cluster-restarted").exists():
                         break
                     await asyncio.sleep(.1)
                 assert Path("cluster-restarted").exists(), "fixture did not restart Cluster"
-                assert not Path("slot-released").exists()
-            await spec("hard_limit", 1)
+                repeat = (await call("cluster.reconcile", {}))["data"]
+                assert not Path("slot-released").exists(), repeat
+                Path("finish-race").touch()
             for _ in range(80):
                 try:
                     await call("cluster.reconcile", {})
@@ -247,9 +255,15 @@ async def run_probe():
             assert len(found) == 1 and found[0]["session_phase"] == "closed" and Path("slot-released").exists(), found
             if Path("supervised-restart").exists():
                 assert Path("release-replayed").exists(), "release receipt was not recovered"
-            Path("result.json").write_text(json.dumps({"paused_first_claim_unverified":True,"explicit_hard_limit_released":True,
+                assert not found[0].get("assigned_gitea_job_id")
+                assert not Path("remote-runner-deleted").exists(), "busy remote registration was deleted"
+                assert values(await domain.storage_query(domain="cluster",category="pending_cleanup",limit=20))
+            assert int(Path("native-graceful-signal").read_text()) == 1
+            Path("result.json").write_text(json.dumps({"native_ctrl_break_observed":True,"ordinary_idle_released":True,
                 "cluster_process_restarted":Path("cluster-restarted").exists(),
-                "lost_release_ack_replayed":Path("release-replayed").exists()}))
+                "lost_release_ack_replayed":Path("release-replayed").exists(),
+                "signal_count":int(Path("native-graceful-signal").read_text()),
+                "closed_without_upstream_terminal":Path("unreceived-upstream-assignment").exists()}))
             return
         denied = (await call("cluster.reconcile", {}))["data"]
         assert denied["capacity_plan"]["matched_jobs"] == 1, denied
@@ -297,18 +311,7 @@ class Gitea(http.server.BaseHTTPRequestHandler):
         if (cls.root / "remote-runner-deleted").exists():
             return None
         return {"id": 701, "name": name_file.read_text(), "status": "online" if (cls.root/"daemon-was-started").exists() and not (cls.root/"slot-released").exists() else "offline",
-                "busy": False, "disabled": (cls.root/"runner-paused").exists(), "ephemeral": True}
-
-    def do_PATCH(self):
-        if not self.path.endswith("/actions/runners/701") or not Gitea.runner():
-            self.send_error(404)
-            return
-        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if payload != {"disabled": True}:
-            self.send_error(400)
-            return
-        (Gitea.root/"runner-paused").touch()
-        self.send_json(Gitea.runner())
+                "busy": (cls.root/"unreceived-upstream-assignment").exists(), "disabled": False, "ephemeral": True}
 
     def do_POST(self):
         if self.path != "/api/v1/admin/actions/runners/registration-token":
@@ -336,9 +339,13 @@ class Gitea(http.server.BaseHTTPRequestHandler):
         if path.path.endswith("/actions/jobs"):
             Gitea.count += 1
             status = urllib.parse.parse_qs(path.query).get("status", [""])[0]
-            data = {"jobs": [{"id": 1, "status": "queued", "labels": ["windows-x64"],
-                              "repository": {"full_name": "smoke/probe"}}]
-                           if Gitea.pending and status == "queued" else []}
+            if status == "in_progress" and (Gitea.root/"unreceived-upstream-assignment").exists():
+                data = {"jobs":[{"id":99, "status":"in_progress", "labels":["windows-x64"],
+                    "runner_id":701, "runner_name":(Gitea.root/"remote-runner-name").read_text(), "repository":{"full_name":"smoke/probe"}}]}
+            else:
+                data = {"jobs": [{"id": 1, "status": "queued", "labels": ["windows-x64"],
+                                  "repository": {"full_name": "smoke/probe"}}]
+                               if Gitea.pending and status == "queued" else []}
         elif path.path.endswith("/actions/runners"):
             data = {"runners": [Gitea.runner()] if Gitea.runner() else []}
         elif path.path.endswith("/actions/runners/701") and Gitea.runner():
@@ -380,7 +387,7 @@ def main():
     modes.add_argument("--late-slot", action="store_true", help="Lose create reply; grant slot after withdrawal intent")
     modes.add_argument("--release-restart", action="store_true", help="Recover a stop intent with no process handle and a late slot")
     modes.add_argument("--scope-rejected", action="store_true", help="Reject a configured token that differs from the instance token")
-    modes.add_argument("--supervised-restart", action="store_true", help="Kill fixture Cluster, then reclaim the same native runner through its surviving supervisor")
+    modes.add_argument("--supervised-restart", action="store_true", help="Restart Cluster during an ordinary graceful stop, then replay a lost release receipt")
     modes.add_argument("--startup-intent-recovery", action="store_true", help="Recover pre-RPC and authorized Local creates after actual Cluster restart")
     args = opt.parse_args()
     if os.name != "nt":
@@ -413,15 +420,39 @@ def main():
         stub = root / "register-stub.exe"
         stub_src = root / "register_stub.rs"
         stub_src.write_text(r"""
+use std::sync::atomic::{AtomicUsize, Ordering};
+static GRACEFUL: AtomicUsize = AtomicUsize::new(0);
+#[link(name="kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+extern "system" fn handle(event: u32) -> i32 {
+    if event == 1 {
+        GRACEFUL.fetch_add(1, Ordering::SeqCst);
+        return 1;
+    }
+    0
+}
 fn main() {
     let exe = std::env::current_exe().unwrap();
     let root = exe.parent().unwrap();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("daemon") {
+        assert_ne!(unsafe { SetConsoleCtrlHandler(Some(handle), 1) }, 0);
         std::fs::write(root.join("daemon-was-started"), std::process::id().to_string()).unwrap();
         if root.join("accept-slot").exists() {
             for _ in 0..1200 {
                 if root.join("exit-fixture-daemon").exists() { break; }
+                let received = GRACEFUL.load(Ordering::SeqCst);
+                if received > 0 {
+                        let marker = root.join("native-graceful-signal");
+                    if !marker.exists() || received > 1 {
+                        std::fs::write(marker, received.to_string()).unwrap();
+                    }
+                    if !root.join("supervised-restart").exists() || root.join("finish-race").exists() {
+                        std::process::exit(0);
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }

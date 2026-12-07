@@ -16,6 +16,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -28,13 +29,14 @@ options.add_argument("--graceful", action="store_true",
 options.add_argument("--hold-claim-response", action="store_true",
                      help="Also test native shutdown while the isolated server's claim reply is undelivered")
 options.add_argument("--work-root", type=pathlib.Path, help="Parent for the disposable lab")
+options.add_argument("--cluster-supervisor", type=pathlib.Path, help="Use the production Local supervisor to deliver native shutdown")
 args = options.parse_args()
-if args.hold_claim_response and not args.graceful:
-    options.error("--hold-claim-response requires --graceful")
+if (args.hold_claim_response or args.cluster_supervisor) and not args.graceful:
+    options.error("--hold-claim-response and --cluster-supervisor require --graceful")
 
 # cmd.exe/CI may have no console. A hidden private console ensures the
 # Ctrl-Break targets only a test-owned Runner process group.
-if args.graceful and os.name == "nt" and os.environ.get("RM_TEST_PRIVATE_CONSOLE") != "1":
+if args.graceful and not args.cluster_supervisor and os.name == "nt" and os.environ.get("RM_TEST_PRIVATE_CONSOLE") != "1":
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = subprocess.SW_HIDE
@@ -45,9 +47,37 @@ if args.graceful and os.name == "nt" and os.environ.get("RM_TEST_PRIVATE_CONSOLE
         stdout=sys.stdout, stderr=sys.stderr,
     ))
 
+supervisor_children = {}
+def launch_daemon(argv, dest, log):
+    if args.cluster_supervisor:
+        runtime = root / "supervised"
+        rid = f"local-alloc-{uuid.uuid4()}"
+        witness = runtime / "runners" / (rid + ".launch")
+        witness.mkdir(parents=True)
+        (witness / "lock").touch()
+        executable = str(args.cluster_supervisor.resolve(strict=True))
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        process = subprocess.Popen([executable, "--supervise-local", rid, argv[0], argv[-1]],
+            cwd=dest, stdout=log, stderr=log, creationflags=flags,
+            env={**os.environ, "RUNNERMELD_CLUSTER_RUNTIME_DIR":str(runtime)})
+        supervisor_children[process.pid] = witness
+        return process
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if args.graceful and os.name == "nt" else 0
+    return subprocess.Popen(argv, cwd=dest, stdout=log, stderr=log, creationflags=flags)
+
+def assert_supervised_exit(process):
+    if witness := supervisor_children.get(process.pid):
+        assert (witness / "graceful_signaled").exists(), "supervisor did not record signal delivery"
+        assert (witness / "exited").exists(), "supervisor did not observe child exit"
+        assert not (witness / "stop_requested").exists(), "ordinary withdrawal requested hard stop"
+
 def native_shutdown(process):
     if process.poll() is not None:
         raise AssertionError("Runner was not alive at signal delivery")
+    if witness := supervisor_children.get(process.pid):
+        assert (witness / "graceful_capable").exists()
+        (witness / "graceful_requested").touch()
+        return
     if os.name == "nt":
         import ctypes
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -208,8 +238,7 @@ try:
         run([exe, "register", "--no-interactive", "--instance", url, "--token", runner_token,
              "--name", f"rmprobe-{name}", "--labels", label + ":host", "--ephemeral"], cwd=dest)
         with (dest/"runner.log").open("wb") as log:
-            flags = subprocess.CREATE_NEW_PROCESS_GROUP if args.graceful and os.name == "nt" else 0
-            process = subprocess.Popen(argv, cwd=dest, stdout=log, stderr=log, creationflags=flags)
+            process = launch_daemon(argv, dest, log)
             runner_processes[name] = process
             children.append(process)
     def runners():
@@ -221,6 +250,7 @@ try:
         wait_for(lambda: "declare successfully" in logs("idle"))
         native_shutdown(runner_processes["idle"])
         assert runner_processes["idle"].wait(timeout=8) == 0
+        assert_supervised_exit(runner_processes["idle"])
         assert "shutdown initiated" in logs("idle")
         print("native signal: idle Runner observed shutdown and exited normally", flush=True)
     print("registered", [(r['id'], r['name'], r.get('status'), r.get('ephemeral')) for r in registered], flush=True)
@@ -260,6 +290,10 @@ try:
     print("with alpha paused",[(j['id'],j.get('runner_name'),j.get('status')) for j in active],
           "queued", [(j['id'],j.get('labels')) for j in view("queued")],flush=True)
     assert all(j.get('runner_name')=="rmprobe-beta" for j in active)
+    if args.graceful:
+        status, observed_idle = request(path)
+        assert status == 200 and observed_idle["id"] == alpha["id"] and not observed_idle["busy"]
+        print("native signal race: idle snapshot before the selected Runner began its job", flush=True)
     assert request(path,"PATCH",{"disabled":False})[0] in (200,204)
     def both_running():
         active = view("in_progress")
@@ -293,6 +327,7 @@ try:
         assert exact["status"] == "completed" and exact["conclusion"] == "success"
     if args.graceful:
         assert runner_processes["alpha"].wait(timeout=10) == 0
+        assert_supervised_exit(runner_processes["alpha"])
         assert "cancelled in progress jobs during shutdown" not in logs("alpha")
         print("native signal: already executing job finished successfully before its Runner exited", flush=True)
     print("completed", [(j["id"], j.get("status"), j.get("runner_name")) for j in done], flush=True)
@@ -320,9 +355,7 @@ try:
         run([exe, "register", "--no-interactive", "--instance", relay, "--token", runner_token,
              "--name", "rmprobe-held", "--labels", "rm-held-claim:host", "--ephemeral"], cwd=dest)
         with (dest/"runner.log").open("wb") as log:
-            flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen([exe, "daemon", "-c", str(cfg)], cwd=dest,
-                                    stdout=log, stderr=log, creationflags=flags)
+            proc = launch_daemon([exe, "daemon", "-c", str(cfg)], dest, log)
             children.append(proc)
         assert observed_fetch.wait(12), "no successful fixture FetchTask upstream"
         job = wait_for(lambda: next((job for job in view("in_progress")
@@ -330,6 +363,7 @@ try:
         assert job["runner_id"] > 0 and not deliver_reply.is_set()
         native_shutdown(proc)
         assert proc.wait(timeout=8) == 0
+        assert_supervised_exit(proc)
         assert "shutdown initiated" in logs("delayed")
         assert not (root/"held-job-ran").exists()
         assert any(j["id"] == job_id and j["runner_id"] == job["runner_id"] for j in view("in_progress"))
@@ -342,7 +376,10 @@ finally:
         transport.server_close()
     for proc in reversed(children):
         if proc.poll() is None:
-            proc.terminate()
+            if witness := supervisor_children.get(proc.pid):
+                (witness / "stop_requested").touch()
+            else:
+                proc.terminate()
     for proc in reversed(children):
         try:
             proc.wait(timeout=3)

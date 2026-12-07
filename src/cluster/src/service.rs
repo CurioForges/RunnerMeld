@@ -194,7 +194,9 @@ impl ClusterService {
                     reason.split(':').next().unwrap_or(""),
                     "runner_start_pending" | "allocation_release_pending" | "hard_limit_release_pending"
                     | "withdraw_release_pending" | "local_release_exit_unverified" | "local_exit_unverified"
-                    | "first_claim_unverified" | "allocation_ownership_unknown"
+                    | "runner_idle_unverified" | "allocation_ownership_unknown"
+                    | "runner_graceful_exit_pending" | "runner_graceful_signal_unverified" | "runner_graceful_exit_deadline_exceeded"
+                    | "cloud_graceful_exit_unavailable" | "local_graceful_exit_unavailable"
                     | "missing_registration_token" | "gitea_configuration_missing"
                     | "instance_token_lookup_not_authorized" | "instance_token_mismatch"
                     | "pending_cleanup_identity_unverified" | "pending_cleanup_registration_unverified"
