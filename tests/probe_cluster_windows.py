@@ -1,0 +1,251 @@
+"""Real Kernel + Cluster Windows smoke with an isolated Local Provider and fake Gitea.
+
+Runs the demand-free path and injects one matching queued job. No real
+credentials, cloud API, production service or development database are used.
+"""
+
+import argparse
+import ctypes
+from contextlib import closing
+import http.server
+import json
+import os
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+DRIVER = r"""
+import asyncio, json, os
+from pathlib import Path
+from atelier_sdk import AtelierDomain, DomainExecutionFailed
+
+domain = AtelierDomain("provider_local")
+
+@domain.handler("create_resource")
+async def create_resource(_msg):
+    Path("slot-was-requested").touch()
+    raise DomainExecutionFailed({"error":{"code":"capacity_unavailable","message":"fixture intentionally denies slots","retryable":True}})
+
+async def call(target, data):
+    return await domain.request(target, "SmokeProbe", data=data, timeout=7)
+
+async def run_probe():
+    try:
+        token = {"gitea_url": os.environ["RM_TEST_GITEA"],
+                 "admin_api_token":"synthetic-read-token",
+                 "default_registration_token":"synthetic-registration-token",
+                 "runner_mode":"native", "runner_binary": str(Path("register-stub.exe").resolve())}
+        config_error = None
+        for _ in range(5):
+            try:
+                await domain.request("cluster.set_config", "SetConfig", data={"values":token}, timeout=2)
+                break
+            except Exception as e:
+                config_error = e
+                await asyncio.sleep(.12)
+        else:
+            raise AssertionError(f"Could not seed Cluster configuration: {config_error}")
+        idle = (await call("cluster.reconcile", {}))["data"]
+        assert idle["status"] == "converged", idle
+        assert idle["capacity_plan"]["matched_jobs"] == 0, idle
+        assert "provider_local" in [t["provider_id"] for t in idle["capacity_plan"]["target_capacity"]], idle
+        rows = await domain.storage_query(domain="cluster",category="runner",limit=20)
+        assert rows.get("records", rows.get("rows",rows.get("items",[]))) == [], rows
+        assert not Path("register-attempt").exists()
+        Path("idle-pass").touch()
+        for _ in range(140):
+            await asyncio.sleep(.12)
+            if Path("add-demand").exists():
+                break
+        else:
+            raise AssertionError("Timed out before demand injection")
+        demand = (await call("cluster.reconcile", {}))["data"]
+        assert demand["capacity_plan"]["matched_jobs"] == 1, demand
+        rows = await domain.storage_query(domain="cluster",category="runner",limit=20)
+        items = rows.get("records", rows.get("rows",rows.get("items",[])))
+        assert len(items)==1, rows
+        item=items[0].get("data", items[0])
+        assert item["provider_id"] == "provider_local" and item["registration_state"] == "failed", item
+        assert "active_allocation_id" not in item, item
+        assert Path("register-attempt").exists(), demand
+        assert not Path("slot-was-requested").exists(), demand
+        Path("allow-registration").touch()
+        denied = None
+        for _ in range(12):
+            denied = (await call("cluster.reconcile", {}))["data"]
+            if Path("slot-was-requested").exists():
+                break
+            await asyncio.sleep(.25)
+        assert Path("slot-was-requested").exists(), denied
+        assert not Path("daemon-was-started").exists(), denied
+        assert any(x.startswith("allocation_create_rejected:") for x in denied["incomplete_actions"]), denied
+        allocation = await domain.storage_query(domain="cluster", category="allocation", limit=20)
+        rows = allocation.get("records", allocation.get("rows",allocation.get("items",[])))
+        assert len(rows) == 1, allocation
+        entry = rows[0].get("data",rows[0])
+        assert entry["session_phase"] == "closed" and entry["resource_id"] is None, entry
+        Path("result.json").write_text(json.dumps({"idle":idle["status"],"registration_denied":demand["status"],
+            "identity_count":len(items),"slot_denied":denied["status"],"daemon_started":False}))
+    except Exception as e:
+        Path("result.json").write_text(json.dumps({"error":str(e)}))
+
+async def on_start():
+    Path("before-provider-storage").touch()
+    await domain.storage_insert("state","provider_meta",{"enabled":True,"status":"ready"})
+    await domain.storage_insert("spec:linux-x64","spec",{"spec_id":"windows-x64","enabled":True,
+       "allocatable":True,"supply_stage":"healthy","os":"windows","arch":"x64","capacity":64,"active_count":0})
+    Path("after-provider-storage").touch()
+    asyncio.create_task(run_probe())
+
+asyncio.run(domain.run_async(on_start=on_start))
+"""
+
+class Gitea(http.server.BaseHTTPRequestHandler):
+    count = 0
+    pending = False
+    root = None
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path)
+        if path.path.endswith("/actions/jobs"):
+            Gitea.count += 1
+            status = urllib.parse.parse_qs(path.query).get("status", [""])[0]
+            data = {"jobs": [{"id": 1, "status": "queued", "labels": ["windows-x64"],
+                              "repository": {"full_name": "smoke/probe"}}]
+                           if Gitea.pending and status == "queued" else []}
+        elif path.path.endswith("/actions/runners"):
+            name_file = Gitea.root / "remote-runner-name"
+            data = {"runners": [{"id": 701, "name": name_file.read_text(),
+                 "status": "offline", "busy": False, "disabled": False, "ephemeral": False}]
+                 if name_file.exists() else []}
+        else:
+            self.send_error(404)
+            return
+        payload = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def wait_for(marker, result, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if marker.is_file():
+            return
+        if result.is_file():
+            raise AssertionError(result.read_text())
+        time.sleep(.12)
+    raise TimeoutError(marker.name)
+
+
+def main():
+    opt = argparse.ArgumentParser(description=__doc__)
+    opt.add_argument("--kernel", required=True, type=pathlib.Path)
+    opt.add_argument("--cluster", required=True, type=pathlib.Path)
+    opt.add_argument("--sdk-python", required=True, type=pathlib.Path)
+    opt.add_argument("--work-root", required=True, type=pathlib.Path)
+    args = opt.parse_args()
+    if os.name != "nt":
+        opt.error("this fixture requires Windows")
+    with tempfile.TemporaryDirectory(prefix="runnermeld-idle-probe-", dir=args.work_root.resolve(strict=True)) as name, \
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gitea) as gitea:
+        threading.Thread(target=gitea.serve_forever, daemon=True).start()
+        root = pathlib.Path(name)
+        Gitea.root = root
+        storage = root / "data"
+        storage.mkdir()
+        driver = root / "provider.py"
+        driver.write_text(DRIVER, encoding="utf-8")
+        stub = root / "register-stub.exe"
+        stub_src = root / "register_stub.rs"
+        stub_src.write_text(r"""
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let root = exe.parent().unwrap();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("daemon") {
+        std::fs::write(root.join("daemon-was-started"), b"unexpected").unwrap();
+        std::process::exit(12);
+    }
+    assert_eq!(args.get(1).map(String::as_str), Some("register"));
+    std::fs::write(root.join("register-attempt"), b"1").unwrap();
+    if !root.join("allow-registration").exists() { std::process::exit(9); }
+    let name = &args[args.iter().position(|x| x == "--name").unwrap()+1];
+    let url = &args[args.iter().position(|x| x == "--instance").unwrap()+1];
+    let identity = format!(r#"{{"id":701,"name":"{}","address":"{}","token":"synthetic"}}"#, name,url);
+    std::fs::write(".runner", identity).unwrap();
+    std::fs::write(root.join("remote-runner-name"), name).unwrap();
+}
+""", encoding="utf-8")
+        subprocess.run(["rustc", str(stub_src), "-o", str(stub)], check=True)
+        manifest = {
+            "db_path": str(storage / "test.db"), "project_root": str(storage),
+            "domains": [
+                {"domain_id": "cluster", "command": str(args.cluster.resolve(strict=True)), "args": [],
+                 "working_dir": str(root), "auto_restart": False,
+                 "env": {"RUNNERMELD_CLUSTER_RUNTIME_DIR": str(root / "runtime")}},
+                {"domain_id": "provider_local", "command": sys.executable, "args": [str(driver)],
+                 "working_dir": str(root), "auto_restart": False,
+                 "env": {"PYTHONPATH": str(args.sdk_python.resolve(strict=True)),
+                         "RM_TEST_GITEA": f"http://127.0.0.1:{gitea.server_port}"}},
+            ],
+        }
+        boot = root / "boot.json"
+        boot.write_text(json.dumps(manifest), encoding="utf-8")
+        result = root / "result.json"
+        log = root / "kernel.log"
+        with log.open("wb") as stream:
+            kernel = subprocess.Popen([str(args.kernel.resolve(strict=True)), "--config", str(boot), "--headless"],
+                                      cwd=root, stdout=stream, stderr=stream)
+        try:
+            wait_for(root / "idle-pass", result, 20)
+            before_idle_wait = Gitea.count
+            time.sleep(6)
+            assert Gitea.count == before_idle_wait, "idle interval polled Gitea jobs"
+            Gitea.pending = True
+            (root / "add-demand").touch()
+            wait_for(result, result, 18)
+            report = json.loads(result.read_text())
+            assert "error" not in report, report
+            print("Verified:", report, "; zero periodic Gitea queue reads while idle")
+        except Exception:
+            print(log.read_text(errors="replace")[-5000:], file=sys.stderr)
+            print("fixture markers:", sorted(x.name for x in root.iterdir()), file=sys.stderr)
+            with closing(sqlite3.connect(storage / "test.db")) as ledger:
+                for entry in ledger.execute("select component,message from hub_logs order by id desc limit 14"):
+                    print(entry, file=sys.stderr)
+            raise
+        finally:
+            if kernel.poll() is None:
+                api = ctypes.WinDLL("kernel32",use_last_error=True)
+                api.OpenEventW.argtypes=(ctypes.c_uint,ctypes.c_int,ctypes.c_wchar_p)
+                api.OpenEventW.restype=ctypes.c_void_p
+                api.SetEvent.argtypes=(ctypes.c_void_p,)
+                api.CloseHandle.argtypes=(ctypes.c_void_p,)
+                event=api.OpenEventW(0x2,0,rf"Local\AtelierKernelShutdown-{kernel.pid}")
+                if event:
+                    api.SetEvent(event)
+                    api.CloseHandle(event)
+                else:
+                    kernel.terminate()
+            try:
+                kernel.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                kernel.kill()
+                kernel.wait()
+            gitea.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+

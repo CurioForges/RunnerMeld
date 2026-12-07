@@ -33,3 +33,27 @@ operations, historical migration and the complete fault matrix are not covered.
 
 Upstream binaries: [Gitea CE](https://dl.gitea.com/gitea/1.27.3/) and
 [act_runner](https://dl.gitea.com/gitea-runner/0.2.13/).
+
+## Windows Kernel integration probe
+
+The independent Cluster build at `8f65df6d733b4fba4d2529be7282ffdc9fda7e00`
+ran on Windows with genuine Atelier Kernel 0.0.5, the Rust/Python 0.0.4
+SDKs, and an isolated test database. The fixture substitutes Gitea, the Local
+Provider's resource operation, and the Runner executable. It does not reach
+the production Gitea or any cloud service.
+
+```powershell
+cargo build --offline --locked --manifest-path src/cluster/Cargo.toml
+python tests/probe_cluster_windows.py --kernel .runtime/kernel/atelier-kernel.exe --cluster src/cluster/target/debug/runnermeld-cluster.exe --sdk-python .runtime/sdk/python/atelier_sdk-0.0.4-py3-none-any.whl --work-root .runtime/tests
+```
+
+- Idle Local capacity was 64; zero Runner identities were precreated and the
+  six-second steady idle observation added zero Gitea job reads.
+- A matching queue job resulted in exactly one durable Local identity. A
+  failed registration did not request a Provider slot.
+- After registration recovered, a synthetic Provider refusal of the Local slot
+  left the Cluster blocked, closed the confirmed-rejected attempt without a
+  resource ID, and did not launch the Runner daemon.
+- All 38 Cluster Rust tests passed on Windows. This is not a positive native
+  daemon launch, real Gitea scheduling, live Provider, pause race, or full
+  history migration acceptance test.
