@@ -13,18 +13,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 from typing import Any
-import uuid
 from weakref import WeakValueDictionary
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
-from runnermeld_provider_base.admission import AdmissionDenied, require_capacity
+from runnermeld_provider_base.admission import AdmissionDenied
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.peer_link import create_provider_peer_link
 from runnermeld_provider_base.store import ProviderStore, StorageReadError, extract_rows_strict
 
-from runnermeld_provider_base.lifecycle import ManagedRunner, ManagedError, VERSION, result as managed_result
+from runnermeld_provider_base.lifecycle import ManagedRunner, ManagedError, VERSION
 
-from .adapter import LocalRunnerAdapter
+from runnermeld_provider_base.publication import publish_changed, without_time
+from runnermeld_provider_base.reservation import reserve_resource
+
+from .adapter import LocalRunnerAdapter, reservation_identity
 
 from .state import (
     ACTIVE_RESOURCE_STATES,
@@ -66,10 +68,6 @@ def _format_redacted_config(config: dict[str, Any], specs: dict[str, dict[str, A
         for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
     ]
     return {"values": values}
-
-
-def without_time(row: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in row.items() if k not in {"updated_at", "observed_at"}}
 
 
 def managed_facts(resource: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -285,92 +283,18 @@ class LocalComputeProvider:
         return result
 
     async def create_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict):
-            _fail("invalid_request", "请求载荷必须为对象")
-        op_id = str(data.get("operation_id") or "").strip()
-        client_ref = str(data.get("client_ref") or "").strip()
-        spec_id = str(data.get("spec_id") or "").strip()
-        if not op_id or not client_ref or not spec_id:
-            _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
-
-        version = data.get("runner_contract")
-        if version is not None and (type(version) is not int or version != VERSION):
-            _fail("not_supported", "Unsupported Runner lifecycle contract")
-
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
-            if cached is not None:
-                return cached
-            config, specs, resources = await self._load_state_locked()
-            for existing in resources.values():
-                if existing.get("client_ref") != client_ref:
-                    if (existing.get("runner_contract") == VERSION
-                        and existing["runner_runtime"]["operations"]["create"]["id"] == op_id):
-                        _fail("conflict", "Allocation create operation already belongs to another resource")
-                    continue
-                if existing.get("runner_contract") == VERSION or version == VERSION:
-                    if existing.get("runner_contract") != version or existing.get("spec_id") != spec_id or existing["runner_runtime"]["operations"]["create"]["id"] != op_id:
-                        _fail("conflict", "Allocation create identity conflict")
-                    return managed_result(existing)
-                if existing.get("state") in ACTIVE_RESOURCE_STATES:
-                    return {
-                        "resource_id": existing["resource_id"],
-                        "spec_id": existing["spec_id"],
-                        "state": existing["state"],
-                        "idempotent_hit": True,
-                    }
-            if spec_id not in specs:
-                _fail("not_found", f"未知算力规格 '{spec_id}'")
-            meta, quota = recompute_spec_admission(config, specs, resources)
-            spec = specs[spec_id]
-            if version == VERSION and spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
-                _fail("not_supported", "Managed Runner unavailable for this specification")
-            try:
-                require_capacity(config, spec, meta)
-            except AdmissionDenied as exc:
-                _fail(exc.code, str(exc), retryable=exc.retryable, details=exc.details)
-
-            res_id = f"loc-{uuid.uuid4().hex}"
-            now = utc_now()
-            resource = {
-                "resource_id": res_id,
-                "provider_id": PROVIDER_ID,
-                "spec_id": spec_id,
-                "lifecycle_mode": "ephemeral",
-                "state": "ready",
-                "client_ref": client_ref,
-                "provider_instance_ref": spec.get("host", "localhost"),
-                "created_at": now,
-                "updated_at": now,
-                "last_error": None,
-            }
-            if version == VERSION:
-                resource.update({
-                    "runner_contract": VERSION,
-                    "runner_runtime": {"phase": "reserved", "cleanup": "none", "operations": {"create": {"id": op_id}}},
-                })
-            resources[res_id] = resource
-            meta, quota = recompute_spec_admission(config, specs, resources)
-            await self.store.publish_supply(
-                config=None,
-                meta=meta,
-                quota=quota,
-                specs=specs,
-                changed_resources=[resource],
-            )
-            result = {
-                "resource_id": res_id,
-                "spec_id": spec_id,
-                "state": "ready",
-                "provider_instance_ref": resource["provider_instance_ref"],
-            }
-            if version == VERSION:
-                result = managed_result(resource)
-            else:
-                await self.store.record_op_dedup(op_id, "create_resource", data, result)
-
-        await self._notify_changed("resource", f"res:{res_id}")
-        return result
+        try:
+            async with self.lock:
+                response, changed = await reserve_resource(
+                    data, self.store, self._load_state_locked, recompute_spec_admission, reservation_identity,
+                )
+        except AdmissionDenied as exc:
+            _fail(exc.code, str(exc), retryable=exc.retryable, details=exc.details)
+        except StorageReadError as exc:
+            _fail("storage_error", str(exc), retryable=True)
+        if changed:
+            await self._notify_changed("resource", f"res:{changed}")
+        return response
 
     async def acquire_access(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict) or not str(data.get("resource_id") or "").strip():
@@ -408,18 +332,9 @@ class LocalComputeProvider:
     async def _publish_runtime_supply_locked(self) -> bool:
         cfg, specs, resources = await self._load_state_locked()
         saved_specs = deepcopy(specs)
-        prior_meta = extract_rows_strict(
-            await self.sdk.storage_query(record_id="state"), "Local supply projection")
-        prior_quota, _ = await self.store.load_quota(dict)
-        meta, quota = recompute_spec_admission(cfg, specs, resources)
-        # Compare the persisted projection, excluding observation timestamps.
-        if (without_time(prior_meta[0] if prior_meta else {}) == without_time(meta)
-            and without_time(prior_quota) == without_time(quota)
-            and {sid: without_time(row) for sid, row in saved_specs.items()}
-                == {sid: without_time(row) for sid, row in specs.items()}):
-            return False
-        await self.store.publish_supply(config=None, meta=meta, quota=quota, specs=specs)
-        return True
+        return await publish_changed(
+            self.store, saved_specs, specs, recompute_spec_admission(cfg, specs, resources),
+        )
 
     async def _managed_operation(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
         res_id = data.get("resource_id")

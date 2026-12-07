@@ -42,7 +42,7 @@ Core principles:
 
 ### Local managed Runner (development)
 
-Build the Provider-owned helper with `cargo build --locked --manifest-path src/provider_local/supervisor/Cargo.toml`.
+Build the Provider-owned helper with `cargo build --locked --manifest-path packages/provider-base/supervisor/Cargo.toml`.
 Configure its absolute path and the verified native act_runner binary in the Local Provider settings, not in Cluster.
 Use an isolated deployment with Local enabled. Existing v2 runtime ledgers require a stopped, verified clean cutover; do not delete runtime data on startup.
 See [architecture](docs/架构设计.md) and [acceptance evidence](docs/cluster-refactor-acceptance.md).

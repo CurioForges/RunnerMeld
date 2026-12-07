@@ -5,11 +5,16 @@ import asyncio
 from pathlib import Path
 import subprocess
 import tempfile
+import uuid
 
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, RunnerFact
 from runnermeld_provider_base.runner import gitea_runner
 
 from .runtime import HostRuntime
+
+
+def reservation_identity(spec: dict) -> tuple[str, str]:
+    return f"loc-{uuid.uuid4().hex}", spec.get("host", "localhost")
 
 
 def runtime_root(config: dict) -> Path:

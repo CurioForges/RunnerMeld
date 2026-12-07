@@ -125,7 +125,7 @@ Windows Local Provider 已实现 `runner_contract=1`，仅在匹配本机平台�
 
 ```sh
 cargo build --locked --manifest-path src/cluster/Cargo.toml
-cargo build --locked --manifest-path src/provider_local/supervisor/Cargo.toml
+cargo build --locked --manifest-path packages/provider-base/supervisor/Cargo.toml
 ```
 
 公共参数：`--gitea <Gitea 二进制> --runner <act_runner 二进制> --kernel <Kernel 二进制> --cluster <Cluster 二进制> --supervisor <Local supervisor 二进制> --sdk-python <Python SDK wheel> --work-root <独立已建临时父目录> --real-local-provider-src src`。在 Windows 给二进制路径加 `.exe`。

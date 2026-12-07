@@ -196,6 +196,39 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
                 host.register.assert_called_once()
                 host.spawn.assert_called_once()
 
+    async def test_reservation_replay_repairs_partial_projection_without_reallocating(self):
+        with TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "binary"
+            binary.touch()
+            await self.provider.set_config({"values": {
+                "runner_binary": str(binary), "runner_supervisor": str(binary),
+            }})
+            sid = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]["spec_id"]
+            data = {"runner_contract": 1, "operation_id": "reserve-after-interrupt",
+                    "client_ref": "one-owner", "spec_id": sid}
+            persist = self.sdk.storage_insert
+
+            async def fail_before_projection(record_id, category, value, upsert=True):
+                if record_id == "current":
+                    raise RuntimeError("lost projection")
+                return await persist(record_id, category, value, upsert)
+
+            with patch.object(self.sdk, "storage_insert", side_effect=fail_before_projection):
+                with self.assertRaisesRegex(RuntimeError, "lost projection"):
+                    await self.provider.create_resource(data)
+            records = await self.provider.store.load_resources()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 0)
+
+            with patch.object(self.provider, "_notify_changed", AsyncMock()) as notify:
+                retried = await self.provider.create_resource(data)
+                self.assertEqual(retried["resource_id"], next(iter(records)))
+                self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 1)
+                self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"][0]["active"], 1)
+                await self.provider.create_resource(data)
+                notify.assert_awaited_once_with("resource", f"res:{retried['resource_id']}")
+            self.assertEqual(len(await self.provider.store.load_resources()), 1)
+
     async def test_auto_detects_local_host_and_enforces_slot_capacity(self):
         self.assertEqual(self.sdk.store["state"]["data"]["status"], "ready")
         specs = {k.removeprefix("spec:"): v["data"] for k, v in self.sdk.store.items() if k.startswith("spec:")}

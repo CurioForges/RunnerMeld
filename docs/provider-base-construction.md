@@ -55,3 +55,19 @@ python -m runnermeld_provider_base.runner_environment --help
 - 无主机文件的异步适配测试覆盖：注册延迟、启动回执丢失后不再次启动、停止请求丢回执后用同 ID 恢复、已退出但资源未释放时继续占用、释放回执丢失后可安全重放、身份清理晚于资源关账。定向 Python 32 个测试、336 个子测试通过；独立 wheel 构建并核对了新增公共模块，未打入 Local 适配器。
 - 第二批实链：Windows x64 与 Linux x64 (WSL) 均通过普通 T23 和带 Cluster/Local 双进程重启、释放回执丢失注入的 T23；每次四个 Allocation 全部关闭。重启用的故障注入包装器捕获真实 SDK 注册回调，保留信封鉴权。
 - 新版独立 wheel 已在干净环境离线安装，pip check 及生命周期、准入模块导入通过，无需安装 Local 适配器。
+
+## 第三批：资源预留、供给投影与独立宿主制品
+
+- `reservation.reserve_resource` 统一处理预留身份、幂等回放、准入、资源记录和供给发布。厂商提供稳定标识，不在 `create_resource` 阶段启动 Runner 或调用外部资源。资源行已落库但投影中断时，重放修复投影并沿用原资源；无变化的重放不发布。
+- `publication.project_supply` 从权威资源行计算占用、预留、规格状态和共享池。适配器提供额度/阶段、池边界和运行能力等事实；没有阶段事实的规格阻断，不猜测云额度。Local 已接入；其他厂商的额度采集和控制未修改。
+- supervisor 源代码原样迁到 `packages/provider-base/supervisor`，二进制名和原生信号/见证契约未改。Python wheel 保持纯 Python；宿主 ZIP 单独构建，包含同源环境准备脚本、独立校验入口、原生 supervisor、许可证和平台/哈希清单，不依赖 Kernel 或 Atelier SDK。act_runner、注册凭证和 CI 业务依赖不装入这个 ZIP；既有 v2 工具离线包仍单独分发。
+- 从可信渠道取得 ZIP 和预期 SHA-256，先校验归档，再解压到受控目录。ZIP 的内部清单用于检查解压后的文件完整性，不替代可信渠道的归档校验。Unix 解包须保留 supervisor 的可执行位（例如 `unzip`）。以下命令应在要构建的原生 Windows/Linux 目标上执行：
+
+```sh
+python packages/provider-base/build_host.py dist --offline
+# 解压并校验后，从独立目录运行（替换操作系统参数）
+python -I /path/to/extracted/host_bundle.py
+python -I /path/to/extracted/runner_environment.py prepare linux x64 /path/to/isolated-work
+```
+
+Local 继续通过现有 `runner_supervisor` 配置引用解压后的 helper；运行环境的受控执行入口不变。不把未验的 ARM64 或 macOS 当作已交付目标。

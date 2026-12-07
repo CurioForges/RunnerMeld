@@ -11,19 +11,12 @@ import os
 import platform
 from pathlib import Path
 from copy import deepcopy
-from datetime import datetime, timezone
 from typing import Any
+
+from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, project_supply, utc_now
 
 
 PROVIDER_ID = "provider_local"
-
-ACTIVE_RESOURCE_STATES = frozenset({"creating", "starting", "ready", "stopping", "releasing", "uncertain"})
-TERMINAL_RESOURCE_STATES = frozenset({"released", "failed"})
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
 
 def detect_local_platform() -> tuple[str, str, int]:
     sys_name = platform.system().lower()
@@ -230,24 +223,13 @@ def recompute_spec_admission(
     specs: dict[str, dict[str, Any]],
     resources: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    now = utc_now()
-    active_by_spec: dict[str, int] = {sid: 0 for sid in specs}
-    for res in resources.values():
-        if res.get("state") in ACTIVE_RESOURCE_STATES:
-            sid = res.get("spec_id")
-            if sid in active_by_spec:
-                active_by_spec[sid] += 1
-
     host_os, host_arch, _ = detect_local_platform()
     managed_ready = host_os in {"windows", "linux"} and all(
         bool(cfg.get(key)) and Path(cfg[key]).is_absolute() and Path(cfg[key]).is_file()
         for key in ("runner_binary", "runner_supervisor")
     )
 
-    any_allocatable = False
-    for sid, spec in specs.items():
-        spec["active_count"] = active_by_spec.get(sid, 0)
-        spec["updated_at"] = now
+    for spec in specs.values():
         capabilities = spec.setdefault("capabilities", {})
         if (managed_ready and spec.get("host") in {"localhost", "127.0.0.1"}
                 and (spec.get("os"), spec.get("arch")) == (host_os, host_arch)):
@@ -255,61 +237,11 @@ def recompute_spec_admission(
         else:
             capabilities.pop("runner_lifecycle_version", None)
 
-        if not cfg.get("enabled", True):
-            spec["supply_stage"] = "blocked"
-            spec["allocatable"] = False
-            spec["allocatable_reason"] = "provider_disabled"
-        elif not spec.get("enabled", True):
-            spec["supply_stage"] = "blocked"
-            spec["allocatable"] = False
-            spec["allocatable_reason"] = "spec_disabled"
-        else:
-            spec["supply_stage"] = "healthy"
-            spec["allocatable"] = True
-            spec["allocatable_reason"] = None
-            any_allocatable = True
-
-    if not cfg.get("enabled", True):
-        provider_status = "disabled"
-        status_reason = "本机算力池开关已关闭"
-    elif any_allocatable:
-        provider_status = "ready"
-        status_reason = None
-    else:
-        provider_status = "degraded"
-        status_reason = "所有节点规格均已停用"
-
-    spec_ids = sorted(specs.keys())
-    reserved = sum(1 for r in resources.values() if r.get("spec_id") in specs and r.get("state") in ("creating", "starting"))
-    active = sum(
-        1 for r in resources.values() if r.get("spec_id") in specs and r.get("state") in ("ready", "stopping", "releasing", "uncertain")
+    meta = project_supply(
+        cfg, specs, resources, provider_id=PROVIDER_ID,
+        pools=[{"pool_id": "local-slots", "name": "本机共享并发槽",
+                "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": specs.keys()}],
+        stages={sid: ("healthy", None) for sid in specs},
+        status_reasons={"disabled": "本机算力池开关已关闭", "degraded": "所有节点规格均已停用"},
     )
-    max_slots = max(1, int(cfg.get("max_concurrent_slots", 4)))
-    shared_pools = (
-        [
-            {
-                "pool_id": "local-slots",
-                "name": "本机共享并发槽",
-                "limit": max_slots,
-                "active": active,
-                "reserved": reserved,
-                "spec_ids": spec_ids,
-            }
-        ]
-        if spec_ids
-        else []
-    )
-    for spec in specs.values():
-        spec["pool_id"] = "local-slots" if spec_ids else None
-
-    meta = {
-        "provider_id": PROVIDER_ID,
-        "display_name": cfg["display_name"],
-        "enabled": bool(cfg["enabled"]),
-        "status": provider_status,
-        "status_reason": status_reason,
-        "shared_pools": shared_pools,
-        "updated_at": now,
-    }
-    quota = build_local_quota(specs, resources)
-    return meta, quota
+    return meta, build_local_quota(specs, resources)
