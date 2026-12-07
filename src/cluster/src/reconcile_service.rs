@@ -14,7 +14,7 @@ use crate::daemon_manager::{
 };
 use crate::gitea_client::{
     delete_gitea_runner_if_exists, list_gitea_actions_jobs, list_gitea_runners,
-    pause_gitea_runner, resume_gitea_runner, GiteaRunner,
+    pause_gitea_runner, resume_gitea_runner, GiteaActionJob, GiteaRunner,
 };
 use crate::management::{ExternalRegistrationMode, ExternalRegistrationOutcome};
 use crate::reconciler::{
@@ -75,6 +75,53 @@ pub(crate) fn parse_active_providers_from_runtime(rt: &Value) -> Result<Vec<Stri
     }
 }
 
+fn parse_shared_pools(
+    meta: &Value,
+) -> Result<(Vec<SharedPoolSnapshot>, HashMap<String, String>), String> {
+    let Some(raw) = meta.get("shared_pools") else {
+        return Ok((Vec::new(), HashMap::new()));
+    };
+    let pools: Vec<SharedPoolSnapshot> = serde_json::from_value(raw.clone())
+        .map_err(|err| format!("invalid shared_pools: {err}"))?;
+    let mut ids = HashSet::new();
+    let mut membership = HashMap::new();
+    for pool in &pools {
+        if pool.pool_id.trim().is_empty() || !ids.insert(&pool.pool_id) {
+            return Err("empty or duplicate shared pool ID".into());
+        }
+        for spec in &pool.spec_ids {
+            if spec.trim().is_empty() || membership.insert(spec.clone(), pool.pool_id.clone()).is_some() {
+                return Err(format!("empty or ambiguous shared pool membership: {spec}"));
+            }
+        }
+    }
+    Ok((pools, membership))
+}
+
+/// Status-filtered lists are read separately. Reject visible pagination drift rather
+/// than mistaking the same job for both pending demand and an active assignment.
+fn validate_gitea_capacity_snapshot(
+    queued: &[GiteaActionJob],
+    running: &[GiteaActionJob],
+    runners: &[GiteaRunner],
+) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    if runners.iter().any(|r| r.id == 0 || r.name.trim().is_empty() || !names.insert(r.name.as_str())) {
+        return Err("empty or ambiguous runner identity".into());
+    }
+    if queued.iter().any(|j| j.id == 0 || j.status != "queued" || !ids.insert(j.id)) {
+        return Err("queued jobs snapshot is inconsistent".into());
+    }
+    if running.iter().any(|j| {
+        j.id == 0 || j.status != "in_progress" || !ids.insert(j.id)
+            || !j.runner_name.as_deref().is_some_and(|name| names.contains(name))
+    }) {
+        return Err("in_progress jobs snapshot is inconsistent or missing a runner identity".into());
+    }
+    Ok(())
+}
+
 /// Strictly parses a provider's spec query response; rejects malformed/truncated payloads
 /// so a read/parse error can never be mistaken for "all specs deleted" (R01).
 pub(crate) fn parse_provider_specs(
@@ -96,6 +143,7 @@ pub(crate) fn parse_provider_specs(
         return Err(format!("厂商 {pid} 的 spec 查询结果被截断，拒绝基于不完整快照对账"));
     }
     let mut out = Vec::with_capacity(raw_arr.len());
+    let mut seen = HashSet::new();
     for item in raw_arr {
         let spec = item.get("data").filter(|d| d.is_object()).unwrap_or(item);
         let sid = spec
@@ -111,11 +159,15 @@ pub(crate) fn parse_provider_specs(
             .and_then(|h| h.get("gpu"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let pool_id = spec
-            .get("pool_id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| spec_to_pool.get(sid).cloned());
+        if !seen.insert(sid) {
+            return Err(format!("厂商 {pid} 有重复规格 {sid}"));
+        }
+        let pool_id = spec_to_pool.get(sid);
+        if let Some(declared_pool) = spec.get("pool_id").filter(|v| !v.is_null()) {
+            if pool_id.map(String::as_str) != declared_pool.as_str() || !declared_pool.is_string() {
+                return Err(format!("厂商 {pid} 的规格 {sid} 与共享池成员列表不一致"));
+            }
+        }
         out.push((
             (pid.to_string(), sid.to_string()),
             SpecSupply {
@@ -139,9 +191,12 @@ pub(crate) fn parse_provider_specs(
                     .map(ToString::to_string),
                 capacity: spec.get("capacity").and_then(Value::as_u64).unwrap_or(0) as usize,
                 active_count: spec.get("active_count").and_then(Value::as_u64).unwrap_or(0) as usize,
-                pool_id,
+                pool_id: pool_id.cloned(),
             },
         ));
+    }
+    if spec_to_pool.keys().any(|sid| !seen.contains(sid.as_str())) {
+        return Err(format!("厂商 {pid} 的共享池包含未知规格"));
     }
     Ok(out)
 }
@@ -295,15 +350,11 @@ impl ClusterService {
                         display_name = dn.trim().to_string();
                     }
                 }
-                if let Some(arr) = m.get("shared_pools").and_then(Value::as_array) {
-                    for pval in arr {
-                        if let Ok(pool) = serde_json::from_value::<SharedPoolSnapshot>(pval.clone()) {
-                            for s in &pool.spec_ids {
-                                spec_to_pool.insert(s.clone(), pool.pool_id.clone());
-                            }
-                            shared_pools.insert((pid.clone(), pool.pool_id.clone()), pool);
-                        }
-                    }
+                let (pools, membership) = parse_shared_pools(m)
+                    .map_err(|e| fail("invalid_supply_snapshot", format!("{pid}: {e}"), true))?;
+                spec_to_pool = membership;
+                for pool in pools {
+                    shared_pools.insert((pid.clone(), pool.pool_id.clone()), pool);
                 }
             }
 
@@ -503,14 +554,20 @@ impl ClusterService {
                 let r_res = list_gitea_runners(&gitea_url, admin_tok).await;
                 match (q_res, p_res, r_res) {
                     (Ok(queued_jobs), Ok(in_progress_jobs), Ok(gitea_runners)) => {
-                        self.reconcile_cloud_allocations_with_gitea(
-                            &gitea_url,
-                            admin_tok,
-                            &in_progress_jobs,
-                            &gitea_runners,
-                        )
-                        .await;
-                        Some((queued_jobs, in_progress_jobs, gitea_runners))
+                        if let Err(err) = validate_gitea_capacity_snapshot(&queued_jobs, &in_progress_jobs, &gitea_runners) {
+                            incomplete_actions.push("gitea_authority_snapshot_failed".to_string());
+                            let _ = self.sdk.log("WARN", &err, json!({})).await;
+                            None
+                        } else {
+                            self.reconcile_cloud_allocations_with_gitea(
+                                &gitea_url,
+                                admin_tok,
+                                &in_progress_jobs,
+                                &gitea_runners,
+                            )
+                            .await;
+                            Some((queued_jobs, in_progress_jobs, gitea_runners))
+                        }
                     }
                     (q_r, p_r, r_r) => {
                         let err_msg = format!(
@@ -532,11 +589,11 @@ impl ClusterService {
                     }
                 }
             } else {
+                if native_mode {
+                    incomplete_actions.push("gitea_configuration_missing".to_string());
+                }
                 None
             };
-            let gitea_snapshot_failed = incomplete_actions
-                .iter()
-                .any(|a| a == "gitea_authority_snapshot_failed");
 
             // Phase 3b: Re-read authoritative `store_cluster`, commit creations/registrations/deletions/states,
             // run global capacity solver (A01), execute unified on-demand local/cloud delta, sync daemons
@@ -950,7 +1007,9 @@ impl ClusterService {
                     // Re-verify none of the paused local runners picked up a job in the race window!
                     if !paused_rids.is_empty() {
                         match list_gitea_actions_jobs(&cfg_snap.gitea_url, &admin_tok, Some("in_progress")).await {
-                            Ok(in_prog) => {
+                            Ok(in_prog) if in_prog.iter().all(|j| {
+                                j.status == "in_progress" && j.runner_name.is_some()
+                            }) => {
                                 let busy_names: HashSet<&str> = in_prog
                                     .iter()
                                     .filter_map(|j| j.runner_name.as_deref())
@@ -963,9 +1022,11 @@ impl ClusterService {
                                     }
                                 }
                             }
-                            Err(err) => {
+                            ret => {
                                 incomplete_actions.push("reverify_local_pause_failed".to_string());
-                                let _ = self.sdk.log("WARN", &err, json!({})).await;
+                                if let Err(err) = ret {
+                                    let _ = self.sdk.log("WARN", &err, json!({})).await;
+                                }
                                 // Conservative: keep running if re-verification failed!
                                 for (rid, _) in paused_rids {
                                     if let Some(ref mut keep) = desired_local_rids {
@@ -977,26 +1038,13 @@ impl ClusterService {
                     }
                 }
 
-                if native_mode {
+                if native_mode && desired_local_rids.is_some() {
                     let mut rt = self.runtime.lock().await;
                     let runner_list: Vec<_> = runners
                         .values()
                         .map(|r| {
-                            let should_run = if r.provider_id != "provider_local" {
-                                false
-                            } else if let Some(ref keep) = desired_local_rids {
-                                keep.contains(&r.runner_id)
-                            } else if gitea_snapshot_failed {
-                                // Conservative on Gitea API outage: preserve currently running daemons
-                                rt.daemons.is_running(&r.runner_id)
-                                    || r.active_allocation_id.is_some()
-                                    || r.daemon_state == "online_busy"
-                            } else {
-                                matches!(
-                                    r.daemon_state.as_str(),
-                                    "online_idle" | "online_busy" | "starting" | "draining"
-                                )
-                            };
+                            let should_run = r.provider_id == "provider_local"
+                                && desired_local_rids.as_ref().is_some_and(|keep| keep.contains(&r.runner_id));
                             (r.runner_id.clone(), r.labels.clone(), r.os.clone(), r.arch.clone(), should_run)
                         })
                         .collect();
@@ -1031,7 +1079,7 @@ impl ClusterService {
                             }
                         }
                     }
-                } else {
+                } else if !native_mode {
                     self.runtime.lock().await.daemons.stop_all().await;
                 }
 
@@ -1569,6 +1617,52 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+    }
+
+    #[test]
+    fn shared_pool_membership_is_not_last_writer_wins() {
+        let pool = json!({"pool_id":"a", "limit":1, "active":0, "reserved":0, "spec_ids":["x"]});
+        let mut other = pool.clone();
+        other["pool_id"] = json!("b");
+        assert!(parse_shared_pools(&json!({"shared_pools":[pool.clone(), other]})).is_err());
+        assert!(parse_shared_pools(&json!({"shared_pools":[pool.clone(), {}]})).is_err());
+        assert!(parse_shared_pools(&json!({"shared_pools":null})).is_err());
+        let (_, membership) = parse_shared_pools(&json!({"shared_pools":[pool]})).unwrap();
+        for rows in [
+            json!({"records":[]}),
+            json!({"records":[{"spec_id":"x","pool_id":"b"}]}),
+            json!({"records":[{"spec_id":"x"},{"spec_id":"x"}]}),
+        ] {
+            assert!(parse_provider_specs("p", "P", true, &membership, &rows).is_err());
+        }
+        let rows = json!({"records":[{"spec_id":"x","pool_id":"a"}]});
+        let specs = parse_provider_specs("p", "P", true, &membership, &rows).unwrap();
+        assert_eq!(specs[0].1.pool_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn inconsistent_gitea_views_do_not_feed_the_capacity_solver() {
+        let queued = GiteaActionJob {
+            id: 1, status: "queued".into(), runner_name: None, name: String::new(),
+            labels: vec!["linux".into()], owner: String::new(), repo_full_name: String::new(),
+        };
+        let mut running = GiteaActionJob {
+            id: 2, status: "in_progress".into(),
+            runner_name: Some("runner-a".into()), ..queued.clone()
+        };
+        let runner = GiteaRunner {
+            id: 3, busy: true, name: "runner-a".into(), status: "online".into(), disabled: false,
+        };
+        let q = std::slice::from_ref(&queued);
+        let r = std::slice::from_ref(&runner);
+        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), r).is_ok());
+        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), &[]).is_err());
+        assert!(validate_gitea_capacity_snapshot(q, &[], &[runner.clone(), runner.clone()]).is_err());
+        running.id = queued.id;
+        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), r).is_err());
+        running.id = 2;
+        running.runner_name = None;
+        assert!(validate_gitea_capacity_snapshot(q, &[running], r).is_err());
     }
 
     #[tokio::test]
