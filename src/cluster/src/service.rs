@@ -25,6 +25,7 @@ use std::{
 };
 use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    oneshot,
     Mutex, Notify,
 };
 
@@ -123,6 +124,25 @@ pub enum OpDedupLookup {
     Conflict,
 }
 
+type ReconcileResult = Result<Value, DomainExecutionFailed>;
+
+#[derive(Default)]
+struct ReconcileWaiters(std::sync::Mutex<Vec<oneshot::Sender<ReconcileResult>>>);
+
+impl ReconcileWaiters {
+    fn subscribe(&self) -> oneshot::Receiver<ReconcileResult> {
+        let (tx, rx) = oneshot::channel();
+        let mut pending = self.0.lock().expect("reconcile waiter lock");
+        pending.retain(|waiter| !waiter.is_closed());
+        pending.push(tx);
+        rx
+    }
+
+    fn begin_pass(&self) -> Vec<oneshot::Sender<ReconcileResult>> {
+        std::mem::take(&mut *self.0.lock().expect("reconcile waiter lock"))
+    }
+}
+
 pub struct ClusterService {
     pub sdk: AtelierDomain,
     pub runtime: Mutex<ClusterRuntime>,
@@ -130,6 +150,7 @@ pub struct ClusterService {
     pub state_lock: Mutex<()>,
     pub reconcile_lock: Mutex<()>,
     pub reconcile_dirty: AtomicBool,
+    reconcile_waiters: ReconcileWaiters,
     /// Explicitly tracks an `accepted` reconcile intent whose fast retries exhausted (R13/FI-18).
     pub reconcile_unconverged: AtomicBool,
     pub reconcile_wakeup: Notify,
@@ -150,6 +171,7 @@ impl ClusterService {
                 state_lock: Mutex::new(()),
                 reconcile_lock: Mutex::new(()),
                 reconcile_dirty: AtomicBool::new(false),
+                reconcile_waiters: ReconcileWaiters::default(),
                 reconcile_unconverged: AtomicBool::new(false),
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
@@ -165,6 +187,12 @@ impl ClusterService {
         self.reconcile_wakeup.notify_one();
     }
 
+    pub async fn request_reconcile_result(&self) -> ReconcileResult {
+        let rx = self.reconcile_waiters.subscribe();
+        self.request_reconcile();
+        rx.await.unwrap_or_else(|_| Err(fail("worker_stopped", "协调工作线程已停止", true)))
+    }
+
     /// Pure event-driven serial reconcile worker: sleeps on `Notify` until woken.
     /// If a reconcile pass fails transiently, retains dirty intent and applies bounded backoff
     /// so an `accepted` reconcile intent is never silently dropped (fixes R03/R04).
@@ -174,7 +202,13 @@ impl ClusterService {
             self.reconcile_wakeup.notified().await;
             let mut consecutive_failures = 0usize;
             while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
-                let outcome = match self.run_reconcile().await {
+                let callers = self.reconcile_waiters.begin_pass();
+                let result = self.run_reconcile().await;
+                for caller in callers {
+                    let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));
+                    let _ = caller.send(reply);
+                }
+                let outcome = match result {
                     Ok(val) if val.get("reconciled").and_then(Value::as_bool) == Some(true) => Ok(()),
                     Ok(val) => {
                         let incomplete = val
@@ -530,36 +564,6 @@ impl ClusterService {
         }
     }
 
-    /// Records an `in_progress` idempotency marker BEFORE executing external side effects (R08).
-    pub async fn mark_op_in_progress(
-        &self,
-        op_id: &str,
-        action: &str,
-        fingerprint: &str,
-        metadata: &Value,
-    ) -> Result<(), DomainExecutionFailed> {
-        if op_id.is_empty() {
-            return Ok(());
-        }
-        self.sdk
-            .storage_insert(
-                &format!("op:{op_id}"),
-                "op_dedup",
-                json!({
-                    "operation_id": op_id,
-                    "action": action,
-                    "fingerprint": fingerprint,
-                    "status": "in_progress",
-                    "metadata": metadata,
-                    "updated_at": now_iso(),
-                }),
-                true,
-            )
-            .await
-            .map_err(|e| fail("storage_error", format!("写入进行中幂等记录 op:{op_id} 失败: {e}"), true))?;
-        Ok(())
-    }
-
     /// Persists the final `completed` idempotency result directly to `store_cluster` (R08).
     pub async fn record_op_completed(
         &self,
@@ -859,5 +863,29 @@ mod tests {
         assert!(parse_rows_strict::<RunnerRecord>(&bad_runner, "runners", true).is_err());
         let bad_cfg = json!({"records": [{"data": {"reconcile_interval_seconds": "not_a_number"}}]});
         assert!(parse_rows_strict::<ClusterConfig>(&bad_cfg, "config", false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reconcile_waiter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pass_serves_existing_callers_and_timeout_does_not_drop_other_callers() {
+        let waiters = ReconcileWaiters::default();
+        let expired = waiters.subscribe();
+        let first = waiters.subscribe();
+        let active_pass = waiters.begin_pass();
+        let arriving_during_pass = waiters.subscribe();
+        drop(expired);
+        assert_eq!(active_pass.len(), 2);
+        for tx in active_pass {
+            let _ = tx.send(Ok(json!({"round": 1})));
+        }
+        assert_eq!(first.await.unwrap().unwrap()["round"], 1);
+        let mut next_pass = waiters.begin_pass();
+        assert_eq!(next_pass.len(), 1);
+        assert!(next_pass.pop().unwrap().send(Ok(json!({"round": 2}))).is_ok());
+        assert_eq!(arriving_during_pass.await.unwrap().unwrap()["round"], 2);
     }
 }

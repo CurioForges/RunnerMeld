@@ -1,15 +1,12 @@
-//! Cluster configuration and logical runner CRUD handlers.
+//! Cluster configuration, event ingress, and native registration lifecycle.
 //!
 //! Directly reads and writes authoritative `store_cluster` records under `state_lock`
 //! with zero resident in-memory business replicas (eliminates R07 memory/storage drift)
 //! and supports `in_progress` idempotency reconciliation for external side effects (R08).
 
 use crate::daemon_manager::{inspect_local_runner_identity, LocalRunnerIdentity};
-use crate::reconciler::{
-    normalize_arch, normalize_os, parse_runner_index, redacted_config_json, validate_config_update,
-    ClusterConfig, RunnerRecord,
-};
-use crate::service::{extract_rows_strict, fail, now_iso, ClusterService, OpDedupLookup};
+use crate::reconciler::{redacted_config_json, validate_config_update, ClusterConfig};
+use crate::service::{fail, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
@@ -18,15 +15,11 @@ use sha2::Sha256;
 /// Entry-point mode for the unified external Runner registration lifecycle (R11/R12/R13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalRegistrationMode {
-    /// Brand-new manual `register_runner` (`op_dedup` miss): rejects any existing `.runner`
-    /// as `Conflict`, proceeds directly when `.runner` is absent.
-    ManualFresh,
     /// Brand-new auto-derived `to_create`: reuses a verified matching `.runner` (crash recovery
     /// between `register_native` and `persist_runner`), rejects any mismatched `.runner` as
     /// `Conflict`, and proceeds when `.runner` is absent.
     AutoCreate,
-    /// Resuming an interrupted manual `in_progress` op OR retrying an existing unfinished
-    /// `to_register` runner: reuses a verified matching `.runner`, rejects any mismatched
+    /// Retrying an existing unfinished `to_register` runner: reuses a verified matching `.runner`, rejects any mismatched
     /// `.runner` as `Conflict`, and when `.runner` is absent MUST positively confirm remote
     /// absence via Gitea API (`ConfirmedAbsent` / `Conflict` / `Indeterminate`).
     ResumeOrRetry,
@@ -63,11 +56,7 @@ pub(crate) fn decide_external_registration_with_mode(
     remote_lookup: Option<Result<&[String], &str>>,
 ) -> ExternalRegistrationDecision {
     if let Some(local) = local_identity {
-        let allow_reuse = matches!(
-            mode,
-            ExternalRegistrationMode::AutoCreate | ExternalRegistrationMode::ResumeOrRetry
-        );
-        if allow_reuse && local.matches_target(expected_gitea_url, expected_name) {
+        if local.matches_target(expected_gitea_url, expected_name) {
             return ExternalRegistrationDecision::ConfirmedLocalMatch;
         }
         return ExternalRegistrationDecision::Conflict(format!(
@@ -113,7 +102,7 @@ pub(crate) fn decide_external_registration(
     let mode = if resuming_in_progress {
         ExternalRegistrationMode::ResumeOrRetry
     } else {
-        ExternalRegistrationMode::ManualFresh
+        ExternalRegistrationMode::AutoCreate
     };
     decide_external_registration_with_mode(
         mode,
@@ -156,8 +145,7 @@ pub(crate) fn verify_gitea_webhook_signature(secret: &str, raw_body: &[u8], sign
 }
 
 impl ClusterService {
-    /// Single unified external native Runner registration lifecycle shared by ALL registration
-    /// entry points: manual `register_runner`, auto `to_create`, and auto `to_register`.
+    /// Unified external native Runner registration for first attempts and recovery.
     ///
     /// Caller MUST hold `self.state_lock`, enforcing identical concurrency serialization,
     /// `pending_cleanup` lifecycle mutex, full local `.runner` identity validation, and R11
@@ -212,7 +200,7 @@ impl ClusterService {
             ExternalRegistrationDecision::ConfirmedAbsent => {
                 if registration_token.trim().is_empty() {
                     return Ok(ExternalRegistrationOutcome::MissingToken(
-                        "请在 Cluster 设置中配置默认 Gitea 注册令牌，或在注册请求中提供注册令牌".to_string(),
+                        "请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string(),
                     ));
                 }
                 let rt = self.runtime.lock().await;
@@ -330,17 +318,16 @@ impl ClusterService {
             }
 
             let current_cfg = self.load_config().await?;
-            let prev_mode = current_cfg.runner_mode.clone();
             let next_cfg = validate_config_update(&current_cfg, values)
                 .map_err(|e| fail("invalid_request", e, false))?;
-            let mode_changed = prev_mode != next_cfg.runner_mode;
+            let runtime_changed = serde_json::to_value(&current_cfg).ok() != serde_json::to_value(&next_cfg).ok();
 
             self.persist_config(&next_cfg).await?;
 
             // R13/FI-24: Trigger convergence immediately once config is durably committed,
             // BEFORE writing op_dedup completion, so an op_dedup write failure never drops
             // convergence for an already-committed config change.
-            if mode_changed {
+            if runtime_changed {
                 self.request_reconcile();
             }
 
@@ -362,386 +349,6 @@ impl ClusterService {
 
         self.notify_changed("cluster_meta", Some("state")).await;
         Ok(result)
-    }
-
-    pub async fn register_runner(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
-        let op_id = data.get("operation_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let provider_id = data.get("provider_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let spec_id = data.get("spec_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let explicit_token = data
-            .get("registration_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let fp = canonical_fingerprint(&json!({
-            "provider_id": provider_id,
-            "spec_id": spec_id,
-            "labels": data.get("labels"),
-            "runners": data.get("runners"),
-            "admin_enabled": data.get("admin_enabled"),
-        }));
-
-        if !provider_id.starts_with("provider_") || spec_id.is_empty() {
-            return Err(fail("invalid_request", "必须指定合法的 provider_id 与 spec_id", false));
-        }
-
-        // Verify target spec exists in authoritative store_provider_<id>
-        let spec_check = self
-            .sdk
-            .storage_query(json!({ "domain": provider_id, "record_id": format!("spec:{spec_id}"), "limit": 1 }))
-            .await
-            .map_err(|e| fail("provider_unavailable", e.to_string(), true))?;
-        let spec_rows = extract_rows_strict(&spec_check, &format!("register_runner spec check({provider_id}/{spec_id})"), false)
-            .map_err(|e| fail("storage_error", e, true))?;
-        if spec_rows.is_empty() {
-            return Err(fail(
-                "not_found",
-                format!("厂商 '{provider_id}' 中不存在规格 '{spec_id}'"),
-                false,
-            ));
-        }
-
-        let labels: Vec<String> = data
-            .get("labels")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if labels.is_empty() {
-            return Err(fail("invalid_request", "至少需要提供一个 Gitea 标签", false));
-        }
-
-        let raw_runners = data
-            .get("runners")
-            .and_then(Value::as_array)
-            .ok_or_else(|| fail("invalid_request", "runners 必须为非空数组", false))?;
-        if raw_runners.is_empty() {
-            return Err(fail("invalid_request", "runners 不能为空", false));
-        }
-        let admin_enabled = data.get("admin_enabled").and_then(Value::as_bool).unwrap_or(true);
-
-        let created_ids = {
-            let _guard = self.state_lock.lock().await;
-            let resuming_in_progress = match self.lookup_op_dedup(&op_id, "register_runner", &fp).await? {
-                OpDedupLookup::Hit(cached) => return Ok(cached),
-                OpDedupLookup::Conflict => {
-                    return Err(fail(
-                        "conflict",
-                        format!("operation_id '{op_id}' 已被用于不同的操作或参数载荷"),
-                        false,
-                    ));
-                }
-                OpDedupLookup::InProgress => true,
-                OpDedupLookup::Miss => false,
-            };
-
-            let cfg = self.load_config().await?;
-            let existing_runners = self.load_all_runners().await?;
-
-            let acquire_timeout = data
-                .get("acquire_timeout_seconds")
-                .and_then(Value::as_u64)
-                .unwrap_or(cfg.default_acquire_timeout_seconds);
-            let max_exec = data
-                .get("max_exec_seconds")
-                .and_then(Value::as_u64)
-                .unwrap_or(cfg.default_max_exec_seconds);
-
-            let mut to_insert = Vec::new();
-            let mut all_requested_ids = Vec::new();
-            for item in raw_runners {
-                let rid = item
-                    .get("runner_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if rid.is_empty() {
-                    return Err(fail("invalid_request", "每个 runner 必须包含非空 runner_id", false));
-                }
-                all_requested_ids.push(rid.clone());
-                if existing_runners.contains_key(&rid) {
-                    if resuming_in_progress {
-                        // Already persisted during an earlier interrupted attempt of the same operation_id:
-                        // converge without repeating external registration side effects (R08).
-                        continue;
-                    }
-                    return Err(fail("conflict", format!("逻辑 Runner '{rid}' 已存在"), false));
-                }
-                let display_name = item
-                    .get("display_name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&rid)
-                    .to_string();
-                to_insert.push(RunnerRecord {
-                    runner_id: rid.clone(),
-                    provider_id: provider_id.clone(),
-                    spec_id: spec_id.clone(),
-                    display_name,
-                    gitea_runner_name: format!("rm-{rid}"),
-                    labels: labels.clone(),
-                    admin_enabled,
-                    registration_state: "registered".to_string(),
-                    daemon_state: "offline".to_string(),
-                    matrix_state: "offline".to_string(),
-                    constrained_reason: None,
-                    os: normalize_os("", &spec_id),
-                    arch: normalize_arch("", &spec_id),
-                    index: parse_runner_index(&rid).unwrap_or(1),
-                    pool_id: None,
-                    managed: true,
-                    acquire_timeout_seconds: acquire_timeout,
-                    max_exec_seconds: max_exec,
-                    active_allocation_id: None,
-                    last_error: None,
-                    updated_at: now_iso(),
-                });
-            }
-
-            let native_mode = cfg.runner_mode == "native";
-            let effective_token = if !explicit_token.is_empty() {
-                explicit_token.clone()
-            } else {
-                cfg.default_registration_token.clone()
-            };
-            if native_mode && !resuming_in_progress && effective_token.is_empty() {
-                return Err(fail(
-                    "invalid_request",
-                    "native 模式需要提供 Gitea Runner 注册令牌（可在注册弹窗填写，或在 cluster 设置中配置默认注册令牌）",
-                    false,
-                ));
-            }
-
-            // Write `in_progress` marker BEFORE external registration side effects (R08).
-            if !resuming_in_progress {
-                self.mark_op_in_progress(
-                    &op_id,
-                    "register_runner",
-                    &fp,
-                    &json!({ "runner_ids": all_requested_ids }),
-                )
-                .await?;
-            }
-
-            let reg_mode = if resuming_in_progress {
-                ExternalRegistrationMode::ResumeOrRetry
-            } else {
-                ExternalRegistrationMode::ManualFresh
-            };
-
-            for rec in to_insert {
-                if native_mode {
-                    match self
-                        .ensure_external_runner_registered_locked(
-                            reg_mode,
-                            &cfg,
-                            &effective_token,
-                            &rec.runner_id,
-                            &rec.gitea_runner_name,
-                            &rec.labels,
-                        )
-                        .await?
-                    {
-                        ExternalRegistrationOutcome::Registered => {}
-                        ExternalRegistrationOutcome::CleanupPending(msg) => {
-                            return Err(fail("cleanup_pending", msg, true));
-                        }
-                        ExternalRegistrationOutcome::MissingToken(msg) => {
-                            return Err(fail("invalid_request", msg, false));
-                        }
-                        ExternalRegistrationOutcome::Conflict(msg) => {
-                            return Err(fail("conflict", msg, false));
-                        }
-                        ExternalRegistrationOutcome::Indeterminate(msg) => {
-                            return Err(fail("uncertain_external_state", msg, true));
-                        }
-                        ExternalRegistrationOutcome::RegisterFailed(msg) => {
-                            return Err(fail("provider_error", msg, false));
-                        }
-                    }
-                }
-                self.persist_runner_strict(&rec).await?;
-            }
-
-            let out = json!({ "registered": true, "runner_ids": all_requested_ids });
-            self.record_op_completed(&op_id, "register_runner", &fp, &out).await?;
-            all_requested_ids
-        };
-
-        self.request_reconcile();
-        self.notify_changed("runner", None).await;
-        Ok(json!({ "registered": true, "runner_ids": created_ids }))
-    }
-
-    pub async fn update_runner(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
-        let rid = data.get("runner_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        if rid.is_empty() {
-            return Err(fail("invalid_request", "update_runner 必须提供 runner_id", false));
-        }
-        if data.get("provider_id").is_some() || data.get("spec_id").is_some() {
-            return Err(fail("invalid_request", "逻辑 Runner 的 (provider_id, spec_id) 静态绑定不可更改", false));
-        }
-
-        let updated = {
-            let _guard = self.state_lock.lock().await;
-            let mut candidate = self
-                .load_runner(&rid)
-                .await?
-                .ok_or_else(|| fail("not_found", format!("未找到逻辑 Runner '{rid}'"), false))?;
-
-            if let Some(name) = data.get("display_name").and_then(Value::as_str).map(str::trim) {
-                if !name.is_empty() {
-                    candidate.display_name = name.to_string();
-                }
-            }
-            if let Some(arr) = data.get("labels").and_then(Value::as_array) {
-                let labels: Vec<String> = arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if labels.is_empty() {
-                    return Err(fail("invalid_request", "labels 不能为空", false));
-                }
-                candidate.labels = labels;
-            }
-            if let Some(t) = data.get("acquire_timeout_seconds").and_then(Value::as_u64) {
-                candidate.acquire_timeout_seconds = t;
-            }
-            if let Some(t) = data.get("max_exec_seconds").and_then(Value::as_u64) {
-                candidate.max_exec_seconds = t;
-            }
-            candidate.updated_at = now_iso();
-
-            self.persist_runner_strict(&candidate).await?;
-            candidate
-        };
-
-        self.notify_changed("runner", Some(&format!("runner:{rid}"))).await;
-        Ok(json!({ "updated": true, "runner": updated }))
-    }
-
-    pub async fn remove_runner(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
-        let rid = data.get("runner_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        if rid.is_empty() {
-            return Err(fail("invalid_request", "remove_runner 必须提供 runner_id", false));
-        }
-
-        let cleanup_cfg = {
-            let _guard = self.state_lock.lock().await;
-            let cfg = self.load_config().await?;
-            let rec = self
-                .load_runner(&rid)
-                .await?
-                .ok_or_else(|| fail("not_found", format!("未找到逻辑 Runner '{rid}'"), false))?;
-            if !matches!(rec.daemon_state.as_str(), "offline" | "offline_supply" | "error")
-                || rec.active_allocation_id.is_some()
-            {
-                return Err(fail(
-                    "conflict",
-                    format!("逻辑 Runner '{rid}' 当前处于 {}，请先停用排空后再移除", rec.daemon_state),
-                    false,
-                ));
-            }
-            // R17: Reuse the exact same durable external cleanup obligation path as auto scale-down.
-            self.retire_and_delete_runner_locked(&cfg.gitea_url, &rid, &rec.gitea_runner_name)
-                .await?;
-            (cfg.gitea_url, cfg.admin_api_token)
-        };
-
-        self.retry_pending_runner_cleanups(&cleanup_cfg.0, &cleanup_cfg.1).await;
-        self.notify_changed("runner", Some(&format!("runner:{rid}"))).await;
-        Ok(json!({ "removed": true, "runner_id": rid }))
-    }
-
-    /// Updates `admin_enabled` directly against `store_cluster` with explicit per-record commit semantics.
-    pub async fn set_runner_enabled(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
-        let Some(enabled) = data.get("enabled").and_then(Value::as_bool) else {
-            return Err(fail("invalid_request", "enabled 必须为布尔值", false));
-        };
-        let rid_opt = data.get("runner_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        let pid_opt = data.get("provider_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        let sid_opt = data.get("spec_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-
-        if rid_opt.is_none() && pid_opt.is_none() {
-            return Err(fail("invalid_request", "必须指定 runner_id 或 provider_id", false));
-        }
-
-        let (committed, partial_err) = {
-            let _guard = self.state_lock.lock().await;
-            let all = self.load_all_runners().await?;
-            let now = now_iso();
-            let mut candidates: Vec<RunnerRecord> = all
-                .into_values()
-                .filter(|rec| {
-                    if let Some(rid) = rid_opt {
-                        rec.runner_id == rid
-                    } else {
-                        let pid_match = pid_opt.map(|p| rec.provider_id == p).unwrap_or(true);
-                        let sid_match = sid_opt.map(|s| rec.spec_id == s).unwrap_or(true);
-                        pid_match && sid_match
-                    }
-                })
-                .map(|mut rec| {
-                    rec.admin_enabled = enabled;
-                    rec.updated_at = now.clone();
-                    rec
-                })
-                .collect();
-            candidates.sort_by(|a, b| a.runner_id.cmp(&b.runner_id));
-            if candidates.is_empty() {
-                return Err(fail("not_found", "未找到匹配的逻辑 Runner", false));
-            }
-
-            let mut committed = Vec::new();
-            let mut partial_err: Option<(String, String)> = None;
-            for candidate in candidates {
-                match self.persist_runner_strict(&candidate).await {
-                    Ok(()) => {
-                        committed.push(candidate.runner_id);
-                    }
-                    Err(err) => {
-                        let msg = err.0["error"]["message"]
-                            .as_str()
-                            .unwrap_or("storage_error")
-                            .to_string();
-                        partial_err = Some((candidate.runner_id, msg));
-                        break;
-                    }
-                }
-            }
-            (committed, partial_err)
-        };
-
-        if !committed.is_empty() {
-            self.request_reconcile();
-            self.notify_changed("runner", None).await;
-        }
-
-        if let Some((failed_rid, msg)) = partial_err {
-            return Err(DomainExecutionFailed(json!({
-                "error": {
-                    "code": "storage_error",
-                    "message": format!("更新逻辑 Runner '{failed_rid}' 失败: {msg}"),
-                    "retryable": true,
-                    "details": {
-                        "committed_runner_ids": committed,
-                        "failed_runner_id": failed_rid,
-                    }
-                }
-            })));
-        }
-
-        Ok(json!({ "updated": true, "enabled": enabled, "runner_ids": committed }))
     }
 }
 
@@ -767,13 +374,13 @@ mod tests {
             decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", Some(&valid_local), None),
             ExternalRegistrationDecision::ConfirmedLocalMatch
         );
-        // 2. Mismatched local .runner (different URL or non-resuming existing file) -> Conflict
+        // 2. Both registration paths must reject an identity from a different URL.
         assert!(matches!(
             decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", Some(&wrong_url_local), None),
             ExternalRegistrationDecision::Conflict(_)
         ));
         assert!(matches!(
-            decide_external_registration(false, "r1", "rm-r1", "https://git.a.test", Some(&valid_local), None),
+            decide_external_registration(false, "r1", "rm-r1", "https://git.a.test", Some(&wrong_url_local), None),
             ExternalRegistrationDecision::Conflict(_)
         ));
         // 3. Resuming without local .runner + missing admin credentials -> Indeterminate (NEVER register!)

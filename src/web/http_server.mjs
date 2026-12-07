@@ -208,56 +208,6 @@ export class WebHttpServer {
       return;
     }
 
-    // Cluster runner management commands
-    if (method === "POST" && path === "/api/cluster/runners") {
-      const body = await readJsonBody(req);
-      const out = await this.bridge.forwardCommand("cluster.register_runner", "RegisterRunner", body);
-      if (out.status === 200) {
-        this.broadcastInvalidate({ source: "cluster", reason: "runner_registered" });
-      }
-      sendJson(res, out.status, out.body);
-      return;
-    }
-
-    if (method === "POST" && path === "/api/cluster/runners/enabled") {
-      const body = await readJsonBody(req);
-      const out = await this.bridge.forwardCommand(
-        "cluster.set_runner_enabled",
-        "SetRunnerEnabled",
-        body
-      );
-      if (out.status === 200) {
-        this.broadcastInvalidate({ source: "cluster", reason: "runner_enabled" });
-      }
-      sendJson(res, out.status, out.body);
-      return;
-    }
-
-    const runnerMatch = path.match(/^\/api\/cluster\/runners\/([a-zA-Z0-9._-]+)$/);
-    if (method === "PATCH" && runnerMatch) {
-      const body = await readJsonBody(req);
-      const out = await this.bridge.forwardCommand("cluster.update_runner", "UpdateRunner", {
-        ...body,
-        runner_id: runnerMatch[1],
-      });
-      if (out.status === 200) {
-        this.broadcastInvalidate({ source: "cluster", reason: "runner_updated" });
-      }
-      sendJson(res, out.status, out.body);
-      return;
-    }
-
-    if (method === "DELETE" && runnerMatch) {
-      const out = await this.bridge.forwardCommand("cluster.remove_runner", "RemoveRunner", {
-        runner_id: runnerMatch[1],
-      });
-      if (out.status === 200) {
-        this.broadcastInvalidate({ source: "cluster", reason: "runner_removed" });
-      }
-      sendJson(res, out.status, out.body);
-      return;
-    }
-
     if (method === "POST" && path === "/api/cluster/reconcile") {
       const body = await readJsonBody(req);
       const out = await this.bridge.forwardCommand("cluster.reconcile", "ReconcileCluster", body, {

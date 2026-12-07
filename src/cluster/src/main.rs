@@ -77,37 +77,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let s = svc.clone();
-        domain.handler("register_runner", "Register 1..N logical runners bound to (provider_id, spec_id)", move |msg| {
-            let s = s.clone();
-            async move { s.register_runner(msg.data).await }
-        });
-    }
-    {
-        let s = svc.clone();
-        domain.handler("update_runner", "Update logical runner metadata or labels", move |msg| {
-            let s = s.clone();
-            async move { s.update_runner(msg.data).await }
-        });
-    }
-    {
-        let s = svc.clone();
-        domain.handler("remove_runner", "Remove an offline logical runner", move |msg| {
-            let s = s.clone();
-            async move { s.remove_runner(msg.data).await }
-        });
-    }
-    {
-        let s = svc.clone();
-        domain.handler("set_runner_enabled", "Update runner.admin_enabled and trigger reconciliation", move |msg| {
-            let s = s.clone();
-            async move { s.set_runner_enabled(msg.data).await }
-        });
-    }
-    {
-        let s = svc.clone();
         domain.handler("reconcile", "Reconcile runner availability directly from store_provider_*", move |_msg| {
             let s = s.clone();
-            async move { s.run_reconcile().await }
+            async move { s.request_reconcile_result().await }
         });
     }
     {
@@ -147,14 +119,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Pure event-driven serial reconcile worker (wakes only on Notify, zero polling; fixes R04).
-    {
-        let s = svc.clone();
-        tokio::spawn(async move {
-            s.run_reconcile_worker().await;
-        });
-    }
-
     let svc_start = svc.clone();
     let svc_close = svc.clone();
     let d_start = domain.clone();
@@ -162,6 +126,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run_with(
             move || async move {
                 svc_start.bootstrap().await?;
+                let worker = svc_start.clone();
+                tokio::spawn(async move { worker.run_reconcile_worker().await; });
                 let s_bg = svc_start.clone();
                 let d_bg = d_start.clone();
                 tokio::spawn(async move {

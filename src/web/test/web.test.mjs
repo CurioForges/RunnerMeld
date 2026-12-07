@@ -280,14 +280,23 @@ test("WebHttpServer serves sidebar-free CurioForge UI, stateless overview, setti
     const badBody = await badSave.json();
     assert.equal(badBody.error.code, "invalid_request");
 
-    // 6. Control commands forward cleanly to cluster and provider
-    const toggleRes = await fetch(`${base}/api/cluster/runners/enabled`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ runner_id: "runner-cnb-01", enabled: false, stop_mode: "drain" }),
+    // 6. Manual runner commands are gone; reconcile still uses the Cluster ingress.
+    const requestCount = fakeDomain.requests.length;
+    for (const [method, path] of [
+      ["POST", "/api/cluster/runners"],
+      ["POST", "/api/cluster/runners/enabled"],
+      ["PATCH", "/api/cluster/runners/runner-cnb-01"],
+      ["DELETE", "/api/cluster/runners/runner-cnb-01"],
+    ]) {
+      const removed = await fetch(`${base}${path}`, { method });
+      assert.equal(removed.status, 404, `${method} ${path}`);
+    }
+    assert.equal(fakeDomain.requests.length, requestCount);
+    const reconcile = await fetch(`${base}/api/cluster/reconcile`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
     });
-    assert.equal(toggleRes.status, 200);
-    assert.ok(fakeDomain.requests.some((r) => r.target === "cluster.set_runner_enabled"));
+    assert.equal(reconcile.status, 200);
+    assert.ok(fakeDomain.requests.some((r) => r.target === "cluster.reconcile"));
 
     // 7. SSE stream delivers connected + invalidate hints
     const controller = new AbortController();
