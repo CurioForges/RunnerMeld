@@ -88,3 +88,33 @@ The harness manually requests reconciliation. This is not a live-Provider
 test, webhook/trigger acceptance test, or proof of safe ordinary idle drain.
 The hard-limit path is not evidence that pause is a claim barrier. No Provider,
 Kernel/SDK, production settings or runtime code was changed by this test.
+
+## Windows with the unmodified Local Provider
+
+Run the same command with `--real-local-provider-src src`. It starts the
+repository's unmodified `provider_local.domain` and no cloud provider.
+The fixture waits for a real job to appear in Gitea while the Cluster and
+Provider ledgers are still empty. It then delivers a signed synthetic
+`workflow_job` envelope to `cluster.handle_gitea_webhook` through the Kernel.
+It does not call `cluster.reconcile` in this mode.
+
+Two sequential Windows jobs completed through the same native Runner ID.
+The Provider had exactly one ready resource across both jobs. Its `client_ref`
+matched the same durable Cluster Allocation, and its `resource_id` matched
+the Allocation's resource. This verifies actual Local slot accounting and
+reuse without changing Provider code or consuming cloud capacity.
+
+### Acceptance still open
+
+- **T03:** Kernel webhook ingress and event-driven dispatch pass. Actual Gitea
+  webhook delivery through Web has not been verified.
+- **T06:** Real Local slot reuse across jobs passes. Safe ordinary idle drain
+  and release are not implemented to acceptance; the fixture does not turn
+  shutdown of its disposable processes into evidence of a production drain.
+- **T08:** The fixture creates a known global token, but this does not prove
+  scope for arbitrary operator-supplied tokens. Unknown scope must fail closed
+  before this change is ready for production.
+- **T23:** A committed pause is not a claim/drain barrier; ordinary scale-down
+  must not forcibly stop a Runner from a single idle snapshot.
+- **T29 / T07:** Full legacy migration with restart/failure injection and a
+  real cloud lifecycle have not been verified.
