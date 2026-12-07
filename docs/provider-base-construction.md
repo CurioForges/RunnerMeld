@@ -53,3 +53,5 @@ python -m runnermeld_provider_base.runner_environment --help
 - `provider_local.adapter` 把 native supervisor 信号与证据映射成公共事实，管理本地工作目录和进程等待。编排本身没有 PID、子进程、文件路径、厂商名或操作系统分支。通用 Runner 参数验证、Gitea 精确身份核验归入公共包。
 - `admission.require_capacity` 对已投影的供给事实执行禁用、未知/阻断、规格容量和所有适用共享池的准入门槛。配额事实采集、规格投影、资源预留和实际厂商装配仍待进一步提取；本批未切换三个云厂商。
 - 无主机文件的异步适配测试覆盖：注册延迟、启动回执丢失后不再次启动、停止请求丢回执后用同 ID 恢复、已退出但资源未释放时继续占用、释放回执丢失后可安全重放、身份清理晚于资源关账。定向 Python 32 个测试、336 个子测试通过；独立 wheel 构建并核对了新增公共模块，未打入 Local 适配器。
+- 第二批实链：Windows x64 与 Linux x64 (WSL) 均通过普通 T23 和带 Cluster/Local 双进程重启、释放回执丢失注入的 T23；每次四个 Allocation 全部关闭。重启用的故障注入包装器捕获真实 SDK 注册回调，保留信封鉴权。
+- 新版独立 wheel 已在干净环境离线安装，pip check 及生命周期、准入模块导入通过，无需安装 Local 适配器。
