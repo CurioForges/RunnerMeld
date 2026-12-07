@@ -564,8 +564,8 @@ impl ClusterService {
                         })).collect::<Vec<_>>(),
                     });
 
-                    // Same capacity delta. Only exact observed idle runners or
-                    // pre-start allocations can be ordinary shrink candidates.
+                    // The same capacity delta covers pre-start allocations, verified
+                    // pending registration, and exact observed idle runners.
                     for sp in &spec_inputs {
                         let key = (sp.provider_id.clone(), sp.spec_id.clone());
                         let desired = solve_out.target_map.get(&key).copied().unwrap_or(0);
@@ -590,13 +590,16 @@ impl ClusterService {
                                 && matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain")
                             {
                                 deferred_drain.push(a.allocation_id.clone());
-                            } else if desired < current
-                                && (a.before_start()
-                                    || (a.session_phase == "executing" && observed.is_some_and(|r|
+                            } else if desired < current {
+                                let pending = occupied_resources.get(&a.provider_id)
+                                    .is_some_and(|rows| rows.iter().any(|r| r.matches_waiting(a)));
+                                let priority = if a.before_start() { 0 }
+                                    else if pending { 1 }
+                                    else if a.session_phase == "executing" && observed.is_some_and(|r|
                                         r.ephemeral && a.gitea_runner_id == Some(r.id)
-                                        && r.status == "online" && !r.disabled)))
-                            {
-                                excess.push((!a.before_start(), &a.allocation_id));
+                                        && r.status == "online" && !r.disabled) { 2 }
+                                    else { continue; };
+                                excess.push((priority, &a.allocation_id));
                             }
                         }
                         excess.sort_unstable();

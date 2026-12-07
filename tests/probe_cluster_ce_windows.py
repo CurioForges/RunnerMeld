@@ -58,7 +58,7 @@ options.add_argument("--observe-pending", choices=["baseline", "fixed"],
                      help="Count activity during pending Gitea identity cleanup without manual wakes")
 options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
                      help="Hold the second Local spawn preparation past the Cluster RPC wait")
-options.add_argument("--registration-contract", choices=["unknown", "accepted"],
+options.add_argument("--registration-contract", choices=["unknown", "accepted", "resume"],
                      help="Probe the real Cluster against a held external registration outcome")
 args = options.parse_args()
 if args.registration_contract and any((args.t23, args.sdk_node, args.withdraw_before_start)):
@@ -466,7 +466,7 @@ try:
         encoding="utf-8")
     def d(name, executable, args_, env):
         restart = ((args.restart_domains and name in {"cluster", "provider_local"})
-                   or (args.registration_contract == "unknown" and name == "provider_local"))
+                   or (args.registration_contract in {"unknown", "resume"} and name == "provider_local"))
         exe, argv = (sys.executable, [str(launcher), str(root / f"{name}.pid"), str(executable), *args_]) if restart else (executable, args_)
         return dict(domain_id=name,command=str(exe),args=argv,working_dir=str(root),auto_restart=restart,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
@@ -612,7 +612,9 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
         provider_args = [str(entry)]
     domains.append(d("provider_local", sys.executable, provider_args,
                      {"PYTHONPATH": os.pathsep.join((str(src_dir), sdk_path)),
-                      "PYTHONDONTWRITEBYTECODE": "1", "TEMP": str(root), "TMP": str(root)}))
+                      "PYTHONDONTWRITEBYTECODE": "1", "TEMP": str(root), "TMP": str(root),
+                      **({"LAB_ASYNC_REG": registration, "LAB_ASYNC_ADMIN": token}
+                         if args.registration_contract == "resume" else {})}))
     boot.write_text(json.dumps({"db_path": str(storage/"test.db"), "project_root": str(storage),
                                 "domains": domains}), encoding="utf-8")
     log = root/"cluster.log"
@@ -679,6 +681,19 @@ jobs:
             os.kill(prior, 15)
             wait_for(lambda: int(pid_file.read_text()) != prior)
             print("Restarted only the isolated Provider before external release confirmation", flush=True)
+        if args.registration_contract == "resume":
+            wait_for(lambda: marker("accepted-observed"))
+            pid_file = root / "provider_local.pid"
+            prior = int(pid_file.read_text())
+            os.kill(prior, 15)
+            wait_for(lambda: int(pid_file.read_text()) != prior)
+            # Observe the original operation after process restart before delivering identity.
+            wait_for(lambda: marker("accepted-reobserved"))
+            (root/"deliver-registration").touch()
+            wait_for(lambda: marker("test-result"))
+            assert request(jobs+"?status=success")[1]["jobs"][0]["id"] == queued[0]["id"]
+            print((root/"registration-evidence").read_text(), flush=True)
+            raise SystemExit(0)
         run_path = urllib.parse.urlparse(queued[0]["run_url"]).path
         match = re.search(r"^(?:/api/v1)?(/(?:repos/)?rmprobe/rmprobe/actions/runs/\d+)", run_path)
         assert match, run_path

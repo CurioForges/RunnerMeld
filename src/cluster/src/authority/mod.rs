@@ -9,9 +9,17 @@ pub(crate) struct OccupiedResource {
     id: String,
     spec: String,
     client_ref: Option<String>,
+    waiting_create_op: Option<String>,
 }
 
 impl OccupiedResource {
+    pub(crate) fn matches_waiting(&self, a: &AllocationRecord) -> bool {
+        a.session_phase == "executing" && a.start_authorized && a.gitea_runner_id.is_none()
+            && self.waiting_create_op.as_deref() == Some(&a.create_op_id)
+            && self.client_ref.as_deref() == Some(&a.allocation_id) && self.spec == a.spec_id
+            && a.resource_id.as_deref() == Some(&self.id)
+    }
+
     pub(crate) fn read(
         provider: &str,
         rows: &[Value],
@@ -64,10 +72,14 @@ impl OccupiedResource {
                 Some(Value::String(s)) => Some(s.to_owned()),
                 _ => return Err(format!("{provider} returned an invalid client_ref")),
             };
+            let waiting_create_op = AllocationRecord::waiting_for_registration(row)
+                .then(|| row["runner_runtime"]["operations"]["create"]["id"].as_str().map(str::to_owned))
+                .flatten();
             occupied.push(Self {
                 id: id.to_owned(),
                 spec: spec_id.to_owned(),
                 client_ref,
+                waiting_create_op,
             });
         }
         for ((pid, sid), spec) in specs.iter().filter(|((pid, _), _)| pid == provider) {

@@ -380,10 +380,16 @@ class ProviderDomain:
                 async with self.lock:
                     cfg, _ = await self.store.load_config(self.default_config)
                     current = await self.store.load_resource(rid)
+                    spec = None
+                    if current and current["runner_runtime"]["phase"] == "registering":
+                        specs, _ = await self.store.load_specs(self.default_specs)
+                        candidate = specs.get(current["spec_id"])
+                        if candidate and candidate.get("capabilities", {}).get("runner_lifecycle_version") == VERSION:
+                            spec = candidate
                 if current is None:
                     continue
                 prior_state = current["state"]
-                if await self.managed.observe(current, cfg, recover=recover):
+                if await self.managed.observe(current, cfg, recover=recover, spec=spec):
                     if current["state"] != prior_state:
                         async with self.lock:
                             await self._publish_runtime_supply_locked()

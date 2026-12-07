@@ -34,8 +34,27 @@ class RunnerFact:
     diagnostic: str | None = None
 
 
+@dataclass(frozen=True)
+class RegistrationFact:
+    """Read-only vendor evidence bound to the original resource, target and start ID.
+
+    accepted=True proves the original submission was received and still eligible.
+    A runner_id additionally proves exact instance-level ephemeral identity,
+    enabled and not busy, from the adapter's trusted observation channel.
+    Unavailable reads raise AdapterUnavailable; conflicts raise IdentityConflict.
+    This interface never submits or retries registration or stores caller tokens.
+    """
+    accepted: bool
+    runner_id: int | None = None
+
+
 class RuntimeResource(Protocol):
-    """One stable resource, reconstructed from the persisted resource record."""
+    """One stable resource, reconstructed from the persisted resource record.
+
+    Asynchronous adapters may implement observe_registration(target, operation_id)
+    -> RegistrationFact. Omit it for synchronous registration using the caller's
+    admin token inside start; that credential is deliberately never persisted.
+    """
 
     async def register(self, target: dict, token: str, operation_id: str) -> None: ...
     async def identity(self, target: dict) -> int | None: ...
@@ -131,7 +150,8 @@ class ManagedRunner:
             raise ManagedError("invalid_request")
         runtime = res["runner_runtime"]
         first = match_operation(data, res, "start", target)
-        if runtime["phase"] in TERMINAL or res["state"] == "released" or "stop" in runtime["operations"]:
+        if (runtime["phase"] in TERMINAL or res["state"] == "released"
+            or {"stop", "release"}.intersection(runtime["operations"])):
             if not first:
                 return result(res)
             raise ManagedError("already_stopped")
@@ -144,34 +164,88 @@ class ManagedRunner:
             await self.store.save_resource(res)
             try:
                 await resource.register(target, token, data["operation_id"])
-            except (AdapterUnavailable, IdentityConflict):
-                # Registration may already have committed. Never retry blind.
-                runtime["phase"] = "registration_unknown"
-        if runtime["phase"] in {"registering", "registration_unknown"}:
-            try:
-                rid = await resource.identity(target)
-                if type(rid) is not int or rid <= 0:
-                    raise IdentityConflict()
-                row = await self.adapter.lookup_runner(target, admin, rid)
-                if not row or row.get("busy") is not False or row.get("disabled", False) is not False:
-                    raise IdentityConflict()
-                runtime.update({"gitea_runner_id": rid, "phase": "start_authorized"})
-                await resource.prepare_launch()
-            except (AdapterUnavailable, IdentityConflict):
-                runtime.update({"phase": "registration_unknown", "diagnostic": "registration_unverified"})
+            except AdapterUnavailable:
+                # The original submission may have committed; only observe it.
+                pass
+            except IdentityConflict:
+                self._registration_unknown(runtime)
                 await self.store.save_resource(res)
                 return result(res)
-            await self.store.save_resource(res)
-            try:
-                await resource.launch(spec, data["operation_id"])
-            except AdapterUnavailable:
-                await refresh(res, resource, fence=True)
+        if runtime["phase"] in {"registering", "registration_unknown"}:
+            observe_registration = getattr(resource, "observe_registration", None)
+            if observe_registration is not None:
+                if runtime["phase"] == "registering":
+                    await self._advance_registration(res, resource, spec, observe_registration)
+                # registration_unknown is not permission to retry an async submission.
+            else:
+                try:
+                    rid = await resource.identity(target)
+                    if type(rid) is not int or rid <= 0:
+                        raise IdentityConflict()
+                    row = await self.adapter.lookup_runner(target, admin, rid)
+                    if not row or row.get("busy") is not False or row.get("disabled", False) is not False:
+                        raise IdentityConflict()
+                    runtime["gitea_runner_id"] = rid
+                    await resource.prepare_launch()
+                except (AdapterUnavailable, IdentityConflict):
+                    self._registration_unknown(runtime)
+                else:
+                    await self._launch(res, resource, spec, rid)
         else:
-            # After a crash or missing launch acknowledgement, observe/fence
-            # the original authorization. Do not start a replacement.
+            # Observe/fence the original authorization; do not launch a replacement.
             await refresh(res, resource, fence=True)
         await self.store.save_resource(res)
         return result(res)
+
+    @staticmethod
+    def _registration_unknown(runtime: dict) -> None:
+        runtime.update({"phase": "registration_unknown", "diagnostic": "registration_unverified"})
+        runtime.pop("registration_accepted", None)
+
+    async def _advance_registration(self, res, resource, spec, observe_registration):
+        runtime = res["runner_runtime"]
+        op = runtime["operations"]["start"]["id"]
+        try:
+            fact = await observe_registration(runtime["target"], op)
+            if not isinstance(fact, RegistrationFact) or fact.accepted is not True:
+                self._registration_unknown(runtime)
+                return
+            runtime["registration_accepted"] = True
+            runtime.pop("diagnostic", None)
+            rid = fact.runner_id
+            if rid is None or spec is None:
+                return
+            if type(rid) is not int or rid <= 0:
+                raise IdentityConflict()
+            pinned = runtime.get("verified_registration_id")
+            if pinned is not None and pinned != rid:
+                raise IdentityConflict()
+            if pinned is None:
+                # Retain exact cleanup identity even if compute disappears
+                # before preparation finishes. Not proof of a launched Runner.
+                runtime["verified_registration_id"] = rid
+                await self.store.save_resource(res)
+            await resource.prepare_launch()
+        except AdapterUnavailable:
+            if runtime.get("registration_accepted") is not True:
+                self._registration_unknown(runtime)
+            return
+        except IdentityConflict:
+            self._registration_unknown(runtime)
+            return
+        await self._launch(res, resource, spec, rid)
+
+    async def _launch(self, res, resource, spec, rid):
+        runtime = res["runner_runtime"]
+        runtime.update({"gitea_runner_id": rid, "phase": "start_authorized"})
+        runtime.pop("verified_registration_id", None)
+        runtime.pop("registration_accepted", None)
+        runtime.pop("diagnostic", None)
+        await self.store.save_resource(res)
+        try:
+            await resource.launch(spec, runtime["operations"]["start"]["id"])
+        except AdapterUnavailable:
+            await refresh(res, resource, fence=True)
 
     async def stop(self, data: dict, res: dict, cfg: dict) -> dict:
         mode = data.get("mode")
@@ -183,6 +257,7 @@ class ManagedRunner:
         if runtime["phase"] in PRE_LAUNCH:
             # No durable start authorization exists, so a Runner cannot start.
             runtime["phase"] = "never_started"
+            runtime.pop("registration_accepted", None)
         if runtime["phase"] not in TERMINAL:
             runtime["phase"] = "stopping"
             await self.store.save_resource(res)
@@ -196,15 +271,25 @@ class ManagedRunner:
         await self.store.save_resource(res)
         return result(res)
 
-    async def observe(self, res: dict, cfg: dict, *, recover: bool = False) -> bool:
+    async def observe(self, res: dict, cfg: dict, *, recover: bool = False, spec: dict | None = None) -> bool:
         if res.get("runner_contract") != VERSION or res.get("state") == "released":
             return False
         runtime = res["runner_runtime"]
         before = res["state"], deepcopy(runtime)
-        if recover and runtime["phase"] == "registering":
-            runtime.update({"phase": "registration_unknown", "diagnostic": "registration_unverified"})
+        was_registering = runtime["phase"] == "registering"
+        if was_registering and not {"stop", "release"}.intersection(runtime["operations"]):
+            try:
+                resource = self.adapter.open_resource(cfg, res)
+                read = getattr(resource, "observe_registration", None)
+                if read is not None:
+                    await self._advance_registration(res, resource, spec, read)
+                elif recover:
+                    self._registration_unknown(runtime)
+            except AdapterUnavailable:
+                if runtime.get("registration_accepted") is not True:
+                    self._registration_unknown(runtime)
         try:
-            if runtime["phase"] not in PRE_LAUNCH | TERMINAL:
+            if not was_registering and runtime["phase"] not in PRE_LAUNCH | TERMINAL:
                 resource = self.adapter.open_resource(cfg, res)
                 await refresh(res, resource, fence=recover)
                 stop = runtime.get("operations", {}).get("stop")
@@ -245,7 +330,7 @@ class ManagedRunner:
         target = runtime["target"]
         try:
             resource = self.adapter.open_resource(cfg, res)
-            rid = runtime.get("gitea_runner_id")
+            rid = runtime.get("gitea_runner_id", runtime.get("verified_registration_id"))
             exact = await resource.identity(target)
             if any(value is not None and (type(value) is not int or value <= 0)
                    for value in (rid, exact)):
@@ -265,6 +350,7 @@ class ManagedRunner:
             if exact:
                 await resource.finish_identity_cleanup()
             runtime["cleanup"] = "complete"
+            runtime.pop("verified_registration_id", None)
         except IdentityConflict:
             runtime["diagnostic"] = "runner_cleanup_identity_conflict"
         except AdapterUnavailable:

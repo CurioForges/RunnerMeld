@@ -14,6 +14,7 @@ from runnermeld_provider_base.lifecycle import (
     AdapterUnavailable,
     ManagedError,
     ManagedRunner,
+    RegistrationFact,
     RunnerFact,
 )
 
@@ -152,6 +153,30 @@ class AsyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("registration_token", repr(self.ledger.row))
         with self.assertRaisesRegex(ManagedError, "operation_conflict"):
             await self.runner.start({**self.req, "operation_id": "another"}, self.ledger.load(), {}, {})
+
+    async def test_accepted_restart_retains_receipt_but_does_not_launch_after_stop(self):
+        current = RegistrationFact(True)
+
+        async def observe_registration(target, op):
+            self.assertEqual(op, "start-1")
+            if current is None:
+                raise AdapterUnavailable()
+            return current
+
+        self.adapter.observe_registration = observe_registration
+        row = await self.start()
+        self.assertIs(row["runner_runtime"]["registration_accepted"], True)
+        self.restart()
+        current = None
+        self.assertFalse(await self.runner.observe(self.ledger.load(), {}, recover=True, spec={}))
+        self.assertEqual(self.ledger.row["runner_runtime"]["phase"], "registering")
+        await self.runner.stop({**self.req, "operation_id": "stop-1", "mode": "graceful"},
+                               self.ledger.load(), {})
+        current = RegistrationFact(True, 73)
+        self.assertFalse(await self.runner.observe(self.ledger.load(), {}, recover=True, spec={}))
+        self.assertEqual(self.ledger.row["runner_runtime"]["phase"], "never_started")
+        self.assertEqual(self.adapter.register_calls, ["start-1"])
+        self.assertEqual(self.adapter.launch_calls, [])
 
     async def test_release_needs_both_exit_and_resource_receipts(self):
         self.adapter.identified = True

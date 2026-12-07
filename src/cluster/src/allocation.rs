@@ -51,7 +51,7 @@ impl AllocationRecord {
         !self.start_authorized && matches!(self.session_phase.as_str(), "requesting" | "uncertain")
     }
 
-    fn owns(&self, row: &Value) -> bool {
+    pub(crate) fn owns(&self, row: &Value) -> bool {
         row["runner_contract"].as_u64() == Some(RUNNER_CONTRACT)
             && row["client_ref"].as_str() == Some(self.allocation_id.as_str())
             && row["spec_id"].as_str() == Some(self.spec_id.as_str())
@@ -59,6 +59,28 @@ impl AllocationRecord {
                 !rid.is_empty() && self.resource_id.as_deref().is_none_or(|existing| rid == existing)
             })
             && row["runner_runtime"]["operations"]["create"]["id"].as_str() == Some(self.create_op_id.as_str())
+    }
+
+    pub(crate) fn waiting_for_registration(row: &Value) -> bool {
+        let rt = &row["runner_runtime"];
+        row["runner_contract"].as_u64() == Some(RUNNER_CONTRACT)
+            && matches!(row["state"].as_str(), Some("creating" | "starting" | "ready"))
+            && rt["phase"].as_str() == Some("registering")
+            && rt["registration_accepted"].as_bool() == Some(true)
+            && rt["gitea_runner_id"].is_null()
+            && rt["operations"]["stop"].is_null()
+            && rt["operations"]["release"].is_null()
+    }
+
+    pub(crate) fn owns_waiting_registration(&self, row: &Value) -> bool {
+        self.session_phase == "executing" && self.start_authorized
+            && self.resource_id.is_some() && self.gitea_runner_id.is_none()
+            && self.owns(row) && Self::waiting_for_registration(row)
+            && row["runner_runtime"]["operations"]["start"]["id"].as_str()
+                == Some(format!("op-start-{}", self.allocation_id).as_str())
+            && row["runner_runtime"]["target"]["name"].as_str() == self.gitea_runner_name.as_deref()
+            && row["runner_runtime"]["target"]["url"].as_str().map(normalize_gitea_url).as_deref()
+                == self.gitea_url.as_deref()
     }
 
     fn project_identity(&mut self, row: &Value) -> bool {
@@ -303,6 +325,32 @@ mod tests {
         let mut late=evidence();
         late["runner_runtime"]["operations"]["release"]["id"]=json!("not-this-operation");
         assert!(!ClusterService::close_if_released(&mut allocation(), &late));
+    }
+
+    #[test]
+    fn waiting_registration_requires_exact_accepted_start_and_ownership() {
+        let mut a = allocation();
+        a.session_phase = "executing".into();
+        let mut row = evidence();
+        row["state"] = json!("creating");
+        let rt = &mut row["runner_runtime"];
+        rt["phase"] = json!("registering");
+        rt["registration_accepted"] = json!(true);
+        rt["operations"].as_object_mut().unwrap().remove("release");
+        rt.as_object_mut().unwrap().remove("gitea_runner_id");
+        rt["operations"]["start"]["id"] = json!("op-start-a");
+        assert!(a.owns_waiting_registration(&row));
+        for (path, replacement) in [
+            ("/runner_runtime/registration_accepted", json!(false)),
+            ("/runner_runtime/phase", json!("registration_unknown")),
+            ("/runner_runtime/operations/start/id", json!("wrong-start")),
+            ("/runner_runtime/target/name", json!("other-runner")),
+            ("/resource_id", json!("some-other-resource")),
+        ] {
+            let mut wrong = row.clone();
+            *wrong.pointer_mut(path).unwrap() = replacement;
+            assert!(!a.owns_waiting_registration(&wrong), "{path}");
+        }
     }
 
     #[test]

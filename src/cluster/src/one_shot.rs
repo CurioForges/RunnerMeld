@@ -23,6 +23,11 @@ impl ClusterService {
         }
         let cause = if row.before_start() {
             ReleaseCause::NeverStarted
+        } else if row.gitea_runner_id.is_none() && self.find_created_resource(&row).await
+            .map_err(|_| "withdraw_identity_unknown")?.is_some_and(|r| row.owns_waiting_registration(&r))
+        {
+            // An exact pending allocation has no native Runner ID yet.
+            ReleaseCause::IdleGraceful
         } else {
             let runner = row.gitea_runner_id.filter(|id| *id > 0).ok_or("withdraw_identity_unverified")?;
             let name = row.gitea_runner_name.as_deref().ok_or("withdraw_identity_unverified")?;
