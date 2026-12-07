@@ -195,7 +195,6 @@ mod tests {
             spec_enabled: true,
             allocatable: true,
             supply_stage: "healthy".into(),
-            allocatable_reason: None,
             capacity: 3,
             active_count: 1,
             pool_id: Some("pool".into()),

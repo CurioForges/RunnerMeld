@@ -7,7 +7,7 @@
 
 use crate::allocation::{
     ephemeral_runner_already_retired,
-    runner_confirms_job_still_busy, AllocationRecord, AssignmentIdentity,
+    runner_confirms_job_still_busy, AllocationRecord, AssignmentIdentity, ReleaseCause,
 };
 use crate::gitea_client::{
     build_ephemeral_bootstrap_script, gitea_job_finished, list_gitea_actions_jobs,
@@ -200,8 +200,9 @@ impl ClusterService {
                     false
                 };
                 if confirmed || ended {
-                    self.handle_task_finished(&alloc.runner_id, Some(&alloc.allocation_id),
-                        "confirmed completion of the exact one-shot assignment or resource").await;
+                    if !self.release_owned_capacity(&alloc.runner_id, &alloc.allocation_id, ReleaseCause::VerifiedTerminal).await {
+                        incomplete.push(format!("cloud_release_intent_unknown:{}", alloc.allocation_id));
+                    }
                 } else {
                     incomplete.push(format!("cloud_completion_unverified:{}", alloc.allocation_id));
                 }
@@ -229,8 +230,9 @@ impl ClusterService {
                         .sdk
                         .log("WARN", &format!("[{}] {reason}; releasing", alloc.runner_id), json!({}))
                         .await;
-                    self.handle_task_finished(&alloc.runner_id, Some(&alloc.allocation_id), &reason)
-                        .await;
+                    if !self.release_owned_capacity(&alloc.runner_id, &alloc.allocation_id, ReleaseCause::VerifiedTerminal).await {
+                        incomplete.push(format!("cloud_release_intent_unknown:{}", alloc.allocation_id));
+                    }
                 } else if let Some(name) = registered_name {
                     let timed_out = chrono::DateTime::parse_from_rfc3339(&alloc.started_at)
                         .is_ok_and(|started| (now_utc - started.with_timezone(&Utc)).num_seconds() > 1200);
@@ -315,7 +317,7 @@ mod tests {
             provider_id: "provider_cnb".into(), provider_display_name: "CNB".into(),
             spec_id: "linux-x64".into(), os: "linux".into(), arch: "x64".into(), gpu: None,
             provider_enabled: true, spec_enabled: true, allocatable: true,
-            supply_stage: "healthy".into(), allocatable_reason: None,
+            supply_stage: "healthy".into(),
             capacity: 2, active_count: 0, pool_id: None,
         };
         let mut names = HashSet::new();

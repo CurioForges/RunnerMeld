@@ -4,7 +4,7 @@
 //! with zero resident business replicas. Persists remote Gitea cleanup obligations bound
 //! to the specific external `gitea_runner_id` BEFORE deleting logical runner records (R06).
 
-use crate::allocation::AllocationRecord;
+use crate::allocation::ReleaseCause;
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
@@ -19,7 +19,7 @@ use crate::gitea_client::{
 };
 use crate::management::{ExternalRegistrationMode, ExternalRegistrationOutcome};
 use crate::reconciler::{
-    derive_runner_labels, is_busy_runner, normalize_arch, normalize_os, reconcile_runners,
+    derive_runner_labels, normalize_arch, normalize_os, next_local_identity,
     ClusterConfig, RunnerRecord, SharedPoolSnapshot, SpecSupply,
 };
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
@@ -190,10 +190,6 @@ pub(crate) fn parse_provider_specs(
                     .and_then(Value::as_str)
                     .unwrap_or("blocked")
                     .to_string(),
-                allocatable_reason: spec
-                    .get("allocatable_reason")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
                 capacity: spec.get("capacity").and_then(Value::as_u64).unwrap_or(0) as usize,
                 active_count: spec.get("active_count").and_then(Value::as_u64)
                     .and_then(|value| usize::try_from(value).ok())
@@ -458,13 +454,12 @@ impl ClusterService {
 
     pub async fn run_reconcile(self: &Arc<Self>) -> Result<Value, DomainExecutionFailed> {
         let (
-            changed_vec,
-            removed_count,
             hard_stop_allocations,
+            local_to_register,
             cloud_to_start,
             local_to_start,
             planned_config,
-            cloud_to_release,
+            deferred_cloud_drain,
             capacity_plan_json,
             total,
             online,
@@ -483,84 +478,10 @@ impl ClusterService {
             let occupied_resources = snapshot.occupied_resources;
             let now = now_iso();
 
-            // Phase 1: Plan auto-creates, unfinished local registrations, scale-downs, and state transitions
-            // on a fresh SSOT snapshot (R13)
-            let (
-                to_create,
-                to_register_records,
-                to_remove,
-                initial_changed,
-                cfg_phase1,
-            ) = {
-                let _guard = self.state_lock.lock().await;
-                let cfg_snap = self.load_config().await?;
-                let mut runners_snap = self.load_all_runners().await?;
-                let outcome = reconcile_runners(
-                    &mut runners_snap,
-                    &active_providers,
-                    &supply,
-                    &shared_pools,
-                    &cfg_snap,
-                    &now,
-                );
-                let to_register_records: Vec<RunnerRecord> = outcome
-                    .to_register
-                    .iter()
-                    .filter_map(|rid| runners_snap.get(rid).cloned())
-                    .collect();
-                (
-                    outcome.to_create,
-                    to_register_records,
-                    outcome.to_remove,
-                    outcome.changed,
-                    cfg_snap,
-                )
-            };
+            let cfg_phase1 = self.load_config().await?;
             let native_mode = cfg_phase1.runner_mode == "native";
             let gitea_url = cfg_phase1.gitea_url.clone();
-
-            // Phase 2: Drive newly derived (`to_create`) AND existing unfinished (`to_register`)
-            // local runners through the single unified R11/R12/R13 external registration lifecycle.
-            let mut created_records: Vec<RunnerRecord> = Vec::new();
-            let mut reregistered_records: Vec<RunnerRecord> = Vec::new();
-            let mut incomplete_actions: Vec<String> = Vec::new();
-
-            for mut rec in to_create {
-                let is_local = rec.provider_id == "provider_local";
-                if native_mode && is_local {
-                    if !self
-                        .drive_reconcile_local_registration(
-                            ExternalRegistrationMode::AutoCreate,
-                            &cfg_phase1,
-                            &mut rec,
-                            &mut incomplete_actions,
-                        )
-                        .await?
-                    {
-                        continue;
-                    }
-                } else {
-                    rec.registration_state = "registered".to_string();
-                }
-                created_records.push(rec);
-            }
-
-            if native_mode {
-                for mut rec in to_register_records {
-                    if !self
-                        .drive_reconcile_local_registration(
-                            ExternalRegistrationMode::ResumeOrRetry,
-                            &cfg_phase1,
-                            &mut rec,
-                            &mut incomplete_actions,
-                        )
-                        .await?
-                    {
-                        continue;
-                    }
-                    reregistered_records.push(rec);
-                }
-            }
+            let mut incomplete_actions = Vec::new();
 
             // Phase 3a (A01): Read authoritative Gitea snapshot & reconcile existing cloud allocations
             // BEFORE mutating capacity targets. Any Gitea API failure fails closed (no destructive
@@ -580,10 +501,13 @@ impl ClusterService {
                             let _ = self.sdk.log("WARN", &err, json!({})).await;
                             None
                         } else {
-                            incomplete_actions.extend(self.reconcile_cloud_allocations_with_gitea(
+                            let actions = self.reconcile_cloud_allocations_with_gitea(
                                 &gitea_url, admin_tok, &in_progress_jobs, &gitea_runners,
-                            ).await);
-                            Some((queued_jobs, in_progress_jobs, gitea_runners))
+                            ).await;
+                            let authority_incomplete = actions.iter().any(|r|
+                                r == "cloud_assignment_unknown" || r == "cloud_allocation_snapshot_unknown");
+                            incomplete_actions.extend(actions);
+                            if authority_incomplete { None } else { Some((queued_jobs, in_progress_jobs, gitea_runners)) }
                         }
                     }
                     (q_r, p_r, r_r) => {
@@ -612,15 +536,13 @@ impl ClusterService {
                 None
             };
 
-            // Phase 3b: Re-read authoritative `store_cluster`, commit creations/registrations/deletions/states,
-            // run global capacity solver (A01), execute unified on-demand local/cloud delta, sync daemons
+            // One allocation snapshot, one capacity solve, then plan side effects.
             let (
-                changed_vec,
-                removed_count,
                 hard_stop_allocations,
+                local_to_register,
                 cloud_to_start,
                 local_to_start,
-                cloud_to_release,
+                deferred_cloud_drain,
                 capacity_plan_json,
                 total,
                 online,
@@ -631,7 +553,7 @@ impl ClusterService {
                 if cfg_snap != cfg_phase1 {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
-                let mut runners = self.load_all_runners().await?;
+                let runners = self.load_all_runners().await?;
                 let open_allocs = self.load_open_allocations().await?;
                 let mut external_by_spec = HashMap::new();
                 for (pid, resources) in &occupied_resources {
@@ -641,95 +563,26 @@ impl ClusterService {
                         external_by_spec.insert((pid.clone(), spec), count);
                     }
                 }
-                let mut changed_ids: HashSet<String> = initial_changed.into_iter().collect();
-                let removed_count: usize = 0;
-
-                for rec in created_records {
-                    if let Some(existing) = runners.get_mut(&rec.runner_id) {
-                        if existing.registration_state != rec.registration_state
-                            || existing.last_error != rec.last_error
-                            || existing.constrained_reason != rec.constrained_reason
-                            || existing.daemon_state != rec.daemon_state
-                            || existing.matrix_state != rec.matrix_state
-                        {
-                            existing.registration_state = rec.registration_state;
-                            existing.last_error = rec.last_error;
-                            existing.constrained_reason = rec.constrained_reason;
-                            existing.daemon_state = rec.daemon_state;
-                            existing.matrix_state = rec.matrix_state;
-                            existing.updated_at = now.clone();
-                            changed_ids.insert(rec.runner_id.clone());
-                        }
-                    } else {
-                        changed_ids.insert(rec.runner_id.clone());
-                        runners.insert(rec.runner_id.clone(), rec);
-                    }
-                }
-
-                for rec in reregistered_records {
-                    if to_remove.contains(&rec.runner_id) {
-                        continue;
-                    }
-                    if let Some(existing) = runners.get_mut(&rec.runner_id) {
-                        if existing.registration_state != rec.registration_state
-                            || existing.last_error != rec.last_error
-                            || existing.constrained_reason != rec.constrained_reason
-                            || existing.daemon_state != rec.daemon_state
-                            || existing.matrix_state != rec.matrix_state
-                        {
-                            existing.registration_state = rec.registration_state;
-                            existing.last_error = rec.last_error;
-                            existing.constrained_reason = rec.constrained_reason;
-                            existing.daemon_state = rec.daemon_state;
-                            existing.matrix_state = rec.matrix_state;
-                            existing.updated_at = now.clone();
-                            changed_ids.insert(rec.runner_id.clone());
-                        }
-                    }
-                }
-
-                for rid in &to_remove {
-                    if runners.contains_key(rid) {
-                        incomplete_actions.push(format!("identity_retirement_deferred:{rid}"));
-                    }
-                }
-
                 let admin_tok = cfg_snap.admin_api_token.clone();
-                let pass2 = reconcile_runners(
-                    &mut runners,
-                    &active_providers,
-                    &supply,
-                    &shared_pools,
-                    &cfg_snap,
-                    &now,
-                );
-                for rid in pass2.changed {
-                    changed_ids.insert(rid);
-                }
-                // R13: Authoritative convergence check based on current runner state (not only
-                // errors produced in this pass): any remaining uncreated or unregistered enabled
-                // local runner in `native` mode keeps the pass unconverged.
-                for rec in &pass2.to_create {
-                    if !incomplete_actions.iter().any(|a| a.ends_with(&format!(":{}", rec.runner_id))) {
-                        incomplete_actions.push(format!("uncreated_runner:{}", rec.runner_id));
+                for a in &open_allocs {
+                    if a.session_phase == "releasing" {
+                        incomplete_actions.push(format!("allocation_release_pending:{}", a.allocation_id));
+                    } else if matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain") {
+                        incomplete_actions.push(format!("allocation_ownership_unknown:{}", a.allocation_id));
                     }
                 }
-                for rid in &pass2.to_register {
-                    if !incomplete_actions.iter().any(|a| a.ends_with(&format!(":{rid}"))) {
-                        incomplete_actions.push(format!("unregistered_runner:{rid}"));
-                    }
-                }
-                let mut hard_stop_allocations = pass2.hard_stop_allocations;
-                hard_stop_allocations.extend(open_allocs.iter().filter(|a| {
-                    supply.get(&(a.provider_id.clone(), a.spec_id.clone()))
+                let mut hard_stop_allocations: Vec<_> = open_allocs.iter().filter(|a| {
+                    a.session_phase != "releasing" && supply.get(&(a.provider_id.clone(), a.spec_id.clone()))
                         .is_some_and(|s| s.supply_stage == "hard_limit")
-                }).map(|a| (a.runner_id.clone(), a.allocation_id.clone())));
+                }).map(|a| (a.runner_id.clone(), a.allocation_id.clone())).collect();
                 hard_stop_allocations.sort();
                 hard_stop_allocations.dedup();
                 let mut cloud_to_start = Vec::new();
-                let mut cloud_to_release: Vec<(AllocationRecord, String)> = Vec::new();
+                let mut deferred_cloud_drain = Vec::new();
                 let mut capacity_plan_json: Value = Value::Null;
                 let mut local_to_start = Vec::new();
+                let mut local_to_register = Vec::new();
+                let mut online = 0;
 
 
                 // A01: Solve global capacity targets when authoritative Gitea snapshot is available.
@@ -737,6 +590,15 @@ impl ClusterService {
                     let assigned_names: HashSet<&str> = in_progress_jobs.iter().filter_map(|job| job.runner_name.as_deref()).collect();
                     let gitea_by_name: HashMap<&str, &GiteaRunner> =
                         gitea_runners.iter().map(|r| (r.name.as_str(), r)).collect();
+
+                    let local_identities = runners.values().filter(|r| r.provider_id == "provider_local");
+                    let cloud_names = open_allocs.iter().filter(|a| a.provider_id != "provider_local")
+                        .filter_map(|a| a.registered_runner_name(runners.get(&a.runner_id)));
+                    let known_names: HashSet<_> = local_identities.map(|r| r.gitea_runner_name.clone())
+                        .chain(cloud_names).collect();
+                    online = gitea_runners.iter()
+                        .filter(|r| r.status == "online" && known_names.contains(&r.name))
+                        .count();
 
                     let demand_jobs: Vec<QueuedJobDemand> = queued_jobs
                         .iter()
@@ -808,7 +670,7 @@ impl ClusterService {
                             // allocation. Keep that capacity occupied until safely drained.
                             for r in spec_runners.iter().filter(|r| !covered_local.contains(r.runner_id.as_str())) {
                                 let observed = gitea_by_name.get(r.gitea_runner_name.as_str());
-                                if is_busy_runner(r) || observed.is_some_and(|gr| gr.busy || assigned_names.contains(gr.name.as_str())) {
+                                if observed.is_some_and(|gr| gr.busy || assigned_names.contains(gr.name.as_str())) {
                                     executing += 1;
                                 } else if running_local_set.contains(&r.runner_id) {
                                     if observed.is_some_and(|gr| gr.status == "online" && !gr.disabled) {
@@ -876,71 +738,87 @@ impl ClusterService {
                         })).collect::<Vec<_>>(),
                     });
 
-                    // 1. Unified On-Demand Local Runner Delta (0 hot standby, preserve busy)
-                    let mut local_keep: HashSet<String> = HashSet::new();
+                    // Only a demand-backed delta may reserve or register a Local
+                    // identity. Idle or unhealthy specs never prebuild identities.
+                    let mut local_keep = HashSet::new();
+                    let occupied_ids: HashSet<_> = open_allocs.iter()
+                        .filter(|a| a.provider_id == "provider_local")
+                        .map(|a| a.runner_id.as_str()).collect();
+                    let mut reserved_ids: HashSet<String> = runners.keys().cloned().collect();
+                    reserved_ids.extend(occupied_ids.iter().map(|s| (*s).to_owned()));
+                    let mut reserved_names: HashSet<String> = gitea_runners.iter().map(|r| r.name.clone()).collect();
+                    reserved_names.extend(runners.values().map(|r| r.gitea_runner_name.clone()));
                     for sp in spec_inputs.iter().filter(|s| s.provider_id == "provider_local") {
-                        let desired = solve_out
-                            .target_map
-                            .get(&(sp.provider_id.clone(), sp.spec_id.clone()))
-                            .copied()
-                            .unwrap_or(0);
-                        let mut busy_ids = Vec::new();
-                        let mut idle_running_ids = Vec::new();
-                        let mut idle_stopped_ids = Vec::new();
-                        let mut spec_local: Vec<&RunnerRecord> = runners
-                            .values()
+                        let key = (sp.provider_id.clone(), sp.spec_id.clone());
+                        let Some(spec) = supply.get(&key) else { continue };
+                        let desired = solve_out.target_map.get(&key).copied().unwrap_or(0);
+                        let mut needed = desired.saturating_sub(sp.executing);
+                        let acceptable_labels = |r: &RunnerRecord| {
+                            r.labels.len() == sp.labels.len()
+                            && sp.labels.iter().all(|label| r.labels.iter().any(|old| old.eq_ignore_ascii_case(label)))
+                        };
+                        let mut candidates: Vec<_> = runners.values()
                             .filter(|r| r.provider_id == "provider_local" && r.spec_id == sp.spec_id)
                             .collect();
-                        spec_local.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.runner_id.cmp(&b.runner_id)));
-
-                        for r in spec_local {
-                            let gitea_busy = gitea_by_name
-                                .get(r.gitea_runner_name.as_str())
-                                .is_some_and(|gr| gr.busy || assigned_names.contains(gr.name.as_str()));
-                            if is_busy_runner(r) || gitea_busy {
-                                busy_ids.push(r.runner_id.clone());
-                            } else if r.admin_enabled && r.registration_state == "registered" {
-                                if running_local_set.contains(&r.runner_id) {
-                                    idle_running_ids.push(r.runner_id.clone());
+                        candidates.sort_by_key(|r| {
+                            let live = running_local_set.contains(&r.runner_id);
+                            let owns_capacity = occupied_ids.contains(r.runner_id.as_str());
+                            (!live, !owns_capacity, r.registration_state != "registered", r.index, &r.runner_id)
+                        });
+                        for r in candidates {
+                            let remote = gitea_by_name.get(r.gitea_runner_name.as_str()).copied();
+                            if remote.is_some_and(|gr| gr.busy || assigned_names.contains(gr.name.as_str())) {
+                                local_keep.insert(r.runner_id.clone());
+                                continue;
+                            }
+                            if needed == 0 || !sp.allocatable || !r.admin_enabled || !acceptable_labels(r) {
+                                continue;
+                            }
+                            if running_local_set.contains(&r.runner_id) {
+                                if remote.is_some_and(|gr| gr.status == "online" && !gr.disabled) {
+                                    local_keep.insert(r.runner_id.clone());
+                                    needed -= 1;
+                                }
+                                continue;
+                            }
+                            if open_allocs.iter().any(|a| a.runner_id == r.runner_id
+                                && (!matches!(a.session_phase.as_str(), "requesting" | "executing")
+                                    || a.resource_id.is_none()))
+                            {
+                                continue;
+                            }
+                            if r.registration_state == "registered" {
+                                if let Some(remote) = remote.filter(|gr| !gr.ephemeral) {
+                                    local_to_start.push((r.clone(), remote.clone()));
+                                    needed -= 1;
                                 } else {
-                                    idle_stopped_ids.push(r.runner_id.clone());
+                                    incomplete_actions.push(format!("local_registration_unknown:{}", r.runner_id));
+                                    // Do not create a replacement for an ambiguous tried identity.
+                                    needed -= 1;
+                                }
+                            } else {
+                                local_to_register.push((r.clone(), ExternalRegistrationMode::ResumeOrRetry));
+                                needed -= 1;
+                            }
+                        }
+                        if sp.allocatable && needed > 0 {
+                            if cfg_snap.default_registration_token.trim().is_empty() {
+                                incomplete_actions.push(format!("missing_registration_token:{}/{}", key.0, key.1));
+                            } else {
+                                for _ in 0..needed {
+                                    let Some(rec) = next_local_identity(spec, &reserved_ids, &reserved_names, &cfg_snap, &now) else {
+                                        incomplete_actions.push(format!("local_identity_space_exhausted:{}", sp.spec_id));
+                                        break;
+                                    };
+                                    reserved_ids.insert(rec.runner_id.clone());
+                                    reserved_names.insert(rec.gitea_runner_name.clone());
+                                    local_to_register.push((rec, ExternalRegistrationMode::AutoCreate));
                                 }
                             }
                         }
-                        for rid in &busy_ids {
-                            local_keep.insert(rid.clone());
-                        }
-                        let mut remaining_needed = desired.saturating_sub(busy_ids.len());
-                        // Prefer keeping already-running idle daemons first (minimize churn)
-                        for rid in idle_running_ids.iter().chain(idle_stopped_ids.iter()) {
-                            if remaining_needed == 0 {
-                                break;
-                            }
-                            local_keep.insert(rid.clone());
-                            remaining_needed -= 1;
-                        }
                     }
-
                     for rid in running_local_set.difference(&local_keep) {
                         incomplete_actions.push(format!("local_drain_unverified:{rid}"));
-                    }
-                    for rid in local_keep.difference(&running_local_set) {
-                        let Some(r) = runners.get(rid) else { continue };
-                        if !r.admin_enabled || r.registration_state != "registered"
-                            || supply.get(&(r.provider_id.clone(), r.spec_id.clone()))
-                                .is_none_or(|sp| !sp.provider_enabled || !sp.spec_enabled || !sp.allocatable)
-                        {
-                            continue;
-                        }
-                        let Some(remote) = gitea_by_name.get(r.gitea_runner_name.as_str()) else {
-                            incomplete_actions.push(format!("local_registration_unknown:{rid}"));
-                            continue;
-                        };
-                        if remote.busy || assigned_names.contains(remote.name.as_str()) {
-                            incomplete_actions.push(format!("local_assignment_unknown:{rid}"));
-                            continue;
-                        }
-                        local_to_start.push((r.clone(), (*remote).clone()));
                     }
                     local_to_start.sort_by(|a, b| a.0.runner_id.cmp(&b.0.runner_id));
 
@@ -957,95 +835,57 @@ impl ClusterService {
                                 cloud_to_start.extend(std::iter::repeat_n(spec.clone(), desired - current));
                             }
                         } else if desired < current {
-                            let mut to_drop = current - desired;
-                            let mut excess_allocs: Vec<(AllocationRecord, String)> = open_allocs.iter()
-                                .filter(|a| a.provider_id == sp.provider_id && a.spec_id == sp.spec_id)
-                                .filter_map(|a| {
-                                    if a.session_phase != "executing" || a.assigned_gitea_job_id.is_some() {
-                                        return None;
-                                    }
-                                    let name = a.registered_runner_name(runners.get(&a.runner_id))?;
-                                    Some((a.clone(), name))
-                                }).collect();
-                            excess_allocs.sort_by(|a, b| b.0.started_at.cmp(&a.0.started_at));
-                            for (alloc, name) in excess_allocs {
-                                if to_drop == 0 {
-                                    break;
-                                }
-                                cloud_to_release.push((alloc, name));
-                                to_drop -= 1;
-                            }
+                            let mut candidates: Vec<_> = open_allocs.iter()
+                                .filter(|a| a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
+                                    && a.assigned_gitea_job_id.is_none()
+                                    && matches!(a.session_phase.as_str(), "requesting" | "waiting_capacity" | "executing"))
+                                .collect();
+                            candidates.sort_by(|a, b| b.started_at.cmp(&a.started_at)
+                                .then_with(|| a.allocation_id.cmp(&b.allocation_id)));
+                            deferred_cloud_drain.extend(candidates.into_iter().take(current - desired)
+                                .map(|a| a.allocation_id.clone()));
                         }
                     }
                 }
 
-                // R13: Persist each changed runner independently so already-succeeded updates
-                // are preserved while any persistence failure marks the pass unconverged.
-                let mut persisted_ids = Vec::new();
-                for rid in &changed_ids {
-                    if let Some(rec) = runners.get(rid) {
-                        if let Err(err) = self.persist_runner_strict(rec).await {
-                            incomplete_actions.push(format!("persist_runner_failed:{rid}"));
-                            let _ = self
-                                .sdk
-                                .log(
-                                    "WARN",
-                                    &format!("Failed to persist reconciled runner {rid}: {}", err.0),
-                                    json!({}),
-                                )
-                                .await;
-                        } else {
-                            persisted_ids.push(rid.clone());
-                        }
-                    }
-                }
-                let total = runners.len();
-                let online = runners
-                    .values()
-                    .filter(|r| matches!(r.matrix_state.as_str(), "idle" | "busy"))
-                    .count();
-                persisted_ids.sort();
                 (
-                    persisted_ids,
-                    removed_count,
-                    hard_stop_allocations,
-                    cloud_to_start,
-                    local_to_start,
-                    cloud_to_release,
-                    capacity_plan_json,
-                    total,
-                    online,
-                    admin_tok,
+                    hard_stop_allocations, local_to_register, cloud_to_start, local_to_start,
+                    deferred_cloud_drain, capacity_plan_json, runners.len(), online, admin_tok,
                 )
             };
             (
-                changed_vec,
-                removed_count,
-                hard_stop_allocations,
-                cloud_to_start,
-                local_to_start,
-                cfg_phase1,
-                cloud_to_release,
-                capacity_plan_json,
-                total,
-                online,
-                gitea_url,
-                admin_token_for_cleanup,
-                now,
-                incomplete_actions,
+                hard_stop_allocations, local_to_register, cloud_to_start, local_to_start,
+                cfg_phase1, deferred_cloud_drain, capacity_plan_json, total, online, gitea_url,
+                admin_token_for_cleanup, now, incomplete_actions,
             )
         };
 
-        // Execute cross-domain hard-limit releases AFTER releasing `reconcile_lock` (R04).
+        let mut incomplete_actions = incomplete_actions;
         for (rid, alloc_id) in &hard_stop_allocations {
-            // This is the Provider's explicit hard limit, not queue shrink.
-            self.runtime.lock().await.daemons.stop_daemon(rid).await;
-            self.force_release_hard_stop_allocation(rid, alloc_id).await;
+            // Provider hard limit is an explicit authorization, not queue shrink.
+            if self.release_owned_capacity(rid, alloc_id, ReleaseCause::ProviderHardLimit).await {
+                incomplete_actions.push(format!("hard_limit_release_pending:{alloc_id}"));
+            } else {
+                incomplete_actions.push(format!("hard_limit_release_unknown:{alloc_id}"));
+            }
         }
 
-        // Keep new create intents inside this worker. A provider receipt is
-        // progress only: wait for a subsequent authority read before reporting completion.
-        let mut incomplete_actions = incomplete_actions;
+        // A provider receipt is progress only; await a subsequent authority read.
+        let mut changed_vec = Vec::new();
+        for (mut runner, mode) in local_to_register {
+            if self.drive_reconcile_local_registration(mode, &planned_config, &mut runner, &mut incomplete_actions).await? {
+                let _guard = self.state_lock.lock().await;
+                if self.load_config().await? != planned_config {
+                    return Err(fail("stale_reconcile_config", "配置已变更；保留注册意图以便恢复", true));
+                }
+                self.persist_runner_strict(&runner).await?;
+                if runner.registration_state == "registered" {
+                    incomplete_actions.push(format!("local_registration_pending_visibility:{}", runner.runner_id));
+                }
+                changed_vec.push(runner.runner_id);
+            }
+        }
+        changed_vec.sort();
         for (runner, remote) in local_to_start {
             let rid = &runner.runner_id;
             let matches_identity = inspect_local_runner_identity(rid).is_some_and(|ident|
@@ -1091,8 +931,8 @@ impl ClusterService {
                 }
             }
         }
-        for (allocation, _) in cloud_to_release {
-            incomplete_actions.push(format!("cloud_drain_unverified:{}", allocation.allocation_id));
+        for allocation_id in deferred_cloud_drain {
+            incomplete_actions.push(format!("cloud_drain_unverified:{allocation_id}"));
         }
         if let Err(err) = self.cleanup_retired_cloud_runners(&planned_config).await {
             incomplete_actions.push("cloud_retirement_unknown".into());
@@ -1103,7 +943,7 @@ impl ClusterService {
         incomplete_actions.sort();
         incomplete_actions.dedup();
 
-        if !changed_vec.is_empty() || removed_count > 0 {
+        if !changed_vec.is_empty() {
             self.notify_changed("runner", None).await;
         }
 
@@ -1113,7 +953,7 @@ impl ClusterService {
         } else if incomplete_actions.iter().any(|reason| reason.contains("unknown")
             || reason.contains("snapshot_failed") || reason.contains("unverified")) {
             "unknown"
-        } else if incomplete_actions.iter().all(|reason| reason.starts_with("cloud_registration_pending:") || reason.starts_with("local_start_pending:")) {
+        } else if incomplete_actions.iter().all(|reason| reason.starts_with("cloud_registration_pending:") || reason.starts_with("local_start_pending:") || reason.starts_with("local_registration_pending_visibility:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:")) {
             "progressing"
         } else {
             "blocked"
@@ -1147,6 +987,9 @@ impl ClusterService {
     ) -> Result<bool, DomainExecutionFailed> {
         let outcome = {
             let _guard = self.state_lock.lock().await;
+            if &self.load_config().await? != cfg {
+                return Err(fail("stale_reconcile_config", "配置已变更；放弃旧注册计划", true));
+            }
             let (effective_mode, needs_intent_persist) = if matches!(mode, ExternalRegistrationMode::AutoCreate) {
                 let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
                 if pending_cleanup_rids.contains(&rec.runner_id) {

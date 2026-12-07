@@ -424,27 +424,6 @@ impl ClusterService {
         Ok(())
     }
 
-    pub async fn persist_runner_checked(&self, runner: &RunnerRecord) -> bool {
-        match self
-            .sdk
-            .storage_insert(&format!("runner:{}", runner.runner_id), "runner", json!(runner), true)
-            .await
-        {
-            Ok(_) => true,
-            Err(err) => {
-                let _ = self
-                    .sdk
-                    .log(
-                        "WARN",
-                        &format!("Failed to persist runner {}: {err}", runner.runner_id),
-                        json!({}),
-                    )
-                    .await;
-                false
-            }
-        }
-    }
-
 
     pub async fn persist_allocation(&self, allocation: &AllocationRecord) -> bool {
         match self

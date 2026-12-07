@@ -84,6 +84,22 @@ pub struct AssignmentIdentity {
 }
 
 impl AllocationRecord {
+    fn release_intent(&self, resource_id: Option<&str>) -> Option<Self> {
+        if self.session_phase == "closed" || resource_id.is_some_and(|id|
+            id.trim().is_empty() || self.resource_id.as_deref().is_some_and(|old| old != id)
+        ) {
+            return None;
+        }
+        let mut next = self.clone();
+        if let Some(id) = resource_id {
+            next.resource_id = Some(id.into());
+        }
+        next.release_op_id.get_or_insert_with(|| format!("op-rel-{}", next.allocation_id));
+        next.session_phase = "releasing".into();
+        next.finished_at = None;
+        Some(next)
+    }
+
     pub fn owns_retired_runner(&self, runner: &GiteaRunner) -> bool {
         self.provider_id != "provider_local"
             && self.session_phase == "closed"
@@ -116,6 +132,23 @@ fn runner_has_blocking_open_allocation(open_allocs: &[AllocationRecord], runner_
     open_allocs
         .iter()
         .any(|a| a.runner_id == runner_id && a.session_phase != "closed")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseCause {
+    VerifiedTerminal,
+    ProviderHardLimit,
+}
+
+impl ReleaseCause {
+    fn may_begin(self, allocation: &AllocationRecord) -> bool {
+        match self {
+            Self::VerifiedTerminal => allocation.session_phase == "executing",
+            Self::ProviderHardLimit => !matches!(
+                allocation.session_phase.as_str(), "closed" | "releasing"
+            ),
+        }
+    }
 }
 
 impl ClusterService {
@@ -277,27 +310,20 @@ impl ClusterService {
         allocation: &mut AllocationRecord,
         resource_id: Option<&str>,
     ) -> Option<AllocationRecord> {
-        let mut next = allocation.clone();
-        if let Some(resource_id) = resource_id {
-            next.resource_id = Some(resource_id.to_string());
-        }
-        next.release_op_id.get_or_insert_with(|| format!("op-rel-{}", next.allocation_id));
-        let has_resource = next.resource_id.is_some();
-        if has_resource {
-            next.session_phase = "releasing".to_string();
-            next.finished_at = None;
-        } else {
-            next.session_phase = "closed".to_string();
-            next.finished_at = Some(now_iso());
-        }
+        let next = allocation.release_intent(resource_id)?;
         if !self.persist_allocation(&next).await {
             return None;
         }
         *allocation = next.clone();
-        has_resource.then_some(next)
+        Some(next)
     }
 
     pub async fn release_allocation_resource(&self, allocation: AllocationRecord) {
+        if allocation.resource_id.is_none() || allocation.release_op_id.is_none()
+            || allocation.session_phase != "releasing"
+        {
+            return;
+        }
         let result = self
             .sdk
             .request(
@@ -408,7 +434,19 @@ impl ClusterService {
         for alloc in pending {
             if alloc.session_phase == "releasing" {
                 if alloc.resource_id.is_some() {
-                    self.release_allocation_resource(alloc).await;
+                    let intent = if alloc.release_op_id.is_some() {
+                        Some(alloc)
+                    } else {
+                        let _guard = self.state_lock.lock().await;
+                        match self.load_allocation(&alloc.allocation_id).await {
+                            Ok(Some(mut current)) if current.session_phase == "releasing" =>
+                                self.prepare_allocation_release(&mut current, None).await,
+                            _ => None,
+                        }
+                    };
+                    if let Some(intent) = intent {
+                        self.release_allocation_resource(intent).await;
+                    }
                     continue;
                 }
                 let recovered = match self.find_created_resource(&alloc).await {
@@ -503,150 +541,59 @@ impl ClusterService {
         }
     }
 
-    pub async fn detach_runner_allocation(&self, runner: &mut RunnerRecord, allocation_id: &str) -> bool {
-        if runner.active_allocation_id.as_deref() == Some(allocation_id) {
-            runner.active_allocation_id = None;
-            runner.daemon_state = "online_idle".to_string();
-            runner.updated_at = now_iso();
-            return self.persist_runner_checked(runner).await;
+    /// Start one release from the exact Allocation ledger identity. The caller
+    /// has either a verified task-terminal receipt or a Provider hard-limit
+    /// decision. Ordinary idle drain is not release authorization.
+    pub(crate) async fn release_owned_capacity(
+        &self, runner_id: &str, allocation_id: &str, cause: ReleaseCause,
+    ) -> bool {
+        let allocation = {
+            let _guard = self.state_lock.lock().await;
+            let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else { return false };
+            if allocation.runner_id != runner_id || !cause.may_begin(&allocation) {
+                return false;
+            }
+            let Some(intent) = self.prepare_allocation_release(&mut allocation, None).await else {
+                return false;
+            };
+            intent
+        };
+        // The durable intent comes before the Provider RPC *and* any Local
+        // process stop; a failed write must not interrupt executing work.
+        if cause == ReleaseCause::ProviderHardLimit && allocation.provider_id == "provider_local" {
+            self.runtime.lock().await.daemons.stop_daemon(runner_id).await;
         }
+        self.release_allocation_resource(allocation).await;
+        self.request_reconcile();
+        self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
         true
     }
 
-    pub async fn handle_task_finished(&self, runner_id: &str, allocation_id: Option<&str>, trigger_line: &str) {
-        let release_ctx = {
-            let _guard = self.state_lock.lock().await;
-            let mut runner = match self.load_runner(runner_id).await {
-                Ok(row) => row,
-                Err(_) => return,
-            };
-            let Some(id) = allocation_id.or_else(|| runner.as_ref()?.active_allocation_id.as_deref()) else {
-                return;
-            };
-            let Ok(Some(mut allocation)) = self.load_allocation(id).await else {
-                return;
-            };
-            if allocation.runner_id != runner_id
-                || matches!(allocation.session_phase.as_str(), "closed" | "releasing" | "uncertain" | "unresolved_uncertain")
-            {
-                return;
-            }
-            let recovered = if allocation.resource_id.is_none() {
-                match self.find_created_resource(&allocation).await {
-                    Ok(Some(resource)) => resource.get("resource_id").and_then(Value::as_str).map(str::to_owned),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if allocation.resource_id.is_none() && recovered.is_none() {
-                // A missing/late receipt does not disprove creation.
-                let _ = self.mark_allocation_uncertain(&mut allocation).await;
-                None
-            } else {
-                let release = self.prepare_allocation_release(&mut allocation, recovered.as_deref()).await;
-                if release.is_some() {
-                    if let Some(rec) = &mut runner {
-                        self.detach_runner_allocation(rec, &allocation.allocation_id).await;
-                    }
-                }
-                release
-            }
-        };
-
-        if let Some(allocation) = release_ctx {
-            let _ = self
-                .sdk
-                .log(
-                    "INFO",
-                    &format!(
-                        "[{runner_id}] Gitea job finished ({trigger_line}); releasing allocation {}",
-                        allocation.allocation_id
-                    ),
-                    json!({}),
-                )
-                .await;
-            self.release_allocation_resource(allocation).await;
-        }
-
-        self.request_reconcile();
-        self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
-    }
-
-    pub async fn force_release_hard_stop_allocation(&self, runner_id: &str, allocation_id: &str) {
-        let pending_release = {
-            let _guard = self.state_lock.lock().await;
-            if let Ok(Some(mut runner)) = self.load_runner(runner_id).await {
-                if runner.active_allocation_id.as_deref() == Some(allocation_id) {
-                    runner.active_allocation_id = None;
-                    runner.updated_at = now_iso();
-                    let _ = self.persist_runner_checked(&runner).await;
-                }
-            }
-            let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
-                return;
-            };
-            if matches!(allocation.session_phase.as_str(), "releasing" | "closed") {
-                return;
-            }
-            if allocation.resource_id.is_some() {
-                self.prepare_allocation_release(&mut allocation, None).await
-            } else {
-                match self.find_created_resource(&allocation).await {
-                    Ok(Some(resource)) => {
-                        if let Some(rid) = resource.get("resource_id").and_then(Value::as_str) {
-                            self.prepare_allocation_release(&mut allocation, Some(rid)).await
-                        } else {
-                            let _ = self.mark_allocation_uncertain(&mut allocation).await;
-                            None
-                        }
-                    }
-                    Ok(None) if matches!(allocation.session_phase.as_str(), "requesting" | "waiting_capacity") => {
-                        let _ = self.mark_allocation_uncertain(&mut allocation).await;
-                        None
-                    }
-                    Ok(None) => self.prepare_allocation_release(&mut allocation, None).await,
-                    Err(_) => {
-                        let _ = self.mark_allocation_uncertain(&mut allocation).await;
-                        None
-                    }
-                }
-            }
-        };
-
-        if let Some(allocation) = pending_release {
-            let _ = self
-                .sdk
-                .log(
-                    "WARN",
-                    &format!(
-                        "[{runner_id}] Provider reached hard_limit; immediately releasing allocation {} (resource={:?})",
-                        allocation.allocation_id, allocation.resource_id
-                    ),
-                    json!({}),
-                )
-                .await;
-            self.release_allocation_resource(allocation).await;
-        } else {
-            let _ = self
-                .sdk
-                .log(
-                    "WARN",
-                    &format!(
-                        "[{runner_id}] Provider reached hard_limit; detached allocation {allocation_id} (marked uncertain/closed pending recovery)"
-                    ),
-                    json!({}),
-                )
-                .await;
-            self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
-        }
-        self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
-    }
 }
 
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
+
+    #[test]
+    fn release_waits_for_late_resource_without_losing_operation_identity() {
+        let requesting: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"alloc-test","runner_id":"local","provider_id":"provider_local",
+            "spec_id":"win","create_op_id":"same-create","session_phase":"requesting",
+            "started_at":"2026-12-07T00:00:00Z"
+        })).unwrap();
+        assert!(!ReleaseCause::VerifiedTerminal.may_begin(&requesting));
+        assert!(ReleaseCause::ProviderHardLimit.may_begin(&requesting));
+        let pending = requesting.release_intent(None).unwrap();
+        assert_eq!(pending.session_phase, "releasing");
+        assert_eq!(pending.release_op_id.as_deref(), Some("op-rel-alloc-test"));
+        assert!(pending.finished_at.is_none() && pending.resource_id.is_none());
+        let late = pending.release_intent(Some("res-test")).unwrap();
+        assert_eq!(late.release_op_id, pending.release_op_id);
+        assert_eq!(late.create_op_id, requesting.create_op_id);
+        assert_eq!(late.resource_id.as_deref(), Some("res-test"));
+        assert!(late.release_intent(Some("other-resource")).is_none());
+    }
 
     #[test]
     fn cleanup_requires_exact_persisted_cloud_registration_and_closed_allocation() {
