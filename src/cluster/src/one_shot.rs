@@ -7,7 +7,7 @@ use crate::allocation::{
 };
 use crate::gitea_client::{
     build_ephemeral_bootstrap_script, gitea_job_finished, list_gitea_actions_jobs,
-    list_gitea_runners, recent_actions_jobs, GiteaActionJob, GiteaRunner,
+    get_gitea_runner, list_gitea_runners, pause_gitea_runner, recent_actions_jobs, GiteaActionJob, GiteaRunner,
 };
 use crate::daemon_manager::{inspect_local_runner_identity, normalize_gitea_url};
 use crate::reconcile_service::remove_local_runner_identity_if_matches;
@@ -268,6 +268,73 @@ impl ClusterService {
         incomplete
     }
 
+    /// Withdraw one excess, exact allocation. A persisted Local pre-spawn
+    /// boundary proves the host slot cannot contain a Runner; a remote pause
+    /// prevents new claims but can never authorize release of an exposed runner.
+    pub(crate) async fn withdraw_first_claim(
+        &self, aid: &str, cfg: &ClusterConfig,
+    ) -> Result<&'static str, &'static str> {
+        let url = normalize_gitea_url(&cfg.gitea_url);
+        let (row, before_spawn) = {
+            let _guard = self.state_lock.lock().await;
+            if &self.load_config().await.map_err(|_| "withdraw_config_unknown")? != cfg {
+                return Err("withdraw_config_changed");
+            }
+            let mut a = self.load_allocation(aid).await.map_err(|_| "withdraw_identity_unknown")?
+                .ok_or("withdraw_identity_unknown")?;
+            if matches!(a.session_phase.as_str(), "closed" | "releasing") {
+                return Ok("withdraw_already_accounted");
+            }
+            if a.gitea_url.as_deref() != Some(url.as_str())
+                || a.assigned_gitea_job_id.is_some() || a.assignment_identity.is_some()
+                || (a.provider_id == "provider_local" && !a.is_one_shot_local()) {
+                return Err("withdraw_identity_unverified");
+            }
+            let before_spawn = a.definitely_before_local_spawn();
+            if !before_spawn && a.first_claim_withdrawn != Some(true) {
+                a.first_claim_withdrawn = Some(true);
+                if !self.persist_allocation(&a).await { return Err("withdraw_intent_unknown"); }
+            }
+            (a, before_spawn)
+        };
+        if before_spawn {
+            if let (Some(id), Some(name)) = (row.gitea_runner_id, row.gitea_runner_name.as_deref()) {
+                if remove_local_runner_identity_if_matches(&row.runner_id, id, &url, name).await.is_err() {
+                    return Err("withdraw_local_identity_unverified");
+                }
+            }
+            if self.release_owned_capacity(&row.runner_id, aid, ReleaseCause::NeverStarted).await {
+                return Ok("withdraw_release_pending");
+            }
+            return Err("withdraw_release_unknown");
+        }
+
+        let id = row.gitea_runner_id.filter(|id| *id > 0).ok_or("first_claim_unverified")?;
+        let name = row.gitea_runner_name.as_deref().ok_or("first_claim_unverified")?;
+        let remote = get_gitea_runner(&url, &cfg.admin_api_token, id).await
+            .map_err(|_| "first_claim_unverified")?;
+        if remote.id != id || remote.name != name || !remote.ephemeral {
+            return Err("first_claim_identity_unverified");
+        }
+        if remote.busy { return Err("first_claim_unverified"); }
+        if !remote.disabled {
+            if &self.load_config().await.map_err(|_| "withdraw_config_unknown")? != cfg {
+                return Err("withdraw_config_changed");
+            }
+            pause_gitea_runner(&url, &cfg.admin_api_token, &remote).await
+                .map_err(|_| "first_claim_pause_unverified")?;
+            let confirmed = get_gitea_runner(&url, &cfg.admin_api_token, id).await
+                .map_err(|_| "first_claim_pause_unverified")?;
+            if confirmed.id != id || confirmed.name != name || !confirmed.ephemeral
+                || !confirmed.disabled || confirmed.busy {
+                return Err("first_claim_pause_unverified");
+            }
+        }
+        // Do not stop the daemon or free capacity. A FetchTask request may
+        // already have passed the server's pause check and not yet committed.
+        Err("first_claim_unverified")
+    }
+
     /// One capacity unit, not a pre-registered logical Runner or expected Gitea job.
     /// Persist ownership first; the remaining orchestration must not treat a
     /// provider create receipt as proof of a connected runner.
@@ -315,6 +382,10 @@ impl ClusterService {
         &self, alloc: &AllocationRecord, spec: &SpecSupply, cfg: &ClusterConfig,
     ) -> Result<(), &'static str> {
         let slot = self.create_capacity_resource(alloc, cfg.default_acquire_timeout_seconds, None, None).await?;
+        // Provider admission may have taken long enough for all compatible
+        // jobs to disappear; don't register or start a fresh worker then.
+        let labels = derive_runner_labels(&spec.os, &spec.arch, spec.gpu.as_deref());
+        self.recheck_local_demand(alloc, cfg, &labels).await?;
         let result = self.prepare_local_one_shot(alloc, spec, cfg, &slot).await;
         let (id, labels) = match result {
             Ok(value) => value,
@@ -335,6 +406,22 @@ impl ClusterService {
                 return Err("local_spawn_precondition_unknown");
             }
             current.gitea_runner_id = Some(id);
+            if !self.persist_allocation(&current).await { return Err("local_identity_persist_unknown"); }
+        }
+        // Registration alone cannot claim work. Repeat the check before
+        // the only irreversible step, durably authorizing a daemon spawn.
+        self.recheck_local_demand(alloc, cfg, &labels).await?;
+        {
+            let _guard = self.state_lock.lock().await;
+            let mut current = self.load_allocation(&alloc.allocation_id).await
+                .map_err(|_| "local_allocation_unknown")?.ok_or("local_allocation_unknown")?;
+            if &self.load_config().await.map_err(|_| "local_config_unknown")? != cfg
+                || !current.definitely_before_local_spawn() || current.resource_id.as_deref() != Some(slot.as_str())
+                || current.gitea_runner_id != Some(id)
+            {
+                return Err("local_spawn_precondition_unknown");
+            }
+            current.local_spawn_granted = Some(true);
             current.session_phase = "executing".into();
             if !self.persist_allocation(&current).await { return Err("local_spawn_intent_unknown"); }
         }
@@ -342,6 +429,23 @@ impl ClusterService {
             &self.sdk, &cfg.runner_binary, &alloc.runner_id, &labels, (&spec.os, &spec.arch), &self.daemon_tx,
         ).await;
         if result.is_err() { return Err("local_spawn_unknown"); }
+        Ok(())
+    }
+
+    async fn recheck_local_demand(
+        &self, alloc: &AllocationRecord, cfg: &ClusterConfig, labels: &[String],
+    ) -> Result<(), &'static str> {
+        let jobs = list_gitea_actions_jobs(&cfg.gitea_url, &cfg.admin_api_token, Some("queued"))
+            .await.map_err(|_| "local_demand_unverified")?;
+        if jobs.iter().any(|j| j.id == 0 || j.status != "queued") {
+            return Err("local_demand_unverified");
+        }
+        if !jobs.iter().any(|j| j.matches_runner(labels)) {
+            return match self.withdraw_first_claim(&alloc.allocation_id, cfg).await {
+                Ok(_) => Err("withdraw_release_pending"),
+                Err(reason) => Err(reason),
+            };
+        }
         Ok(())
     }
 
@@ -386,6 +490,8 @@ fn one_shot_intent(spec: &SpecSupply, url: &str, uuid: Uuid) -> AllocationRecord
         assigned_gitea_job_id: None,
         assignment_identity: None,
         gitea_runner_id: None,
+        local_spawn_granted: (adapter == "local").then_some(false),
+        first_claim_withdrawn: None,
         create_op_id: format!("op-cr-{id}"),
         release_op_id: None,
         session_phase: "requesting".into(),

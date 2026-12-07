@@ -44,9 +44,17 @@ async def create_resource(msg):
     allocation = next(a for a in values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
                       if a["allocation_id"] == msg.data["client_ref"])
     assert allocation["session_phase"] == "requesting"
-    await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot, "spec_id":"windows-x64",
-        "client_ref":allocation["allocation_id"],"state":"ready"})
-    await spec("healthy", 1)
+    async def grant():
+        while (Path("withdraw-before-spawn").exists() or Path("late-slot").exists()) and not Path("grant-now").exists():
+            await asyncio.sleep(.10)
+        await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot, "spec_id":"windows-x64",
+            "client_ref":allocation["allocation_id"],"state":"ready"})
+        await spec("healthy", 1)
+        Path("grant-published").touch()
+    if Path("late-slot").exists():
+        asyncio.create_task(grant())
+        raise DomainExecutionFailed({"error":{"code":"provider_outcome_unknown","message":"fixture loses create reply","retryable":True}})
+    await grant()
     return {"resource_id":slot,"state":"ready"}
 
 @domain.handler("acquire_access")
@@ -62,7 +70,7 @@ async def release_resource(msg):
     assert allocation["session_phase"] == "releasing" and allocation["release_op_id"] == msg.data["operation_id"]
     await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot, "spec_id":"windows-x64",
         "client_ref":allocation["allocation_id"], "state":"released"})
-    await spec("hard_limit", 0)
+    await spec("healthy" if Path("withdraw-before-spawn").exists() or Path("late-slot").exists() else "hard_limit", 0)
     Path("slot-released").touch()
     return {"resource_id":slot,"state":"released"}
 
@@ -99,6 +107,31 @@ async def run_probe():
                 break
         else:
             raise AssertionError("Timed out before demand injection")
+        if Path("withdraw-before-spawn").exists() or Path("late-slot").exists():
+            await call("cluster.reconcile", {})
+            if Path("late-slot").exists():
+                # Persist withdrawal before a delayed create receipt can appear.
+                for _ in range(75):
+                    await asyncio.sleep(.10)
+                    if Path("demand-withdrawn").exists():
+                        break
+                await call("cluster.reconcile", {})
+                before = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
+                assert len(before) == 1 and before[0]["session_phase"] == "releasing", before
+                assert not before[0].get("resource_id") and not Path("slot-released").exists()
+                Path("grant-now").touch()
+            for _ in range(175):
+                found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
+                if len(found) == 1 and found[0]["session_phase"] == "closed":
+                    break
+                await asyncio.sleep(.15)
+            if not (len(found) == 1 and found[0]["session_phase"] == "closed"):
+                data = await domain.storage_query(category="resource")
+                raise AssertionError((found, data, Path("grant-published").exists()))
+            assert Path("slot-released").exists() and found[0]["resource_id"] == slot
+            assert not Path("register-attempt").exists() and not Path("daemon-was-started").exists()
+            Path("result.json").write_text(json.dumps({"withdrawn_before_spawn":True,"late_receipt":Path("late-slot").exists()}))
+            return
         if Path("accept-slot").exists():
             await call("cluster.reconcile", {})
             for _ in range(130):
@@ -109,6 +142,7 @@ async def run_probe():
                 raise AssertionError("Demand withdrawal was not injected")
             after = (await call("cluster.reconcile", {}))["data"]
             assert any(x.startswith("first_claim_unverified:") for x in after["incomplete_actions"]), after
+            assert Path("runner-paused").exists(), after
             assert not Path("slot-released").exists()
             found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
             assert len(found) == 1 and found[0]["session_phase"] == "executing" and found[0].get("assigned_gitea_job_id") is None
@@ -116,7 +150,7 @@ async def run_probe():
             await call("cluster.reconcile", {})
             found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
             assert len(found) == 1 and found[0]["session_phase"] == "closed" and Path("slot-released").exists()
-            Path("result.json").write_text(json.dumps({"first_claim_unverified":True,"explicit_hard_limit_released":True}))
+            Path("result.json").write_text(json.dumps({"paused_first_claim_unverified":True,"explicit_hard_limit_released":True}))
             return
         denied = (await call("cluster.reconcile", {}))["data"]
         assert denied["capacity_plan"]["matched_jobs"] == 1, denied
@@ -156,6 +190,25 @@ class Gitea(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    @classmethod
+    def runner(cls):
+        name_file = cls.root / "remote-runner-name"
+        if not name_file.exists():
+            return None
+        return {"id": 701, "name": name_file.read_text(), "status": "online" if (cls.root/"daemon-was-started").exists() else "offline",
+                "busy": False, "disabled": (cls.root/"runner-paused").exists(), "ephemeral": True}
+
+    def do_PATCH(self):
+        if not self.path.endswith("/actions/runners/701") or not Gitea.runner():
+            self.send_error(404)
+            return
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if payload != {"disabled": True}:
+            self.send_error(400)
+            return
+        (Gitea.root/"runner-paused").touch()
+        self.send_json(Gitea.runner())
+
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
         if path.path.endswith("/actions/jobs"):
@@ -165,13 +218,15 @@ class Gitea(http.server.BaseHTTPRequestHandler):
                               "repository": {"full_name": "smoke/probe"}}]
                            if Gitea.pending and status == "queued" else []}
         elif path.path.endswith("/actions/runners"):
-            name_file = Gitea.root / "remote-runner-name"
-            data = {"runners": [{"id": 701, "name": name_file.read_text(),
-                 "status": "offline", "busy": False, "disabled": False, "ephemeral": True}]
-                 if name_file.exists() else []}
+            data = {"runners": [Gitea.runner()] if Gitea.runner() else []}
+        elif path.path.endswith("/actions/runners/701") and Gitea.runner():
+            data = Gitea.runner()
         else:
             self.send_error(404)
             return
+        self.send_json(data)
+
+    def send_json(self, data):
         payload = json.dumps(data).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -197,7 +252,10 @@ def main():
     opt.add_argument("--cluster", required=True, type=pathlib.Path)
     opt.add_argument("--sdk-python", required=True, type=pathlib.Path)
     opt.add_argument("--work-root", required=True, type=pathlib.Path)
-    opt.add_argument("--unclaimed", action="store_true", help="Grant one slot, withdraw demand before any job claim")
+    modes = opt.add_mutually_exclusive_group()
+    modes.add_argument("--unclaimed", action="store_true", help="Withdraw after daemon launch and before recorded claim")
+    modes.add_argument("--before-spawn", action="store_true", help="Withdraw while waiting for Local admission")
+    modes.add_argument("--late-slot", action="store_true", help="Lose create reply; grant slot after withdrawal intent")
     args = opt.parse_args()
     if os.name != "nt":
         opt.error("this fixture requires Windows")
@@ -206,8 +264,13 @@ def main():
         threading.Thread(target=gitea.serve_forever, daemon=True).start()
         root = pathlib.Path(name)
         Gitea.root = root
-        if args.unclaimed:
+        if args.unclaimed or args.before_spawn or args.late_slot:
             (root / "accept-slot").touch()
+        if args.before_spawn:
+            (root / "withdraw-before-spawn").touch()
+        if args.late_slot:
+            (root / "late-slot").touch()
+        if args.unclaimed:
             (root / "allow-registration").touch()
         storage = root / "data"
         storage.mkdir()
@@ -266,7 +329,13 @@ fn main() {
                 wait_for(root / "daemon-was-started", result, 155)
                 Gitea.pending = False
                 (root / "demand-withdrawn").touch()
-            wait_for(result, result, 25)
+            if args.before_spawn or args.late_slot:
+                wait_for(root / "slot-was-requested", result, 14)
+                Gitea.pending = False
+                (root / "demand-withdrawn").touch()
+                if args.before_spawn:
+                    (root / "grant-now").touch()
+            wait_for(result, result, 35)
             report = json.loads(result.read_text())
             assert "error" not in report, report
             print("Verified:", report, "; zero periodic Gitea queue reads while idle")

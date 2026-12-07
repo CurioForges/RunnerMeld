@@ -208,6 +208,9 @@ impl ClusterService {
             let mut consecutive_failures = 0usize;
             while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
                 let callers = self.reconcile_waiters.begin_pass();
+                // Make progress on persisted withdrawals even when the bounded
+                // reconcile loop repeatedly wakes ahead of the supervision tick.
+                self.retry_pending_releases_and_uncertain().await;
                 let result = self.run_reconcile().await;
                 for caller in callers {
                     let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));

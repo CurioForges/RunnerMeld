@@ -270,8 +270,14 @@ pub async fn list_gitea_runners(url: &str, token: &str) -> Result<Vec<GiteaRunne
     Ok(runners)
 }
 
-/// Stop this registered runner from receiving new work. Gitea lets its current task finish.
-#[cfg(test)]
+pub(crate) async fn get_gitea_runner(url: &str, token: &str, id: u64) -> Result<GiteaRunner, String> {
+    let id = id.to_string();
+    let endpoint = build_gitea_api_url(url, &["api", "v1", "admin", "actions", "runners", &id], &[])?;
+    let body = gitea_request_bytes(Method::GET, endpoint, token, None).await?;
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+/// Stop future claims, not proof that no older request is still in flight.
 pub async fn pause_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) -> Result<(), String> {
     if runner.disabled {
         return Ok(());
@@ -279,7 +285,6 @@ pub async fn pause_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) ->
     set_gitea_runner_disabled(url, token, runner.id, true).await
 }
 
-#[cfg(test)]
 pub async fn set_gitea_runner_disabled(
     url: &str,
     token: &str,

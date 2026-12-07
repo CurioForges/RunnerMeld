@@ -98,3 +98,29 @@ capacity. All Provider spec counts and the Cluster's resource reader count
 Regression tests use stubbed Azure responses and also check admission
 accounting for all four Providers. No second live cloud run was launched
 for the fix. Previously recorded terminal rows are not migrated by it.
+
+## T16/T23: withdraw before the first confirmed claim
+
+- Local now reads the authoritative matching queue after admission and again
+  before allowing the native daemon to spawn. A withdrawn Local allocation
+  with positive pre-spawn ledger evidence enters the existing durable
+  release path without starting a daemon. If the slot reply was lost,
+  the same release intent waits for the exact Provider resource by
+  `client_ref`; a missing record does not free capacity.
+- The same planner selects only the excess count. Once a one-shot Runner
+  could have fetched its first task, Cluster records withdrawal, checks
+  the exact Gitea Runner identity, requests pause, and verifies readback.
+  A withdrawn Runner is not counted as available. Its resource remains
+  occupied unless the ordinary positive terminal evidence or an independent
+  Provider hard limit arrives.
+- A successful Gitea pause still does not acknowledge outstanding FetchTask
+  requests. act_runner 0.2.13 [cancels the polling context during shutdown](https://gitea.com/gitea/act_runner/src/tag/v0.2.13/internal/app/poll/poller.go);
+  merely observing daemon exit is not a server-side fence for a claim whose
+  reply was lost. No timer, offline status or empty read authorizes a kill.
+
+On Windows, run the existing synthetic fixture with `--before-spawn`,
+`--late-slot` and `--unclaimed`. The first two exercise ordinary withdrawal
+and recovery of a late host slot without registering or starting a Runner.
+The last verifies that a successful pause retains the slot and that a
+separately simulated hard limit releases it. It does not claim a server
+pause/claim race has been fenced. No Provider code or API contract changed.

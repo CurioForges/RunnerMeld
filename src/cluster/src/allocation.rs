@@ -70,6 +70,12 @@ pub struct AllocationRecord {
     pub assignment_identity: Option<AssignmentIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitea_runner_id: Option<u64>,
+    /// Only new Local allocations explicitly initialize this as false. Never
+    /// infer never-spawned from a missing child handle or a legacy record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_spawn_granted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_claim_withdrawn: Option<bool>,
     pub create_op_id: String,
     pub release_op_id: Option<String>,
     pub session_phase: String,
@@ -112,6 +118,14 @@ impl AllocationRecord {
             && self.gitea_runner_name.as_deref() == Some(format!("rm-{}", self.runner_id).as_str())
     }
 
+    pub(crate) fn definitely_before_local_spawn(&self) -> bool {
+        self.is_one_shot_local()
+            && self.assigned_gitea_job_id.is_none() && self.assignment_identity.is_none()
+            && (self.local_spawn_granted == Some(false)
+                || (self.local_spawn_granted.is_none() && self.session_phase == "requesting"))
+            && matches!(self.session_phase.as_str(), "requesting" | "uncertain" | "unresolved_uncertain")
+    }
+
     pub fn registered_runner_name(&self, runner: Option<&RunnerRecord>) -> Option<String> {
         if let Some(name) = &self.gitea_runner_name {
             return Some(name.clone());
@@ -151,8 +165,7 @@ impl ReleaseCause {
     fn may_begin(self, allocation: &AllocationRecord) -> bool {
         match self {
             Self::VerifiedTerminal => allocation.session_phase == "executing",
-            Self::NeverStarted => allocation.is_one_shot_local() && allocation.session_phase == "requesting"
-                && allocation.resource_id.is_some(),
+            Self::NeverStarted => allocation.definitely_before_local_spawn(),
             Self::ProviderHardLimit => !matches!(
                 allocation.session_phase.as_str(), "closed" | "releasing"
             ),
@@ -273,7 +286,8 @@ impl ClusterService {
             )
             .await;
         match result {
-            Ok(receipt) if receipt.data.get("state").and_then(Value::as_str) == Some("released") => {
+            Ok(receipt) if receipt.data.get("state").and_then(Value::as_str) == Some("released")
+                && receipt.data.get("resource_id").and_then(Value::as_str) == allocation.resource_id.as_deref() => {
                 let _guard = self.state_lock.lock().await;
                 if let Ok(Some(mut current)) = self.load_allocation(&allocation.allocation_id).await {
                     if current.session_phase == "releasing"
@@ -551,6 +565,29 @@ mod allocation_tests {
     }
 
     #[test]
+    fn withdrawn_pre_spawn_intent_waits_for_exact_late_slot() {
+        let mut a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"alloc-pending", "runner_id":"local-alloc-pending",
+            "provider_id":"provider_local", "spec_id":"windows-x64",
+            "gitea_runner_name":"rm-local-alloc-pending",
+            "create_op_id":"op-cr-alloc-pending", "session_phase":"unresolved_uncertain",
+            "local_spawn_granted":false, "started_at":"2026-12-07T00:00:00Z"
+        })).unwrap();
+        assert!(ReleaseCause::NeverStarted.may_begin(&a));
+        let intent = a.release_intent(None).unwrap();
+        assert_eq!(intent.session_phase, "releasing");
+        assert!(intent.resource_id.is_none());
+        let with_slot = intent.release_intent(Some("loc-pending")).unwrap();
+        assert_eq!(with_slot.release_op_id, intent.release_op_id);
+        assert_eq!(with_slot.resource_id.as_deref(), Some("loc-pending"));
+
+        a.local_spawn_granted = Some(true);
+        assert!(!ReleaseCause::NeverStarted.may_begin(&a));
+        a.local_spawn_granted = None;
+        assert!(!ReleaseCause::NeverStarted.may_begin(&a));
+    }
+
+    #[test]
     fn cleanup_requires_exact_persisted_cloud_registration_and_closed_allocation() {
         let mut allocation: AllocationRecord = serde_json::from_value(json!({
             "allocation_id": "alloc-test",
@@ -771,6 +808,7 @@ mod allocation_tests {
                 gitea_url: None,
             assigned_gitea_job_id: None,
             assignment_identity: None, gitea_runner_id: None,
+            local_spawn_granted: None, first_claim_withdrawn: None,
             create_op_id: format!("op-{id}"),
             release_op_id: None,
             session_phase: phase.into(),

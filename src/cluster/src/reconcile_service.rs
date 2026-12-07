@@ -629,8 +629,9 @@ impl ClusterService {
                             let observed = name.as_deref().and_then(|n| gitea_by_name.get(n).copied());
                             let busy = observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str()));
                             match a.session_phase.as_str() {
-                                "requesting" | "waiting_capacity" => starting += 1,
                                 "executing" if busy || a.assigned_gitea_job_id.is_some() => executing += 1,
+                                "requesting" | "waiting_capacity" | "executing" if a.first_claim_withdrawn == Some(true) => uncertain += 1,
+                                "requesting" | "waiting_capacity" => starting += 1,
                                 "executing" if observed.is_some_and(|r| r.ephemeral && r.status == "online" && !r.disabled) => idle += 1,
                                 "executing" => starting += 1,
                                 "releasing" => releasing += 1,
@@ -706,13 +707,32 @@ impl ClusterService {
                             } else if let Some(spec) = supply.get(&key) {
                                 to_start.extend(std::iter::repeat_n(spec.clone(), desired - current));
                             }
-                        } else if desired < current {
-                            deferred_drain.extend(open_allocs.iter().filter(|a| {
-                                a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
-                                    && a.assigned_gitea_job_id.is_none()
-                                    && matches!(a.session_phase.as_str(), "requesting" | "waiting_capacity" | "executing")
-                            }).map(|a| a.allocation_id.clone()));
                         }
+                        let mut excess = Vec::new();
+                        for a in open_allocs.iter().filter(|a| {
+                            a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
+                                && a.assigned_gitea_job_id.is_none() && a.assignment_identity.is_none()
+                        }) {
+                            let observed = a.registered_runner_name(runners.get(&a.runner_id))
+                                .and_then(|n| gitea_by_name.get(n.as_str()).copied());
+                            if observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str())) {
+                                continue;
+                            }
+                            if a.first_claim_withdrawn == Some(true)
+                                || (queued_jobs.is_empty() && a.definitely_before_local_spawn()
+                                    && matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain"))
+                            {
+                                deferred_drain.push(a.allocation_id.clone());
+                            } else if desired < current
+                                && matches!(a.session_phase.as_str(), "requesting" | "waiting_capacity" | "executing")
+                            {
+                                excess.push((!a.definitely_before_local_spawn(), &a.allocation_id));
+                            }
+                        }
+                        excess.sort_unstable();
+                        deferred_drain.extend(excess.into_iter().take(current.saturating_sub(desired))
+                            .map(|(_, id)| id.clone()));
+
                     }
                 }
 
@@ -753,7 +773,10 @@ impl ClusterService {
             }
         }
         for allocation_id in deferred_drain {
-            incomplete_actions.push(format!("first_claim_unverified:{allocation_id}"));
+            match self.withdraw_first_claim(&allocation_id, &planned_config).await {
+                Ok("withdraw_already_accounted") => {}
+                Ok(reason) | Err(reason) => incomplete_actions.push(format!("{reason}:{allocation_id}")),
+            }
         }
         if let Err(err) = self.cleanup_retired_runners(&planned_config).await {
             incomplete_actions.push("cloud_retirement_unknown".into());
@@ -770,7 +793,7 @@ impl ClusterService {
         } else if incomplete_actions.iter().any(|reason| reason.contains("unknown")
             || reason.contains("snapshot_failed") || reason.contains("unverified")) {
             "unknown"
-        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("local_start_pending:") || reason.starts_with("local_registration_pending_visibility:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:")) {
+        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("local_start_pending:") || reason.starts_with("local_registration_pending_visibility:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:") || reason.starts_with("withdraw_release_pending:")) {
             "progressing"
         } else {
             "blocked"
