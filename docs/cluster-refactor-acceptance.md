@@ -1,31 +1,73 @@
 # Cluster 改造计划修订与验收
 
-本页在两份原计划冲突处优先适用；独立改造基线仍为
-\`8597233d3681075a457154e29313bc79b9e4af32\`。范围限于 Cluster、必要的 Web 投影和隔离测试。
+设计真源：[架构设计](架构设计.md)；本轮执行基线 `ccc8d72`，保留原独立基线 `8597233`。
+[PR 第三轮完整计划](https://github.com/CurioForges/RunnerMeld/pull/2#issuecomment-7485967376) 给出 P0–P5 和 A01–A12。
+旧 [Windows/Linux 原生信号实验](cluster-ce-contract-check.md) 继续有效，但不算经过新 Provider 契约的验收。未跑的新链路一律标为待验。
 
-| 条目 | 调整与验收依据 |
+## P0：基线调用链与契约盘点
+
+### Cluster 七个公开处理器
+
+| 入口（`main.rs`） | 输入 → 输出 | 路径与权威 |
+| --- | --- | --- |
+| `get_config_schema` | 无 → 设置 schema | `reconciler::build_settings_schema`；静态，无读写 |
+| `get_config` | 无 → 脱敏 values | `management::get_config → load_config`；读 `store_cluster` |
+| `set_config` | values、可选 operation_id → 更新及脱敏结果 | `management::set_config` → 业务防重/变更护栏 → 写 Cluster config/update 并唤醒 Worker |
+| `reconcile` | 无 → 同一轮协调结果或请求超时 | `service::request_reconcile_result` → 唯一 Worker → 跨表读取 Provider 与 Gitea，写 Allocation |
+| `register_provider` | provider_id → accepted/registered/reconcile_queued | `service::register_provider`，通知只唤醒；不是供给权威 |
+| `notify_provider_changed` | provider_id、category、record_id → acknowledged/reconcile_queued | `service::notify_provider_changed`，再读对应 Provider 权威表；非大状态复制 |
+| `handle_gitea_webhook` | event、raw_body、signature、delivery_id → accepted/ignored | `management::handle_gitea_webhook` 调 Cluster 签名配置后唤醒；任务权威仍是 Gitea |
+
+### 四 Provider 基线
+
+共同 10 个入口：get_config_schema、get_config、set_config、set_enabled、create_resource、acquire_access、start_resource、stop_resource、release_resource、reconcile。
+`ProviderStore`：`global`/config、`state`/provider_meta、`current`/quota、`spec:<id>`/spec、`res:<id>`/resource、`op:<id>`/op_dedup。资源/规格先落，meta 最后；不是跨行事务。资源记录有资源、规格和厂商 ID，client_ref、provider_instance_ref、lifecycle_mode、state、时间和错误；各厂商再加自己的关联字段。active 状态为 creating/starting/ready/stopping/releasing/uncertain。各域在变更后发 StateChanged，并经现有 peer_link 向 Cluster 发登记/变更通知。没有统一 Runner 退出/身份清理证据。
+
+| 域 | create / acquire | start / stop | release / 失败语义及本轮处置 |
+| --- | --- | --- | --- |
+| Local | 分配逻辑槽，ready 不代表任何进程；lease 返回 host/SSH 与目录。新规格有从 id 猜 OS/arch 问题。 | 都拒绝 | 直接标 released，无进程退出门槛；本轮让 Local 接管执行、权限和事实，先限实际本机。 |
+| Azure Pipelines | Queue pipeline，保存确切 build id 与 scope；access 仅运行描述，不是 Runner 控制。 | 都拒绝 | 校验同一 build，cancel 受理后仍要确认 terminal；未知保持 uncertain。明确未适配。 |
+| CircleCI | 触发 pipeline，可接受 startup 注入；access 返回 pipeline 运行/上下文描述。 | 都拒绝 | release 路径最后写 released，不能仅凭旧状态证明原生 Runner 退出；未适配，不触发外部流程。 |
+| CNB | Build/workspace 流程；access 可返回 workspace SSH，非原生 Runner 状态。 | start 未实现；stop 调 workspace API，异常亦可能写 stopped。 | release 路径不能充当 Runner 退出见证；未适配，不由 Cluster 接管 SSH。 |
+
+基线 `kernel_boot.json` 未装配 Local；已有真实 Windows probe 单独装配。先行验收仍隔离，不变更生产配置。
+
+### 现有路径 → 目标及删除清单
+
+| 场景/基线证据 | 迁移及事实来源 |
 | --- | --- |
-| T08 实例级准入 | 不接受组织或仓库级 Runner，也不解释多作用域。Gitea CE 1.27.3 的管理员 Runner GET 不公开作用域，注册 RPC 也不返回作用域。只有用户在目标实例设置明确开启授权时，Cluster 才在确有新容量需求时调用官方实例令牌 POST，并核对当前返回值；无权限、接口错误、令牌缺失或不匹配均不创建分配。接口在没有有效实例令牌时可能生成令牌，默认关闭，切换 URL 默认重新关闭。 |
-| T06 | 取消旧 Local Runner 跨任务复用和配套排空。保留两单使用不同 Allocation、身份及槽位的正向验证。 |
-| T14–T20、T29 新版恢复 | 记录创建授权再请求厂商。启动恢复读取初始日志，未授权的 intent 不发 RPC；Local 已持有槽位或授权待证实的分配以同一 client_ref/operation_id 认回并归还；云未知创建保留原归属，不重发 bootstrap。Local 进程监督器持锁、记录启动边界并持久化退出；在该边界前可阻止迟到的 supervisor 启动。若 supervisor 本身在开放领取后丢失且未写退出证明，不把 PID 缺失或超时当成证明。 |
-| T16/T23 原生退出与统一回收 | Local 开放领取前可直接撤销；开放后仅缩减权威观测空闲的多余实例，以相同 Allocation 持久化优雅退出、等待可信进程退出、复用资源释放及身份清理。已知忙的不选，普通缩容不强杀。任务状态由 Gitea 管理，不作为资源释放的附加门槛。接受在途领取响应未交付时任务可能不执行，不承诺自动重排。云端尚无通用 Runner 退出控制和退出回执，不启用这一普通缩容路径。 |
-| 历史运行时兼容项 | 按决策取消 RunnerRecord、旧 Allocation、旧清理记录的迁移。保留所有新版未决账本的配置切换防护，旧授权配置读取及空值不覆盖仍是必须测试的契约。 |
-| 端到端 | 隔离 Windows 实核、真实 Gitea 与原生 Runner；真实 Gitea→Web 投递、Linux Cluster 原生链路、真实云 Runner 完整闭环仍需独立验收。 |
+| 扩容：Worker → one_shot::start_one_shot_capacity → Local create/acquire、Cluster register/spawn；云由 Cluster 生成 bootstrap。 | 同一 Worker → 持久化 create → Provider 槽位 → 通用需求复核 → Provider start；只传声明式参数。 |
+| 正常/异常结束：`one_shot.rs:153–260` 先按已领任务及其状态分支，Local 又靠 daemon witness。 | 不用首单或任务终态判断资源终态；采用 Provider 的独立运行时/资源事实，走唯一回收入口。 |
+| 普通缩容：`one_shot.rs:265–322` 复核 Gitea exact idle 后读取 Local 能力、由 Cluster 请求/验证退出。 | 复核保留，移除运行时区分。Cluster 预写退出意图，Provider 精确停止并提供证据。 |
+| 创建失败、迟到回执：`allocation.rs:200–270,439–652` 业务 create_authorized + Local 专用恢复/强关联 late slot。 | 保留授权和客户端归属，推广同一业务操作重放与资源绑定；Provider 保存执行意图与未知结果。 |
+| 释放回执丢失：`allocation.rs:295–382` Cluster 检查 Local gate，然后 release。 | Provider 按确切归属保护 release；Cluster 等终态或重放同一 release id。 |
+| 身份清理：`one_shot.rs:86–151` 与 `reconcile_service.rs:800–1026` 调 Gitea DELETE、读/删本机身份。 | 所属 Provider 继续同一资源的清理义务；确切 ID、名称、URL 冲突不删，未知可恢复，Gitea 自动清理可确认。 |
 
-## 接口和部署边界
+`provider_local` 分类：`capacity_solver.rs:97–109` 本地优先级属于全局策略，保留；`authority` 处是测试输入。生产的 `allocation.rs:95,126,133,188,296,316,535,576,594,662` 和 `one_shot.rs:33,172,209,232,282,303,481` 属执行/恢复分支，改为通用语义。移除 Cluster 的 Local gate、spawn/registration 标记、`DaemonManager`/日志通道、`--supervise-local`、runner_binary 表单、身份目录操作、bootstrap 构造；先复用 supervisor 的已验证安全机制。配置凭据保留，宿主路径改由 Local 配置。
 
-- [实例级接口源码](https://github.com/go-gitea/gitea/blob/146cc3eec57174711eac0e0a0c7b38670c6e3922/routers/api/v1/admin/runners.go)
-  调用 [共用令牌读取/生成实现](https://github.com/go-gitea/gitea/blob/146cc3eec57174711eac0e0a0c7b38670c6e3922/routers/api/v1/shared/runners.go)。
-  集成探针仅对可丢弃的环回实例执行该接口。错误回执和设置回读不打印凭据。
-- Local 监督凭据属于可信本机运行时目录，与 Runner 工作目录分离；不能在任务可篡改的共享目录使用。生产宿主需保障该目录的信任边界。证明文件不使用 PID 缺失，不宣称能处理破坏运行时目录、断电导致记录丢失或任意脱离的工作进程树。
-- 切换生产前：阻止新增任务，核对 Gitea 在途任务与 Runner、Provider 实际资源以及旧账本未决释放和清理，再关闭旧 Cluster/备份。保持已保存的 Cluster 令牌、管理令牌、Webhook 密钥及运行参数，并保留所有 Provider 配置。未经单独授权不做实际清理、重置或切换。
-- 远端登记成功而本地身份与回执都丢失时，只保留可恢复的清理义务；等正面身份依据出现再清理，不凭注册名猜删。
+### Kernel / SDK 不变量
 
+当前 Rust SDK 的 `facilities.rs` 把 storage_query 和 SubscribeObserver 发往 Kernel。SDK `lib.rs` 以 message_id 接收送达/执行回执，允许本地超时后迟到回执；其测试覆盖消息乱序和晚到。该证据不意味着新 message_id 自动关联同一业务 operation_id，也不证明外部状态。保留 config 的业务去重及副作用前后的意图。Observer 是当前流的订阅：`peer_watcher` 的 stream_id/revision/generation 防旧事件和迟到回执，Provider peer_link 在全量快照切换后重建登记基线。未证明 Kernel 替业务重新登记 Web schema 或消除这些跨重启窗口，故不凭名称删除。
 
-## 修订 T23 的验证方法
+## P1–P5 计划及验收
 
-- 可丢弃 Windows Gitea / Kernel / 原生 Runner / Local Provider：四个工作流各一项任务；将第四个原生 Runner 的领取请求暂留在测试网关（不送达 Gitea），通过 Gitea 正常取消剩余的那项排队任务。应看到三个成功，四个资源释放，第四个原生退出标记和身份清理完成，无强停标记。
-- 用原生 Runner 验证两侧窗口：已经执行的任务在配置期限内完成；真实 Gitea 已派出任务但回执未送达时，保留原有故障注入。Windows 探针可选择真实 Cluster supervisor 发送信号。该验证记录上游任务行为，不把 Gitea 保证重排作为要求。
-- 用独立 Kernel/Cluster fixture 验证普通退出时中止并重启 Cluster、重复对账、迟到退出、释放回执丢失和原始操作号重用；即使模拟的上游任务仍显示执行中也能关计算资源账，但不提前删忙的远端身份。
+- P1：版本化能力准入，复用 create/start/stop/release；Provider 公开资源行分开记录运行时、清理和计算资源状态，严格匹配 resource_id + client_ref + operation_id。外部副作用在 Provider 预写操作意图后执行。未知保占用。
+- P2/P3：Local 先接管与独立验证，再移除 Cluster 执行分支；其他厂商不改。仅保留必要 Web 设置与投影。
+- P4：以下所有场景在新架构须重新出证据。P5 记录相对两基线增删、调用图、状态转换、切换条件和未验风险；仍为草稿。
 
-超时：Local 用 act_runner 的 3 小时 shutdown_timeout（与原生默认作业时限一致），在未收到原生进程退出证据时持续占用；普通缩容永不由 Cluster 强杀。Windows Ctrl+Break 仅发送给独立控制台里的 Runner 进程组；Linux 发 SIGTERM 给原始子进程。现有、没有启用对应信号适配的在跑 supervisor 不猜测能力，报告阻塞。显式 Provider 硬限制不是此普通缩容路径。
+| 编号 | 验收场景 | 必须成立 |
+|---|---|---|
+| A01 | 架构静态审查/调用图 | Cluster 无进程启动/停止/监督、运行环境安装、OS 信号、身份文件处理、厂商 SDK/API 调用或 Runner 控制执行；所有变更经所属 Provider 统一契约；无 Local 专属执行路径。 |
+| A02 | 两个连续任务、真实 Gitea 与原生 Runner | 不同 Allocation、Runner 及资源身份；每个 Runner 至多一单，全部回收，无复用。 |
+| A03 | 无需求、需求撤销、槽位拒绝 | 不无故创建；未启动资源可安全取消，迟到创建回执沿原归属回收；无额外固定宽限期。 |
+| A04 / T23 | 4 任务/4 Runner，取消一项排队任务 | 三项成功，多余空闲 Runner 通过 Provider 原生优雅退出；四份资源最终释放，无提前归还、泄漏、重复释放。 |
+| A05 | 查询空闲后恰好开始执行 | Provider 原生优雅退出等待任务正常完成；普通缩容不主动强杀；记录原生超时边界。 |
+| A06 | Gitea 已分配、领取响应延迟/丢失 | 保留既有真实上游复现；接受任务可能未执行，不要求消灭窗口；退出和释放事实成立后计算资源正常关账，不伪造 Gitea 任务状态。 |
+| A07 | Runner/资源异常退出，Gitea 仍标记任务执行中 | Provider 提供权威退出/资源终态，Cluster 不因已领取任务而跳过资源恢复，不新增任务级重试。 |
+| A08 | 重复命令、创建/停止/释放回执丢失与迟到 | 原 operation_id/归属收敛，无重复资源、误停其他 Runner、重复释放或虚假成功；区分传输与外部实际结果。 |
+| A09 | Cluster 重启、Provider 重启、控制或退出证据丢失 | 分别验证业务账本与运行时执行恢复；同一资源身份；未知仍占用，有可靠证据后收敛，不凭 PID 缺失或超时释放。Provider 自身恢复能力不得转回 Cluster。 |
+| A10 | 规格未知、身份冲突、能力不支持 | 不猜测 Linux/x64、不误控制、不误删、不虚报释放；未适配厂商显式阻塞且不污染通用逻辑。 |
+| A11 | 既有 T08 与授权配置 | 实例级准入、错误令牌拒绝、密钥读取/脱敏/空值不覆盖、配置切换防护回归；不访问生产。 |
+| A12 | 事件与容量 | 无需求不周期查询全部作业；真实通知触发唯一 Worker；共享池、外部资源占用、额度与准入变化正确；必要未决操作恢复不等于全量轮询。 |
+
+T06 对应 A02；T16/T23 对应 A03–A06；T14–T20/T29 对应 A07–A10，保留既有故障回归并报告未覆盖项。T08 对应 A11：授权和实例令牌匹配才允许申请新容量，错误或不匹配拒绝；空值不覆盖密钥，URL 变化默认撤回授权。当前阶段 A01–A12 均未在新架构验收。Linux 完整链路、真实 Gitea→Web 和未适配云端单列，不借旧探针标通过。
