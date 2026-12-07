@@ -1,4 +1,6 @@
-# 统一 Provider 基础库：基线盘点与第一批迁移
+# 统一 Provider 基础库：基线盘点与迁移记录
+
+当前验收见 [Provider 基础包验收](provider-base-acceptance.md)。
 
 规范：[PR #3 正式构建方案](https://github.com/CurioForges/RunnerMeld/pull/3#issuecomment-7488291639)。
 行为基线：`90031fe17b780d4cd72ec11faf68920d290bfb62`；环境打包原型 `b056055` 是当前开发分支的前置提交，不是行为基线。
