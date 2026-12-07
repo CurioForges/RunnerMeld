@@ -66,7 +66,7 @@ function extractDomains(runtimePayload) {
   return result;
 }
 
-// The allocation is the binding. Cloud rows are a view, not registration or
+// The allocation is the binding. One-shot rows are a view, not registration or
 // availability claims. A Local identity with conflicting allocations is unknown.
 export function projectRunners(identities, allocations, providers) {
   const open = allocations.filter((a) => a.session_phase !== "closed");
@@ -88,12 +88,13 @@ export function projectRunners(identities, allocations, providers) {
     };
   });
   for (const a of open) {
-    if (!a.provider_id || a.provider_id === "provider_local" || !a.allocation_id) continue;
+    if (!a.provider_id || !a.allocation_id) continue;
+    if (a.provider_id === "provider_local" && a.runner_id !== `local-${a.allocation_id}`) continue;
     const p = providers.find((provider) => provider.provider_id === a.provider_id);
     const spec = p?.specs?.find((item) => item.spec_id === a.spec_id);
     const pool = p?.shared_pools?.find((item) => item.spec_ids?.includes(a.spec_id));
     result.push({
-      runner_id: a.runner_id?.startsWith("cloud-") ? a.runner_id : `cloud-${a.allocation_id}`,
+      runner_id: a.runner_id?.startsWith("cloud-") || a.provider_id === "provider_local" ? a.runner_id : `cloud-${a.allocation_id}`,
       provider_id: a.provider_id,
       spec_id: a.spec_id,
       display_name: a.gitea_runner_name ?? a.allocation_id,

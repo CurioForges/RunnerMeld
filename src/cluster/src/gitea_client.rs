@@ -150,6 +150,14 @@ fn matches_terminal_job(value: &serde_json::Value, job_id: u64, runner_id: u64, 
         && matches!(value["conclusion"].as_str(), Some("success" | "failure" | "cancelled" | "canceled" | "skipped" | "timed_out"))
 }
 
+/// Bounded candidate lookup for a one-shot job that finished between snapshots.
+pub(crate) async fn recent_actions_jobs(base: &str, token: &str) -> Result<Vec<GiteaActionJob>, String> {
+    let query = [("limit", "50".into()), ("order", "desc".into())];
+    let url = build_gitea_api_url(base, &["api", "v1", "admin", "actions", "jobs"], &query)?;
+    let body = gitea_request_bytes(Method::GET, url, token, None).await?;
+    parse_gitea_actions_page(&body)
+}
+
 /// Query Gitea global Actions jobs via `GET /api/v1/admin/actions/jobs` with full pagination.
 pub async fn list_gitea_actions_jobs(
     gitea_url: &str,
@@ -271,14 +279,7 @@ pub async fn pause_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) ->
     set_gitea_runner_disabled(url, token, runner.id, true).await
 }
 
-/// Re-enable a paused registered runner so Gitea can assign new jobs to it (A01 local on-demand start).
-pub async fn resume_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) -> Result<(), String> {
-    if !runner.disabled {
-        return Ok(());
-    }
-    set_gitea_runner_disabled(url, token, runner.id, false).await
-}
-
+#[cfg(test)]
 pub async fn set_gitea_runner_disabled(
     url: &str,
     token: &str,

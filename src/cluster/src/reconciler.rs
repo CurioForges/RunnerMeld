@@ -3,7 +3,6 @@
 //! persists Runner availability.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterConfig {
@@ -173,14 +172,6 @@ pub fn normalize_arch(arch: &str, spec_id: &str) -> String {
     }
 }
 
-pub fn derive_runner_id(provider_id: &str, spec_id: &str, index: u32) -> String {
-    let vendor = provider_id
-        .trim_start_matches("provider_")
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    let spec_slug = spec_id.to_ascii_lowercase().replace('_', "-");
-    format!("runner-{vendor}-{spec_slug}-{index:02}")
-}
 
 pub fn derive_runner_labels(os: &str, arch: &str, gpu: Option<&str>) -> Vec<String> {
     let mut labels = vec![os.to_string(), format!("{os}-{arch}")];
@@ -352,79 +343,9 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
     Ok(next)
 }
 
-/// Produce one Local identity for a gap already computed by the global
-/// solver. Names from all Local/legacy identities and live Gitea entries
-/// are reserved, so demand can never overwrite an existing identity.
-pub(crate) fn next_local_identity(
-    spec: &SpecSupply,
-    reserved_ids: &HashSet<String>,
-    reserved_names: &HashSet<String>,
-    cfg: &ClusterConfig,
-    now: &str,
-) -> Option<RunnerRecord> {
-    if spec.provider_id != "provider_local" || !spec.provider_enabled || !spec.spec_enabled
-        || !spec.allocatable || spec.capacity == 0
-    {
-        return None;
-    }
-    (1..=999).find_map(|index| {
-        let runner_id = derive_runner_id(&spec.provider_id, &spec.spec_id, index);
-        let name = format!("rm-{runner_id}");
-        if reserved_ids.contains(&runner_id) || reserved_names.contains(&name) {
-            return None;
-        }
-        Some(RunnerRecord {
-            runner_id, gitea_runner_name: name,
-            provider_id: spec.provider_id.clone(), spec_id: spec.spec_id.clone(),
-            display_name: format!("LOCAL · {} #{index:02}", spec.spec_id),
-            labels: derive_runner_labels(&spec.os, &spec.arch, spec.gpu.as_deref()),
-            admin_enabled: true, registration_state: "pending".into(),
-            daemon_state: "offline".into(), matrix_state: "offline".into(),
-            constrained_reason: None, os: spec.os.clone(), arch: spec.arch.clone(),
-            index, pool_id: spec.pool_id.clone(), managed: true,
-            acquire_timeout_seconds: cfg.default_acquire_timeout_seconds,
-            last_error: None, updated_at: now.into(),
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn local() -> SpecSupply {
-        SpecSupply {
-            provider_id: "provider_local".into(), provider_display_name: "Local".into(),
-            spec_id: "windows-x64".into(), os: "windows".into(), arch: "x64".into(),
-            gpu: None, spec_enabled: true, provider_enabled: true, allocatable: true,
-            supply_stage: "healthy".into(),
-            capacity: 4, active_count: 0, pool_id: None,
-        }
-    }
-
-    #[test]
-    fn only_local_healthy_capacity_can_create_an_identity() {
-        let mut spec = local();
-        let cfg = ClusterConfig::default();
-        let none = HashSet::new();
-        assert!(next_local_identity(&spec, &none, &none, &cfg, "now").is_some());
-        spec.allocatable = false;
-        assert!(next_local_identity(&spec, &none, &none, &cfg, "now").is_none());
-        spec.allocatable = true;
-        spec.provider_id = "provider_cnb".into();
-        assert!(next_local_identity(&spec, &none, &none, &cfg, "now").is_none());
-    }
-
-    #[test]
-    fn preserve_local_identity_keys_and_remote_names() {
-        let ids = HashSet::from(["runner-local-windows-x64-01".to_string()]);
-        let names = HashSet::from(["rm-runner-local-windows-x64-02".to_string()]);
-        let rec = next_local_identity(&local(), &ids, &names, &ClusterConfig::default(), "now").unwrap();
-        assert_eq!(rec.runner_id, "runner-local-windows-x64-03");
-        assert_eq!(rec.registration_state, "pending");
-        assert_eq!(rec.labels, ["windows", "windows-x64"]);
-        assert!(serde_json::to_value(&rec).unwrap().get("active_allocation_id").is_none());
-    }
 
     #[test]
     fn redacts_secret_token_and_preserves_on_empty_update() {

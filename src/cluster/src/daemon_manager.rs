@@ -256,6 +256,7 @@ impl DaemonManager {
             .args([
                 "register",
                 "--no-interactive",
+                "--ephemeral",
                 "--instance",
                 gitea_url,
                 "--token",
@@ -286,14 +287,13 @@ impl DaemonManager {
     }
 
     /// Reconcile a single runner's live `act_runner daemon` child process.
-    pub async fn sync_daemon(
+    pub async fn start_daemon(
         &mut self,
         sdk: &AtelierDomain,
         runner_binary: &str,
         runner_id: &str,
         labels: &[String],
         platform: (&str, &str),
-        should_run: bool,
         event_tx: &UnboundedSender<DaemonEvent>,
     ) -> Result<(), String> {
         if let Some(child) = self.children.get_mut(runner_id) {
@@ -302,65 +302,60 @@ impl DaemonManager {
             }
         }
 
-        if should_run {
-            if self.children.contains_key(runner_id) {
-                return Ok(());
-            }
-            let bin = Path::new(runner_binary);
-            if !bin.exists() {
-                return Err(format!("未找到原生运行器可执行文件: {runner_binary}"));
-            }
-            let work_dir = runner_work_dir(runner_id);
-            if !work_dir.join(".runner").exists() {
-                return Err("本地 Runner 身份文件缺失".into());
-            }
-            let config_path = ensure_runner_config_vfs(sdk, runner_id, labels).await?;
-            let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
-
-            let mut command = Command::new(bin);
-            if let Some(pythonpath) = environment.pythonpath {
-                command.env("PYTHONPATH", pythonpath);
-            }
-            let mut child = command
-                .args(["daemon", "-c", &config_path])
-                .env("PATH", environment.path)
-                .env("RUNNERMELD_ENVIRONMENT", environment.profile)
-                .current_dir(&work_dir)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("拉起 act_runner daemon 失败: {e}"))?;
-
-            if let Some(stdout) = child.stdout.take() {
-                let tx = event_tx.clone();
-                let rid = runner_id.to_string();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        dispatch_line(&tx, &rid, line);
-                    }
-                    let _ = tx.send(DaemonEvent::Wake);
-                });
-            }
-            if let Some(stderr) = child.stderr.take() {
-                let tx = event_tx.clone();
-                let rid = runner_id.to_string();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        dispatch_line(&tx, &rid, line);
-                    }
-                });
-            }
-
-            self.children.insert(runner_id.to_string(), child);
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            Ok(())
-        } else {
-            self.stop_daemon(runner_id).await;
-            Ok(())
+        if self.children.contains_key(runner_id) {
+            return Ok(());
         }
+        let bin = Path::new(runner_binary);
+        if !bin.exists() {
+            return Err(format!("未找到原生运行器可执行文件: {runner_binary}"));
+        }
+        let work_dir = runner_work_dir(runner_id);
+        if !work_dir.join(".runner").exists() {
+            return Err("本地 Runner 身份文件缺失".into());
+        }
+        let config_path = ensure_runner_config_vfs(sdk, runner_id, labels).await?;
+        let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
+
+        let mut command = Command::new(bin);
+        if let Some(pythonpath) = environment.pythonpath {
+            command.env("PYTHONPATH", pythonpath);
+        }
+        let mut child = command
+            .args(["daemon", "-c", &config_path])
+            .env("PATH", environment.path)
+            .env("RUNNERMELD_ENVIRONMENT", environment.profile)
+            .current_dir(&work_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("拉起 act_runner daemon 失败: {e}"))?;
+
+        if let Some(stdout) = child.stdout.take() {
+            let tx = event_tx.clone();
+            let rid = runner_id.to_string();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    dispatch_line(&tx, &rid, line);
+                }
+                let _ = tx.send(DaemonEvent::Wake);
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx = event_tx.clone();
+            let rid = runner_id.to_string();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    dispatch_line(&tx, &rid, line);
+                }
+            });
+        }
+
+        self.children.insert(runner_id.to_string(), child);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        Ok(())
     }
 
     pub fn is_running(&mut self, runner_id: &str) -> bool {

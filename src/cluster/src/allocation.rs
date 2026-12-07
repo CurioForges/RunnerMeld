@@ -5,8 +5,7 @@
 //! with zero resident in-memory business replicas.
 
 use crate::gitea_client::GiteaRunner;
-use crate::reconciler::{ClusterConfig, RunnerRecord};
-use crate::daemon_manager::normalize_gitea_url;
+use crate::reconciler::RunnerRecord;
 use crate::service::{now_iso, ClusterService};
 use atelier_sdk::DomainRequestError;
 use chrono::Utc;
@@ -16,7 +15,6 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
-use uuid::Uuid;
 
 pub const UNCERTAIN_CREATE_GRACE_SECS: i64 = 120;
 
@@ -70,6 +68,8 @@ pub struct AllocationRecord {
     pub assigned_gitea_job_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment_identity: Option<AssignmentIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitea_runner_id: Option<u64>,
     pub create_op_id: String,
     pub release_op_id: Option<String>,
     pub session_phase: String,
@@ -101,9 +101,15 @@ impl AllocationRecord {
     }
 
     pub fn owns_retired_runner(&self, runner: &GiteaRunner) -> bool {
-        self.provider_id != "provider_local"
+        (self.provider_id != "provider_local" || self.is_one_shot_local())
             && self.session_phase == "closed"
             && self.gitea_runner_name.as_deref() == Some(runner.name.as_str())
+            && self.gitea_runner_id.or(self.assignment_identity.as_ref().map(|a| a.runner_id)) == Some(runner.id)
+    }
+
+    pub(crate) fn is_one_shot_local(&self) -> bool {
+        self.provider_id == "provider_local" && self.runner_id == format!("local-{}", self.allocation_id)
+            && self.gitea_runner_name.as_deref() == Some(format!("rm-{}", self.runner_id).as_str())
     }
 
     pub fn registered_runner_name(&self, runner: Option<&RunnerRecord>) -> Option<String> {
@@ -138,12 +144,15 @@ fn runner_has_blocking_open_allocation(open_allocs: &[AllocationRecord], runner_
 pub(crate) enum ReleaseCause {
     VerifiedTerminal,
     ProviderHardLimit,
+    NeverStarted,
 }
 
 impl ReleaseCause {
     fn may_begin(self, allocation: &AllocationRecord) -> bool {
         match self {
             Self::VerifiedTerminal => allocation.session_phase == "executing",
+            Self::NeverStarted => allocation.is_one_shot_local() && allocation.session_phase == "requesting"
+                && allocation.resource_id.is_some(),
             Self::ProviderHardLimit => !matches!(
                 allocation.session_phase.as_str(), "closed" | "releasing"
             ),
@@ -152,87 +161,16 @@ impl ReleaseCause {
 }
 
 impl ClusterService {
-    /// Acquire Local capacity before making a daemon eligible to take work.
-    /// An existing live allocation can be reused, but unknown/releasing still
-    /// owns the identity and must not cause a replacement create.
-    pub async fn ensure_local_capacity(
-        &self,
-        runner: &RunnerRecord,
-        expected: &ClusterConfig,
-    ) -> Result<(), &'static str> {
-        let (alloc, fresh) = {
-            let _guard = self.state_lock.lock().await;
-            let cfg = self.load_config().await.map_err(|_| "local_config_unavailable")?;
-            if &cfg != expected || cfg.runner_mode != "native" || runner.provider_id != "provider_local" {
-                return Err("local_config_changed");
-            }
-            let open = self.load_open_allocations().await.map_err(|_| "local_allocations_unknown")?;
-            let mut owned = open.into_iter().filter(|a| a.runner_id == runner.runner_id);
-            if let Some(a) = owned.next() {
-                if owned.next().is_some() || a.provider_id != "provider_local" || a.spec_id != runner.spec_id
-                    || a.gitea_url.as_deref() != Some(normalize_gitea_url(&cfg.gitea_url).as_str())
-                    || !matches!(a.session_phase.as_str(), "requesting" | "executing")
-                    || a.resource_id.is_none()
-                {
-                    return Err("local_allocation_unresolved");
-                }
-                (a, false)
-            } else {
-                let id = format!("alloc-{}", Uuid::new_v4());
-                let a = AllocationRecord {
-                    runner_id: runner.runner_id.clone(),
-                    provider_id: "provider_local".into(),
-                    spec_id: runner.spec_id.clone(),
-                    resource_id: None,
-                    gitea_job_id: None,
-                    gitea_runner_name: Some(runner.gitea_runner_name.clone()),
-                    gitea_url: Some(normalize_gitea_url(&cfg.gitea_url)),
-                    assigned_gitea_job_id: None,
-                    assignment_identity: None,
-                    create_op_id: format!("op-cr-{id}"),
-                    release_op_id: None,
-                    session_phase: "requesting".into(),
-                    started_at: now_iso(),
-                    finished_at: None,
-                    allocation_id: id,
-                };
-                if !self.persist_allocation(&a).await {
-                    return Err("local_intent_persist_failed");
-                }
-                (a, true)
-            }
-        };
-        let id = if fresh {
-            self.create_capacity_resource(&alloc, expected.default_acquire_timeout_seconds, None, None).await?
-        } else {
-            alloc.resource_id.clone().ok_or("local_resource_unknown")?
-        };
+    pub(crate) async fn confirm_local_host_access(&self, id: &str) -> Result<(), &'static str> {
         let access = self.sdk.request(
             "provider_local.acquire_access", "AcquireResourceAccess", json!({}),
             json!({"resource_id": id}), Some(Duration::from_secs(10)),
         ).await.map_err(|_| "local_access_unconfirmed")?;
-        if access.data["resource_id"].as_str() != Some(id.as_str())
+        if access.data["resource_id"].as_str() != Some(id)
             || access.data["state"].as_str() != Some("ready")
             || access.data["access"]["protocol"].as_str() != Some("host")
         {
             return Err("local_access_unconfirmed");
-        }
-        let _guard = self.state_lock.lock().await;
-        if &self.load_config().await.map_err(|_| "local_config_unavailable")? != expected {
-            return Err("local_config_changed");
-        }
-        let Some(mut current) = self.load_allocation(&alloc.allocation_id).await
-            .map_err(|_| "local_allocations_unknown")? else {
-            return Err("local_allocations_unknown");
-        };
-        if !matches!(current.session_phase.as_str(), "requesting" | "executing")
-            || current.resource_id.as_deref() != Some(&id)
-        {
-            return Err("local_allocation_unresolved");
-        }
-        current.session_phase = "executing".into();
-        if !self.persist_allocation(&current).await {
-            return Err("local_slot_confirmation_persist_failed");
         }
         Ok(())
     }
@@ -596,6 +534,23 @@ mod allocation_tests {
     }
 
     #[test]
+    fn never_started_release_is_local_and_cannot_release_a_spawn_intent() {
+        let mut a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"alloc-new", "runner_id":"local-alloc-new",
+            "provider_id":"provider_local", "spec_id":"windows-x64",
+            "resource_id":"loc-new", "gitea_runner_name":"rm-local-alloc-new",
+            "create_op_id":"op-cr-alloc-new", "session_phase":"requesting",
+            "started_at":"2026-12-07T00:00:00Z"
+        })).unwrap();
+        assert!(ReleaseCause::NeverStarted.may_begin(&a));
+        a.session_phase = "executing".into();
+        assert!(!ReleaseCause::NeverStarted.may_begin(&a));
+        a.session_phase = "requesting".into();
+        a.runner_id = "runner-local-legacy".into();
+        assert!(!ReleaseCause::NeverStarted.may_begin(&a));
+    }
+
+    #[test]
     fn cleanup_requires_exact_persisted_cloud_registration_and_closed_allocation() {
         let mut allocation: AllocationRecord = serde_json::from_value(json!({
             "allocation_id": "alloc-test",
@@ -617,6 +572,8 @@ mod allocation_tests {
             .unwrap()
         };
         let matching = runner("rm-runner-cnb-linux-x64-01-j135-alloc-test");
+        assert!(!allocation.owns_retired_runner(&matching));
+        allocation.gitea_runner_id = Some(matching.id);
         assert!(allocation.owns_retired_runner(&matching));
         assert!(!allocation.owns_retired_runner(&runner("debian")));
         assert!(!allocation.owns_retired_runner(&runner("rm-other-j135-alloc-test")));
@@ -813,7 +770,7 @@ mod allocation_tests {
             gitea_runner_name: None,
                 gitea_url: None,
             assigned_gitea_job_id: None,
-            assignment_identity: None,
+            assignment_identity: None, gitea_runner_id: None,
             create_op_id: format!("op-{id}"),
             release_op_id: None,
             session_phase: phase.into(),

@@ -15,12 +15,10 @@ use crate::daemon_manager::{
 };
 use crate::gitea_client::{
     delete_gitea_runner_if_exists, list_gitea_actions_jobs, list_gitea_runners,
-    resume_gitea_runner, GiteaActionJob, GiteaRunner,
+    GiteaActionJob, GiteaRunner,
 };
-use crate::management::{ExternalRegistrationMode, ExternalRegistrationOutcome};
 use crate::reconciler::{
-    derive_runner_labels, normalize_arch, normalize_os, next_local_identity,
-    ClusterConfig, RunnerRecord, SharedPoolSnapshot, SpecSupply,
+    derive_runner_labels, normalize_arch, normalize_os, SharedPoolSnapshot, SpecSupply,
 };
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
@@ -245,6 +243,7 @@ pub(crate) async fn remove_local_runner_identity_if_matches(
 
 /// Enforces durable registration intent persistence BEFORE any external registration side effect.
 /// If persisting the `pending` runner record fails, external registration MUST NOT execute.
+#[cfg(test)]
 pub(crate) async fn execute_with_durable_intent<F, Fut, G, GFut, Out, E>(
     needs_intent_persist: bool,
     persist_intent: F,
@@ -455,11 +454,9 @@ impl ClusterService {
     pub async fn run_reconcile(self: &Arc<Self>) -> Result<Value, DomainExecutionFailed> {
         let (
             hard_stop_allocations,
-            local_to_register,
-            cloud_to_start,
-            local_to_start,
+            to_start,
             planned_config,
-            deferred_cloud_drain,
+            deferred_drain,
             capacity_plan_json,
             total,
             online,
@@ -470,12 +467,6 @@ impl ClusterService {
         ) = {
             let _reconcile_guard = self.reconcile_lock.lock().await;
             self.migrate_open_local_ownership().await?;
-            let snapshot = self.read_live_supply().await?;
-            let active_providers = snapshot.active_providers;
-            let supply = snapshot.supply_map;
-            let shared_pools = snapshot.shared_pools;
-            let spec_quotas = snapshot.spec_quotas;
-            let occupied_resources = snapshot.occupied_resources;
             let now = now_iso();
 
             let cfg_phase1 = self.load_config().await?;
@@ -501,11 +492,11 @@ impl ClusterService {
                             let _ = self.sdk.log("WARN", &err, json!({})).await;
                             None
                         } else {
-                            let actions = self.reconcile_cloud_allocations_with_gitea(
+                            let actions = self.reconcile_one_shot_allocations(
                                 &gitea_url, admin_tok, &in_progress_jobs, &gitea_runners,
                             ).await;
                             let authority_incomplete = actions.iter().any(|r|
-                                r == "cloud_assignment_unknown" || r == "cloud_allocation_snapshot_unknown");
+                                r == "runner_assignment_unknown" || r == "allocation_snapshot_unknown");
                             incomplete_actions.extend(actions);
                             if authority_incomplete { None } else { Some((queued_jobs, in_progress_jobs, gitea_runners)) }
                         }
@@ -536,13 +527,18 @@ impl ClusterService {
                 None
             };
 
+            let snapshot = self.read_live_supply().await?;
+            let active_providers = snapshot.active_providers;
+            let supply = snapshot.supply_map;
+            let shared_pools = snapshot.shared_pools;
+            let spec_quotas = snapshot.spec_quotas;
+            let occupied_resources = snapshot.occupied_resources;
+
             // One allocation snapshot, one capacity solve, then plan side effects.
             let (
                 hard_stop_allocations,
-                local_to_register,
-                cloud_to_start,
-                local_to_start,
-                deferred_cloud_drain,
+                    to_start,
+                    deferred_drain,
                 capacity_plan_json,
                 total,
                 online,
@@ -577,11 +573,9 @@ impl ClusterService {
                 }).map(|a| (a.runner_id.clone(), a.allocation_id.clone())).collect();
                 hard_stop_allocations.sort();
                 hard_stop_allocations.dedup();
-                let mut cloud_to_start = Vec::new();
-                let mut deferred_cloud_drain = Vec::new();
+                let mut to_start = Vec::new();
+                let mut deferred_drain = Vec::new();
                 let mut capacity_plan_json: Value = Value::Null;
-                let mut local_to_start = Vec::new();
-                let mut local_to_register = Vec::new();
                 let mut online = 0;
 
 
@@ -591,11 +585,8 @@ impl ClusterService {
                     let gitea_by_name: HashMap<&str, &GiteaRunner> =
                         gitea_runners.iter().map(|r| (r.name.as_str(), r)).collect();
 
-                    let local_identities = runners.values().filter(|r| r.provider_id == "provider_local");
-                    let cloud_names = open_allocs.iter().filter(|a| a.provider_id != "provider_local")
-                        .filter_map(|a| a.registered_runner_name(runners.get(&a.runner_id)));
-                    let known_names: HashSet<_> = local_identities.map(|r| r.gitea_runner_name.clone())
-                        .chain(cloud_names).collect();
+                    let known_names: HashSet<_> = open_allocs.iter()
+                        .filter_map(|a| a.registered_runner_name(runners.get(&a.runner_id))).collect();
                     online = gitea_runners.iter()
                         .filter(|r| r.status == "online" && known_names.contains(&r.name))
                         .count();
@@ -611,26 +602,20 @@ impl ClusterService {
                         .collect();
 
                     let now_inst = tokio::time::Instant::now();
-                    let (running_local_set, cooled_specs): (HashSet<String>, HashSet<(String, String)>) = {
+                    let cooled_specs: HashSet<_> = {
                         let mut rt = self.runtime.lock().await;
                         rt.spec_failure_cooldowns.retain(|_, exp| *exp > now_inst);
-                        let running_local: HashSet<String> = runners
-                            .values()
-                            .filter(|r| r.provider_id == "provider_local" && rt.daemons.is_running(&r.runner_id))
-                            .map(|r| r.runner_id.clone())
-                            .collect();
-                        let cooled: HashSet<(String, String)> =
-                            rt.spec_failure_cooldowns.keys().cloned().collect();
-                        (running_local, cooled)
+                        rt.spec_failure_cooldowns.keys().cloned().collect()
                     };
+                    // Do not convert already-live reusable Local instances in place.
+                    let legacy_local = open_allocs.iter().any(|a| a.provider_id == "provider_local" && !a.is_one_shot_local())
+                        || runners.values().any(|r| r.provider_id == "provider_local"
+                            && gitea_by_name.get(r.gitea_runner_name.as_str()).is_some_and(|g| g.busy || g.status == "online"));
+                    if legacy_local { incomplete_actions.push("legacy_local_capacity_unverified".into()); }
 
                     // Build spec-level lifecycle counts & solver inputs
                     let mut spec_inputs: Vec<SpecCapacityInput> = Vec::with_capacity(supply.len());
                     for ((pid, sid), sup) in &supply {
-                        let spec_runners: Vec<&RunnerRecord> = runners
-                            .values()
-                            .filter(|r| r.provider_id == *pid && r.spec_id == *sid)
-                            .collect();
                         let labels = derive_runner_labels(&sup.os, &sup.arch, sup.gpu.as_deref());
 
                         let mut executing = 0usize;
@@ -639,58 +624,29 @@ impl ClusterService {
                         let mut releasing = 0usize;
                         let mut uncertain = 0usize;
 
-                        let mut covered_local = HashSet::new();
                         for a in open_allocs.iter().filter(|a| a.provider_id == *pid && a.spec_id == *sid) {
-                            let local = pid == "provider_local";
-                            let local_runner = local.then(|| runners.get(&a.runner_id)).flatten();
-                            if local && !covered_local.insert(a.runner_id.as_str()) {
-                                return Err(fail("resource_snapshot_unavailable",
-                                    format!("Local identity {} has multiple open allocations", a.runner_id), true));
-                            }
-                            let runner_name = if let Some(r) = local_runner {
-                                Some(r.gitea_runner_name.clone())
-                            } else {
-                                a.registered_runner_name(runners.get(&a.runner_id))
-                            };
-                            let observed = runner_name.as_deref().and_then(|name| gitea_by_name.get(name).copied());
+                            let name = a.registered_runner_name(runners.get(&a.runner_id));
+                            let observed = name.as_deref().and_then(|n| gitea_by_name.get(n).copied());
                             let busy = observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str()));
                             match a.session_phase.as_str() {
                                 "requesting" | "waiting_capacity" => starting += 1,
-                                "executing" if busy || (!local && a.assigned_gitea_job_id.is_some()) => executing += 1,
-                                "executing" if observed.is_some_and(|r| r.status == "online" && !r.disabled)
-                                    && (!local || running_local_set.contains(&a.runner_id)) => idle += 1,
+                                "executing" if busy || a.assigned_gitea_job_id.is_some() => executing += 1,
+                                "executing" if observed.is_some_and(|r| r.ephemeral && r.status == "online" && !r.disabled) => idle += 1,
                                 "executing" => starting += 1,
                                 "releasing" => releasing += 1,
                                 _ => uncertain += 1,
                             }
                         }
-
-                        if pid == "provider_local" {
-                            // Legacy daemons may already be serving jobs without a Local
-                            // allocation. Keep that capacity occupied until safely drained.
-                            for r in spec_runners.iter().filter(|r| !covered_local.contains(r.runner_id.as_str())) {
-                                let observed = gitea_by_name.get(r.gitea_runner_name.as_str());
-                                if observed.is_some_and(|gr| gr.busy || assigned_names.contains(gr.name.as_str())) {
-                                    executing += 1;
-                                } else if running_local_set.contains(&r.runner_id) {
-                                    if observed.is_some_and(|gr| gr.status == "online" && !gr.disabled) {
-                                        idle += 1;
-                                    } else {
-                                        uncertain += 1;
-                                    }
-                                }
-                            }
-                        }
-
-                        if pid != "provider_local" && starting > 0 {
-                            incomplete_actions.push(format!("cloud_registration_pending:{pid}/{sid}"));
+                        if starting > 0 {
+                            incomplete_actions.push(format!("runner_start_pending:{pid}/{sid}"));
                         }
                         let in_cooldown = cooled_specs.contains(&(pid.clone(), sid.clone()));
                         let can_alloc = sup.provider_enabled
                             && sup.spec_enabled
                             && sup.allocatable
                             && !in_cooldown
-                            && active_providers.contains(pid);
+                            && active_providers.contains(pid)
+                            && !(pid == "provider_local" && legacy_local);
 
                         spec_inputs.push(SpecCapacityInput {
                             provider_id: pid.clone(),
@@ -738,124 +694,36 @@ impl ClusterService {
                         })).collect::<Vec<_>>(),
                     });
 
-                    // Only a demand-backed delta may reserve or register a Local
-                    // identity. Idle or unhealthy specs never prebuild identities.
-                    let mut local_keep = HashSet::new();
-                    let occupied_ids: HashSet<_> = open_allocs.iter()
-                        .filter(|a| a.provider_id == "provider_local")
-                        .map(|a| a.runner_id.as_str()).collect();
-                    let mut reserved_ids: HashSet<String> = runners.keys().cloned().collect();
-                    reserved_ids.extend(occupied_ids.iter().map(|s| (*s).to_owned()));
-                    let mut reserved_names: HashSet<String> = gitea_runners.iter().map(|r| r.name.clone()).collect();
-                    reserved_names.extend(runners.values().map(|r| r.gitea_runner_name.clone()));
-                    for sp in spec_inputs.iter().filter(|s| s.provider_id == "provider_local") {
+                    // Same delta for every provider. Timeout/absence is not proof an
+                    // admitted one-shot Runner never accepted its first job.
+                    for sp in &spec_inputs {
                         let key = (sp.provider_id.clone(), sp.spec_id.clone());
-                        let Some(spec) = supply.get(&key) else { continue };
                         let desired = solve_out.target_map.get(&key).copied().unwrap_or(0);
-                        let mut needed = desired.saturating_sub(sp.executing);
-                        let acceptable_labels = |r: &RunnerRecord| {
-                            r.labels.len() == sp.labels.len()
-                            && sp.labels.iter().all(|label| r.labels.iter().any(|old| old.eq_ignore_ascii_case(label)))
-                        };
-                        let mut candidates: Vec<_> = runners.values()
-                            .filter(|r| r.provider_id == "provider_local" && r.spec_id == sp.spec_id)
-                            .collect();
-                        candidates.sort_by_key(|r| {
-                            let live = running_local_set.contains(&r.runner_id);
-                            let owns_capacity = occupied_ids.contains(r.runner_id.as_str());
-                            (!live, !owns_capacity, r.registration_state != "registered", r.index, &r.runner_id)
-                        });
-                        for r in candidates {
-                            let remote = gitea_by_name.get(r.gitea_runner_name.as_str()).copied();
-                            if remote.is_some_and(|gr| gr.busy || assigned_names.contains(gr.name.as_str())) {
-                                local_keep.insert(r.runner_id.clone());
-                                continue;
-                            }
-                            if needed == 0 || !sp.allocatable || !r.admin_enabled || !acceptable_labels(r) {
-                                continue;
-                            }
-                            if running_local_set.contains(&r.runner_id) {
-                                if remote.is_some_and(|gr| gr.status == "online" && !gr.disabled) {
-                                    local_keep.insert(r.runner_id.clone());
-                                    needed -= 1;
-                                }
-                                continue;
-                            }
-                            if open_allocs.iter().any(|a| a.runner_id == r.runner_id
-                                && (!matches!(a.session_phase.as_str(), "requesting" | "executing")
-                                    || a.resource_id.is_none()))
-                            {
-                                continue;
-                            }
-                            if r.registration_state == "registered" {
-                                if let Some(remote) = remote.filter(|gr| !gr.ephemeral) {
-                                    local_to_start.push((r.clone(), remote.clone()));
-                                    needed -= 1;
-                                } else {
-                                    incomplete_actions.push(format!("local_registration_unknown:{}", r.runner_id));
-                                    // Do not create a replacement for an ambiguous tried identity.
-                                    needed -= 1;
-                                }
-                            } else {
-                                local_to_register.push((r.clone(), ExternalRegistrationMode::ResumeOrRetry));
-                                needed -= 1;
-                            }
-                        }
-                        if sp.allocatable && needed > 0 {
+                        let current = sp.executing + sp.idle + sp.starting;
+                        if desired > current && sp.allocatable {
                             if cfg_snap.default_registration_token.trim().is_empty() {
                                 incomplete_actions.push(format!("missing_registration_token:{}/{}", key.0, key.1));
-                            } else {
-                                for _ in 0..needed {
-                                    let Some(rec) = next_local_identity(spec, &reserved_ids, &reserved_names, &cfg_snap, &now) else {
-                                        incomplete_actions.push(format!("local_identity_space_exhausted:{}", sp.spec_id));
-                                        break;
-                                    };
-                                    reserved_ids.insert(rec.runner_id.clone());
-                                    reserved_names.insert(rec.gitea_runner_name.clone());
-                                    local_to_register.push((rec, ExternalRegistrationMode::AutoCreate));
-                                }
-                            }
-                        }
-                    }
-                    for rid in running_local_set.difference(&local_keep) {
-                        incomplete_actions.push(format!("local_drain_unverified:{rid}"));
-                    }
-                    local_to_start.sort_by(|a, b| a.0.runner_id.cmp(&b.0.runner_id));
-
-                    // 2. Unified Cloud Ephemeral Runner Delta (scale up or immediately release excess idle)
-                    for sp in spec_inputs.iter().filter(|s| s.provider_id != "provider_local") {
-                        let desired = solve_out
-                            .target_map
-                            .get(&(sp.provider_id.clone(), sp.spec_id.clone()))
-                            .copied()
-                            .unwrap_or(0);
-                        let current = sp.executing + sp.idle + sp.starting;
-                        if desired > current && !cfg_snap.default_registration_token.trim().is_empty() {
-                            if let Some(spec) = supply.get(&(sp.provider_id.clone(), sp.spec_id.clone())) {
-                                cloud_to_start.extend(std::iter::repeat_n(spec.clone(), desired - current));
+                            } else if let Some(spec) = supply.get(&key) {
+                                to_start.extend(std::iter::repeat_n(spec.clone(), desired - current));
                             }
                         } else if desired < current {
-                            let mut candidates: Vec<_> = open_allocs.iter()
-                                .filter(|a| a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
+                            deferred_drain.extend(open_allocs.iter().filter(|a| {
+                                a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
                                     && a.assigned_gitea_job_id.is_none()
-                                    && matches!(a.session_phase.as_str(), "requesting" | "waiting_capacity" | "executing"))
-                                .collect();
-                            candidates.sort_by(|a, b| b.started_at.cmp(&a.started_at)
-                                .then_with(|| a.allocation_id.cmp(&b.allocation_id)));
-                            deferred_cloud_drain.extend(candidates.into_iter().take(current - desired)
-                                .map(|a| a.allocation_id.clone()));
+                                    && matches!(a.session_phase.as_str(), "requesting" | "waiting_capacity" | "executing")
+                            }).map(|a| a.allocation_id.clone()));
                         }
                     }
                 }
 
                 (
-                    hard_stop_allocations, local_to_register, cloud_to_start, local_to_start,
-                    deferred_cloud_drain, capacity_plan_json, runners.len(), online, admin_tok,
+                    hard_stop_allocations, to_start,
+                    deferred_drain, capacity_plan_json, open_allocs.len(), online, admin_tok,
                 )
             };
             (
-                hard_stop_allocations, local_to_register, cloud_to_start, local_to_start,
-                cfg_phase1, deferred_cloud_drain, capacity_plan_json, total, online, gitea_url,
+                hard_stop_allocations, to_start,
+                cfg_phase1, deferred_drain, capacity_plan_json, total, online, gitea_url,
                 admin_token_for_cleanup, now, incomplete_actions,
             )
         };
@@ -870,71 +738,24 @@ impl ClusterService {
             }
         }
 
-        // A provider receipt is progress only; await a subsequent authority read.
-        let mut changed_vec = Vec::new();
-        for (mut runner, mode) in local_to_register {
-            if self.drive_reconcile_local_registration(mode, &planned_config, &mut runner, &mut incomplete_actions).await? {
-                let _guard = self.state_lock.lock().await;
-                if self.load_config().await? != planned_config {
-                    return Err(fail("stale_reconcile_config", "配置已变更；保留注册意图以便恢复", true));
-                }
-                self.persist_runner_strict(&runner).await?;
-                if runner.registration_state == "registered" {
-                    incomplete_actions.push(format!("local_registration_pending_visibility:{}", runner.runner_id));
-                }
-                changed_vec.push(runner.runner_id);
-            }
-        }
-        changed_vec.sort();
-        for (runner, remote) in local_to_start {
-            let rid = &runner.runner_id;
-            let matches_identity = inspect_local_runner_identity(rid).is_some_and(|ident|
-                ident.matches_cleanup(remote.id, &planned_config.gitea_url, &remote.name));
-            if !matches_identity {
-                incomplete_actions.push(format!("local_identity_unverified:{rid}"));
-                continue;
-            }
-            match self.ensure_local_capacity(&runner, &planned_config).await {
-                Ok(()) => {}
-                Err(reason) => {
-                    incomplete_actions.push(format!("{reason}:{rid}"));
-                    continue;
-                }
-            }
-            if let Err(err) = resume_gitea_runner(&gitea_url, &admin_token_for_cleanup, &remote).await {
-                incomplete_actions.push(format!("local_resume_failed:{rid}"));
-                let _ = self.sdk.log("WARN", &err, json!({})).await;
-                continue;
-            }
-            let mut runtime = self.runtime.lock().await;
-            match runtime.daemons.sync_daemon(&self.sdk, &planned_config.runner_binary, rid,
-                &runner.labels, (&runner.os, &runner.arch), true, &self.daemon_tx).await
-            {
-                Ok(()) => incomplete_actions.push(format!("local_start_pending:{rid}")),
-                Err(err) => {
-                    incomplete_actions.push(format!("local_daemon_failed:{rid}"));
-                    let _ = self.sdk.log("WARN", &err, json!({})).await;
-                }
-            }
-        }
         let mut deferred_specs = HashSet::new();
-        for spec in cloud_to_start {
+        for spec in to_start {
             let key = (spec.provider_id.clone(), spec.spec_id.clone());
             if deferred_specs.contains(&key) {
                 continue;
             }
-            match self.start_cloud_capacity(&spec, &planned_config).await {
-                Ok(()) => incomplete_actions.push(format!("cloud_registration_pending:{}/{}", key.0, key.1)),
+            match self.start_one_shot_capacity(&spec, &planned_config).await {
+                Ok(()) => incomplete_actions.push(format!("runner_start_pending:{}/{}", key.0, key.1)),
                 Err(reason) => {
                     incomplete_actions.push(format!("{reason}:{}/{}", key.0, key.1));
                     deferred_specs.insert(key);
                 }
             }
         }
-        for allocation_id in deferred_cloud_drain {
-            incomplete_actions.push(format!("cloud_drain_unverified:{allocation_id}"));
+        for allocation_id in deferred_drain {
+            incomplete_actions.push(format!("first_claim_unverified:{allocation_id}"));
         }
-        if let Err(err) = self.cleanup_retired_cloud_runners(&planned_config).await {
+        if let Err(err) = self.cleanup_retired_runners(&planned_config).await {
             incomplete_actions.push("cloud_retirement_unknown".into());
             let _ = self.sdk.log("WARN", &err, json!({})).await;
         }
@@ -943,17 +764,13 @@ impl ClusterService {
         incomplete_actions.sort();
         incomplete_actions.dedup();
 
-        if !changed_vec.is_empty() {
-            self.notify_changed("runner", None).await;
-        }
-
         let fully_converged = incomplete_actions.is_empty();
         let status = if fully_converged {
             "converged"
         } else if incomplete_actions.iter().any(|reason| reason.contains("unknown")
             || reason.contains("snapshot_failed") || reason.contains("unverified")) {
             "unknown"
-        } else if incomplete_actions.iter().all(|reason| reason.starts_with("cloud_registration_pending:") || reason.starts_with("local_start_pending:") || reason.starts_with("local_registration_pending_visibility:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:")) {
+        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("local_start_pending:") || reason.starts_with("local_registration_pending_visibility:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:")) {
             "progressing"
         } else {
             "blocked"
@@ -966,199 +783,9 @@ impl ClusterService {
             "capacity_plan": capacity_plan_json,
             "total_runners": total,
             "online_runners": online,
-            "changed_runners": changed_vec,
+            "changed_runners": Vec::<String>::new(),
             "observed_at": now,
         }))
-    }
-
-    /// Executes one local runner registration step for `run_reconcile` (`to_create` or `to_register`)
-    /// through the unified `ensure_external_runner_registered_locked` lifecycle under `state_lock`.
-    ///
-    /// For `AutoCreate`, durably persists the `RunnerRecord` with `registration_state = "pending"`
-    /// BEFORE invoking external registration so a crash after remote registration is always
-    /// recovered via `ResumeOrRetry` instead of being misidentified as a fresh `AutoCreate`.
-    /// Returns `Ok(true)` if `rec` should be committed, or `Ok(false)` if deferred/aborted.
-    async fn drive_reconcile_local_registration(
-        &self,
-        mode: ExternalRegistrationMode,
-        cfg: &ClusterConfig,
-        rec: &mut RunnerRecord,
-        incomplete_actions: &mut Vec<String>,
-    ) -> Result<bool, DomainExecutionFailed> {
-        let outcome = {
-            let _guard = self.state_lock.lock().await;
-            if &self.load_config().await? != cfg {
-                return Err(fail("stale_reconcile_config", "配置已变更；放弃旧注册计划", true));
-            }
-            let (effective_mode, needs_intent_persist) = if matches!(mode, ExternalRegistrationMode::AutoCreate) {
-                let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
-                if pending_cleanup_rids.contains(&rec.runner_id) {
-                    incomplete_actions.push(format!("defer_create_pending_cleanup:{}", rec.runner_id));
-                    return Ok(false);
-                }
-                if self.load_runner(&rec.runner_id).await?.is_some() {
-                    // Already persisted by an earlier attempt or concurrent path: MUST recover via ResumeOrRetry.
-                    (ExternalRegistrationMode::ResumeOrRetry, false)
-                } else {
-                    (ExternalRegistrationMode::AutoCreate, true)
-                }
-            } else {
-                (mode, false)
-            };
-
-            let mut intent_rec = rec.clone();
-            intent_rec.registration_state = "pending".to_string();
-            intent_rec.daemon_state = "offline".to_string();
-            intent_rec.matrix_state = "offline".to_string();
-            intent_rec.updated_at = now_iso();
-
-            let mut intent_persisted = !needs_intent_persist;
-            let exec_res = execute_with_durable_intent(
-                needs_intent_persist,
-                || async {
-                    self.persist_runner_strict(&intent_rec).await?;
-                    intent_persisted = true;
-                    Ok(())
-                },
-                || async {
-                    self.ensure_external_runner_registered_locked(
-                        effective_mode,
-                        cfg,
-                        &cfg.default_registration_token,
-                        &rec.runner_id,
-                        &rec.gitea_runner_name,
-                        &rec.labels,
-                    )
-                    .await
-                },
-            )
-            .await;
-
-            match exec_res {
-                Ok(outcome) => outcome,
-                Err(err) if !intent_persisted => {
-                    incomplete_actions.push(format!("persist_registration_intent_failed:{}", rec.runner_id));
-                    let _ = self
-                        .sdk
-                        .log(
-                            "WARN",
-                            &format!(
-                                "Failed to persist pending registration intent for {}: {}; skipping external registration",
-                                rec.runner_id, err.0
-                            ),
-                            json!({}),
-                        )
-                        .await;
-                    return Ok(false);
-                }
-                Err(err) => return Err(err),
-            }
-        };
-        match outcome {
-            ExternalRegistrationOutcome::Registered => {
-                rec.registration_state = "registered".to_string();
-                rec.constrained_reason = None;
-                rec.last_error = None;
-                let _ = self
-                    .sdk
-                    .log(
-                        "INFO",
-                        &format!(
-                            "Converged local runner registration {} ({}/{})",
-                            rec.runner_id, rec.provider_id, rec.spec_id
-                        ),
-                        json!({}),
-                    )
-                    .await;
-                Ok(true)
-            }
-            ExternalRegistrationOutcome::CleanupPending(_) => {
-                let tag = if matches!(mode, ExternalRegistrationMode::AutoCreate) {
-                    "defer_create_pending_cleanup"
-                } else {
-                    "defer_register_pending_cleanup"
-                };
-                incomplete_actions.push(format!("{tag}:{}", rec.runner_id));
-                Ok(false)
-            }
-            ExternalRegistrationOutcome::MissingToken(msg) => {
-                rec.registration_state = "unregistered".to_string();
-                rec.daemon_state = "offline".to_string();
-                rec.matrix_state = "offline".to_string();
-                rec.constrained_reason = Some("缺少默认 Gitea 注册令牌".to_string());
-                rec.last_error = Some(msg);
-                incomplete_actions.push(format!("missing_registration_token:{}", rec.runner_id));
-                Ok(true)
-            }
-            ExternalRegistrationOutcome::Conflict(msg) => {
-                rec.registration_state = "failed".to_string();
-                rec.daemon_state = "error".to_string();
-                rec.matrix_state = "offline".to_string();
-                rec.constrained_reason = Some("外部注册身份冲突".to_string());
-                rec.last_error = Some(msg.clone());
-                incomplete_actions.push(format!("registration_conflict:{}", rec.runner_id));
-                let _ = self
-                    .sdk
-                    .log(
-                        "WARN",
-                        &format!("Local runner {} registration conflict: {msg}", rec.runner_id),
-                        json!({}),
-                    )
-                    .await;
-                Ok(true)
-            }
-            ExternalRegistrationOutcome::Indeterminate(msg) => {
-                rec.registration_state = "failed".to_string();
-                rec.daemon_state = "error".to_string();
-                rec.matrix_state = "offline".to_string();
-                rec.constrained_reason = Some("外部注册状态待确认".to_string());
-                rec.last_error = Some(msg.clone());
-                incomplete_actions.push(format!("uncertain_external_state:{}", rec.runner_id));
-                let _ = self
-                    .sdk
-                    .log(
-                        "WARN",
-                        &format!("Local runner {} registration indeterminate: {msg}", rec.runner_id),
-                        json!({}),
-                    )
-                    .await;
-                Ok(true)
-            }
-            ExternalRegistrationOutcome::RegisterFailed(err_msg) => {
-                rec.registration_state = "failed".to_string();
-                rec.daemon_state = "error".to_string();
-                rec.matrix_state = "offline".to_string();
-                rec.constrained_reason = Some("自动注册失败".to_string());
-                rec.last_error = Some(err_msg.clone());
-                incomplete_actions.push(format!("auto_register_failed:{}", rec.runner_id));
-                let _ = self
-                    .sdk
-                    .log(
-                        "WARN",
-                        &format!("Auto-register {} failed: {err_msg}", rec.runner_id),
-                        json!({}),
-                    )
-                    .await;
-                Ok(true)
-            }
-        }
-    }
-
-    /// Strictly reads all logical `runner_id`s that currently have an unfinished `pending_cleanup`
-    /// obligation. Never treats a storage/parse failure as an empty set (R12).
-    pub(crate) async fn load_pending_cleanup_runner_ids(&self) -> Result<HashSet<String>, DomainExecutionFailed> {
-        let res = self
-            .sdk
-            .storage_query(json!({ "category": "pending_cleanup", "limit": u32::MAX }))
-            .await
-            .map_err(|e| fail("storage_error", format!("读取 pending_cleanup 失败: {e}"), true))?;
-        let rows = extract_rows_strict(&res, "load_pending_cleanup", true)
-            .map_err(|e| fail("storage_error", e, true))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| row.get("runner_id").and_then(Value::as_str).map(ToString::to_string))
-            .filter(|rid| !rid.trim().is_empty())
-            .collect())
     }
 
     pub(crate) async fn queue_runner_cleanup(

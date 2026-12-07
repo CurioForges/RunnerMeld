@@ -26,13 +26,48 @@ from atelier_sdk import AtelierDomain, DomainExecutionFailed
 
 domain = AtelierDomain("provider_local")
 
+def values(data):
+    return [row.get("data", row) for row in data.get("items", [])]
+
+slot = "fixture-host-slot"
+
+async def spec(stage, occupied):
+    await domain.storage_insert("spec:windows-x64", "spec", {"spec_id":"windows-x64",
+        "enabled":True, "allocatable":stage=="healthy", "supply_stage":stage,
+        "os":"windows", "arch":"x64", "capacity":64, "active_count":occupied})
+
 @domain.handler("create_resource")
-async def create_resource(_msg):
+async def create_resource(msg):
     Path("slot-was-requested").touch()
-    raise DomainExecutionFailed({"error":{"code":"capacity_unavailable","message":"fixture intentionally denies slots","retryable":True}})
+    if not Path("accept-slot").exists():
+        raise DomainExecutionFailed({"error":{"code":"capacity_unavailable","message":"fixture intentionally denies slots","retryable":True}})
+    allocation = next(a for a in values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
+                      if a["allocation_id"] == msg.data["client_ref"])
+    assert allocation["session_phase"] == "requesting"
+    await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot, "spec_id":"windows-x64",
+        "client_ref":allocation["allocation_id"],"state":"ready"})
+    await spec("healthy", 1)
+    return {"resource_id":slot,"state":"ready"}
+
+@domain.handler("acquire_access")
+async def acquire_access(msg):
+    assert msg.data["resource_id"] == slot
+    return {"resource_id":slot,"state":"ready","access":{"protocol":"host"}}
+
+@domain.handler("release_resource")
+async def release_resource(msg):
+    assert msg.data["resource_id"] == slot
+    allocation = next(a for a in values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
+                      if a["resource_id"] == slot)
+    assert allocation["session_phase"] == "releasing" and allocation["release_op_id"] == msg.data["operation_id"]
+    await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot, "spec_id":"windows-x64",
+        "client_ref":allocation["allocation_id"], "state":"released"})
+    await spec("hard_limit", 0)
+    Path("slot-released").touch()
+    return {"resource_id":slot,"state":"released"}
 
 async def call(target, data):
-    return await domain.request(target, "SmokeProbe", data=data, timeout=7)
+    return await domain.request(target, "SmokeProbe", data=data, timeout=125 if Path("accept-slot").exists() else 7)
 
 async def run_probe():
     try:
@@ -64,24 +99,32 @@ async def run_probe():
                 break
         else:
             raise AssertionError("Timed out before demand injection")
-        demand = (await call("cluster.reconcile", {}))["data"]
-        assert demand["capacity_plan"]["matched_jobs"] == 1, demand
+        if Path("accept-slot").exists():
+            await call("cluster.reconcile", {})
+            for _ in range(130):
+                if Path("demand-withdrawn").exists():
+                    break
+                await asyncio.sleep(.15)
+            else:
+                raise AssertionError("Demand withdrawal was not injected")
+            after = (await call("cluster.reconcile", {}))["data"]
+            assert any(x.startswith("first_claim_unverified:") for x in after["incomplete_actions"]), after
+            assert not Path("slot-released").exists()
+            found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
+            assert len(found) == 1 and found[0]["session_phase"] == "executing" and found[0].get("assigned_gitea_job_id") is None
+            await spec("hard_limit", 1)
+            await call("cluster.reconcile", {})
+            found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
+            assert len(found) == 1 and found[0]["session_phase"] == "closed" and Path("slot-released").exists()
+            Path("result.json").write_text(json.dumps({"first_claim_unverified":True,"explicit_hard_limit_released":True}))
+            return
+        denied = (await call("cluster.reconcile", {}))["data"]
+        assert denied["capacity_plan"]["matched_jobs"] == 1, denied
         rows = await domain.storage_query(domain="cluster",category="runner",limit=20)
         items = rows.get("records", rows.get("rows",rows.get("items",[])))
-        assert len(items)==1, rows
-        item=items[0].get("data", items[0])
-        assert item["provider_id"] == "provider_local" and item["registration_state"] == "failed", item
-        assert "active_allocation_id" not in item, item
-        assert Path("register-attempt").exists(), demand
-        assert not Path("slot-was-requested").exists(), demand
-        Path("allow-registration").touch()
-        denied = None
-        for _ in range(12):
-            denied = (await call("cluster.reconcile", {}))["data"]
-            if Path("slot-was-requested").exists():
-                break
-            await asyncio.sleep(.25)
+        assert not items, rows
         assert Path("slot-was-requested").exists(), denied
+        assert not Path("register-attempt").exists(), denied
         assert not Path("daemon-was-started").exists(), denied
         assert any(x.startswith("allocation_create_rejected:") for x in denied["incomplete_actions"]), denied
         allocation = await domain.storage_query(domain="cluster", category="allocation", limit=20)
@@ -89,16 +132,16 @@ async def run_probe():
         assert len(rows) == 1, allocation
         entry = rows[0].get("data",rows[0])
         assert entry["session_phase"] == "closed" and entry["resource_id"] is None, entry
-        Path("result.json").write_text(json.dumps({"idle":idle["status"],"registration_denied":demand["status"],
+        assert entry["runner_id"] == "local-" + entry["allocation_id"]
+        Path("result.json").write_text(json.dumps({"idle":idle["status"],
             "identity_count":len(items),"slot_denied":denied["status"],"daemon_started":False}))
     except Exception as e:
-        Path("result.json").write_text(json.dumps({"error":str(e)}))
+        Path("result.json").write_text(json.dumps({"error":f"{type(e).__name__}: {e}"}))
 
 async def on_start():
     Path("before-provider-storage").touch()
     await domain.storage_insert("state","provider_meta",{"enabled":True,"status":"ready"})
-    await domain.storage_insert("spec:linux-x64","spec",{"spec_id":"windows-x64","enabled":True,
-       "allocatable":True,"supply_stage":"healthy","os":"windows","arch":"x64","capacity":64,"active_count":0})
+    await spec("healthy", 0)
     Path("after-provider-storage").touch()
     asyncio.create_task(run_probe())
 
@@ -124,7 +167,7 @@ class Gitea(http.server.BaseHTTPRequestHandler):
         elif path.path.endswith("/actions/runners"):
             name_file = Gitea.root / "remote-runner-name"
             data = {"runners": [{"id": 701, "name": name_file.read_text(),
-                 "status": "offline", "busy": False, "disabled": False, "ephemeral": False}]
+                 "status": "offline", "busy": False, "disabled": False, "ephemeral": True}]
                  if name_file.exists() else []}
         else:
             self.send_error(404)
@@ -154,6 +197,7 @@ def main():
     opt.add_argument("--cluster", required=True, type=pathlib.Path)
     opt.add_argument("--sdk-python", required=True, type=pathlib.Path)
     opt.add_argument("--work-root", required=True, type=pathlib.Path)
+    opt.add_argument("--unclaimed", action="store_true", help="Grant one slot, withdraw demand before any job claim")
     args = opt.parse_args()
     if os.name != "nt":
         opt.error("this fixture requires Windows")
@@ -162,6 +206,9 @@ def main():
         threading.Thread(target=gitea.serve_forever, daemon=True).start()
         root = pathlib.Path(name)
         Gitea.root = root
+        if args.unclaimed:
+            (root / "accept-slot").touch()
+            (root / "allow-registration").touch()
         storage = root / "data"
         storage.mkdir()
         driver = root / "provider.py"
@@ -174,7 +221,8 @@ fn main() {
     let root = exe.parent().unwrap();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("daemon") {
-        std::fs::write(root.join("daemon-was-started"), b"unexpected").unwrap();
+        std::fs::write(root.join("daemon-was-started"), b"started").unwrap();
+        if root.join("accept-slot").exists() { std::thread::sleep(std::time::Duration::from_secs(120)); }
         std::process::exit(12);
     }
     assert_eq!(args.get(1).map(String::as_str), Some("register"));
@@ -214,7 +262,11 @@ fn main() {
             assert Gitea.count == before_idle_wait, "idle interval polled Gitea jobs"
             Gitea.pending = True
             (root / "add-demand").touch()
-            wait_for(result, result, 18)
+            if args.unclaimed:
+                wait_for(root / "daemon-was-started", result, 155)
+                Gitea.pending = False
+                (root / "demand-withdrawn").touch()
+            wait_for(result, result, 25)
             report = json.loads(result.read_text())
             assert "error" not in report, report
             print("Verified:", report, "; zero periodic Gitea queue reads while idle")

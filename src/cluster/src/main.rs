@@ -8,7 +8,7 @@
 mod allocation;
 mod authority;
 mod capacity_solver;
-mod cloud_dispatch;
+mod one_shot;
 mod daemon_manager;
 mod gitea_client;
 mod management;

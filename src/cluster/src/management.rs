@@ -4,8 +4,9 @@
 //! with zero resident in-memory business replicas (eliminates R07 memory/storage drift)
 //! and supports `in_progress` idempotency reconciliation for external side effects (R08).
 
-use crate::daemon_manager::{inspect_local_runner_identity, LocalRunnerIdentity};
-use crate::reconciler::{redacted_config_json, validate_config_update, ClusterConfig};
+#[cfg(test)]
+use crate::daemon_manager::LocalRunnerIdentity;
+use crate::reconciler::{redacted_config_json, validate_config_update};
 use crate::service::{extract_rows_strict, fail, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use hmac::{Hmac, Mac};
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 
 /// Entry-point mode for the unified external Runner registration lifecycle (R11/R12/R13).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalRegistrationMode {
     /// Brand-new auto-derived `to_create`: reuses a verified matching `.runner` (crash recovery
@@ -28,6 +30,7 @@ pub(crate) enum ExternalRegistrationMode {
 /// Explicit external registration decision shared by all Cluster registration entry points (R11).
 /// Strictly separates `ConfirmedLocalMatch`, `ConfirmedAbsent`, `Conflict`, and `Indeterminate`
 /// so an unknown external state is NEVER treated as "absent" to blindly re-register.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalRegistrationDecision {
     ConfirmedLocalMatch,
@@ -36,17 +39,7 @@ pub(crate) enum ExternalRegistrationDecision {
     Indeterminate(String),
 }
 
-/// Outcome of the unified external native Runner registration lifecycle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalRegistrationOutcome {
-    Registered,
-    CleanupPending(String),
-    MissingToken(String),
-    Conflict(String),
-    Indeterminate(String),
-    RegisterFailed(String),
-}
-
+#[cfg(test)]
 pub(crate) fn decide_external_registration_with_mode(
     mode: ExternalRegistrationMode,
     runner_id: &str,
@@ -145,85 +138,6 @@ pub(crate) fn verify_gitea_webhook_signature(secret: &str, raw_body: &[u8], sign
 }
 
 impl ClusterService {
-    /// Unified external native Runner registration for first attempts and recovery.
-    ///
-    /// Caller MUST hold `self.state_lock`, enforcing identical concurrency serialization,
-    /// `pending_cleanup` lifecycle mutex, full local `.runner` identity validation, and R11
-    /// three-state remote recovery across every registration path.
-    pub(crate) async fn ensure_external_runner_registered_locked(
-        &self,
-        mode: ExternalRegistrationMode,
-        cfg: &ClusterConfig,
-        registration_token: &str,
-        runner_id: &str,
-        gitea_runner_name: &str,
-        labels: &[String],
-    ) -> Result<ExternalRegistrationOutcome, DomainExecutionFailed> {
-        let pending_cleanup_rids = self.load_pending_cleanup_runner_ids().await?;
-        if pending_cleanup_rids.contains(runner_id) {
-            return Ok(ExternalRegistrationOutcome::CleanupPending(format!(
-                "逻辑 Runner '{runner_id}' 存在未完成的远端/本地清理义务，拒绝在清理完成前注册或复用"
-            )));
-        }
-
-        let local_identity = inspect_local_runner_identity(runner_id);
-        let remote_names_storage: Option<Result<Vec<String>, String>> =
-            if matches!(mode, ExternalRegistrationMode::ResumeOrRetry) && local_identity.is_none() {
-                if cfg.gitea_url.trim().is_empty() || cfg.admin_api_token.trim().is_empty() {
-                    None
-                } else {
-                    Some(
-                        crate::gitea_client::list_gitea_runners(&cfg.gitea_url, &cfg.admin_api_token)
-                            .await
-                            .map(|list| list.into_iter().map(|r| r.name).collect()),
-                    )
-                }
-            } else {
-                None
-            };
-        let remote_ref = remote_names_storage.as_ref().map(|res| match res {
-            Ok(names) => Ok(names.as_slice()),
-            Err(err) => Err(err.as_str()),
-        });
-
-        match decide_external_registration_with_mode(
-            mode,
-            runner_id,
-            gitea_runner_name,
-            &cfg.gitea_url,
-            local_identity.as_ref(),
-            remote_ref,
-        ) {
-            ExternalRegistrationDecision::ConfirmedLocalMatch => Ok(ExternalRegistrationOutcome::Registered),
-            ExternalRegistrationDecision::Conflict(msg) => Ok(ExternalRegistrationOutcome::Conflict(msg)),
-            ExternalRegistrationDecision::Indeterminate(msg) => Ok(ExternalRegistrationOutcome::Indeterminate(msg)),
-            ExternalRegistrationDecision::ConfirmedAbsent => {
-                if registration_token.trim().is_empty() {
-                    return Ok(ExternalRegistrationOutcome::MissingToken(
-                        "请在 Cluster 设置中配置默认 Gitea 注册令牌".to_string(),
-                    ));
-                }
-                let rt = self.runtime.lock().await;
-                match rt
-                    .daemons
-                    .register_native(
-                        &self.sdk,
-                        &cfg.runner_binary,
-                        &cfg.gitea_url,
-                        runner_id,
-                        gitea_runner_name,
-                        labels,
-                        registration_token,
-                    )
-                    .await
-                {
-                    Ok(()) => Ok(ExternalRegistrationOutcome::Registered),
-                    Err(err) => Ok(ExternalRegistrationOutcome::RegisterFailed(err)),
-                }
-            }
-        }
-    }
-
     /// Event-driven Gitea System Webhook ingress (A01).
     ///
     /// Strictly acts ONLY as a convergence wake-up trigger: verifies HMAC-SHA256 signature

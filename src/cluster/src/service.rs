@@ -323,17 +323,6 @@ impl ClusterService {
         Ok(rows.pop().unwrap_or_default())
     }
 
-    pub async fn load_runner(&self, runner_id: &str) -> Result<Option<RunnerRecord>, DomainExecutionFailed> {
-        let res = self
-            .sdk
-            .storage_query(json!({ "record_id": format!("runner:{runner_id}"), "limit": 1 }))
-            .await
-            .map_err(|e| fail("storage_error", format!("读取运行器 {runner_id} 失败: {e}"), true))?;
-        let mut rows = parse_rows_strict::<RunnerRecord>(&res, &format!("load_runner({runner_id})"), false)
-            .map_err(|e| fail("storage_error", e, false))?;
-        Ok(rows.pop())
-    }
-
     pub async fn load_all_runners(&self) -> Result<HashMap<String, RunnerRecord>, DomainExecutionFailed> {
         let res = self
             .sdk
@@ -415,15 +404,6 @@ impl ClusterService {
             .map_err(|e| fail("storage_error", e.to_string(), true))?;
         Ok(())
     }
-
-    pub async fn persist_runner_strict(&self, runner: &RunnerRecord) -> Result<(), DomainExecutionFailed> {
-        self.sdk
-            .storage_insert(&format!("runner:{}", runner.runner_id), "runner", json!(runner), true)
-            .await
-            .map_err(|e| fail("storage_error", e.to_string(), true))?;
-        Ok(())
-    }
-
 
     pub async fn persist_allocation(&self, allocation: &AllocationRecord) -> bool {
         match self

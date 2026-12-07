@@ -1,7 +1,7 @@
 """Real Windows Kernel, Cluster, Gitea CE and native Runner integration probe.
 
 Uses a disposable loopback-only Gitea instance, synthetic host job, and a
-controlled Local Provider. Never uses production credentials or a cloud slot.
+real Local Provider. Never uses production credentials or a cloud slot.
 Use verified Gitea and act_runner binaries with the debug Cluster under test.
 """
 import argparse
@@ -29,8 +29,8 @@ options.add_argument("--kernel", type=pathlib.Path, required=True)
 options.add_argument("--cluster", type=pathlib.Path, required=True)
 options.add_argument("--sdk-python", type=pathlib.Path, required=True)
 options.add_argument("--work-root", type=pathlib.Path, required=True)
-options.add_argument("--real-local-provider-src", type=pathlib.Path,
-                     help="Optional repository src directory; exercise unmodified Local Provider and signed ingress")
+options.add_argument("--real-local-provider-src", required=True, type=pathlib.Path,
+                     help="Repository src directory; exercises unmodified Local Provider and signed ingress")
 args = options.parse_args()
 if os.name != "nt":
     options.error("this fixture requires Windows")
@@ -107,123 +107,6 @@ def wait_for(func):
 
 driver = r"""
 import asyncio
-import json
-import os
-from pathlib import Path
-from atelier_sdk import AtelierDomain
-
-domain = AtelierDomain("provider_local")
-slot = "test-host-slot"
-count = 0
-occupied = 0
-
-def rows(response):
-    return [x.get("data", x) for x in response.get("items", response.get("rows", response.get("records", [])))]
-
-@domain.handler("create_resource")
-async def create_resource(msg):
-    global count, occupied
-    count += 1
-    assert count == 1
-    found = rows(await domain.storage_query(domain="cluster", category="allocation", limit=20))
-    record = next(a for a in found if a["allocation_id"] == msg.data["client_ref"])
-    assert record["session_phase"] == "requesting" and record["resource_id"] is None
-    await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot,"state":"ready",
-        "client_ref":record["allocation_id"],"spec_id":"windows-x64"})
-    occupied = 1
-    await spec("healthy")
-    Path("slot-created").touch()
-    return {"resource_id":slot,"state":"ready"}
-
-@domain.handler("acquire_access")
-async def acquire_access(msg):
-    assert msg.data["resource_id"] == slot and Path("slot-created").exists()
-    Path("slot-access").touch()
-    return {"resource_id":slot,"state":"ready","access":{"protocol":"host"}}
-
-@domain.handler("release_resource")
-async def release_resource(msg):
-    global occupied
-    assert msg.data["resource_id"] == slot
-    found = rows(await domain.storage_query(domain="cluster", category="allocation", limit=20))
-    record = next(a for a in found if a["resource_id"] == slot)
-    assert record["session_phase"] == "releasing" and record["release_op_id"] == msg.data["operation_id"]
-    await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot,"state":"released",
-        "client_ref":record["allocation_id"],"spec_id":"windows-x64"})
-    occupied = 0
-    await spec("hard_limit")
-    Path("slot-released").touch()
-    return {"resource_id":slot,"state":"released"}
-
-async def call(handler, data):
-    return (await domain.request(handler, "SmokeProbe", data=data, timeout=100))["data"]
-
-async def spec(stage):
-    await domain.storage_insert("spec:windows-x64","spec",{"spec_id":"windows-x64","enabled":True,
-      "allocatable":stage=="healthy","supply_stage":stage,"os":"windows","arch":"x64","capacity":1,"active_count":occupied})
-
-async def query_allocations():
-    return rows(await domain.storage_query(domain="cluster", category="allocation", limit=20))
-
-async def test():
-    try:
-        cfg={"gitea_url":os.environ["RM_URL"],"admin_api_token":os.environ["RM_ADMIN"],
-             "default_registration_token":os.environ["RM_REG"],"runner_mode":"native","runner_binary":os.environ["RM_RUNNER"]}
-        for _ in range(8):
-            try:
-                await call("cluster.set_config", {"values":cfg})
-                break
-            except Exception:
-                await asyncio.sleep(.25)
-        else:
-            raise RuntimeError("Unable to seed configuration")
-        result = await call("cluster.reconcile", {})
-        assert result["capacity_plan"]["matched_jobs"] == 0, result
-        assert await query_allocations() == []
-        Path("cluster-ready").touch()
-        while not Path("trigger").exists():
-            await asyncio.sleep(.15)
-        while not Path("job-finished").exists():
-            try:
-                result = await call("cluster.reconcile", {})
-                Path("reconcile.json").write_text(json.dumps(result))
-            except TimeoutError:
-                if not Path("slot-access").exists():
-                    raise
-            await asyncio.sleep(.55)
-        assert count == 1 and Path("slot-access").exists()
-        for _ in range(16):
-            before = await call("cluster.reconcile", {})
-            if any(x.startswith("local_drain_unverified:") for x in before["incomplete_actions"]):
-                break
-            await asyncio.sleep(.5)
-        else:
-            raise AssertionError(before)
-        assert not Path("slot-released").exists()
-        assert (await query_allocations())[0]["session_phase"] == "executing"
-        await spec("hard_limit")
-        for _ in range(12):
-            await call("cluster.reconcile", {})
-            records = await query_allocations()
-            if records and records[0]["session_phase"] == "closed":
-                break
-            await asyncio.sleep(.3)
-        assert len(records) == 1 and records[0]["session_phase"] == "closed", records
-        assert Path("slot-released").exists()
-        Path("test-result").write_text("passed")
-    except Exception as exc:
-        Path("test-result").write_text(type(exc).__name__ + ": " + str(exc))
-
-async def on_start():
-    await domain.storage_insert("state","provider_meta",{"enabled":True,"status":"ready"})
-    await spec("healthy")
-    asyncio.create_task(test())
-
-asyncio.run(domain.run_async(on_start=on_start))
-"""
-
-actual_driver = r"""
-import asyncio
 import hmac
 import json
 import os
@@ -264,26 +147,38 @@ async def test():
         # envelope to the normal Kernel-side ingress instead of standing up Web.
         assert not await rows("cluster", "allocation")
         assert not await rows("provider_local", "resource")
-        body = json.dumps({"action": "queued"})
-        signature = hmac.digest(cfg["webhook_secret"].encode(), body.encode(), "sha256").hex()
-        reply = await call("cluster.handle_gitea_webhook", {"event":"workflow_job",
-            "delivery_id":"fixture-queued", "signature":signature, "raw_body":body})
-        assert reply["accepted"]
-        for marker in ("job-finished", "second-job-finished"):
+        seen = set()
+        for ordinal, marker in enumerate(("job-finished", "second-job-finished"), 1):
+            if ordinal == 2:
+                while not Path("trigger-second").exists():
+                    await asyncio.sleep(.1)
+            body = json.dumps({"action": "queued"})
+            signature = hmac.digest(cfg["webhook_secret"].encode(), body.encode(), "sha256").hex()
+            reply = await call("cluster.handle_gitea_webhook", {"event":"workflow_job",
+                "delivery_id":f"fixture-queued-{ordinal}", "signature":signature, "raw_body":body})
+            assert reply["accepted"]
             while not Path(marker).exists():
                 await asyncio.sleep(.15)
-            allocations = await rows("cluster", "allocation")
-            resources = await rows("provider_local", "resource")
-            assert len(allocations) == len(resources) == 1, (allocations, resources)
-            allocation, resource = allocations[0], resources[0]
-            assert resource["resource_id"] == allocation["resource_id"]
-            assert resource["client_ref"] == allocation["allocation_id"]
-            assert resource["state"] == "ready" and allocation["session_phase"] == "executing"
-            if marker == "job-finished":
-                original = (resource["resource_id"], allocation["allocation_id"])
-                Path("first-ledger-verified").touch()
+            gid, jid = map(int, Path(marker).read_text().split(","))
+            for _ in range(220):
+                allocations = await rows("cluster", "allocation")
+                resources = await rows("provider_local", "resource")
+                allocation = next((a for a in allocations if a.get("gitea_runner_id") == gid), None)
+                if allocation and allocation["session_phase"] == "closed":
+                    break
+                await asyncio.sleep(.25)
             else:
-                assert (resource["resource_id"], allocation["allocation_id"]) == original
+                raise AssertionError("Exact terminal job did not close Allocation")
+            assert len(allocations) == len(resources) == ordinal
+            resource = next(r for r in resources if r["resource_id"] == allocation["resource_id"])
+            assert resource["state"] == "released"
+            assert resource["client_ref"] == allocation["allocation_id"]
+            assert allocation["assigned_gitea_job_id"] == jid and allocation["assignment_identity"]["runner_id"] == gid
+            assert allocation["runner_id"] == "local-" + allocation["allocation_id"]
+            assert resource["resource_id"] not in seen
+            seen.add(resource["resource_id"])
+            assert not await rows("cluster", "runner"), "Created an unnecessary reusable Runner row"
+            Path(f"ledger-{ordinal}-closed").touch()
         result.write_text("passed")
     except Exception as exc:
         result.write_text(type(exc).__name__ + ": " + str(exc))
@@ -333,8 +228,7 @@ try:
     storage = root/"cluster-data"
     storage.mkdir()
     provider = root/"provider.py"
-    use_real = args.real_local_provider_src is not None
-    provider.write_text(actual_driver if use_real else driver,encoding="utf-8")
+    provider.write_text(driver,encoding="utf-8")
     boot = root/"boot.json"
     def d(name, executable, args, env):
         return dict(domain_id=name,command=str(executable),args=args,working_dir=str(root),auto_restart=False,env=env)
@@ -343,15 +237,14 @@ try:
                       RM_RUNNER=str(runner_bin), RM_HOOK=secrets.token_hex(32))
     domains = [
         d("cluster", args.cluster.resolve(strict=True), [], {"RUNNERMELD_CLUSTER_RUNTIME_DIR": str(root/"runtime")}),
-        d("probe_driver" if use_real else "provider_local", sys.executable, [str(provider)], driver_env),
+        d("probe_driver", sys.executable, [str(provider)], driver_env),
     ]
-    if use_real:
-        src_dir = args.real_local_provider_src.resolve(strict=True)
-        if not (src_dir/"provider_local"/"domain.py").is_file():
-            raise ValueError("Expected the RunnerMeld src directory")
-        domains.append(d("provider_local", sys.executable, ["-m", "provider_local.domain"],
-                         {"PYTHONPATH": os.pathsep.join((str(src_dir), sdk_path)),
-                          "PYTHONDONTWRITEBYTECODE": "1", "TEMP": str(root), "TMP": str(root)}))
+    src_dir = args.real_local_provider_src.resolve(strict=True)
+    if not (src_dir/"provider_local"/"domain.py").is_file():
+        raise ValueError("Expected the RunnerMeld src directory")
+    domains.append(d("provider_local", sys.executable, ["-m", "provider_local.domain"],
+                     {"PYTHONPATH": os.pathsep.join((str(src_dir), sdk_path)),
+                      "PYTHONDONTWRITEBYTECODE": "1", "TEMP": str(root), "TMP": str(root)}))
     boot.write_text(json.dumps({"db_path": str(storage/"test.db"), "project_root": str(storage),
                                 "domains": domains}), encoding="utf-8")
     log = root/"cluster.log"
@@ -391,39 +284,32 @@ jobs:
     def done():
         if result.exists():
             raise AssertionError(result.read_text())
-        active = request(jobs+"?status=in_progress")[1].get("jobs",[])
-        if active and not use_real:
-            assert marker("slot-access"), "Runner accepted work before Provider host access"
         return request(jobs+"?status=success")[1].get("jobs",[])
     finished = wait_for(done)[0]
-    if not use_real:
-        assert marker("slot-access")
     code, detail = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{finished['id']}")
     assert code == 200 and detail["status"] == "completed" and detail["conclusion"] == "success", detail
     assert detail["runner_id"] == finished["runner_id"] and detail["runner_name"] == finished["runner_name"]
-    (root/"job-finished").touch()
-    if use_real:
-        wait_for(lambda: marker("first-ledger-verified"))
-        run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
-                 "commit","--allow-empty","-qm","second synthetic native job"])
-        run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
-        def other_finished():
-            if result.exists():
-                raise AssertionError(result.read_text())
-            return next((job for job in request(jobs+"?status=success")[1].get("jobs",[])
-                         if job["id"] != finished["id"]), None)
-        second = wait_for(other_finished)
-        code, exact = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{second['id']}")
-        assert code == 200 and exact["conclusion"] == "success"
-        assert exact["runner_id"] == detail["runner_id"] and exact["runner_name"] == detail["runner_name"]
-        (root/"second-job-finished").touch()
-        wait_for(lambda: marker("test-result"))
-        print("Signed ingress triggered native dispatch; the real Local Provider held the same slot across two sequential jobs", flush=True)
-    else:
-        print("Native Windows Runner completed job after durable allocation and verified host access",flush=True)
-        wait_for(lambda: marker("test-result"))
-        print("Queue shrink retained the slot; simulated explicit hard limit released the exact durable allocation",flush=True)
+    (root/"job-finished").write_text(f"{detail['runner_id']},{detail['id']}", encoding="ascii")
+    wait_for(lambda: marker("ledger-1-closed"))
+    print("First native job finished; exact one-shot allocation and real Local slot released", flush=True)
+    run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
+             "commit","--allow-empty","-qm","second synthetic native job"])
+    run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
+    wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
+    (root/"trigger-second").touch()
+    def other_finished():
+        if result.exists():
+            raise AssertionError(result.read_text())
+        return next((job for job in request(jobs+"?status=success")[1].get("jobs",[])
+                     if job["id"] != finished["id"]), None)
+    second = wait_for(other_finished)
+    code, exact = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{second['id']}")
+    assert code == 200 and exact["conclusion"] == "success"
+    assert exact["runner_id"] != detail["runner_id"] and exact["runner_name"] != detail["runner_name"]
+    (root/"second-job-finished").write_text(f"{exact['runner_id']},{exact['id']}", encoding="ascii")
+    wait_for(lambda: marker("test-result"))
     assert result.read_text() == "passed"
+    print("Second job used a distinct one-shot Runner, Allocation and real Local slot; both closed", flush=True)
 
 except Exception:
     report = root/"reconcile.json"
