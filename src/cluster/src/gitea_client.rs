@@ -103,6 +103,7 @@ pub struct GiteaActionJob {
     #[allow(dead_code)]
     pub status: String,
     pub runner_name: Option<String>,
+    pub runner_id: Option<u64>,
     pub owner: String,
     pub repo_full_name: String,
 }
@@ -123,6 +124,30 @@ pub struct GiteaRunner {
     pub status: String,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+/// A positive, exact terminal receipt for the recorded job/Runner identity.
+pub(crate) async fn gitea_job_finished(
+    base: &str, token: &str, repo: &str, job_id: u64, runner_id: u64, runner_name: &str,
+) -> Result<bool, String> {
+    let (owner, repo) = repo.split_once('/').filter(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/'))
+        .ok_or_else(|| "Gitea 作业缺少有效的仓库归属".to_string())?;
+    let job_segment = job_id.to_string();
+    let url = build_gitea_api_url(base, &["api", "v1", "repos", owner, repo, "actions", "jobs", &job_segment], &[])?;
+    let body = gitea_request_bytes(Method::GET, url, token, None).await?;
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|err| err.to_string())?;
+    Ok(matches_terminal_job(&value, job_id, runner_id, runner_name))
+}
+
+fn matches_terminal_job(value: &serde_json::Value, job_id: u64, runner_id: u64, runner_name: &str) -> bool {
+    job_id > 0 && runner_id > 0 && !runner_name.trim().is_empty()
+        && value["id"].as_u64() == Some(job_id)
+        && value["runner_id"].as_u64() == Some(runner_id)
+        && value["runner_name"].as_str() == Some(runner_name)
+        && value["status"].as_str() == Some("completed")
+        && matches!(value["conclusion"].as_str(), Some("success" | "failure" | "cancelled" | "canceled" | "skipped" | "timed_out"))
 }
 
 /// Query Gitea global Actions jobs via `GET /api/v1/admin/actions/jobs` with full pagination.
@@ -283,7 +308,7 @@ fn extract_job_repo_scope(item: &serde_json::Value) -> (String, String) {
         let owner = full.split('/').next().unwrap_or("").to_string();
         return (owner, full.to_string());
     }
-    if let Some(raw_url) = item.get("url").and_then(|v| v.as_str()) {
+    for raw_url in ["url", "run_url"].iter().filter_map(|key| item.get(*key).and_then(|v| v.as_str())) {
         if let Ok(parsed) = Url::parse(raw_url) {
             if let Some(segs) = parsed.path_segments() {
                 let segs: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
@@ -348,6 +373,7 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             labels,
             status,
             runner_name,
+            runner_id: item.get("runner_id").and_then(serde_json::Value::as_u64).filter(|id| *id > 0),
             owner,
             repo_full_name,
         });
@@ -384,6 +410,21 @@ RM_ENVIRONMENT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_job_must_match_exact_recorded_runner_and_job() {
+        let done = serde_json::json!({"id":1,"runner_id":2,"runner_name":"exact","status":"completed","conclusion":"success"});
+        assert!(matches_terminal_job(&done, 1, 2, "exact"));
+        assert!(!matches_terminal_job(&done, 1, 3, "exact"));
+        assert!(!matches_terminal_job(&done, 1, 2, "other"));
+        assert!(!matches_terminal_job(&done, 2, 2, "exact"));
+        let mut active = done.clone();
+        active["status"] = serde_json::json!("in_progress");
+        assert!(!matches_terminal_job(&active, 1, 2, "exact"));
+        active["status"] = serde_json::json!("completed");
+        active["conclusion"] = serde_json::Value::Null;
+        assert!(!matches_terminal_job(&active, 1, 2, "exact"));
+    }
 
     #[test]
     fn action_job_uses_gitea_runner_name_and_accepts_missing_assignment() {

@@ -68,11 +68,19 @@ pub struct AllocationRecord {
     pub gitea_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_gitea_job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_identity: Option<AssignmentIdentity>,
     pub create_op_id: String,
     pub release_op_id: Option<String>,
     pub session_phase: String,
     pub started_at: String,
     pub finished_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssignmentIdentity {
+    pub repo: String,
+    pub runner_id: u64,
 }
 
 impl AllocationRecord {
@@ -147,6 +155,7 @@ impl ClusterService {
                     gitea_runner_name: Some(runner.gitea_runner_name.clone()),
                     gitea_url: Some(normalize_gitea_url(&cfg.gitea_url)),
                     assigned_gitea_job_id: None,
+                    assignment_identity: None,
                     create_op_id: format!("op-cr-{id}"),
                     release_op_id: None,
                     session_phase: "requesting".into(),
@@ -884,6 +893,7 @@ mod allocation_tests {
             gitea_runner_name: None,
                 gitea_url: None,
             assigned_gitea_job_id: None,
+            assignment_identity: None,
             create_op_id: format!("op-{id}"),
             release_op_id: None,
             session_phase: phase.into(),

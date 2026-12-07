@@ -7,10 +7,10 @@
 
 use crate::allocation::{
     ephemeral_runner_already_retired,
-    runner_confirms_job_still_busy, AllocationRecord,
+    runner_confirms_job_still_busy, AllocationRecord, AssignmentIdentity,
 };
 use crate::gitea_client::{
-    build_ephemeral_bootstrap_script, list_gitea_actions_jobs,
+    build_ephemeral_bootstrap_script, gitea_job_finished, list_gitea_actions_jobs,
     list_gitea_runners, GiteaActionJob, GiteaRunner,
 };
 use crate::daemon_manager::normalize_gitea_url;
@@ -27,40 +27,44 @@ use uuid::Uuid;
 impl ClusterService {
     /// Record Gitea's actual assignment for one-shot cloud runners before using it for
     /// recovery or release (works for both A01 `gitea_job_id: None` and legacy allocations).
-    pub async fn observe_gitea_assignments(&self, url: &str, jobs: &[GiteaActionJob]) -> bool {
+    async fn observe_gitea_assignments(
+        &self, url: &str, jobs: &[GiteaActionJob], runners: &[GiteaRunner],
+    ) -> bool {
         let url = normalize_gitea_url(url);
-        let names: HashMap<_, _> = jobs
-            .iter()
-            .filter_map(|job| Some((job.runner_name.as_deref()?, job.id)))
-            .collect();
-        if names.is_empty() {
-            return true;
+        if jobs.is_empty() { return true; }
+        let by_name: HashMap<_, _> = runners.iter().map(|r| (r.name.as_str(), r)).collect();
+        let mut jobs_by_runner = HashMap::new();
+        for job in jobs {
+            if let Some(name) = job.runner_name.as_deref() {
+                if by_name.get(name).is_some_and(|r| r.ephemeral)
+                    && jobs_by_runner.insert(name, job).is_some()
+                {
+                    return false; // a real one-shot runner cannot own two jobs
+                }
+            }
         }
         let _guard = self.state_lock.lock().await;
-        let Ok(open_allocs) = self
-            .load_allocations_by_phases(&["requesting", "waiting_capacity", "executing"])
-            .await
-        else {
-            return false;
-        };
-        let Ok(runners) = self.load_all_runners().await else {
-            return false;
-        };
-        for mut alloc in open_allocs {
-            if alloc.provider_id == "provider_local" || alloc.assigned_gitea_job_id.is_some()
-                || alloc.gitea_url.as_ref().is_some_and(|target| target != &url)
+        let Ok(open) = self.load_open_allocations().await else { return false };
+        for mut a in open {
+            if a.provider_id == "provider_local" || a.gitea_url.as_deref() != Some(url.as_str())
+                || !matches!(a.session_phase.as_str(), "requesting" | "waiting_capacity" | "executing")
             {
                 continue;
             }
-            let Some(name) = alloc.registered_runner_name(runners.get(&alloc.runner_id)) else {
-                continue;
-            };
-            let Some(&job_id) = names.get(name.as_str()) else {
-                continue;
-            };
-            alloc.assigned_gitea_job_id = Some(job_id);
-            if !self.persist_allocation(&alloc).await {
+            let Some(name) = a.gitea_runner_name.as_deref() else { continue };
+            let Some(job) = jobs_by_runner.get(name) else { continue };
+            let Some(runner) = by_name.get(name) else { return false };
+            if job.runner_id != Some(runner.id) || job.repo_full_name.is_empty()
+                || a.assigned_gitea_job_id.is_some_and(|id| id != job.id)
+            {
                 return false;
+            }
+            if a.assignment_identity.is_none() {
+                a.assigned_gitea_job_id = Some(job.id);
+                a.assignment_identity = Some(AssignmentIdentity {
+                    repo: job.repo_full_name.clone(), runner_id: runner.id,
+                });
+                if !self.persist_allocation(&a).await { return false; }
             }
         }
         true
@@ -138,10 +142,11 @@ impl ClusterService {
     pub async fn reconcile_cloud_allocations_with_gitea(
         &self,
         gitea_url: &str,
+        token: &str,
         in_progress_jobs: &[GiteaActionJob],
         gitea_runners: &[GiteaRunner],
     ) -> Vec<String> {
-        if !self.observe_gitea_assignments(gitea_url, in_progress_jobs).await {
+        if !self.observe_gitea_assignments(gitea_url, in_progress_jobs, gitea_runners).await {
             return vec!["cloud_assignment_unknown".into()];
         }
         let running_job_ids: HashSet<u64> = in_progress_jobs.iter().map(|j| j.id).collect();
@@ -180,16 +185,23 @@ impl ClusterService {
                         .await;
                     continue;
                 }
-                // An absent in_progress row does not prove this specific job finished.
+                // Read the exact recorded assignment before using absence from the
+                // running list as permission to reclaim the one-shot resource.
+                let confirmed = if let (Some(identity), Some(name)) =
+                    (&alloc.assignment_identity, registered_name.as_deref())
+                {
+                    gitea_job_finished(gitea_url, token, &identity.repo, job_id, identity.runner_id, name)
+                        .await.unwrap_or(false)
+                } else { false };
                 let ended = if let Some(rid) = alloc.resource_id.as_deref() {
                     self.read_provider_resource_state(&alloc.provider_id, rid).await
                         .is_some_and(|state| matches!(state.as_str(), "failed" | "released"))
                 } else {
                     false
                 };
-                if ended {
+                if confirmed || ended {
                     self.handle_task_finished(&alloc.runner_id, Some(&alloc.allocation_id),
-                        "provider confirmed the resource is terminal").await;
+                        "confirmed completion of the exact one-shot assignment or resource").await;
                 } else {
                     incomplete.push(format!("cloud_completion_unverified:{}", alloc.allocation_id));
                 }
@@ -283,6 +295,7 @@ fn cloud_intent(spec: &SpecSupply, url: &str, uuid: Uuid) -> AllocationRecord {
         gitea_runner_name: Some(format!("rm-cloud-{id}")),
         gitea_url: Some(url.to_owned()),
         assigned_gitea_job_id: None,
+        assignment_identity: None,
         create_op_id: format!("op-cr-{id}"),
         release_op_id: None,
         session_phase: "requesting".into(),

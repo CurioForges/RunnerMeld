@@ -580,7 +580,7 @@ impl ClusterService {
                             None
                         } else {
                             incomplete_actions.extend(self.reconcile_cloud_allocations_with_gitea(
-                                &gitea_url, &in_progress_jobs, &gitea_runners,
+                                &gitea_url, admin_tok, &in_progress_jobs, &gitea_runners,
                             ).await);
                             Some((queued_jobs, in_progress_jobs, gitea_runners))
                         }
@@ -1589,7 +1589,7 @@ mod tests {
     #[test]
     fn inconsistent_gitea_views_do_not_feed_the_capacity_solver() {
         let queued = GiteaActionJob {
-            id: 1, status: "queued".into(), runner_name: None, name: String::new(),
+            id: 1, status: "queued".into(), runner_name: None, runner_id: None, name: String::new(),
             labels: vec!["linux".into()], owner: String::new(), repo_full_name: String::new(),
         };
         let mut running = GiteaActionJob {
@@ -1597,7 +1597,7 @@ mod tests {
             runner_name: Some("runner-a".into()), ..queued.clone()
         };
         let runner = GiteaRunner {
-            id: 3, busy: true, name: "runner-a".into(), status: "online".into(), disabled: false,
+            id: 3, busy: true, name: "runner-a".into(), status: "online".into(), disabled: false, ephemeral: false,
         };
         let q = std::slice::from_ref(&queued);
         let r = std::slice::from_ref(&runner);
