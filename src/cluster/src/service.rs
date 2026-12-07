@@ -29,11 +29,12 @@ use tokio::sync::{
     Mutex, Notify,
 };
 
-pub const OPEN_ALLOCATION_PHASES: [&str; 5] = [
+pub const OPEN_ALLOCATION_PHASES: [&str; 6] = [
     "requesting",
     "waiting_capacity",
     "executing",
     "uncertain",
+    "unresolved_uncertain",
     "releasing",
 ];
 

@@ -551,7 +551,7 @@ impl ClusterService {
                 let _guard = self.state_lock.lock().await;
                 let cfg_snap = self.load_config().await?;
                 let mut runners = self.load_all_runners().await?;
-                let open_allocs = self.load_open_allocations().await.unwrap_or_default();
+                let open_allocs = self.load_open_allocations().await?;
                 let mut changed_ids: HashSet<String> = initial_changed.into_iter().collect();
                 let mut removed_count: usize = 0;
 
@@ -1317,8 +1317,8 @@ impl ClusterService {
             .collect())
     }
 
-    /// Unified permanent runner retirement path used by BOTH auto scale-down and manual
-    /// `remove_runner` (R06/R12/R17). Caller MUST hold `self.state_lock`.
+    /// Permanent retirement used by auto scale-down (R06/R12/R17).
+    /// Caller MUST hold `self.state_lock`.
     pub async fn retire_and_delete_runner_locked(
         &self,
         gitea_url: &str,

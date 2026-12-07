@@ -441,7 +441,7 @@ impl ClusterService {
             } else {
                 return;
             }
-            let alloc_id = format!("alloc-{}", &Uuid::new_v4().to_string()[..8]);
+            let alloc_id = format!("alloc-{}", Uuid::new_v4());
             let create_op_id = format!("op-cr-{alloc_id}");
             let gname = format!("{}-{alloc_id}", rec.gitea_runner_name);
             let mut alloc = AllocationRecord {

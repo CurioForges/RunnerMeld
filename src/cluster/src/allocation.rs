@@ -101,13 +101,9 @@ impl AllocationRecord {
 }
 
 pub(crate) fn runner_has_blocking_open_allocation(open_allocs: &[AllocationRecord], runner_id: &str) -> bool {
-    open_allocs.iter().any(|a| {
-        a.runner_id == runner_id
-            && !matches!(
-                a.session_phase.as_str(),
-                "releasing" | "uncertain" | "unresolved_uncertain" | "closed"
-            )
-    })
+    open_allocs
+        .iter()
+        .any(|a| a.runner_id == runner_id && a.session_phase != "closed")
 }
 
 impl ClusterService {
@@ -130,7 +126,7 @@ impl ClusterService {
             } else {
                 return;
             }
-            let alloc_id = format!("alloc-{}", &Uuid::new_v4().to_string()[..8]);
+            let alloc_id = format!("alloc-{}", Uuid::new_v4());
             let create_op_id = format!("op-cr-{alloc_id}");
             let mut alloc = AllocationRecord {
                 allocation_id: alloc_id.clone(),
@@ -983,10 +979,14 @@ mod allocation_tests {
         // Active requesting/executing allocation blocks a second allocation on the same runner
         assert!(runner_has_blocking_open_allocation(&[requesting], "runner-cnb-linux-x64-01"));
         assert!(runner_has_blocking_open_allocation(&[executing], "runner-cnb-linux-x64-01"));
-        // Releasing / unresolved_uncertain allocations do NOT permanently lock the runner
-        assert!(!runner_has_blocking_open_allocation(
-            &[releasing, unresolved],
-            "runner-cnb-linux-x64-01"
-        ));
+        // Releasing and unresolved allocations still own capacity until safely closed.
+        for phase in ["releasing", "uncertain", "unresolved_uncertain", "future_unknown"] {
+            assert!(runner_has_blocking_open_allocation(
+                &[mk("alloc-pending", phase)],
+                "runner-cnb-linux-x64-01"
+            ));
+        }
+        assert!(runner_has_blocking_open_allocation(&[releasing, unresolved], "runner-cnb-linux-x64-01"));
+        assert!(!runner_has_blocking_open_allocation(&[mk("alloc-closed", "closed")], "runner-cnb-linux-x64-01"));
     }
 }
