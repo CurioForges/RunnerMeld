@@ -17,7 +17,7 @@ import uuid
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from provider_peer_link import create_provider_peer_link
-from provider_store import ProviderStore, StorageReadError
+from provider_store import ProviderStore, StorageReadError, extract_rows_strict
 
 from .managed_runner import ManagedRunner, ManagedError, result as managed_result
 from .runtime import VERSION
@@ -28,6 +28,7 @@ from .state import (
     build_settings_schema,
     default_config,
     default_specs,
+    detect_local_platform,
     recompute_spec_admission,
     utc_now,
     validate_config_update,
@@ -188,14 +189,18 @@ class LocalComputeProvider:
                     sid = item["spec_id"]
                     host = item["host"]
                     if sid in specs:
+                        if specs[sid].get("host") != host and any(r.get("spec_id") == sid
+                            and r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()):
+                            _fail("conflict", "Cannot repoint a specification with active allocations")
                         specs[sid]["host"] = host
                         specs[sid]["capacity"] = item["capacity"]
                         specs[sid]["enabled"] = item["enabled"]
-                    else:
-                        sl = sid.lower()
-                        os_name = "windows" if "win" in sl else "macos" if "mac" in sl else "linux"
-                        arch = "arm64" if "arm" in sl else "x64"
                         is_local = host in ("localhost", "127.0.0.1")
+                        os_name, arch, _ = detect_local_platform() if is_local else ("unknown", "unknown", 0)
+                        specs[sid].update({"os":os_name, "arch":arch, "execution_protocols":["host" if is_local else "ssh"]})
+                    else:
+                        is_local = host in ("localhost", "127.0.0.1")
+                        os_name, arch, _ = detect_local_platform() if is_local else ("unknown", "unknown", 0)
                         specs[sid] = {
                             "spec_id": sid,
                             "display_name": f"{'Local' if is_local else 'LAN'} {sid} ({host})",
@@ -438,8 +443,10 @@ class LocalComputeProvider:
             changed: list[str] = []
             try:
                 async with self.lock:
-                    cfg, _, resources = await self._load_state_locked()
-                    for resource in resources.values():
+                    cfg, _ = await self.store.load_config(default_config)
+                    rows = await self.sdk.storage_query(category="resource",
+                        filter={"runner_contract": VERSION, "state":"ready"}, limit=2**32-1)
+                    for resource in extract_rows_strict(rows, "Local managed runtime observation", require_complete=True):
                         if await self.managed.observe(resource, cfg, recover=recovery):
                             changed.append(resource["resource_id"])
                 recovery = False

@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = ROOT / ".runtime" / "kernel" / "atelier-kernel.exe"
-CLUSTER = ROOT / "src" / "cluster" / "target" / "debug" / "runnermeld-cluster.exe"
+CLUSTER = Path(os.environ.get("RM_TEST_LEGACY_CLUSTER", ROOT / "src" / "cluster" / "target" / "debug" / "runnermeld-cluster.exe"))
 WHEEL = ROOT / ".runtime" / "sdk" / "python" / "atelier_sdk-0.0.4-py3-none-any.whl"
 UV_PY = Path(r"C:\Users\Hurca\AppData\Roaming\uv\python\cpython-3.13-windows-x86_64-none\python.exe")
 PYTHON_BIN = str(UV_PY) if UV_PY.exists() else sys.executable
@@ -260,6 +260,8 @@ class StatefulMockGiteaCE:
         return Handler
 
 
+@unittest.skipUnless(os.environ.get("RM_TEST_LEGACY_V2") == "1",
+                     "pre-cutover v2 reference only; use probe_cluster_ce_windows.py for provider-owned runtime")
 @unittest.skipUnless(
     os.name == "nt" and KERNEL.exists() and CLUSTER.exists() and shutil.which("rustc"),
     "Requires Windows compiled atelier-kernel, runnermeld-cluster, and rustc",

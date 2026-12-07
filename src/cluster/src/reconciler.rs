@@ -15,14 +15,12 @@ pub struct ClusterConfig {
     pub webhook_secret: String,
     #[serde(default)]
     pub allow_instance_token_lookup: bool,
-    #[serde(default = "default_runner_binary")]
-    pub runner_binary: String,
+    #[serde(default = "default_acquire_timeout")]
     pub default_acquire_timeout_seconds: u64,
+
 }
 
-fn default_runner_binary() -> String {
-    "../../.runtime/runner/act_runner.exe".to_owned()
-}
+fn default_acquire_timeout() -> u64 { 300 }
 
 impl Default for ClusterConfig {
     fn default() -> Self {
@@ -32,7 +30,6 @@ impl Default for ClusterConfig {
             admin_api_token: String::new(),
             webhook_secret: String::new(),
             allow_instance_token_lookup: false,
-            runner_binary: default_runner_binary(),
             default_acquire_timeout_seconds: 300,
         }
     }
@@ -64,7 +61,6 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "webhook_secret_configured": !cfg.webhook_secret.is_empty(),
         "webhook_secret_hint": mask_secret_hint(&cfg.webhook_secret),
         "allow_instance_token_lookup": cfg.allow_instance_token_lookup,
-        "runner_binary": cfg.runner_binary,
         "default_acquire_timeout_seconds": cfg.default_acquire_timeout_seconds,
 
 
@@ -90,6 +86,7 @@ pub struct SpecSupply {
     pub provider_display_name: String,
     pub spec_id: String,
     pub os: String,
+    pub managed_runner: bool,
     pub arch: String,
     pub gpu: Option<String>,
     pub provider_enabled: bool,
@@ -101,35 +98,6 @@ pub struct SpecSupply {
     pub active_count: usize,
     pub pool_id: Option<String>,
 }
-
-pub fn normalize_os(os: &str, spec_id: &str) -> String {
-    let raw = if !os.trim().is_empty() {
-        os.trim().to_ascii_lowercase()
-    } else {
-        spec_id.to_ascii_lowercase()
-    };
-    if raw.contains("mac") || raw.contains("darwin") {
-        "macos".to_string()
-    } else if raw.contains("win") {
-        "windows".to_string()
-    } else {
-        "linux".to_string()
-    }
-}
-
-pub fn normalize_arch(arch: &str, spec_id: &str) -> String {
-    let raw = if !arch.trim().is_empty() {
-        arch.trim().to_ascii_lowercase()
-    } else {
-        spec_id.to_ascii_lowercase()
-    };
-    if raw.contains("arm64") || raw.contains("aarch64") {
-        "arm64".to_string()
-    } else {
-        "x64".to_string()
-    }
-}
-
 
 pub fn derive_runner_labels(os: &str, arch: &str, gpu: Option<&str>) -> Vec<String> {
     let mut labels = vec![os.to_string(), format!("{os}-{arch}")];
@@ -189,15 +157,6 @@ pub fn build_settings_schema() -> Value {
                         "widget": "toggle",
                         "label": "授权检查 Gitea 实例级注册令牌",
                         "description": "通过 Gitea 官方实例级接口核对当前令牌。此接口在没有有效实例令牌时会创建令牌；默认关闭。不开启时不会启动新 Runner。"
-                    },
-                    {
-                        "key": "runner_binary",
-                        "widget": "text",
-                        "label": "原生 act_runner 可执行文件路径",
-                        "description": "native 模式下调用的运行器路径（默认指向项目 .runtime/runner/act_runner.exe）。",
-                        "placeholder": "../../.runtime/runner/act_runner.exe",
-                        "max_length": 260,
-                        "required": true
                     }
                 ]
             },
@@ -264,21 +223,13 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
         }
     }
 
-    if crate::daemon_manager::normalize_gitea_url(&current.gitea_url)
-        != crate::daemon_manager::normalize_gitea_url(&next.gitea_url)
+    if crate::gitea_client::normalize_gitea_url(&current.gitea_url)
+        != crate::gitea_client::normalize_gitea_url(&next.gitea_url)
     {
         next.allow_instance_token_lookup = false;
     }
     if let Some(v) = obj.get("allow_instance_token_lookup") {
         next.allow_instance_token_lookup = v.as_bool().ok_or("allow_instance_token_lookup must be boolean")?;
-    }
-
-    if let Some(v) = obj.get("runner_binary") {
-        let s = v.as_str().map(str::trim).unwrap_or("");
-        if s.is_empty() || s.len() > 260 {
-            return Err("runner_binary 必须为非空路径".to_string());
-        }
-        next.runner_binary = s.to_string();
     }
 
     let check_u64 = |key: &str, lo: u64, hi: u64, target: &mut u64| -> Result<(), String> {

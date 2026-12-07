@@ -67,26 +67,29 @@ function extractDomains(runtimePayload) {
 }
 
 // Runner rows are a view of the only runtime ledger, not availability claims.
-export function projectRunners(allocations, providers) {
+export function projectRunners(allocations, providers, resources = []) {
   const open = allocations.filter((a) => a.session_phase !== "closed");
   const result = [];
   for (const a of open) {
     if (!a.provider_id || !a.allocation_id) continue;
-    if (a.provider_id === "provider_local" && a.runner_id !== `local-${a.allocation_id}`) continue;
     const p = providers.find((provider) => provider.provider_id === a.provider_id);
     const spec = p?.specs?.find((item) => item.spec_id === a.spec_id);
     const pool = p?.shared_pools?.find((item) => item.spec_ids?.includes(a.spec_id));
+    const resource = resources.find((r) => r.provider_id === a.provider_id
+      && r.spec_id === a.spec_id && r.resource_id === a.resource_id
+      && r.client_ref === a.allocation_id && r.runner_contract === 1);
+    const phase = resource?.runner_runtime?.phase ?? "unknown";
     result.push({
-      runner_id: a.runner_id?.startsWith("cloud-") || a.provider_id === "provider_local" ? a.runner_id : `cloud-${a.allocation_id}`,
+      runner_id: a.runner_id ?? a.allocation_id,
       provider_id: a.provider_id,
       spec_id: a.spec_id,
       display_name: a.gitea_runner_name ?? a.allocation_id,
       gitea_runner_name: a.gitea_runner_name ?? null,
       active_allocation_id: a.allocation_id,
       registration_state: "unknown",
-      daemon_state: "unknown",
+      daemon_state: phase,
       matrix_state: "unknown",
-      constrained_reason: "分配记录不代表 Runner 当前在线",
+      constrained_reason: "运行器进程状态不代表 Gitea 忙闲",
       os: spec?.os,
       arch: spec?.arch,
       pool_id: pool?.pool_id,
@@ -218,7 +221,7 @@ export class KernelBridge {
       ]);
       clusterMeta = clusterMetaRows[0] || {};
       allocations = rawAllocations;
-      runners = projectRunners(allocations, providers);
+      runners = projectRunners(allocations, providers, allResources);
     }
 
     runners.sort((a, b) => {

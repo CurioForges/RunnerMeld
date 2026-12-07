@@ -3,11 +3,9 @@
 //! Architecture rule (Single Source of Truth):
 //! - `store_cluster` is the sole authoritative store for `config`, `runner`, `allocation`,
 //!   `op_dedup`, and `pending_cleanup` records. NO resident in-memory business replicas are kept.
-//! - `ClusterRuntime` holds ONLY non-persistable process runtime objects (local `act_runner`
-//!   child handles and short-lived failure cooldown timers).
+//! - Cluster keeps only transient cooldowns and no Runner process or host state.
 
 use crate::allocation::AllocationRecord;
-use crate::daemon_manager::{DaemonEvent, DaemonManager};
 use crate::peer_watcher::{
     extract_observation_envelope, extract_observed_domain_states, PeerRegistrationTracker, PeerTransition,
 };
@@ -24,7 +22,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{
-    mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     oneshot,
     Mutex, Notify,
 };
@@ -104,7 +101,6 @@ pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
 
 /// Pure non-persistable runtime objects (never a second copy of business state).
 pub struct ClusterRuntime {
-    pub daemons: DaemonManager,
     /// Ephemeral `(provider_id, spec_id)` supply failure cooldowns (A01 — replaces per-job cooldowns).
     pub spec_failure_cooldowns: HashMap<(String, String), tokio::time::Instant>,
 }
@@ -147,17 +143,13 @@ pub struct ClusterService {
     pub reconcile_unconverged: AtomicBool,
     pub reconcile_wakeup: Notify,
     pub peers: Mutex<PeerRegistrationTracker>,
-    pub daemon_tx: UnboundedSender<DaemonEvent>,
 }
 
 impl ClusterService {
-    pub fn new(sdk: AtelierDomain) -> (Self, UnboundedReceiver<DaemonEvent>) {
-        let (daemon_tx, daemon_rx) = unbounded_channel();
-        (
-            Self {
+    pub fn new(sdk: AtelierDomain) -> Self {
+        Self {
                 sdk,
                 runtime: Mutex::new(ClusterRuntime {
-                    daemons: DaemonManager::new(),
                     spec_failure_cooldowns: HashMap::new(),
                 }),
                 state_lock: Mutex::new(()),
@@ -167,10 +159,7 @@ impl ClusterService {
                 reconcile_unconverged: AtomicBool::new(false),
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
-                daemon_tx,
-            },
-            daemon_rx,
-        )
+        }
     }
 
     /// Signals the event-driven reconcile worker to run (coalescing bursts, zero steady-state polling).
@@ -193,10 +182,10 @@ impl ClusterService {
                 reason.as_str().is_some_and(|reason| matches!(
                     reason.split(':').next().unwrap_or(""),
                     "runner_start_pending" | "allocation_release_pending" | "hard_limit_release_pending"
-                    | "withdraw_release_pending" | "local_release_exit_unverified" | "local_exit_unverified"
+                    | "withdraw_release_pending"
                     | "runner_idle_unverified" | "allocation_ownership_unknown"
                     | "runner_graceful_exit_pending" | "runner_graceful_signal_unverified" | "runner_graceful_exit_deadline_exceeded"
-                    | "cloud_graceful_exit_unavailable" | "local_graceful_exit_unavailable"
+                    | "runner_capability_unsupported" | "allocation_create_pending"
                     | "missing_registration_token" | "gitea_configuration_missing"
                     | "instance_token_lookup_not_authorized" | "instance_token_mismatch"
                     | "pending_cleanup_identity_unverified" | "pending_cleanup_registration_unverified"
@@ -213,23 +202,14 @@ impl ClusterService {
         let mut recovery_tick = tokio::time::interval(Duration::from_secs(5));
         recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks = 0u64;
-        // Do not plan new capacity until crash-interrupted intents have
-        // entered the same recovery machinery as the steady-state worker.
-        while !self.recover_interrupted_starts().await {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
         loop {
             let mut recovery_ran = false;
             tokio::select! {
                 _ = self.reconcile_wakeup.notified() => {},
                 _ = recovery_tick.tick() => {
                     // This reads only durable unfinished allocations, not Gitea demand.
-                    self.retry_supervised_local_allocations().await;
                     self.retry_pending_releases_and_uncertain().await;
                     recovery_ran = true;
-                    if let Ok(cfg) = self.load_config().await {
-                        self.retry_pending_runner_cleanups(&cfg.gitea_url, &cfg.admin_api_token).await;
-                    }
                     ticks = ticks.wrapping_add(1);
                     if ticks % 6 != 0 || !self.reconcile_unconverged.load(Ordering::Acquire) {
                         continue;
@@ -348,8 +328,8 @@ impl ClusterService {
                     return Err(to_err("Cluster runtime cutover required: verify no active work/resources or cleanup obligations, back up, and use a fresh runtime store; preserve saved credentials".into()));
                 }
             }
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 2}), true).await?;
-        } else if versions[0]["version"].as_u64() != Some(2) {
+            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 3}), true).await?;
+        } else if versions[0]["version"].as_u64() != Some(3) {
             return Err(to_err("Unsupported Cluster runtime schema".into()));
         }
         // Bootstrap preserves saved credentials and does not rewrite runtime rows.
@@ -543,25 +523,6 @@ impl ClusterService {
     }
 
     /// Read the authoritative `state` field of a provider resource from `store_<provider_id>`.
-    pub async fn read_provider_resource_state(&self, provider_id: &str, resource_id: &str) -> Option<String> {
-        let res = self
-            .sdk
-            .storage_query(json!({
-                "domain": provider_id,
-                "record_id": format!("res:{resource_id}"),
-                "limit": 1
-            }))
-            .await
-            .ok()?;
-        let row = extract_rows_strict(&res, &format!("read_provider_resource_state({provider_id}/{resource_id})"), false)
-            .ok()?
-            .into_iter()
-            .next()?;
-        row.get("state")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-    }
-
     pub async fn find_created_resource(
         &self,
         allocation: &AllocationRecord,

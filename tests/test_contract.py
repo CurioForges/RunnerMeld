@@ -133,7 +133,7 @@ class ContractTests(unittest.TestCase):
                         "state must stay in its owner's store_<domain> table rather than replicated via sync_*",
                     )
 
-    def test_provider_domains_are_consumer_and_gitea_agnostic(self):
+    def test_provider_runtime_and_storage_boundaries(self):
         forbidden_terms = (
             "gitea",
             "act_runner",
@@ -151,9 +151,29 @@ class ContractTests(unittest.TestCase):
                 ):
                     continue
                 text = src_file.read_text(encoding="utf-8").lower()
+                # The new contract puts Gitea Runner execution in the
+                # owning Provider. Unadapted cloud domains remain unchanged.
+                allowed = {"gitea", "act_runner", "runner_id", "runner_name"} if provider.name == "provider_local" else set()
                 for term in forbidden_terms:
+                    if term in allowed:
+                        continue
                     with self.subTest(file=str(src_file.relative_to(ROOT)), term=term):
                         self.assertNotIn(term, text)
+
+    def test_cluster_has_no_runner_runtime_execution(self):
+        paths = sorted((SRC / "cluster" / "src").rglob("*.rs"))
+        for path in paths:
+            if path.name == "capacity_solver.rs":
+                continue  # provider_local priority is global policy, covered by solver tests
+            code = path.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+            for symbol in (
+                "std::process", "tokio::process", "std::fs", "tokio::fs",
+                "--supervise-local", "GenerateConsoleCtrlEvent", "SIGTERM",
+                "register_native", "startup_script", "acquire_access",
+                "delete_gitea_runner", "Method::DELETE", '"provider_local',
+            ):
+                with self.subTest(file=path.name, symbol=symbol):
+                    self.assertNotIn(symbol, code)
 
     def test_domains_do_not_bypass_kernel_storage(self):
         forbidden_py = {"sqlite3", "aiosqlite", "apsw", "sqlalchemy", "peewee"}

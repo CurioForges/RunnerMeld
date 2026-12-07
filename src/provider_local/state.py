@@ -27,15 +27,9 @@ def utc_now() -> str:
 
 def detect_local_platform() -> tuple[str, str, int]:
     sys_name = platform.system().lower()
-    if "win" in sys_name:
-        os_name = "windows"
-    elif "darwin" in sys_name or "mac" in sys_name:
-        os_name = "macos"
-    else:
-        os_name = "linux"
-
+    os_name = {"windows":"windows", "darwin":"macos", "linux":"linux"}.get(sys_name, "unknown")
     mach = platform.machine().lower()
-    arch = "arm64" if any(k in mach for k in ("arm", "aarch64")) else "x64"
+    arch = {"amd64":"x64", "x86_64":"x64", "arm64":"arm64", "aarch64":"arm64"}.get(mach, "unknown")
     cores = os.cpu_count() or 4
     return os_name, arch, cores
 

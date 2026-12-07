@@ -163,7 +163,7 @@ mod tests {
     fn allocation(id: &str, resource: Option<&str>) -> AllocationRecord {
         serde_json::from_value(json!({"allocation_id":id,"runner_id":"r",
             "provider_id":"provider_local","spec_id":"a","resource_id":resource,
-            "create_op_id":"c","session_phase":"requesting","started_at":"2026-01-01T00:00:00Z"}))
+            "create_op_id":"c","labels":[],"create_authorized":false,"start_authorized":false,"cleanup_pending":false,"session_phase":"requesting","started_at":"2026-01-01T00:00:00Z"}))
         .unwrap()
     }
 
@@ -184,6 +184,7 @@ mod tests {
         };
         let pools = HashMap::from([((p.into(), "pool".into()), pool)]);
         let supply = |sid: &str| SpecSupply {
+            managed_runner: true,
             provider_id: p.into(),
             provider_display_name: p.into(),
             spec_id: sid.into(),

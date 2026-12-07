@@ -132,6 +132,7 @@ class ManagedRunner:
             raise ManagedError("invalid_request")
         runtime = res["runner_runtime"]
         match_operation(data, res, "stop", {"mode": mode})
+        runtime["stop_mode"] = mode
         if runtime["phase"] in {"reserved", "registering", "registration_unknown"}:
             # No durable start authorization exists, so a daemon cannot start.
             runtime["phase"] = "never_started"
@@ -153,9 +154,16 @@ class ManagedRunner:
             return False
         runtime = res["runner_runtime"]
         before = deepcopy(runtime)
+        if recover and runtime["phase"] == "registering":
+            # Provider was interrupted before authorizing native spawn. The
+            # remote registration may finish later; keep the cleanup obligation.
+            runtime.update({"phase":"registration_unknown", "diagnostic":"registration_unverified"})
         try:
             if runtime["phase"] not in {"reserved", "registering", "registration_unknown", *TERMINAL}:
-                await asyncio.to_thread(refresh, runtime, self.host(cfg, res), fence=recover)
+                host = self.host(cfg, res)
+                await asyncio.to_thread(refresh, runtime, host, fence=recover)
+                if recover and runtime["phase"] == "stopping" and runtime.get("stop_mode") in {"graceful", "hard_limit"}:
+                    await asyncio.to_thread(host.control, "force" if runtime["stop_mode"] == "hard_limit" else "graceful")
         except (OSError, subprocess.SubprocessError, ValueError, KeyError):
             runtime["diagnostic"] = "runner_exit_unverified"
         if before != runtime:

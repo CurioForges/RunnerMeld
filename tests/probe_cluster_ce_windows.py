@@ -36,8 +36,29 @@ options.add_argument("--sdk-python", type=pathlib.Path, required=True)
 options.add_argument("--work-root", type=pathlib.Path, required=True)
 options.add_argument("--real-local-provider-src", required=True, type=pathlib.Path,
                      help="Repository src directory; exercises unmodified Local Provider and signed ingress")
+options.add_argument("--supervisor", type=pathlib.Path, required=True)
 options.add_argument("--t23", action="store_true", help="Four native Local runners, three succeeded jobs and one idle withdrawal")
+options.add_argument("--restart-domains", action="store_true",
+                     help="Cut Cluster and Local Provider while a real T23 withdrawal is completing")
+options.add_argument("--withdraw-before-start", action="store_true",
+                     help="Cancel real queued work after Provider reserves a slot, before returning the create receipt")
+options.add_argument("--lose-create-reply", action="store_true",
+                     help="Drop the create receipt after cancellation and Provider storage commit")
+options.add_argument("--abort-runner", action="store_true",
+                     help="Fault-inject an abnormal monitored Runner exit while its Gitea job is active")
+options.add_argument("--claim-during-stop", action="store_true",
+                     help="Start a real job after Cluster has selected an idle Runner but before Provider sends Ctrl-Break")
 args = options.parse_args()
+if args.claim_during_stop and (not args.t23 or args.abort_runner or args.restart_domains):
+    options.error("--claim-during-stop requires --t23 and runs separately from abort and restart")
+if args.lose_create_reply and not args.withdraw_before_start:
+    options.error("--lose-create-reply requires --withdraw-before-start")
+if args.abort_runner and not args.t23:
+    options.error("--abort-runner requires --t23")
+if args.withdraw_before_start and args.t23:
+    options.error("--withdraw-before-start is a separate, single-slot scenario")
+if args.restart_domains and not args.t23:
+    options.error("--restart-domains requires --t23")
 if os.name != "nt":
     options.error("this fixture requires Windows")
 gitea_bin = args.gitea.resolve(strict=True)
@@ -116,11 +137,14 @@ allow_fetch = threading.Event()
 normal_runner_uuids = set()
 
 class Gate(http.server.BaseHTTPRequestHandler):
+    queue_reads = 0
     """Stage native FetchTask before it reaches only the disposable loopback CE."""
     def log_message(self, *_):
         pass
 
     def proxy(self):
+        if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/jobs"):
+            Gate.queue_reads += 1
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command != "GET" else None
         headers = {k:v for k,v in self.headers.items() if k.lower() in {
             "authorization", "content-type", "accept", "connect-protocol-version",
@@ -185,10 +209,12 @@ async def test():
     try:
         cfg = {"gitea_url": os.environ["RM_URL"], "admin_api_token": os.environ["RM_ADMIN"],
                "default_registration_token": os.environ["RM_SCOPED_REG"], "allow_instance_token_lookup": True,
-               "runner_binary": os.environ["RM_RUNNER"], "webhook_secret": os.environ["RM_HOOK"]}
+               "webhook_secret": os.environ["RM_HOOK"]}
         for _ in range(20):
             try:
                 await call("provider_local.get_config", {})
+                await call("provider_local.set_config", {"values":{"runner_binary": os.environ["RM_RUNNER"],
+                    "runner_supervisor": os.environ["RM_SUPERVISOR"], "workspace_root": str(Path("provider-runtime").resolve())}})
                 await call("cluster.set_config", {"values": cfg})
                 if Path("t23").exists():
                     await call("provider_local.set_config", {"values":{"spec_capacities":[
@@ -213,6 +239,20 @@ async def test():
         assert "instance_token_mismatch" in rejected["incomplete_actions"], rejected
         assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
         await call("cluster.set_config", {"values":{"default_registration_token":os.environ["RM_REG"]}})
+        if Path("prestart").exists():
+            for _ in range(300):
+                allocs = await rows("cluster", "allocation")
+                resources = await rows("provider_local", "resource")
+                if allocs and all(a["session_phase"] == "closed" for a in allocs):
+                    break
+                await asyncio.sleep(.25)
+            else:
+                raise AssertionError("Pre-start withdrawal did not converge")
+            assert len(allocs) == len(resources) == 1, (allocs, resources)
+            assert resources[0]["state"] == "released" and resources[0]["runner_runtime"]["phase"] == "never_started"
+            assert "start" not in resources[0]["runner_runtime"]["operations"]
+            result.write_text("passed")
+            return
         if Path("t23").exists():
             plan = await call("cluster.reconcile", {})
             assert len(await rows("cluster", "allocation")) == 4, plan
@@ -221,10 +261,17 @@ async def test():
                 await asyncio.sleep(.1)
             rid = int(Path("idle-gitea-id").read_text())
             for _ in range(500):
-                await call("cluster.reconcile", {})
+                try:
+                    await call("cluster.reconcile", {})
+                except Exception:
+                    if not int(os.environ["RM_FAULT_RESTART"]):
+                        raise
+                    await asyncio.sleep(.25)
+                    continue
                 allocations = await rows("cluster", "allocation")
                 resources = await rows("provider_local", "resource")
-                cleanups = await rows("cluster", "pending_cleanup")
+                victim = int(Path("abnormal-id").read_text()) if Path("abnormal-id").exists() else None
+                cleanups = [a for a in allocations if a.get("cleanup_pending") and a.get("gitea_runner_id") != victim]
                 if len(allocations) == 4 and all(a["session_phase"] == "closed" for a in allocations) and not cleanups:
                     break
                 await asyncio.sleep(.2)
@@ -233,8 +280,9 @@ async def test():
             assert len(resources) == 4 and all(r["state"] == "released" for r in resources)
             assert len({r["client_ref"] for r in resources}) == 4
             idle = next(a for a in allocations if a.get("gitea_runner_id") == rid)
-            assert idle.get("assigned_gitea_job_id") is None and idle["local_release_gate"] == "exit_observed", idle
-            witness = Path("runtime")/"runners"/(idle["runner_id"]+".launch")
+            retired = next(row for row in resources if row["resource_id"] == idle["resource_id"])
+            assert retired["runner_runtime"]["phase"] == "exited"
+            witness = Path("provider-runtime")/"managed-v1"/"control"/idle["resource_id"]
             assert (witness/"graceful_signaled").is_file() and (witness/"exited").is_file()
             assert not (witness/"stop_requested").exists(), "ordinary shrink used a hard kill"
             result.write_text("passed")
@@ -265,9 +313,9 @@ async def test():
             resource = next(r for r in resources if r["resource_id"] == allocation["resource_id"])
             assert resource["state"] == "released"
             assert resource["client_ref"] == allocation["allocation_id"]
-            assert allocation["assigned_gitea_job_id"] == jid and allocation["gitea_runner_id"] == gid
-            assert "runner_id" not in allocation["assignment_identity"], allocation
-            assert allocation["runner_id"] == "local-" + allocation["allocation_id"]
+            assert resource["runner_runtime"]["gitea_runner_id"] == gid == allocation["gitea_runner_id"]
+            assert resource["runner_runtime"]["phase"] == "exited"
+            assert "assigned_gitea_job_id" not in allocation
             assert resource["resource_id"] not in seen
             seen.add(resource["resource_id"])
             assert not await rows("cluster", "runner"), "Created an unnecessary reusable Runner row"
@@ -327,25 +375,96 @@ try:
     provider = root/"provider.py"
     provider.write_text(driver,encoding="utf-8")
     boot = root/"boot.json"
-    def d(name, executable, args, env):
-        return dict(domain_id=name,command=str(executable),args=args,working_dir=str(root),auto_restart=False,env=env)
+    launcher = root / "launcher.py"
+    launcher.write_text(
+        "import pathlib, subprocess, sys\n"
+        "pidfile = pathlib.Path(sys.argv[1]); child = subprocess.Popen(sys.argv[2:])\n"
+        "tmp = pidfile.with_suffix('.tmp'); tmp.write_text(str(child.pid)); tmp.replace(pidfile)\n"
+        "raise SystemExit(child.wait())\n",
+        encoding="utf-8")
+    def d(name, executable, args_, env):
+        restart = args.restart_domains and name in {"cluster", "provider_local"}
+        exe, argv = (sys.executable, [str(launcher), str(root / f"{name}.pid"), str(executable), *args_]) if restart else (executable, args_)
+        return dict(domain_id=name,command=str(exe),args=argv,working_dir=str(root),auto_restart=restart,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
     runner_url = url
+    if args.withdraw_before_start:
+        (root/"prestart").touch()
+    if args.lose_create_reply:
+        (root/"lose-create-reply").touch()
+    if args.claim_during_stop:
+        (root/"claim-during-stop").touch()
     if args.t23:
         (root/"t23").touch()
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
-    driver_env = dict(PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
-                      RM_RUNNER=str(runner_bin), RM_HOOK=secrets.token_hex(32))
+    driver_env = dict(RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
+                      RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=secrets.token_hex(32))
     domains = [
-        d("cluster", args.cluster.resolve(strict=True), [], {"RUNNERMELD_CLUSTER_RUNTIME_DIR": str(root/"runtime")}),
+        d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
     ]
     src_dir = args.real_local_provider_src.resolve(strict=True)
     if not (src_dir/"provider_local"/"domain.py").is_file():
         raise ValueError("Expected the RunnerMeld src directory")
-    domains.append(d("provider_local", sys.executable, ["-m", "provider_local.domain"],
+    provider_args = ["-m", "provider_local.domain"]
+    if args.restart_domains:
+        (root/"lose-release-reply").touch()
+    if args.restart_domains or args.withdraw_before_start or args.claim_during_stop:
+        entry = root / "local_faults.py"
+        entry.write_text(r"""
+import asyncio
+import json
+from pathlib import Path
+from atelier_sdk import DomainExecutionFailed
+from provider_local import domain as local
+
+@local.domain.handler("create_resource")
+async def create_with_held_reply(msg):
+    row = await local.create_resource(msg)
+    if Path("prestart").exists():
+        Path("provider-reserved").touch()
+        for _ in range(150):
+            if Path("prestart-cancelled").exists():
+                break
+            await asyncio.sleep(.1)
+        else:
+            raise RuntimeError("fixture did not cancel queued demand")
+        if Path("lose-create-reply").exists():
+            raise DomainExecutionFailed({"error":{"code":"fixture_create_ack_lost", "retryable":True}})
+    return row
+
+@local.domain.handler("stop_resource")
+async def stop_after_controlled_claim(msg):
+    if Path("claim-during-stop").exists() and msg.data.get("mode") == "graceful":
+        Path("idle-selected").touch()
+        for _ in range(150):
+            if Path("new-job-entered").exists():
+                break
+            await asyncio.sleep(.1)
+        else:
+            raise RuntimeError("fixture did not start a new job on the selected Runner")
+    return await local.stop_resource(msg)
+
+@local.domain.handler("release_resource")
+async def release_with_lost_reply(msg):
+    row = await local.release_resource(msg)
+    target = Path("idle-gitea-id")
+    if Path("lose-release-reply").exists() and target.exists() and row.get("state") == "released" and row["runner_runtime"].get("gitea_runner_id") == int(target.read_text()):
+        file = Path("lost-release.json")
+        actual = [msg.data["client_ref"], msg.data["resource_id"], msg.data["operation_id"]]
+        if not file.exists():
+            file.write_text(json.dumps(actual))
+            raise DomainExecutionFailed({"error":{"code":"fixture_ack_lost", "retryable":True}})
+        assert actual == json.loads(file.read_text())
+        Path("release-reobserved").touch()
+    return row
+
+asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_close))
+""",encoding="utf-8")
+        provider_args = [str(entry)]
+    domains.append(d("provider_local", sys.executable, provider_args,
                      {"PYTHONPATH": os.pathsep.join((str(src_dir), sdk_path)),
                       "PYTHONDONTWRITEBYTECODE": "1", "TEMP": str(root), "TMP": str(root)}))
     boot.write_text(json.dumps({"db_path": str(storage/"test.db"), "project_root": str(storage),
@@ -360,6 +479,10 @@ try:
             raise AssertionError(result.read_text())
         return (root/name).exists()
     wait_for(lambda: marker("cluster-ready"))
+    if args.t23:
+        before = Gate.queue_reads
+        time.sleep(7)
+        assert Gate.queue_reads == before, "idle recovery tick queried the Gitea job queue"
     print("Cluster observed idle with zero allocations",flush=True)
     source = root/"fixture"
     workflow = source/".gitea"/"workflows"
@@ -396,6 +519,20 @@ jobs:
     jobs="/api/v1/admin/actions/jobs"
     wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
     (root/"trigger").touch()
+    if args.withdraw_before_start:
+        wait_for(lambda: marker("provider-reserved"))
+        queued = request(jobs+"?status=queued")[1]["jobs"]
+        assert len(queued) == 1
+        run_path = urllib.parse.urlparse(queued[0]["run_url"]).path
+        match = re.search(r"^(?:/api/v1)?(/(?:repos/)?rmprobe/rmprobe/actions/runs/\d+)", run_path)
+        assert match, run_path
+        cancel_run(match[1].removeprefix("/repos"), password)
+        wait_for(lambda: request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued[0]['id']}")[1].get("conclusion") in {"cancelled", "canceled"})
+        (root/"prestart-cancelled").touch()
+        wait_for(lambda: marker("test-result"))
+        assert not request("/api/v1/admin/actions/runners")[1]["runners"]
+        print("Pre-start withdrawal: reserved one slot, canceled queued job, no Runner registered, exact slot returned", flush=True)
+        raise SystemExit(0)
     if args.t23:
         wait_for(lambda: marker("four-allocated"))
         def registrations():
@@ -422,10 +559,74 @@ jobs:
         wait_for(cancelled)
         (root/"idle-gitea-id").write_text(str(idle_id), encoding="ascii")
         (root/"work-cancelled").touch()
+        if args.claim_during_stop:
+            wait_for(lambda: marker("idle-selected"))
+            for original in workflow.glob("t23-*.yml"):
+                original.unlink()
+            (workflow/"racing.yml").write_text(f"""name: Starts before graceful stop
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-x64
+    steps:
+      - shell: pwsh
+        run: |
+          New-Item -ItemType File -Path '{root/"race-body-entered"}' -Force
+          Start-Sleep -Seconds 25
+""", encoding="utf-8")
+            run(git+["add","."])
+            run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid","commit","-qm","racing fixture job"])
+            run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
+            normal_runner_uuids.add(runners[-1][1])
+            wait_for(lambda: any(j["runner_id"] == idle_id for j in request(jobs+"?status=in_progress")[1]["jobs"]))
+            wait_for(lambda: marker("race-body-entered"))
+            (root/"new-job-entered").touch()
+        if args.restart_domains:
+            def signaled():
+                return list((root / "provider-runtime" / "managed-v1" / "control").glob("*/graceful_signaled"))
+            wait_for(signaled)
+            for name in ("cluster", "provider_local"):
+                pid_file = root / f"{name}.pid"
+                prior = int(pid_file.read_text())
+                # This PID is written only by our private fixture launcher.
+                os.kill(prior, 15)
+                wait_for(lambda: int(pid_file.read_text()) != prior)
+            print("Restarted both fixture domain processes", flush=True)
+        if args.abort_runner:
+            active = request(jobs+"?status=in_progress")[1]["jobs"]
+            victim = next(j for j in active if j["runner_id"] != idle_id)
+            victim_id = victim["runner_id"]
+            (root/"abnormal-id").write_text(str(victim_id))
+            for identity in (root/"provider-runtime"/"managed-v1"/"work").glob("loc-*/.runner"):
+                if json.loads(identity.read_text())["id"] == victim_id:
+                    witness = root/"provider-runtime"/"managed-v1"/"control"/identity.parent.name
+                    break
+            else:
+                raise AssertionError("missing fixture Runner identity")
+            subprocess.run([str(args.supervisor.resolve(strict=True)), "force", str(witness)],
+                           check=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+            def abnormal_closed():
+                with closing(sqlite3.connect(storage/"test.db")) as ledger:
+                    rows = ledger.execute(
+                        "select json_extract(data,'$.session_phase') from store_cluster "
+                        "where category='allocation' and json_extract(data,'$.gitea_runner_id')=?",
+                        (victim_id,)).fetchall()
+                return rows == [("closed",)]
+            wait_for(abnormal_closed)
+            assert any(j["id"] == victim["id"] for j in request(jobs+"?status=in_progress")[1]["jobs"]), (
+                "fixture did not preserve the upstream in_progress window")
+            print("Abnormal exit: Cluster closed the exact resource while its job remained in progress upstream", flush=True)
         wait_for(lambda: marker("result-check") or result.exists())
         success = request(jobs+"?status=success")[1].get("jobs",[])
-        assert len(success)==3 and idle_id not in [j["runner_id"] for j in success]
-        print("T23: four native allocations closed; three jobs succeeded and one queued job canceled; idle Runner exited via Ctrl-Break",flush=True)
+        if args.claim_during_stop:
+            assert len(success) == 4 and idle_id in [j["runner_id"] for j in success], success
+            print("A05: selected Runner took a job before Ctrl-Break and completed it before resource release", flush=True)
+        else:
+            assert len(success)==(2 if args.abort_runner else 3) and idle_id not in [j["runner_id"] for j in success]
+        if args.restart_domains:
+            assert (root / "lost-release.json").exists()
+            assert (root / "release-reobserved").exists()
+        print("T23: four native allocations closed; idle Runner exited via Ctrl-Break",flush=True)
         raise SystemExit(0)
 
     def done():
@@ -478,6 +679,13 @@ finally:
         gateway.server_close()
     if kernel is not None and kernel.poll() is None:
         shutdown_kernel(kernel)
+    if root.exists():
+        # Lab-only finalizer. The helper only targets children it owns.
+        supervisor = str(args.supervisor.resolve(strict=True))
+        for witness in (root / "provider-runtime" / "managed-v1" / "control").glob("loc-*"):
+            if witness.is_dir() and not (witness / "exited").exists() and not (witness / "never_started").exists():
+                subprocess.run([supervisor,"force",str(witness)], capture_output=True,
+                               timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
     if server is not None and server.poll() is None:
         server.terminate()
         server.wait(timeout=10)

@@ -80,3 +80,25 @@ Windows Local Provider 已实现 `runner_contract=1`，仅在匹配本机平台�
 - Windows 真实 CE 1.27.3 + 原生 act_runner v0.2.13：`tests/probe_gitea_ce.py --graceful --hold-claim-response --provider-supervisor <exe> --local-provider`。以可重建的 fixture store 调用真实 Local Provider，验证确切注册、原生启动、重建 Provider 对象后同一资源 ID、重复普通停止、退出前阻止释放、可信退出后归还计算资源、等待 Gitea 下线后清理身份，无令牌进入模拟业务表。它不是实际杀掉/重启 Provider 进程或真实 Kernel 传输测试。
 - 普通退出后仍有旧在线心跳时，身份清理可以待办；计算资源已释放，不等待任务或心跳。独立的原生竞态探针不是新架构 A05/A06 的完整链路。
 - P3 仍须移除 Cluster 中的临时原生执行及云脚本路径，且在收到旧或未知能力声明时拒绝扩容；P4 的真链路、进程重启与回执丢失仍未验收。
+
+## P3–P5：Windows Local 首链结果
+
+| 编号 | 结果 | 证据与限制 |
+| --- | --- | --- |
+| A01 | 通过 | 静态边界测试；Cluster 不再含 daemon manager、原生信号、注册、身份文件、远端删除或启动脚本。唯一保留的 Local 特例是求解器偏好。Local 注册、启动、停止、释放通过同一 Provider 契约。 |
+| A02 | 通过 | Windows 真 Kernel + Local Provider + CE 1.27.3 + act_runner v0.2.13：两单原生执行成功，Runner、Allocation、资源身份各自独立，不复用。 |
+| A03 | 通过本机覆盖 | 零需求无分配；真实排队任务在已预留槽位、未授权原生启动时取消；正常和丢失创建回执两种情况均只回收一个原槽位、没有登记 Runner。Provider 单测覆盖容量拒绝。 |
+| A04 / T23 | 通过 | 真实四单/四资源，取消一项排队任务，三项成功；多余 Runner 一次普通退出，四份资源关账并最终清理。无强停标记。 |
+| A05 | 原生已验证，整链实验单列 | 真原生 Runner 已经执行时收到独立 Provider 监督器的 Ctrl+Break，正常完成才退出。全链 fixture 为 `--claim-during-stop`，不能用原生探针代替其结果。 |
+| A06 | 分层验证 | 真实上游持有 FetchTask 回复实验复现原生退出、业务未执行、Gitea 暂仍 in_progress；通过 A07 和账本单测验证资源收敛不等待任务终态。尚未在完整链路做同一丢包注入。 |
+| A07 | 通过 | 在真实 Windows 链路故障注入异常 native exit，观察 Gitea 同一任务仍 in_progress 时，Cluster 已关闭相应计算资源；未新建重试。 |
+| A08 | 通过已测故障 | 同一创建操作的回执丢失后从 Provider 读回确切资源；重复普通停止仍同一资源，释放回执丢失后同一归属、同一操作 ID 收敛。未穷尽丢失/延迟组合。 |
+| A09 | 通过已测故障 | 实际杀死并由 Kernel 重启隔离 Cluster 和 Local Provider，原生 Runner 正常收尾、账本所有四份完成。对于监督器自身丢失、文件证据毁坏仍保留未知占用；损坏组合未穷尽。 |
+| A10 | 部分验证 | 公共契约要求已知 OS/arch/版本；未适配 Provider 显式阻塞；单测拒绝身份或操作 ID 冲突，不凭 PID 或超时释放。云厂商尚未改造。 |
+| A11 | 通过本机覆盖 | 真 CE 实例级 token 准入、仓库级 token 拒绝；Rust 配置/脱敏测试保留。 |
+| A12 | 部分验证 | 同一 Worker、同一求解器；真实签名 fixture 唤醒，两单正常；共享池、外部占用与配额优先级单测。默认测试未用真实 Web webhook 投递，未同步迭代云端额度适配。 |
+
+- 真实测试：`tests/probe_cluster_ce_windows.py` 默认双任务；`--t23`；`--t23 --restart-domains`（含释放回执丢失）；`--withdraw-before-start` 及 `--lose-create-reply`；`--t23 --abort-runner`。均使用独立 Local supervisor、测试 Kernel 和一次性 loopback Gitea；不访问生产或消耗云额度。
+- 自动回归：Cluster Rust 单测、Provider/契约/peer Python 定向测试、Web Node 测试；全量 Python 收集另受本机缺少 `atelier_provider_http` 限制，不能标已通过。旧 v2 两项 E2E fixture 标明历史模式，不以其通过率计算 v3。
+- Linux Cluster 完整链路、真实 Gitea→Web 投递、其他 Provider 和剩余故障组合仍未验。T14–T20/T29 保留已有证据并映射 A07–A10，不能据上述结果给所有故障组合打勾。
+- 迁移顺序：先停止旧版本新建工作，核对 Gitea、各 Provider、未决释放与清理全部完结，做备份，保留授权配置后启用新版本账本。拒绝旧 v2 状态继续接手，未对生产执行迁移。

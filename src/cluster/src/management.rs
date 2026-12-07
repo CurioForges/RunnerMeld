@@ -4,108 +4,12 @@
 //! with zero resident in-memory business replicas (eliminates R07 memory/storage drift)
 //! and supports `in_progress` idempotency reconciliation for external side effects (R08).
 
-#[cfg(test)]
-use crate::daemon_manager::LocalRunnerIdentity;
 use crate::reconciler::{redacted_config_json, validate_config_update};
 use crate::service::{extract_rows_strict, fail, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
-
-/// Entry-point mode for the unified external Runner registration lifecycle (R11/R12/R13).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalRegistrationMode {
-    /// Brand-new auto-derived `to_create`: reuses a verified matching `.runner` (crash recovery
-    /// between `register_native` and `persist_runner`), rejects any mismatched `.runner` as
-    /// `Conflict`, and proceeds when `.runner` is absent.
-    AutoCreate,
-    /// Retrying an existing unfinished `to_register` runner: reuses a verified matching `.runner`, rejects any mismatched
-    /// `.runner` as `Conflict`, and when `.runner` is absent MUST positively confirm remote
-    /// absence via Gitea API (`ConfirmedAbsent` / `Conflict` / `Indeterminate`).
-    ResumeOrRetry,
-}
-
-/// Explicit external registration decision shared by all Cluster registration entry points (R11).
-/// Strictly separates `ConfirmedLocalMatch`, `ConfirmedAbsent`, `Conflict`, and `Indeterminate`
-/// so an unknown external state is NEVER treated as "absent" to blindly re-register.
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalRegistrationDecision {
-    ConfirmedLocalMatch,
-    ConfirmedAbsent,
-    Conflict(String),
-    Indeterminate(String),
-}
-
-#[cfg(test)]
-pub(crate) fn decide_external_registration_with_mode(
-    mode: ExternalRegistrationMode,
-    runner_id: &str,
-    expected_name: &str,
-    expected_gitea_url: &str,
-    local_identity: Option<&LocalRunnerIdentity>,
-    remote_lookup: Option<Result<&[String], &str>>,
-) -> ExternalRegistrationDecision {
-    if let Some(local) = local_identity {
-        if local.matches_target(expected_gitea_url, expected_name) {
-            return ExternalRegistrationDecision::ConfirmedLocalMatch;
-        }
-        return ExternalRegistrationDecision::Conflict(format!(
-            "注册 '{runner_id}' 时发现已存在本地 .runner 身份 (id={}, name='{}', address='{}')，与当前操作目标不匹配或非可确认复用状态，拒绝盲目覆盖",
-            local.id, local.name, local.address
-        ));
-    }
-
-    if !matches!(mode, ExternalRegistrationMode::ResumeOrRetry) {
-        return ExternalRegistrationDecision::ConfirmedAbsent;
-    }
-
-    // Resuming an `in_progress` operation or retrying an unfinished local registration without a
-    // local `.runner` file: we MUST positively confirm remote absence before `register_native`.
-    match remote_lookup {
-        None => ExternalRegistrationDecision::Indeterminate(format!(
-            "恢复未决注册 '{runner_id}' 时缺少本地 .runner 且未配置 Gitea 管理凭据，无法确认远端是否已注册，拒绝盲目重复注册"
-        )),
-        Some(Err(err)) => ExternalRegistrationDecision::Indeterminate(format!(
-            "恢复未决注册 '{runner_id}' 时远端 Gitea 查询失败 ({err})，无法确认外部注册状态，拒绝盲目重复注册"
-        )),
-        Some(Ok(remote_names)) => {
-            if remote_names.iter().any(|name| name == expected_name) {
-                ExternalRegistrationDecision::Conflict(format!(
-                    "恢复未决注册 '{runner_id}' 时远端 Gitea 已存在同名运行器 '{expected_name}' 但本地缺少 .runner，无法确认归属，拒绝覆盖或重复注册"
-                ))
-            } else {
-                ExternalRegistrationDecision::ConfirmedAbsent
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn decide_external_registration(
-    resuming_in_progress: bool,
-    runner_id: &str,
-    expected_name: &str,
-    expected_gitea_url: &str,
-    local_identity: Option<&LocalRunnerIdentity>,
-    remote_lookup: Option<Result<&[String], &str>>,
-) -> ExternalRegistrationDecision {
-    let mode = if resuming_in_progress {
-        ExternalRegistrationMode::ResumeOrRetry
-    } else {
-        ExternalRegistrationMode::AutoCreate
-    };
-    decide_external_registration_with_mode(
-        mode,
-        runner_id,
-        expected_name,
-        expected_gitea_url,
-        local_identity,
-        remote_lookup,
-    )
-}
 
 fn canonical_fingerprint(val: &Value) -> String {
     serde_json::to_string(val).unwrap_or_default()
@@ -234,12 +138,12 @@ impl ClusterService {
             let current_cfg = self.load_config().await?;
             let next_cfg = validate_config_update(&current_cfg, values)
                 .map_err(|e| fail("invalid_request", e, false))?;
-            if crate::daemon_manager::normalize_gitea_url(&current_cfg.gitea_url)
-                != crate::daemon_manager::normalize_gitea_url(&next_cfg.gitea_url)
+            if crate::gitea_client::normalize_gitea_url(&current_cfg.gitea_url)
+                != crate::gitea_client::normalize_gitea_url(&next_cfg.gitea_url)
             {
                 let allocations = self.load_open_allocations().await?;
                 let cleanup = self.sdk.storage_query(json!({
-                    "category": "pending_cleanup", "limit": u32::MAX,
+                    "category": "allocation", "filter":{"cleanup_pending":true}, "limit": u32::MAX,
                 })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
                 let cleanup = extract_rows_strict(&cleanup, "gitea_url transition cleanup guard", true)
                     .map_err(|e| fail("storage_error", e, true))?;
@@ -284,93 +188,6 @@ impl ClusterService {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn r11_external_registration_three_state_matrix() {
-        let valid_local = LocalRunnerIdentity {
-            id: 42,
-            name: "rm-r1".into(),
-            address: "https://git.a.test/".into(),
-        };
-        let wrong_url_local = LocalRunnerIdentity {
-            id: 42,
-            name: "rm-r1".into(),
-            address: "https://git.other.test".into(),
-        };
-
-        // 1. Resuming with matching local .runner -> reuse without re-registering
-        assert_eq!(
-            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", Some(&valid_local), None),
-            ExternalRegistrationDecision::ConfirmedLocalMatch
-        );
-        // 2. Both registration paths must reject an identity from a different URL.
-        assert!(matches!(
-            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", Some(&wrong_url_local), None),
-            ExternalRegistrationDecision::Conflict(_)
-        ));
-        assert!(matches!(
-            decide_external_registration(false, "r1", "rm-r1", "https://git.a.test", Some(&wrong_url_local), None),
-            ExternalRegistrationDecision::Conflict(_)
-        ));
-        // 3. Resuming without local .runner + missing admin credentials -> Indeterminate (NEVER register!)
-        assert!(matches!(
-            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, None),
-            ExternalRegistrationDecision::Indeterminate(_)
-        ));
-        // 4. Resuming without local .runner + remote lookup failed -> Indeterminate (NEVER register!)
-        assert!(matches!(
-            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, Some(Err("timeout"))),
-            ExternalRegistrationDecision::Indeterminate(_)
-        ));
-        // 5. Resuming without local .runner + remote already has same name -> Conflict
-        let existing_remote = vec!["rm-r1".to_string()];
-        assert!(matches!(
-            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, Some(Ok(&existing_remote))),
-            ExternalRegistrationDecision::Conflict(_)
-        ));
-        // 6. Resuming without local .runner + remote confirmed absent -> ConfirmedAbsent (allowed to register)
-        let other_remote = vec!["rm-other".to_string()];
-        assert_eq!(
-            decide_external_registration(true, "r1", "rm-r1", "https://git.a.test", None, Some(Ok(&other_remote))),
-            ExternalRegistrationDecision::ConfirmedAbsent
-        );
-
-        // 7. AutoCreate mode: reuses verified matching local .runner, rejects mismatched .runner as Conflict,
-        //    and proceeds when .runner is absent.
-        assert_eq!(
-            decide_external_registration_with_mode(
-                ExternalRegistrationMode::AutoCreate,
-                "r1",
-                "rm-r1",
-                "https://git.a.test",
-                Some(&valid_local),
-                None
-            ),
-            ExternalRegistrationDecision::ConfirmedLocalMatch
-        );
-        assert!(matches!(
-            decide_external_registration_with_mode(
-                ExternalRegistrationMode::AutoCreate,
-                "r1",
-                "rm-r1",
-                "https://git.a.test",
-                Some(&wrong_url_local),
-                None
-            ),
-            ExternalRegistrationDecision::Conflict(_)
-        ));
-        assert_eq!(
-            decide_external_registration_with_mode(
-                ExternalRegistrationMode::AutoCreate,
-                "r1",
-                "rm-r1",
-                "https://git.a.test",
-                None,
-                None
-            ),
-            ExternalRegistrationDecision::ConfirmedAbsent
-        );
-    }
 
     #[test]
     fn a01_gitea_webhook_hmac_sha256_verification() {

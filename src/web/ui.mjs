@@ -558,9 +558,7 @@ function renderObserve() {
   const constrainedRunners = runners.filter((r) => normalizeMatrixState(r) === "constrained").length;
   const activeResources = resources.filter((r) => ["creating", "starting", "ready", "stopping", "releasing"].includes(r.state)).length;
   const releasingResources = resources.filter((r) => ["stopping", "releasing"].includes(r.state)).length;
-  const executingTasks = allocations.filter((a) =>
-    a.session_phase === "executing" && (a.assigned_gitea_job_id != null || a.provider_id === "provider_local")
-  ).length;
+  const runningDaemons = runners.filter((r) => r.daemon_state === "running").length;
   const uncertainResources = resources.filter((r) => r.state === "uncertain").length;
 
   const osSections = [
@@ -584,7 +582,7 @@ function renderObserve() {
     <section class="kpis">
       <div class="kpi"><div class="kpi-top">可分配规格 / 规格总数</div><div class="kpi-val">\${healthySpecs}<span> / \${allSpecs.length}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 有效并发上限 \${effectiveCap}</div></div>
       <div class="kpi"><div class="kpi-top">逻辑 Runner（实际 / 目标）</div><div class="kpi-val">\${runners.length}<span> / \${targetRunners}</span></div><div class="kpi-sub">空闲 \${idleRunners} · 执行中 \${busyRunners} · 受限 \${constrainedRunners}</div></div>
-      <div class="kpi"><div class="kpi-top">活跃资源 / 执行中任务</div><div class="kpi-val">\${activeResources}<span> / \${executingTasks}</span></div><div class="kpi-sub">回收中资源 \${releasingResources} · 待对账资源 \${uncertainResources}</div></div>
+      <div class="kpi"><div class="kpi-top">活跃资源 / 运行中 Runner</div><div class="kpi-val">\${activeResources}<span> / \${runningDaemons}</span></div><div class="kpi-sub">回收中资源 \${releasingResources} · 待对账资源 \${uncertainResources}</div></div>
       <div class="kpi"><div class="kpi-top">Gitea 调度平台</div><div class="kpi-val"><span class="kpi-status">\${clusterOnline ? "已连接" : "未连接"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "等待调度域上线")}</div></div>
     </section>
 

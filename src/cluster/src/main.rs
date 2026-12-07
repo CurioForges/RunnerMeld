@@ -1,6 +1,6 @@
 //! RunnerMeld `cluster` domain (Rust + packaged `atelier-sdk` 0.0.4).
 //!
-//! Owns logical Runner registration records, daemon availability states, and
+//! Owns global capacity decisions and
 //! execution session allocation ledgers in `store_cluster`. Reads provider specs
 //! directly from `store_provider_*` via `kernel.storage` — zero state replicas
 //! and zero secondary scheduling.
@@ -9,7 +9,6 @@ mod allocation;
 mod authority;
 mod capacity_solver;
 mod one_shot;
-mod daemon_manager;
 mod gitea_client;
 mod management;
 mod peer_watcher;
@@ -18,47 +17,14 @@ mod reconciler;
 mod service;
 
 use atelier_sdk::AtelierDomain;
-use daemon_manager::DaemonEvent;
 use reconciler::build_settings_schema;
-use serde_json::json;
 use service::ClusterService;
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--supervise-local")) {
-        let id = args.next().and_then(|a| a.into_string().ok()).ok_or("missing allocation identity")?;
-        // The internal mode never accepts arbitrary working-directory names.
-        if !id.strip_prefix("local-alloc-").is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()) {
-            return Err("invalid Local allocation identity".into());
-        }
-        let bin = args.next().ok_or("missing runner binary")?;
-        let config = args.next().ok_or("missing runner config")?;
-        daemon_manager::supervise_local_runner(&id, bin, config).await?;
-        return Ok(());
-    }
     let domain = AtelierDomain::new("cluster");
-    let (svc_raw, mut daemon_rx) = ClusterService::new(domain.clone());
-    let svc = Arc::new(svc_raw);
-
-    // Spawn daemon stdout/stderr event consumer for Gitea job lifecycle tracking
-    {
-        let s = svc.clone();
-        let d = domain.clone();
-        tokio::spawn(async move {
-            while let Some(ev) = daemon_rx.recv().await {
-                match ev {
-                    DaemonEvent::Wake => {
-                        s.request_reconcile();
-                    }
-                    DaemonEvent::LogLine { runner_id, line } => {
-                        let _ = d.log("INFO", &format!("[{runner_id}] {line}"), json!({})).await;
-                    }
-                }
-            }
-        });
-    }
+    let svc = Arc::new(ClusterService::new(domain.clone()));
 
     {
         domain.handler("get_config_schema", "Return cluster declarative settings schema", |_msg| async {

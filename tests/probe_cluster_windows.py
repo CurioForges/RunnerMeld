@@ -1,4 +1,4 @@
-"""Real Kernel + Cluster Windows smoke with an isolated Local Provider and fake Gitea.
+"""Historical v2 Kernel + Cluster smoke (requires a pre-cutover Cluster binary).
 
 Runs the demand-free path and injects one matching queued job. No real
 credentials, cloud API, production service or development database are used.
@@ -377,6 +377,8 @@ def wait_for(marker, result, seconds):
 
 def main():
     opt = argparse.ArgumentParser(description=__doc__)
+    opt.add_argument("--legacy-v2", required=True, action="store_true",
+                     help="Confirm the supplied Cluster is built from the historical v2 commit, not current HEAD")
     opt.add_argument("--kernel", required=True, type=pathlib.Path)
     opt.add_argument("--cluster", required=True, type=pathlib.Path)
     opt.add_argument("--sdk-python", required=True, type=pathlib.Path)

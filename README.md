@@ -40,6 +40,13 @@ Core principles:
 - **Spec-level availability reconciliation (`cluster`):** reconciles online `act_runner` daemon counts per `(provider_id, spec_id)` directly from authoritative `spec.allocatable` and target `spec.capacity` records.
 - **Standalone generic compute domains (`provider_<vendor>`):** completely unaware of Gitea, `cluster`, or `web`, implementing an aligned 10-handler compute contract with atomic quota/capacity checks on `create_resource` and `start_resource`.
 
+### Local managed Runner (development)
+
+Build the Provider-owned helper with `cargo build --locked --manifest-path src/provider_local/supervisor/Cargo.toml`.
+Configure its absolute path and the verified native act_runner binary in the Local Provider settings, not in Cluster.
+Use an isolated deployment with Local enabled. Existing v2 runtime ledgers require a stopped, verified clean cutover; do not delete runtime data on startup.
+See [architecture](docs/架构设计.md) and [acceptance evidence](docs/cluster-refactor-acceptance.md).
+
 ## Repository layout
 
 ```text
@@ -49,7 +56,7 @@ src/
 ├── provider_cnb/                # CNB Cloud
 ├── provider_azure_pipelines/    # Azure Pipelines
 ├── provider_circleci/           # CircleCI
-└── provider_local/              # Local Host source, excluded from development startup
+└── provider_local/              # Local Host and its native Runner supervisor (opt-in)
 
 docs/                 # Architecture design, storage schemas, and handler contracts
 tests/                # Static contract, single-source-of-truth, and assembly tests
