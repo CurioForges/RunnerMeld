@@ -48,7 +48,11 @@ options.add_argument("--abort-runner", action="store_true",
                      help="Fault-inject an abnormal monitored Runner exit while its Gitea job is active")
 options.add_argument("--claim-during-stop", action="store_true",
                      help="Start a real job after Cluster has selected an idle Runner but before Provider sends Ctrl-Break")
+options.add_argument("--hold-racing-claim", action="store_true",
+                     help="In ordinary shrink, hold Gitea's committed FetchTask response instead of starting its body")
 args = options.parse_args()
+if args.hold_racing_claim and not args.claim_during_stop:
+    options.error("--hold-racing-claim requires --claim-during-stop")
 if args.claim_during_stop and (not args.t23 or args.abort_runner or args.restart_domains):
     options.error("--claim-during-stop requires --t23 and runs separately from abort and restart")
 if args.lose_create_reply and not args.withdraw_before_start:
@@ -135,6 +139,9 @@ def wait_for(func):
 gateway = None
 allow_fetch = threading.Event()
 normal_runner_uuids = set()
+hold_fetch_for = None
+fetch_held = threading.Event()
+release_fetch = threading.Event()
 
 class Gate(http.server.BaseHTTPRequestHandler):
     queue_reads = 0
@@ -160,6 +167,11 @@ class Gate(http.server.BaseHTTPRequestHandler):
                 payload, status, ctype = response.read(), response.status, response.headers.get("Content-Type")
         except urllib.error.HTTPError as error:
             payload, status, ctype = error.read(), error.code, error.headers.get("Content-Type")
+        if (status == 200 and self.path.endswith("/FetchTask") and hold_fetch_for
+                and self.headers.get("x-runner-uuid") == hold_fetch_for):
+            fetch_held.set()
+            if not release_fetch.wait(55):
+                return
         try:
             self.send_response(status)
             if ctype:
@@ -270,7 +282,8 @@ async def test():
                     continue
                 allocations = await rows("cluster", "allocation")
                 resources = await rows("provider_local", "resource")
-                victim = int(Path("abnormal-id").read_text()) if Path("abnormal-id").exists() else None
+                exempt = next((Path(p) for p in ("abnormal-id", "upstream-held-id") if Path(p).exists()), None)
+                victim = int(exempt.read_text()) if exempt else None
                 cleanups = [a for a in allocations if a.get("cleanup_pending") and a.get("gitea_runner_id") != victim]
                 if len(allocations) == 4 and all(a["session_phase"] == "closed" for a in allocations) and not cleanups:
                     break
@@ -577,10 +590,29 @@ jobs:
             run(git+["add","."])
             run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid","commit","-qm","racing fixture job"])
             run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
+            if args.hold_racing_claim:
+                hold_fetch_for = runners[-1][1]
+                (root/"upstream-held-id").write_text(str(idle_id))
             normal_runner_uuids.add(runners[-1][1])
             wait_for(lambda: any(j["runner_id"] == idle_id for j in request(jobs+"?status=in_progress")[1]["jobs"]))
-            wait_for(lambda: marker("race-body-entered"))
+            if args.hold_racing_claim:
+                assert fetch_held.wait(5) and not (root/"race-body-entered").exists()
+                held_job = next(j["id"] for j in request(jobs+"?status=in_progress")[1]["jobs"] if j["runner_id"] == idle_id)
+            else:
+                wait_for(lambda: marker("race-body-entered"))
             (root/"new-job-entered").touch()
+            if args.hold_racing_claim:
+                def idle_compute_closed():
+                    with closing(sqlite3.connect(storage/"test.db")) as ledger:
+                        row = ledger.execute("select json_extract(data,'$.session_phase') from store_cluster "
+                            "where category='allocation' and json_extract(data,'$.gitea_runner_id')=?", (idle_id,)).fetchone()
+                    return row == ("closed",)
+                wait_for(idle_compute_closed)
+                assert not (root/"race-body-entered").exists()
+                assert any(j["id"] == held_job and j["runner_id"] == idle_id
+                           for j in request(jobs+"?status=in_progress")[1]["jobs"])
+                release_fetch.set()
+                print("A06: committed FetchTask reply withheld; Runner did not execute; compute closed while Gitea was in_progress", flush=True)
         if args.restart_domains:
             def signaled():
                 return list((root / "provider-runtime" / "managed-v1" / "control").glob("*/graceful_signaled"))
@@ -618,7 +650,7 @@ jobs:
             print("Abnormal exit: Cluster closed the exact resource while its job remained in progress upstream", flush=True)
         wait_for(lambda: marker("result-check") or result.exists())
         success = request(jobs+"?status=success")[1].get("jobs",[])
-        if args.claim_during_stop:
+        if args.claim_during_stop and not args.hold_racing_claim:
             assert len(success) == 4 and idle_id in [j["runner_id"] for j in success], success
             print("A05: selected Runner took a job before Ctrl-Break and completed it before resource release", flush=True)
         else:
@@ -675,6 +707,7 @@ except Exception:
 finally:
     if gateway is not None:
         allow_fetch.set()
+        release_fetch.set()
         gateway.shutdown()
         gateway.server_close()
     if kernel is not None and kernel.poll() is None:
