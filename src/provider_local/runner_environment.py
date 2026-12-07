@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 PROFILE = "runnermeld-base-v2"
@@ -39,6 +40,79 @@ PIP_WHEEL_URL = (
 PIP_HASH = "9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd"
 
 
+def node_distribution(os_name, arch):
+    distribution_os = {"macos": "darwin", "windows": "win"}.get(os_name, os_name)
+    return f"node-v{NODE_VERSION}-{distribution_os}-{arch}"
+
+
+def base_artifacts(os_name, arch):
+    """Single version/digest source used by the builder and by preparation."""
+    platform_key = (os_name, arch)
+    if platform_key not in NODE_HASHES or platform_key not in JQ_HASHES:
+        raise ValueError(f"unsupported base package platform: {os_name}/{arch}")
+    node = node_distribution(os_name, arch) + (".zip" if os_name == "windows" else ".tar.gz")
+    cpu = "amd64" if arch == "x64" else arch
+    jq = f"jq-{os_name}-{cpu}" + (".exe" if os_name == "windows" else "")
+    wheel = PIP_WHEEL_URL.rsplit("/", 1)[1]
+    return {
+        "node": (node, f"https://nodejs.org/dist/v{NODE_VERSION}/{node}", NODE_HASHES[platform_key]),
+        "jq": (jq, f"https://github.com/jqlang/jq/releases/download/jq-{JQ_VERSION}/{jq}", JQ_HASHES[platform_key]),
+        "pip": (wheel, PIP_WHEEL_URL, PIP_HASH),
+    }
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as data:
+        for chunk in iter(lambda: data.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verified_artifact(url, destination, digest):
+    bundle = os.environ.get("RUNNERMELD_BASE_BUNDLE_DIR")
+    if bundle:
+        # Construct the filename from the pinned upstream URL, not a package manifest.
+        source = Path(bundle) / url.rsplit("/", 1)[1]
+        shutil.copyfile(source, destination)
+    else:
+        download(url, destination)
+    if sha256_file(destination) != digest:
+        raise RuntimeError(f"{destination.name} checksum mismatch")
+
+
+def build_bundle(os_name, arch, directory):
+    artifacts = base_artifacts(os_name, arch)
+    name = f"{PROFILE}-{os_name}-{arch}.zip"
+    package = directory / name
+    manifest = {
+        "schema_version": 1, "profile": PROFILE, "os": os_name, "arch": arch,
+        "artifacts": [
+            {"tool": tool, "filename": filename, "url": url, "sha256": digest}
+            for tool, (filename, url, digest) in artifacts.items()
+        ],
+    }
+    with tempfile.TemporaryDirectory(dir=directory) as staging:
+        stage = Path(staging)
+        for filename, url, digest in artifacts.values():
+            verified_artifact(url, stage / filename, digest)
+        payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        (stage / "manifest.json").write_bytes(payload.encode("utf-8"))
+        with zipfile.ZipFile(stage / name, "w") as archive:
+            for path in sorted((stage / "manifest.json", *(stage / row[0] for row in artifacts.values()))):
+                info = zipfile.ZipInfo(path.name)
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                with path.open("rb") as source, archive.open(info, "w") as target:
+                    shutil.copyfileobj(source, target, length=1024 * 1024)
+        checksum = sha256_file(stage / name)
+        sidecar = stage / f"{name}.sha256"
+        sidecar.write_bytes(f"{checksum}  {name}\n".encode("ascii"))
+        (stage / name).replace(package)
+        sidecar.replace(directory / sidecar.name)
+    return {"package": str(package), "sha256": checksum, **manifest}
+
+
 def output(command):
     return subprocess.check_output(command, text=True, stderr=subprocess.STDOUT).strip()
 
@@ -52,14 +126,12 @@ def download(url, destination):
 
 
 def cached_download(url, target, digest, executable=False):
-    if target.is_file():
+    if target.is_file() and sha256_file(target) == digest:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
         artifact = Path(temporary) / target.name
-        download(url, artifact)
-        if hashlib.sha256(artifact.read_bytes()).hexdigest() != digest:
-            raise RuntimeError(f"{target.name} checksum mismatch")
+        verified_artifact(url, artifact, digest)
         if executable:
             artifact.chmod(0o755)
         artifact.replace(target)
@@ -75,12 +147,10 @@ def prepare_ci_tools(os_name, arch, work):
     try:
         jq = output(jq_command)
     except (OSError, subprocess.CalledProcessError):
-        cpu = "amd64" if arch == "x64" else arch
         suffix = ".exe" if os_name == "windows" else ""
-        artifact = f"jq-{os_name}-{cpu}{suffix}"
+        _, url, digest = base_artifacts(os_name, arch)["jq"]
         binary = work / f"jq-{JQ_VERSION}" / f"jq{suffix}"
-        cached_download(f"https://github.com/jqlang/jq/releases/download/jq-{JQ_VERSION}/{artifact}",
-                        binary, JQ_HASHES[(os_name, arch)], executable=True)
+        cached_download(url, binary, digest, executable=True)
         prepend_env("PATH", binary.parent)
         jq = output(jq_command)
 
@@ -88,8 +158,9 @@ def prepare_ci_tools(os_name, arch, work):
     try:
         pip = output(pip_command)
     except (OSError, subprocess.CalledProcessError):
-        wheel = work / PIP_WHEEL_URL.rsplit("/", 1)[1]
-        cached_download(PIP_WHEEL_URL, wheel, PIP_HASH)
+        filename, url, digest = base_artifacts(os_name, arch)["pip"]
+        wheel = work / filename
+        cached_download(url, wheel, digest)
         prepend_env("PYTHONPATH", wheel)
         pip = output(pip_command)
     return jq, pip.split()[1]
@@ -126,17 +197,14 @@ def prepare(os_name, arch, work):
     try:
         node, npm = versions(windows, arch)
     except (OSError, subprocess.CalledProcessError, ValueError):
-        distribution_os = {"macos": "darwin", "windows": "win"}.get(os_name, os_name)
-        distribution = f"node-v{NODE_VERSION}-{distribution_os}-{arch}"
-        ext = "zip" if windows else "tar.gz"
+        distribution = node_distribution(os_name, arch)
+        filename, url, digest = base_artifacts(os_name, arch)["node"]
         install = work / distribution
         node_bin = install if windows else install / "bin"
         if not (node_bin / ("node.exe" if windows else "node")).is_file():
             with tempfile.TemporaryDirectory(dir=work) as temporary:
-                archive = Path(temporary) / f"{distribution}.{ext}"
-                download(f"https://nodejs.org/dist/v{NODE_VERSION}/{archive.name}", archive)
-                if hashlib.sha256(archive.read_bytes()).hexdigest() != NODE_HASHES[(os_name, arch)]:
-                    raise RuntimeError("Node.js distribution checksum mismatch")
+                archive = Path(temporary) / filename
+                verified_artifact(url, archive, digest)
                 subprocess.run(["tar", "-xf", str(archive), "-C", temporary], check=True)
                 (Path(temporary) / distribution).rename(install)
         prepend_env("PATH", node_bin)
@@ -170,7 +238,7 @@ def launch(os_name, arch, work):
 
 def main():
     cli = argparse.ArgumentParser()
-    cli.add_argument("mode", choices=["prepare", "bootstrap"])
+    cli.add_argument("mode", choices=["prepare", "bootstrap", "build"])
     cli.add_argument("os")
     cli.add_argument("arch")
     cli.add_argument("work", type=Path)
@@ -178,6 +246,9 @@ def main():
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     try:
+        if args.mode == "build":
+            print(json.dumps(build_bundle(args.os, args.arch, work)), flush=True)
+            return
         evidence = prepare(args.os, args.arch, work)
         if args.mode == "prepare":
             print(json.dumps({"path": os.environ["PATH"], "pythonpath": os.environ.get("PYTHONPATH"), **evidence}),
@@ -185,7 +256,7 @@ def main():
         else:
             print(json.dumps(evidence), flush=True)
     except (RuntimeError, OSError, subprocess.CalledProcessError, ValueError) as error:
-        cli.exit(1, f"{PROFILE} preparation failed: {error}\n")
+        cli.exit(1, f"{PROFILE} {args.mode} failed: {error}\n")
     if args.mode == "bootstrap":
         os.environ["RUNNERMELD_ENVIRONMENT"] = PROFILE
         launch(args.os, args.arch, work)

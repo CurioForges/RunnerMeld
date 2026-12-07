@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import zipfile
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -65,6 +67,63 @@ class RunnerEnvironmentTests(TestCase):
             ])
             self.assertEqual(env.os.environ["PATH"].split(env.os.pathsep), [str(jq.parent), "original"])
             self.assertEqual(env.os.environ["PYTHONPATH"].split(env.os.pathsep), [str(wheel), "project"])
+
+    def test_bundle_is_reproducible_and_preserves_pinned_upstream_files(self):
+        with TemporaryDirectory() as temp, patch.dict(env.os.environ, {}, clear=True):
+            root = Path(temp)
+            first, second = root / "a", root / "b"
+            first.mkdir()
+            second.mkdir()
+            payloads = {"node.tar.gz": b"node fixture", "jq-linux-amd64": b"jq fixture", "pip.whl": b"pip fixture"}
+            artifacts = {
+                tool: (name, "https://example.invalid/" + name, env.hashlib.sha256(data).hexdigest())
+                for tool, (name, data) in zip(("node", "jq", "pip"), payloads.items())
+            }
+            def fixture_download(url, path):
+                path.write_bytes(payloads[url.rsplit("/", 1)[1]])
+            with patch.object(env, "base_artifacts", return_value=artifacts), patch.object(
+                env, "download", side_effect=fixture_download
+            ):
+                pack = env.build_bundle("linux", "x64", first)
+            unpacked = root / "unpacked"
+            with zipfile.ZipFile(pack["package"]) as bundle:
+                self.assertEqual(sorted(bundle.namelist()), sorted(["manifest.json", *payloads]))
+                manifest = json.loads(bundle.read("manifest.json"))
+                self.assertEqual(manifest["profile"], env.PROFILE)
+                self.assertEqual((manifest["os"], manifest["arch"]), ("linux", "x64"))
+                for name, content in payloads.items():
+                    self.assertEqual(bundle.read(name), content)
+                bundle.extractall(unpacked)
+            with patch.dict(env.os.environ, {"RUNNERMELD_BASE_BUNDLE_DIR": str(unpacked)}), patch.object(
+                env, "base_artifacts", return_value=artifacts
+            ), patch.object(env, "download") as network:
+                repeated = env.build_bundle("linux", "x64", second)
+                self.assertEqual(pack["sha256"], repeated["sha256"])
+                self.assertEqual(Path(pack["package"]).read_bytes(), Path(repeated["package"]).read_bytes())
+                self.assertEqual(
+                    (first / (Path(pack["package"]).name + ".sha256")).read_text(),
+                    f"{pack['sha256']}  {Path(pack['package']).name}\n",
+                )
+                network.assert_not_called()
+
+    def test_bundle_digest_failure_publishes_nothing_and_never_falls_back_to_network(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            unpacked, output = root / "unpacked", root / "out"
+            unpacked.mkdir()
+            output.mkdir()
+            artifacts = env.base_artifacts("windows", "x64")
+            filename = artifacts["node"][0]
+            (unpacked / filename).write_bytes(b"corrupt")
+            with patch.dict(env.os.environ, {"RUNNERMELD_BASE_BUNDLE_DIR": str(unpacked)}), patch.object(
+                env, "download"
+            ) as network:
+                with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                    env.build_bundle("windows", "x64", output)
+                with self.assertRaisesRegex(ValueError, "unsupported"):
+                    env.build_bundle("windows", "x86", output)
+                network.assert_not_called()
+            self.assertEqual(list(output.iterdir()), [])
 
     def test_verified_artifact_is_reused_by_later_bootstrap(self):
         contents = b"fixture artifact"
