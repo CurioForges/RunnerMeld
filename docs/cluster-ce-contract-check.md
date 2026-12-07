@@ -132,3 +132,53 @@ pause/claim race has been fenced. No Provider code or API contract changed.
 - **Boundaries and reads**: normal allocation and assignment paths no longer derive identity from historical RunnerRecord. Its remaining uses guard migration, target changes and older cleanup; Web displays historical records but an open one-shot Allocation wins any duplicate projection. Gitea cleanup discovery reuses the pass snapshot and uses exact ID revalidation before a delete; the pre-spawn demand rechecks remain intentional. Event/known-obligation waits no longer enter full reconcile backoff; recoverable releases and cleanup keep their own targeted tick. Only transient failure handling keeps full retries.
 - **Removed remaining dead paths**: test-only simulated intent/availability policies and unused pending-state branches. Old non-native settings remain compatible (they do not launch synthetic runners); old Allocation states without verified meaning still count as occupied.
 - **Verification**: run the Rust suite, Web projection tests and isolated Windows probes. The `--release-restart` probe injects the persisted stop intent into the disposable ledger, tests recovery without a child handle and delivers a late slot; it asserts the operation ID is preserved and no Provider release RPC is called. This is a restart-state injection, not an OS power-loss test. The unclaimed probe checks the exact fixture daemon has exited before the Provider release. This does not establish a Gitea first-claim fence (T23), automatic recovery of every detached daemon, or termination of detached workload subprocess trees.
+
+
+## T23: native graceful shutdown is not a claim barrier
+
+The executable tested is **act_runner v0.2.13** against **Gitea CE 1.27.3**, not an emulator.
+Run the native-only fixture with independently verified binaries:
+
+    python tests/probe_gitea_ce.py --graceful --hold-claim-response --gitea PATH --runner PATH
+
+This uses a disposable Gitea database/repository, loopback-only networking, isolated
+host-executor jobs and a 60-second Runner shutdown window. It does not start Cluster,
+allocate a Provider resource, route real jobs, or contact production.
+
+- [Signal integration](https://gitea.com/gitea/act_runner/src/tag/v0.2.13/main.go#L14-L18)
+  hands SIGINT/SIGTERM to Cobra. The [native daemon](https://gitea.com/gitea/act_runner/src/tag/v0.2.13/internal/app/cmd/daemon.go#L152-L182)
+  waits for the current polling run or signal, then calls Shutdown with its configured
+  deadline. The [default is zero](https://gitea.com/gitea/act_runner/src/tag/v0.2.13/internal/pkg/config/config.example.yaml#L22-L31).
+- [Poller shutdown](https://gitea.com/gitea/act_runner/src/tag/v0.2.13/internal/app/poll/poller.go#L38-L55)
+  uses independent polling and job contexts. [Shutdown and polling](https://gitea.com/gitea/act_runner/src/tag/v0.2.13/internal/app/poll/poller.go#L82-L140)
+  cancel polling immediately and only cancel executing jobs if their wait expires.
+  [FetchTask](https://gitea.com/gitea/act_runner/src/tag/v0.2.13/internal/app/poll/poller.go#L156-L174)
+  uses the canceled polling context; a transport error returns before starting the job.
+  A longer shutdown timeout helps an already-received task, not an undelivered response.
+- **Idle and actually executing:** the native signal made an idle Runner exit normally. In
+  the active case, the fixture waits for a file created by the workflow body before
+  sending the signal, verifies the Runner remains alive, and verifies that the exact
+  Gitea job completes successfully before its Runner exits. Windows uses a hidden,
+  private console with an isolated process group; Linux uses SIGTERM. The current
+  Cluster Windows supervisor has no such targeted console setup, and this harness
+  does not assert that it does.
+- **Claim committed, response not delivered:** the fixture delayed a successful response
+  on the loopback Runner transport, independently confirmed that Gitea assigned the
+  exact job to that Runner, and then sent the native signal before delivering the
+  response. The native process exited normally, the workflow body never ran, and Gitea
+  still reported that job in progress immediately afterward. This only asserts the state
+  at exit, not how quickly a later server maintenance pass may recover it.
+- **Cloud boundary:** the bootstrap invokes the same native daemon, but Cluster has no
+  common allocation-bound shutdown/completion channel in the existing contract. Azure
+  and CircleCI expose pipeline identifiers, not a Runner signal endpoint. CNB can return
+  workspace SSH information, but that is not a common exact Runner shutdown/exit receipt.
+  Resource deletion/cancellation is not Runner shutdown and was not tested here.
+
+**Decision:** do not enable ordinary post-admission shutdown/release using this signal as
+proof. Keep existing pre-spawn withdrawal and known-terminal release. T23 still needs an
+ordering guarantee across the Runner and Gitea claim boundary (finish outstanding claim
+delivery before exit, or an authoritative server cancellation/return of that claim).
+Cloud additionally needs a common Runner-level request and exact exit evidence, separate
+from Provider release. Cluster queue polling, a longer timeout and exit status zero
+cannot supply those guarantees. No production lifecycle, Provider API, Kernel or SDK
+changes are part of this evidence commit.

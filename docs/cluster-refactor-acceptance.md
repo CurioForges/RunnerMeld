@@ -8,7 +8,7 @@
 | T08 实例级准入 | 不接受组织或仓库级 Runner，也不解释多作用域。Gitea CE 1.27.3 的管理员 Runner GET 不公开作用域，注册 RPC 也不返回作用域。只有用户在目标实例设置明确开启授权时，Cluster 才在确有新容量需求时调用官方实例令牌 POST，并核对当前返回值；无权限、接口错误、令牌缺失或不匹配均不创建分配。接口在没有有效实例令牌时可能生成令牌，默认关闭，切换 URL 默认重新关闭。 |
 | T06 | 取消旧 Local Runner 跨任务复用和配套排空。保留两单使用不同 Allocation、身份及槽位的正向验证。 |
 | T14–T20、T29 新版恢复 | 记录创建授权再请求厂商。启动恢复读取初始日志，未授权的 intent 不发 RPC；Local 已持有槽位或授权待证实的分配以同一 client_ref/operation_id 认回并归还；云未知创建保留原归属，不重发 bootstrap。Local 进程监督器持锁、记录启动边界并持久化退出；在该边界前可阻止迟到的 supervisor 启动。若 supervisor 本身在开放领取后丢失且未写退出证明，不把 PID 缺失或超时当成证明。 |
-| T16/T23 首单撤销 | Local 开放领取前可收尾；已经开放后 Gitea 暂停仍不是在途领取屏障，不因一次空闲读而杀进程。T23 仍未通过。 |
+| T16/T23 首单撤销 | Local 开放领取前可收尾；已经开放后 Gitea 暂停仍不是在途领取屏障，不因一次空闲读而杀进程。T23 仍未通过。 [原生优雅退出证据](cluster-ce-contract-check.md#t23-native-graceful-shutdown-is-not-a-claim-barrier)。 |
 | 历史运行时兼容项 | 按决策取消 RunnerRecord、旧 Allocation、旧清理记录的迁移。保留所有新版未决账本的配置切换防护，旧授权配置读取及空值不覆盖仍是必须测试的契约。 |
 | 端到端 | 隔离 Windows 实核、真实 Gitea 与原生 Runner；真实 Gitea→Web 投递、Linux Cluster 原生链路、真实云 Runner 完整闭环仍需独立验收。 |
 

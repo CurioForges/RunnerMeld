@@ -6,8 +6,12 @@ probe works entirely on loopback with two synthetic host-mode jobs.
 import argparse
 import base64
 import json
+import http.server
+import threading
 import os
 import pathlib
+import signal
+import sys
 import socket
 import subprocess
 import tempfile
@@ -19,12 +23,47 @@ from urllib.parse import urlparse
 options = argparse.ArgumentParser(description=__doc__)
 options.add_argument("--gitea", type=pathlib.Path, required=True)
 options.add_argument("--runner", type=pathlib.Path, required=True)
+options.add_argument("--graceful", action="store_true",
+                     help="Check native signal delivery and completion of work already executing")
+options.add_argument("--hold-claim-response", action="store_true",
+                     help="Also test native shutdown while the isolated server's claim reply is undelivered")
+options.add_argument("--work-root", type=pathlib.Path, help="Parent for the disposable lab")
 args = options.parse_args()
+if args.hold_claim_response and not args.graceful:
+    options.error("--hold-claim-response requires --graceful")
+
+# cmd.exe/CI may have no console. A hidden private console ensures the
+# Ctrl-Break targets only a test-owned Runner process group.
+if args.graceful and os.name == "nt" and os.environ.get("RM_TEST_PRIVATE_CONSOLE") != "1":
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    raise SystemExit(subprocess.call(
+        [sys.executable, str(pathlib.Path(__file__).resolve()), *sys.argv[1:]],
+        env={**os.environ, "RM_TEST_PRIVATE_CONSOLE":"1"},
+        creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
+        stdout=sys.stdout, stderr=sys.stderr,
+    ))
+
+def native_shutdown(process):
+    if process.poll() is not None:
+        raise AssertionError("Runner was not alive at signal delivery")
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        api = kernel.GenerateConsoleCtrlEvent
+        api.argtypes = (ctypes.c_uint, ctypes.c_uint)
+        api.restype = ctypes.c_int
+        if not api(signal.CTRL_BREAK_EVENT, process.pid):
+            raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        process.send_signal(signal.SIGTERM)
+
 gitea_bin = args.gitea.resolve(strict=True)
 runner_bin = args.runner.resolve(strict=True)
 os.umask(0o077)
-sandbox = tempfile.TemporaryDirectory(prefix="runnermeld-ce-contract-")
-root = pathlib.Path(sandbox.name)
+sandbox = tempfile.TemporaryDirectory(prefix="runnermeld-ce-contract-", dir=args.work_root)
+root = pathlib.Path(sandbox.name).resolve()
 home = root / "disposable-home"
 home.mkdir()
 os.environ["HOME"] = str(home)
@@ -89,6 +128,46 @@ def wait_for(func):
         time.sleep(0.25)
     raise RuntimeError("timed out")
 children = []
+runner_processes = {}
+transport = None
+deliver_reply = threading.Event()
+observed_fetch = threading.Event()
+
+class FixtureTransport(http.server.BaseHTTPRequestHandler):
+    """Delay only successful FetchTask replies from this loopback test server."""
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        if not self.path.startswith("/api/actions/"):
+            self.send_error(404)
+            return
+        data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        allowed = {"accept", "authorization", "content-type", "connect-protocol-version",
+                   "connect-timeout-ms", "x-runner-uuid", "x-runner-token", "x-runner-version"}
+        headers = {key: val for key, val in self.headers.items() if key.lower() in allowed}
+        req = urllib.request.Request(url+self.path, headers=headers, data=data, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=7) as upstream:
+                body = upstream.read()
+                status = upstream.status
+                content_type = upstream.headers.get("Content-Type", "application/proto")
+        except urllib.error.HTTPError as error:
+            status, body = error.code, error.read()
+            content_type = error.headers.get("Content-Type", "application/json")
+        if status == 200 and self.path.endswith("/FetchTask"):
+            observed_fetch.set()
+            if not deliver_reply.wait(40):
+                return
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
 try:
     with (root/"server.log").open("wb") as log:
         children.append(subprocess.Popen(gitea + ["web"], stdout=log, stderr=log))
@@ -115,17 +194,35 @@ try:
         raise RuntimeError(f"fixture repository create HTTP {rc}")
     print("runner", run([str(runner_bin), "--version"]), flush=True)
     print("fixture created; registration mode: ephemeral", flush=True)
-    for name in ("alpha", "beta"):
+    names = ("alpha", "beta", "idle") if args.graceful else ("alpha", "beta")
+    for name in names:
         dest = root / name
         dest.mkdir()
         exe = str(runner_bin)
+        label = "rm-idle-only" if name == "idle" else "rm-ce-lab"
+        argv = [exe, "daemon"]
+        if args.graceful:
+            cfg = dest / "runner.yaml"
+            cfg.write_text("runner:\n  shutdown_timeout: 60s\n", encoding="utf-8")
+            argv.extend(("-c", str(cfg)))
         run([exe, "register", "--no-interactive", "--instance", url, "--token", runner_token,
-             "--name", f"rmprobe-{name}", "--labels", "rm-ce-lab:host", "--ephemeral"], cwd=dest)
+             "--name", f"rmprobe-{name}", "--labels", label + ":host", "--ephemeral"], cwd=dest)
         with (dest/"runner.log").open("wb") as log:
-            children.append(subprocess.Popen([exe, "daemon"],cwd=dest,stdout=log,stderr=log))
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP if args.graceful and os.name == "nt" else 0
+            process = subprocess.Popen(argv, cwd=dest, stdout=log, stderr=log, creationflags=flags)
+            runner_processes[name] = process
+            children.append(process)
     def runners():
         return request(runner_api)[1].get("runners", [])
-    registered = wait_for(lambda: runners() if len(runners())==2 else None)
+    registered = wait_for(lambda: runners() if len(runners()) == len(names) else None)
+    if args.graceful:
+        def logs(name):
+            return (root/name/"runner.log").read_text(encoding="utf-8", errors="replace")
+        wait_for(lambda: "declare successfully" in logs("idle"))
+        native_shutdown(runner_processes["idle"])
+        assert runner_processes["idle"].wait(timeout=8) == 0
+        assert "shutdown initiated" in logs("idle")
+        print("native signal: idle Runner observed shutdown and exited normally", flush=True)
     print("registered", [(r['id'], r['name'], r.get('status'), r.get('ephemeral')) for r in registered], flush=True)
     alpha = next(r for r in registered if r['name']=='rmprobe-alpha')
     path = f"{runner_api}/{alpha['id']}"
@@ -135,18 +232,21 @@ try:
         raise RuntimeError("real pause API did not commit/read back disabled state")
     source = root/"fixture"
     (source/".gitea"/"workflows").mkdir(parents=True)
-    (source/".gitea"/"workflows"/"dual.yml").write_text("""name: RunnerMeld local acceptance
-on: [push]
-jobs:
-  one:
-    runs-on: rm-ce-lab
-    steps:
-      - run: sleep 15
-  two:
-    runs-on: rm-ce-lab
-    steps:
-      - run: sleep 15
-""")
+    marker_paths = [root/"job-one-started", root/"job-two-started"]
+    workflow = "name: RunnerMeld local acceptance\non: [push]\njobs:\n"
+    for name, marker in zip(("one", "two"), marker_paths):
+        marker_path = marker.as_posix()
+        if os.name == "nt":
+            start = "New-Item -ItemType File -Path '" + marker_path.replace("'", "''") + "'"
+            shell = "pwsh"
+            pause = "Start-Sleep -Seconds 20"
+        else:
+            import shlex
+            start = "touch " + shlex.quote(marker_path)
+            shell = "bash"
+            pause = "sleep 20"
+        workflow += f"  {name}:\n    runs-on: rm-ce-lab\n    steps:\n      - shell: {shell}\n        run: |\n          {start}\n          {pause}\n"
+    (source/".gitea"/"workflows"/"dual.yml").write_text(workflow, encoding="utf-8")
     git=["git","-C",str(source)]
     run(git+["init","-b","master"])
     run(git+["add", "."])
@@ -177,6 +277,11 @@ jobs:
     after_pause = view("in_progress")
     assert {j["id"] for j in after_pause} == {j["id"] for j in both}
     print("pause did not cancel already-running jobs", sorted(j["id"] for j in after_pause), flush=True)
+    if args.graceful:
+        wait_for(lambda: all(marker.exists() for marker in marker_paths))
+        native_shutdown(runner_processes["alpha"])
+        wait_for(lambda: "shutdown initiated" in logs("alpha"))
+        assert runner_processes["alpha"].poll() is None, "active job did not retain its Runner"
     def both_succeeded():
         done = view("success")
         return done if len(done) == 2 else None
@@ -186,10 +291,58 @@ jobs:
         assert job_status == 200 and exact["id"] == j["id"]
         assert exact["runner_name"] == j["runner_name"] and exact["runner_id"] == runner_ids[j["runner_name"]]
         assert exact["status"] == "completed" and exact["conclusion"] == "success"
+    if args.graceful:
+        assert runner_processes["alpha"].wait(timeout=10) == 0
+        assert "cancelled in progress jobs during shutdown" not in logs("alpha")
+        print("native signal: already executing job finished successfully before its Runner exited", flush=True)
     print("completed", [(j["id"], j.get("status"), j.get("runner_name")) for j in done], flush=True)
+    if args.hold_claim_response:
+        delayed_marker = (root/"held-job-ran").as_posix()
+        delayed_workflow = (workflow.replace("rm-ce-lab", "rm-held-claim")
+                             .replace(marker_paths[0].as_posix(), delayed_marker))
+        delayed_workflow = delayed_workflow.split("  two:\n", 1)[0]
+        (source/".gitea"/"workflows"/"dual.yml").write_text(delayed_workflow, encoding="utf-8")
+        run(git+["add", "."])
+        run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
+                 "commit","-qm","synthetic delayed response"])
+        run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
+        pending = wait_for(lambda: view("queued"))
+        assert len(pending) == 1
+        job_id = pending[0]["id"]
+        transport = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureTransport)
+        threading.Thread(target=transport.serve_forever, daemon=True).start()
+        relay = f"http://127.0.0.1:{transport.server_port}"
+        dest = root/"delayed"
+        dest.mkdir()
+        cfg = dest/"runner.yaml"
+        cfg.write_text("runner:\n  shutdown_timeout: 60s\n  fetch_timeout: 30s\n", encoding="utf-8")
+        exe = str(runner_bin)
+        run([exe, "register", "--no-interactive", "--instance", relay, "--token", runner_token,
+             "--name", "rmprobe-held", "--labels", "rm-held-claim:host", "--ephemeral"], cwd=dest)
+        with (dest/"runner.log").open("wb") as log:
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            proc = subprocess.Popen([exe, "daemon", "-c", str(cfg)], cwd=dest,
+                                    stdout=log, stderr=log, creationflags=flags)
+            children.append(proc)
+        assert observed_fetch.wait(12), "no successful fixture FetchTask upstream"
+        job = wait_for(lambda: next((job for job in view("in_progress")
+                                     if job["id"] == job_id and job.get("runner_name") == "rmprobe-held"), None))
+        assert job["runner_id"] > 0 and not deliver_reply.is_set()
+        native_shutdown(proc)
+        assert proc.wait(timeout=8) == 0
+        assert "shutdown initiated" in logs("delayed")
+        assert not (root/"held-job-ran").exists()
+        assert any(j["id"] == job_id and j["runner_id"] == job["runner_id"] for j in view("in_progress"))
+        deliver_reply.set()
+        print("native signal: committed assignment stayed in progress immediately after Runner exited without receiving its reply", flush=True)
 finally:
+    deliver_reply.set()
+    if transport is not None:
+        transport.shutdown()
+        transport.server_close()
     for proc in reversed(children):
-        proc.terminate()
+        if proc.poll() is None:
+            proc.terminate()
     for proc in reversed(children):
         try:
             proc.wait(timeout=3)
