@@ -6,7 +6,7 @@
 
 use crate::allocation::AllocationRecord;
 use crate::capacity_solver::{
-    solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
+    quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
 };
 use crate::daemon_manager::{
     inspect_local_runner_identity, inspect_local_runner_identity_in_dir, normalize_gitea_url,
@@ -367,7 +367,10 @@ impl ClusterService {
                                     .filter(|v: &Vec<String>| !v.is_empty())
                                     .unwrap_or_else(|| provider_spec_ids.clone());
                                 for sid in target_sids {
-                                    spec_quotas.insert((pid.clone(), sid), info.clone());
+                                    let stored = spec_quotas.entry((pid.clone(), sid)).or_insert_with(|| info.clone());
+                                    if quota_priority(&pid, Some(&info)) < quota_priority(&pid, Some(stored)) {
+                                        *stored = info.clone();
+                                    }
                                 }
                             }
                         }
@@ -782,7 +785,8 @@ impl ClusterService {
                         })
                         .collect();
 
-                    let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs);
+                    let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs)
+                        .map_err(|reason| fail("invalid_capacity_snapshot", reason, false))?;
                     capacity_plan_json = json!({
                         "matched_jobs": solve_out.matched_jobs,
                         "unfulfilled_demand": solve_out.unfulfilled_demand,

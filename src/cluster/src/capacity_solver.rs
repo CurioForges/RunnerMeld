@@ -84,7 +84,7 @@ pub struct CapacitySolveResult {
 
 pub fn matches_scope(spec_scope: &str, job: &QueuedJobDemand) -> bool {
     let sc = spec_scope.trim();
-    if sc.is_empty() || sc.eq_ignore_ascii_case("global") {
+    if sc.eq_ignore_ascii_case("global") {
         return true;
     }
     if let Some(org) = sc.strip_prefix("org:") {
@@ -101,9 +101,11 @@ pub fn matches_labels(spec_labels: &[String], job_labels: &[String]) -> bool {
     if job_labels.is_empty() {
         return false;
     }
-    job_labels
-        .iter()
-        .all(|req| spec_labels.iter().any(|cand| cand.eq_ignore_ascii_case(req)))
+    job_labels.iter().all(|req| {
+        spec_labels
+            .iter()
+            .any(|cand| cand.eq_ignore_ascii_case(req))
+    })
 }
 
 /// Deterministic standardized quota priority score in `[0, 4000]` (higher = more desirable).
@@ -113,16 +115,25 @@ pub fn matches_labels(spec_labels: &[String], job_labels: &[String]) -> bool {
 /// - Cloud provider missing quota metadata (deterministic degraded fallback): `500`.
 /// - Local provider (`provider_local`, non-expiring slots): `200`.
 pub fn compute_quota_priority_score(spec: &SpecCapacityInput) -> i64 {
-    if spec.provider_id == "provider_local" {
+    quota_priority(&spec.provider_id, spec.quota.as_ref())
+}
+
+pub(crate) fn quota_priority(provider_id: &str, quota: Option<&QuotaSupplyInfo>) -> i64 {
+    if provider_id == "provider_local" {
         return 200;
     }
-    let Some(ref q) = spec.quota else {
+    let Some(q) = quota else {
         return 500;
     };
     let Some(days_raw) = q.days_until_reset else {
         return 500;
     };
-    if !q.authoritative || q.limit <= 0.0 {
+    if !q.authoritative
+        || q.limit <= 0.0
+        || [q.limit, q.remaining, q.hard_limit_remaining, days_raw]
+            .iter()
+            .any(|v| !v.is_finite())
+    {
         return 500;
     }
     let hard = q.hard_limit_remaining.max(0.0);
@@ -140,7 +151,7 @@ pub fn solve_capacity(
     jobs: &[QueuedJobDemand],
     specs: &[SpecCapacityInput],
     pools: &[SharedPoolCapacityInput],
-) -> CapacitySolveResult {
+) -> Result<CapacitySolveResult, &'static str> {
     let mut sorted_specs: Vec<&SpecCapacityInput> = specs.iter().collect();
     sorted_specs.sort_by(|a, b| {
         a.provider_id
@@ -153,7 +164,12 @@ pub fn solve_capacity(
 
     let mut pool_map: BTreeMap<(String, String), &SharedPoolCapacityInput> = BTreeMap::new();
     for p in pools {
-        pool_map.insert((p.provider_id.clone(), p.pool_id.clone()), p);
+        if pool_map
+            .insert((p.provider_id.clone(), p.pool_id.clone()), p)
+            .is_some()
+        {
+            return Err("duplicate shared pool");
+        }
     }
 
     let mut pool_fixed_occ: HashMap<(String, String), usize> = pool_map
@@ -163,9 +179,11 @@ pub fn solve_capacity(
     for sp in &sorted_specs {
         if let Some(ref pid) = sp.pool_id {
             let pk = (sp.provider_id.clone(), pid.clone());
-            if let Some(occ) = pool_fixed_occ.get_mut(&pk) {
-                *occ = occ.saturating_add(sp.executing + sp.releasing + sp.uncertain);
-            }
+            let occ = pool_fixed_occ.get_mut(&pk).ok_or("unknown shared pool")?;
+            *occ = occ
+                .saturating_add(sp.executing)
+                .saturating_add(sp.releasing)
+                .saturating_add(sp.uncertain);
         }
     }
 
@@ -183,17 +201,46 @@ pub fn solve_capacity(
     // Tier 2: Quota utilization priority `(4000 - score) * quota_weight`
     // Tier 3: Minimize new starts (`churn_weight`)
     // Tier 4: Deterministic spec index tie-break (`si * tie_weight`)
-    let tie_weight: i64 = 1;
-    let churn_weight: i64 = ((n_specs as i64 + 1) * (n_jobs as i64 + 1) * tie_weight).max(1) + 1;
-    let quota_weight: i64 = ((n_jobs as i64 + 1) * churn_weight).max(1) + 1;
+    let jobs_i64 = i64::try_from(n_jobs).map_err(|_| "job count overflow")?;
+    let specs_i64 = i64::try_from(n_specs).map_err(|_| "spec count overflow")?;
+    let churn_weight = jobs_i64
+        .checked_mul(specs_i64)
+        .and_then(|v| v.checked_add(1))
+        .ok_or("churn weight overflow")?;
+    let quota_weight = jobs_i64
+        .checked_mul(churn_weight)
+        .and_then(|v| {
+            jobs_i64
+                .checked_mul(specs_i64)
+                .and_then(|tie| v.checked_add(tie))
+        })
+        .and_then(|v| v.checked_add(1))
+        .ok_or("quota weight overflow")?;
 
     let src = 0usize;
     let job_base = 1usize;
-    let spec_base = job_base + n_jobs;
-    let pool_base = spec_base + n_specs;
-    let sink = pool_base + pool_keys.len();
+    let spec_base = job_base.checked_add(n_jobs).ok_or("job index overflow")?;
+    let pool_base = spec_base
+        .checked_add(n_specs)
+        .ok_or("spec index overflow")?;
+    let sink = pool_base
+        .checked_add(pool_keys.len())
+        .ok_or("pool index overflow")?;
+    let node_count = sink.checked_add(1).ok_or("node count overflow")?;
+    let max_unit_cost = quota_weight
+        .checked_mul(4000)
+        .and_then(|v| v.checked_add(churn_weight))
+        .and_then(|v| v.checked_add(specs_i64))
+        .ok_or("unit cost overflow")?;
+    // Bound total cost and residual-path arithmetic inside the library, not just edge costs.
+    let nodes_i64 = i64::try_from(node_count).map_err(|_| "node count overflow")?;
+    max_unit_cost
+        .checked_mul(nodes_i64)
+        .and_then(|v| v.checked_mul(jobs_i64.max(1)))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or("graph cost overflow")?;
 
-    let mut mcmf = MinCostFlowGraph::<i64>::new(sink + 1);
+    let mut mcmf = MinCostFlowGraph::<i64>::new(node_count);
 
     for (ji, job) in sorted_jobs.iter().enumerate() {
         mcmf.add_edge(src, job_base + ji, 1, 0);
@@ -207,17 +254,20 @@ pub fn solve_capacity(
     let mut tracked_edges: Vec<(usize, usize)> = Vec::new();
 
     for (si, sp) in sorted_specs.iter().enumerate() {
-        let fixed_occ = sp.executing + sp.releasing + sp.uncertain;
+        let fixed_occ = sp
+            .executing
+            .saturating_add(sp.releasing)
+            .saturating_add(sp.uncertain);
         let avail_total = if sp.enabled && sp.allocatable {
-            sp.capacity.saturating_sub(fixed_occ)
+            sp.capacity.saturating_sub(fixed_occ).min(n_jobs)
         } else {
             0
         };
-        let keep_cap = avail_total.min(sp.idle + sp.starting);
+        let keep_cap = avail_total.min(sp.idle.saturating_add(sp.starting));
         let scale_cap = avail_total.saturating_sub(keep_cap);
 
         let score = compute_quota_priority_score(sp).clamp(0, 4000);
-        let base_cost = (4000 - score) * quota_weight + (si as i64) * tie_weight;
+        let base_cost = (4000 - score) * quota_weight + si as i64;
         let target_node = sp
             .pool_id
             .as_ref()
@@ -243,13 +293,13 @@ pub fn solve_capacity(
     for (pi, pk) in pool_keys.iter().enumerate() {
         let limit = pool_map[pk].limit;
         let occ = pool_fixed_occ.get(pk).copied().unwrap_or(0);
-        let rem_pool = limit.saturating_sub(occ);
+        let rem_pool = limit.saturating_sub(occ).min(n_jobs);
         if rem_pool > 0 {
             mcmf.add_edge(pool_base + pi, sink, rem_pool as i64, 0);
         }
     }
 
-    let (matched_i64, _) = mcmf.flow(src, sink, n_jobs as i64);
+    let (matched_i64, _) = mcmf.flow(src, sink, jobs_i64);
     let matched_jobs = matched_i64.max(0) as usize;
 
     let mut spec_matched = vec![0usize; n_specs];
@@ -270,12 +320,12 @@ pub fn solve_capacity(
         });
     }
 
-    CapacitySolveResult {
+    Ok(CapacitySolveResult {
         target_capacity,
         target_map,
         unfulfilled_demand: n_jobs.saturating_sub(matched_jobs),
         matched_jobs,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -335,33 +385,66 @@ mod tests {
 
         // 1. Generic + specialized label intersection -> global matching fulfills both
         let specs = vec![
-            mk_spec("provider_cnb", "linux-gpu", &["linux", "gpu"], 1, q_high.clone()),
+            mk_spec(
+                "provider_cnb",
+                "linux-gpu",
+                &["linux", "gpu"],
+                1,
+                q_high.clone(),
+            ),
             mk_spec("provider_cnb", "linux-x64", &["linux"], 1, q_low.clone()),
         ];
         let jobs = vec![
             mk_job(1, &["linux"], "Atelier", "RunnerMeld"),
             mk_job(2, &["linux", "gpu"], "Atelier", "RunnerMeld"),
         ];
-        let res = solve_capacity(&jobs, &specs, &[]);
+        let res = solve_capacity(&jobs, &specs, &[]).unwrap();
         assert_eq!(res.matched_jobs, 2);
         assert_eq!(res.unfulfilled_demand, 0);
 
         // 2. Expiring cloud quota prioritized over lower cloud quota & local slots
         let specs2 = vec![
-            mk_spec("provider_cnb", "linux-x64", &["linux-x64"], 2, q_high.clone()),
-            mk_spec("provider_circleci", "linux-x64", &["linux-x64"], 2, q_low.clone()),
+            mk_spec(
+                "provider_cnb",
+                "linux-x64",
+                &["linux-x64"],
+                2,
+                q_high.clone(),
+            ),
+            mk_spec(
+                "provider_circleci",
+                "linux-x64",
+                &["linux-x64"],
+                2,
+                q_low.clone(),
+            ),
             mk_spec("provider_local", "linux-x64", &["linux-x64"], 2, None),
         ];
         let jobs2 = vec![mk_job(1, &["linux-x64"], "Atelier", "RunnerMeld")];
-        let res2 = solve_capacity(&jobs2, &specs2, &[]);
-        assert_eq!(res2.target_map[&("provider_cnb".into(), "linux-x64".into())], 1);
-        assert_eq!(res2.target_map[&("provider_circleci".into(), "linux-x64".into())], 0);
-        assert_eq!(res2.target_map[&("provider_local".into(), "linux-x64".into())], 0);
+        let res2 = solve_capacity(&jobs2, &specs2, &[]).unwrap();
+        assert_eq!(
+            res2.target_map[&("provider_cnb".into(), "linux-x64".into())],
+            1
+        );
+        assert_eq!(
+            res2.target_map[&("provider_circleci".into(), "linux-x64".into())],
+            0
+        );
+        assert_eq!(
+            res2.target_map[&("provider_local".into(), "linux-x64".into())],
+            0
+        );
 
         // 3. Shared concurrency pool caps combined capacity across specs
         let mut az_lin = mk_spec("provider_azure", "linux-x64", &["linux"], 1, q_high.clone());
         az_lin.pool_id = Some("azure-free".into());
-        let mut az_win = mk_spec("provider_azure", "windows-x64", &["windows"], 1, q_high.clone());
+        let mut az_win = mk_spec(
+            "provider_azure",
+            "windows-x64",
+            &["windows"],
+            1,
+            q_high.clone(),
+        );
         az_win.pool_id = Some("azure-free".into());
         let pools = vec![SharedPoolCapacityInput {
             provider_id: "provider_azure".into(),
@@ -373,7 +456,7 @@ mod tests {
             mk_job(1, &["linux"], "Atelier", "RunnerMeld"),
             mk_job(2, &["windows"], "Atelier", "RunnerMeld"),
         ];
-        let res3 = solve_capacity(&jobs3, &[az_lin, az_win], &pools);
+        let res3 = solve_capacity(&jobs3, &[az_lin, az_win], &pools).unwrap();
         assert_eq!(res3.matched_jobs, 1);
         assert_eq!(res3.unfulfilled_demand, 1);
 
@@ -384,11 +467,17 @@ mod tests {
         s_life.starting = 1;
         s_life.releasing = 1;
         s_life.uncertain = 1;
-        let res_life = solve_capacity(&jobs3[..1], &[s_life.clone()], &[]);
+        let res_life = solve_capacity(&jobs3[..1], &[s_life.clone()], &[]).unwrap();
         assert_eq!(res_life.matched_jobs, 1);
-        assert_eq!(res_life.target_map[&("provider_cnb".into(), "linux-x64".into())], 2);
-        let res_zero = solve_capacity(&[], &[s_life], &[]);
-        assert_eq!(res_zero.target_map[&("provider_cnb".into(), "linux-x64".into())], 1);
+        assert_eq!(
+            res_life.target_map[&("provider_cnb".into(), "linux-x64".into())],
+            2
+        );
+        let res_zero = solve_capacity(&[], &[s_life], &[]).unwrap();
+        assert_eq!(
+            res_zero.target_map[&("provider_cnb".into(), "linux-x64".into())],
+            1
+        );
 
         // 5. Repo & Org scope enforcement
         let mut s_repo = mk_spec("provider_cnb", "repo-a", &["linux"], 1, q_high);
@@ -400,8 +489,128 @@ mod tests {
             ],
             &[s_repo],
             &[],
-        );
+        )
+        .unwrap();
         assert_eq!(res_scope.matched_jobs, 1);
         assert_eq!(res_scope.unfulfilled_demand, 1);
+    }
+
+    #[test]
+    fn rust_solver_matches_exhaustive_objective_and_is_order_independent() {
+        use std::cmp::Reverse;
+        let mut rng = 5u64;
+        let mut next = |n: usize| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 32) as usize) % n
+        };
+        for _ in 0..256 {
+            let mut specs = Vec::new();
+            for i in 0..3 {
+                let tags = ["linux", "gpu"];
+                let mut sp = mk_spec(
+                    if i == 2 {
+                        "provider_local"
+                    } else {
+                        "provider_cloud"
+                    },
+                    &i.to_string(),
+                    &tags[..1 + next(2)],
+                    next(4),
+                    None,
+                );
+                sp.idle = next(3);
+                sp.executing = next(2);
+                sp.releasing = next(2);
+                if i < 2 {
+                    sp.pool_id = Some("shared".into());
+                }
+                specs.push(sp);
+            }
+            let jobs: Vec<_> = (0..4)
+                .map(|i| {
+                    let tags = ["linux", "gpu"];
+                    mk_job(i, &tags[..1 + next(2)], "A", "B")
+                })
+                .collect();
+            let pool = SharedPoolCapacityInput {
+                provider_id: "provider_cloud".into(),
+                pool_id: "shared".into(),
+                limit: next(6),
+                external_occupied: next(2),
+            };
+            let objective = |counts: [usize; 3]| {
+                let fulfilled: usize = counts.iter().sum();
+                let score: i64 = counts
+                    .iter()
+                    .zip(&specs)
+                    .map(|(&c, s)| c as i64 * compute_quota_priority_score(s))
+                    .sum();
+                let starts: usize = counts
+                    .iter()
+                    .zip(&specs)
+                    .map(|(&c, s)| c.saturating_sub(s.idle))
+                    .sum();
+                let tie: usize = counts.iter().enumerate().map(|(i, &c)| i * c).sum();
+                (fulfilled, score, Reverse(starts), Reverse(tie))
+            };
+            let mut best = objective([0; 3]);
+            for mut encoding in 0usize..4usize.pow(jobs.len() as u32) {
+                let mut counts = [0; 3];
+                let mut valid = true;
+                for job in &jobs {
+                    let i = encoding % 4;
+                    encoding /= 4;
+                    if i == 3 {
+                        continue;
+                    }
+                    if !matches_labels(&specs[i].labels, &job.labels) {
+                        valid = false;
+                        break;
+                    }
+                    counts[i] += 1;
+                }
+                if !valid
+                    || specs
+                        .iter()
+                        .zip(counts)
+                        .any(|(s, c)| c > s.capacity.saturating_sub(s.executing + s.releasing))
+                {
+                    continue;
+                }
+                let fixed: usize = specs[..2].iter().map(|s| s.executing + s.releasing).sum();
+                if counts[0] + counts[1] > pool.limit.saturating_sub(pool.external_occupied + fixed)
+                {
+                    continue;
+                }
+                best = best.max(objective(counts));
+            }
+            let result = solve_capacity(&jobs, &specs, std::slice::from_ref(&pool)).unwrap();
+            let counts =
+                std::array::from_fn(|i| result.target_capacity[i].desired - specs[i].executing);
+            assert_eq!(objective(counts), best);
+            let reversed_jobs: Vec<_> = jobs.iter().cloned().rev().collect();
+            let reversed_specs: Vec<_> = specs.iter().cloned().rev().collect();
+            assert_eq!(
+                result,
+                solve_capacity(&reversed_jobs, &reversed_specs, &[pool]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_larger_than_signed_flow_is_clipped_before_cast() {
+        let mut spec = mk_spec("provider_local", "local", &["linux"], usize::MAX, None);
+        let job = mk_job(1, &["linux"], "A", "B");
+        assert_eq!(
+            solve_capacity(&[job.clone()], &[spec.clone()], &[])
+                .unwrap()
+                .matched_jobs,
+            1
+        );
+        spec.scope.clear();
+        assert_eq!(
+            solve_capacity(&[job], &[spec], &[]).unwrap().matched_jobs,
+            0
+        );
     }
 }
