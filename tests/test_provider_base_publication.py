@@ -21,7 +21,7 @@ class SupplyProjectionTests(unittest.TestCase):
         }
         meta = project_supply(
             cfg, specs, resources, provider_id="provider_fixture",
-            pools=[{"pool_id": "shared", "name": "Shared", "spec_ids": ["known", "unknown", "removed"],
+            pools=[{"pool_id": "shared", "name": "Shared", "spec_ids": ["known", "unknown"],
                     "externally_active": 1, "limit": 3}],
             stages={"known": ("healthy", None)}, status_reasons={},
         )
@@ -32,8 +32,26 @@ class SupplyProjectionTests(unittest.TestCase):
         self.assertEqual(specs["unknown"]["allocatable_reason"], "supply_unknown")
         self.assertEqual(meta["shared_pools"], [
             {"pool_id": "shared", "name": "Shared", "spec_ids": ["known", "unknown"],
-             "active": 2, "reserved": 1, "limit": 3},
+             "active": 2, "externally_active": 1, "reserved": 1, "limit": 3},
         ])
         with self.assertRaises(AdmissionDenied) as denied:
             require_capacity(cfg, specs["known"], meta)
         self.assertEqual(denied.exception.details["occupied"], 3)
+
+
+    def test_ambiguous_or_malformed_pool_blocks_without_losing_resource_projection(self):
+        cfg = {"display_name": "test"}
+        base = {"pool_id":"p", "limit":2, "spec_ids":["a"]}
+        for pools in ([base, {**base, "pool_id":"q"}], [base, base],
+                      [{**base, "spec_ids":["a", "nope"]}], [{**base, "spec_ids":["a", "a"]}],
+                      [{**base, "limit":False}], [{**base, "externally_active":None}],
+                      [{**base, "externally_active":-1}]):
+            with self.subTest(pools=pools):
+                specs = {"a":{"spec_id":"a","capacity":2}}
+                meta = project_supply(cfg, specs, {"r":{"spec_id":"a","state":"releasing"}},
+                                      provider_id="provider_fixture", pools=pools,
+                                      stages={"a":("healthy",None)}, status_reasons={})
+                self.assertEqual(specs["a"]["active_count"], 1)
+                self.assertEqual(specs["a"]["allocatable_reason"], "invalid_shared_pools")
+                self.assertFalse(specs["a"]["allocatable"])
+                self.assertEqual(meta["shared_pools"], [])

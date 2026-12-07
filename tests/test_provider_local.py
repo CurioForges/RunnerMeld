@@ -202,9 +202,23 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         # A committed resource can be newer than the derived supply snapshot.
         self.sdk.store[f"spec:{sid}"]["data"]["active_count"] = 0
         with self.assertRaises(DomainExecutionFailed) as caught:
-            await self.provider.set_config({"values": {"spec_capacities": []}})
+            await self.provider.set_config({"values": {"spec_capacities": [{"spec_id": "replacement", "capacity": 1}]}})
         self.assertEqual(caught.exception.payload["error"]["code"], "conflict")
         self.assertIn(f"spec:{sid}", self.sdk.store)
+
+    async def test_invalid_spec_updates_do_not_write_or_restore_default_capacity(self):
+        before = deepcopy(self.sdk.store)
+        spec = {"spec_id":"one","capacity":1}
+        for bad in ([], [spec, spec], [{**spec,"enabled":"false"}],
+                    [{**spec,"capacity":float("inf")}], [{**spec,"capacity":float("nan")}]):
+            with self.subTest(bad=bad), self.assertRaises(DomainExecutionFailed) as caught:
+                await self.provider.set_config({"values":{"spec_capacities":bad}})
+            self.assertEqual(caught.exception.payload["error"]["code"], "invalid_request")
+            self.assertEqual(self.sdk.store, before)
+        await self.provider.set_config({"values":{"spec_capacities":[{**spec,"enabled":False}]}})
+        await self.provider.bootstrap()
+        values = (await self.provider.get_redacted_config())["values"]["spec_capacities"]
+        self.assertEqual([(r["spec_id"],r["enabled"]) for r in values], [("one",False)])
 
     async def test_reservation_replay_repairs_partial_projection_without_reallocating(self):
         with TemporaryDirectory() as tmp:

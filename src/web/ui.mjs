@@ -542,6 +542,8 @@ function computeEffectiveCapacity(providers) {
 
 function renderObserve() {
   const o = overview || { providers: [], resources: [], logs: [], cluster: { runners: [], allocations: [] } };
+  const incomplete = o.view_status === "incomplete";
+  const kpiNumber = (n) => incomplete ? "?" : n;
   const providers = (o.providers || []).filter((p) => p.online);
   const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
   const clusterOnline = Boolean(o.cluster?.online);
@@ -556,7 +558,7 @@ function renderObserve() {
   const idleRunners = runners.filter((r) => normalizeMatrixState(r) === "idle").length;
   const busyRunners = runners.filter((r) => normalizeMatrixState(r) === "busy").length;
   const constrainedRunners = runners.filter((r) => normalizeMatrixState(r) === "constrained").length;
-  const activeResources = resources.filter((r) => ["creating", "starting", "ready", "stopping", "releasing"].includes(r.state)).length;
+  const activeResources = o.active_resource_count ?? "?";
   const releasingResources = resources.filter((r) => ["stopping", "releasing"].includes(r.state)).length;
   const runningDaemons = runners.filter((r) => r.daemon_state === "running").length;
   const uncertainResources = resources.filter((r) => r.state === "uncertain").length;
@@ -566,6 +568,9 @@ function renderObserve() {
     { key: "windows", label: "Windows" },
     { key: "macos", label: "macOS" },
   ];
+  const knownOs = new Set(osSections.map((s) => s.key));
+  if (runners.some((r) => !knownOs.has(String(r.os || "").toLowerCase())))
+    osSections.push({ key: "unknown", label: "平台未知" });
 
   const archRank = (a) => (String(a || "").toLowerCase() === "x64" ? 0 : 1);
 
@@ -579,10 +584,11 @@ function renderObserve() {
       <div class="timestamp">观测时间<b>\${esc(fmtTime(o.observed_at))}</b></div>
     </div>
 
+    \${incomplete ? '<div class="card empty" role="status" data-view-status="incomplete">状态读取不完整。问号表示尚未核实，不代表没有运行器或资源。</div>' : ""}
     <section class="kpis">
-      <div class="kpi"><div class="kpi-top">可分配规格 / 规格总数</div><div class="kpi-val">\${healthySpecs}<span> / \${allSpecs.length}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 有效并发上限 \${effectiveCap}</div></div>
-      <div class="kpi"><div class="kpi-top">逻辑 Runner（实际 / 目标）</div><div class="kpi-val">\${runners.length}<span> / \${targetRunners}</span></div><div class="kpi-sub">空闲 \${idleRunners} · 执行中 \${busyRunners} · 受限 \${constrainedRunners}</div></div>
-      <div class="kpi"><div class="kpi-top">活跃资源 / 运行中 Runner</div><div class="kpi-val">\${activeResources}<span> / \${runningDaemons}</span></div><div class="kpi-sub">回收中资源 \${releasingResources} · 待对账资源 \${uncertainResources}</div></div>
+      <div class="kpi"><div class="kpi-top">可分配规格 / 规格总数</div><div class="kpi-val">\${kpiNumber(healthySpecs)}<span> / \${kpiNumber(allSpecs.length)}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 有效并发上限 \${kpiNumber(effectiveCap)}</div></div>
+      <div class="kpi"><div class="kpi-top">逻辑 Runner（实际 / 目标）</div><div class="kpi-val">\${kpiNumber(runners.length)}<span> / \${kpiNumber(targetRunners)}</span></div><div class="kpi-sub">空闲 \${kpiNumber(idleRunners)} · 执行中 \${kpiNumber(busyRunners)} · 受限 \${kpiNumber(constrainedRunners)}</div></div>
+      <div class="kpi"><div class="kpi-top">活跃资源 / 运行中 Runner</div><div class="kpi-val">\${activeResources}<span> / \${kpiNumber(runningDaemons)}</span></div><div class="kpi-sub">回收中资源 \${kpiNumber(releasingResources)} · 待对账资源 \${kpiNumber(uncertainResources)}</div></div>
       <div class="kpi"><div class="kpi-top">Gitea 调度平台</div><div class="kpi-val"><span class="kpi-status">\${clusterOnline ? "已连接" : "未连接"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "等待调度域上线")}</div></div>
     </section>
 
@@ -600,7 +606,7 @@ function renderObserve() {
               <div class="card-title">\${esc(p.display_name)}</div>
               <div class="card-sub">\${esc(p.provider_id)} · 域在线</div>
             </div>
-            \${!p.enabled ? badge("已停用", "muted") : badge(p.status === "ready" ? "允许供给" : p.status, p.status === "ready" ? "good" : "warn")}
+            \${p.status === "unknown" ? badge("状态未知", "warn") : !p.enabled ? badge("已停用", "muted") : badge(p.status === "ready" ? "允许供给" : p.status, p.status === "ready" ? "good" : "warn")}
           </div>
           \${renderQuotaDimensions(p, runners)}
           <div class="spec-list">
@@ -615,14 +621,14 @@ function renderObserve() {
                   <input type="checkbox" class="switch" data-spec-toggle="\${esc(p.provider_id)}|\${esc(s.spec_id)}" \${s.enabled ? "checked" : ""} aria-label="切换规格开关">
                 </div>
               </div>
-            \`).join("") : '<div class="empty" style="padding:12px">暂无规格记录</div>'}
+            \`).join("") : p.specs_status === "unknown" ? '<div class="empty">规格未核实</div>' : '<div class="empty" style="padding:12px">暂无规格记录</div>'}
           </div>
           <div class="card-actions">
             <button class="btn sm" type="button" data-provider-reconcile="\${esc(p.provider_id)}">\${ico("refresh")}对账刷新</button>
             <button class="btn sm" type="button" data-open-domain-settings="\${esc(p.provider_id)}">\${ico("settings")}厂商设置</button>
           </div>
         </article>
-      \`).join("") : '<div class="card empty">当前没有在线的 provider_* 厂商域</div>'}
+      \`).join("") : incomplete ? '<div class="empty">厂商域未核实</div>' : '<div class="card empty">当前没有在线的 provider_* 厂商域</div>'}
     </section>
 
     \${clusterOnline ? \`
@@ -641,7 +647,10 @@ function renderObserve() {
     <section class="matrix-groups">
       \${osSections.map((sec) => {
         const list = runners
-          .filter((r) => String(r.os || "").toLowerCase() === sec.key)
+          .filter((r) => {
+            const os = String(r.os || "").toLowerCase();
+            return knownOs.has(os) ? os === sec.key : sec.key === "unknown";
+          })
           .sort((a, b) =>
             archRank(a.arch) - archRank(b.arch) ||
             String(a.provider_id || "").localeCompare(String(b.provider_id || "")) ||
@@ -681,7 +690,7 @@ function renderObserve() {
               <div class="tile-top"><span class="tile-vendor">\${esc(vendor)}</span><span class="tile-idx">\${esc(idxText)}</span></div>
               <div class="tile-arch">\${esc(archText)}</div>
             </button>\`;
-          }).join("")}</div>\` : '<div class="empty" style="padding:14px">该平台当前无逻辑 Runner</div>'}
+          }).join("")}</div>\` : incomplete ? '<div class="empty">运行器未核实</div>' : '<div class="empty" style="padding:14px">该平台当前无逻辑 Runner</div>'}
         </div>\`;
       }).join("")}
     </section>
@@ -689,7 +698,7 @@ function renderObserve() {
 
     <section class="lower-grid">
       <div class="panel">
-        <div class="panel-head"><h3>底层计算资源实例（Provider）</h3><small class="sec-meta">\${resources.length} 条记录</small></div>
+        <div class="panel-head"><h3>底层计算资源实例（Provider）</h3><small class="sec-meta">\${resources.length} 条展示记录（历史为限量样本）</small></div>
         <div class="table-scroll">
           <table>
             <thead><tr><th>Resource ID</th><th>厂商 / 规格</th><th>模式</th><th>厂商状态</th><th title="也包含直接向厂商申请的资源">申请引用</th></tr></thead>
@@ -703,7 +712,7 @@ function renderObserve() {
                   <td>\${badge(lbl, cls)}</td>
                   <td><code>\${esc(r.client_ref || "—")}</code></td>
                 </tr>\`;
-              }).join("") : '<tr><td colspan="5" class="empty">当前无活跃计算资源（空闲在线 Runner 零算力消耗）</td></tr>'}
+              }).join("") : incomplete ? '<tr><td colspan="5" class="empty">资源未核实</td></tr>' : '<tr><td colspan="5" class="empty">当前无活跃计算资源（空闲在线 Runner 零算力消耗）</td></tr>'}
             </tbody>
           </table>
         </div>

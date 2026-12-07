@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import vm from "node:vm";
+import { INDEX_HTML } from "../ui.mjs";
 import { WebHttpServer } from "../http_server.mjs";
 import { KernelBridge, projectRunners } from "../kernel_bridge.mjs";
 import { SchemaValidationError, SettingsSchemaRegistry } from "../schema_registry.mjs";
@@ -110,7 +112,7 @@ function createFakeDomain() {
       ],
       allocation: [{ data: {
         allocation_id: "alloc-01", runner_id: "runner-cnb-01", provider_id: "provider_cnb",
-        spec_id: "linux-x64", session_phase: "executing", resource_id: "res-cnb-01",
+        spec_id: "linux-x64", session_phase: "executing", resource_id: "res-01",
       } }],
     },
   };
@@ -139,10 +141,13 @@ function createFakeDomain() {
         ],
       };
     },
-    async storageQuery({ domain: targetDomain, category, record_id }) {
+    async storageQuery({ domain: targetDomain, category, record_id, filter, limit }) {
       const table = storage[targetDomain];
       if (!table) return { records: [] };
-      if (category) return { records: table[category] || [] };
+      if (category) return { records: (table[category] || []).filter((row) =>
+        !filter || Object.entries(filter).every(([k, v]) => row.data?.[k] === v)).slice(0, limit) };
+      if (record_id?.startsWith("res:")) return { records: (table.resource || [])
+        .filter((row) => "res:" + row.data.resource_id === record_id) };
       if (record_id === "state") return { records: table.provider_meta || table.cluster_meta || [] };
       if (record_id === "current") return { records: table.quota || [] };
       return { records: [] };
@@ -245,6 +250,7 @@ test("WebHttpServer serves sidebar-free CurioForge UI, stateless overview, setti
     const ovRes = await fetch(`${base}/api/overview`);
     assert.equal(ovRes.status, 200);
     const ov = await ovRes.json();
+    assert.equal(ov.view_status, "complete");
     assert.equal(ov.providers.length, 1);
     assert.equal(ov.providers[0].provider_id, "provider_cnb");
     assert.equal(ov.providers[0].specs[0].capacity, 4);
@@ -374,4 +380,94 @@ test("A new one-shot Local runner is shown without a RunnerRecord and disappears
   assert.equal(out[0].os, "windows");
   assert.equal(out[0].matrix_state, "unknown");
   assert.deepEqual(projectRunners([{ ...a, session_phase: "closed" }], []), []);
+});
+
+
+test("long ledgers cannot hide active allocations; incomplete views render as unknown", async () => {
+  const provider = "provider_local";
+  const current = { allocation_id:"active", resource_id:"active-slot", session_phase:"executing",
+    create_op_id:"create-active", provider_id:provider, spec_id:"windows-x64" };
+  const resource = { resource_id:"active-slot", client_ref:"active", state:"ready", provider_id:provider,
+    spec_id:"windows-x64", runner_contract:1,
+    runner_runtime:{ phase:"running", operations:{ create:{ id:"create-active" } } } };
+  const resources = Array.from({length: 501}, (_, i) => ({
+    resource_id:"retired-" + i, spec_id:"windows-x64", state:"released", provider_id:provider
+  })).concat(resource);
+  const allocs = Array.from({length: 501}, (_, i) => ({
+    allocation_id:"closed-" + i, session_phase:"closed"
+  })).concat(current, {
+    allocation_id:"await-cleanup", session_phase:"closed", cleanup_pending:true,
+    provider_id:provider, resource_id:"retired-0"
+  });
+  let input = "long";
+  const domain = {
+    queryRuntime: async () => {
+      if (input === "runtime") throw new Error("disconnected");
+      return {domains:[{domain_id:provider,status:"active"},{domain_id:"cluster",status:"active"}]};
+    },
+    queryLogs: async () => ({ logs:[] }),
+    async storageQuery({domain, category, record_id, filter, limit}) {
+      let selected;
+      if (record_id === "state") {
+        selected = input === "missing-meta" ? [] : domain === "cluster" ?
+          [{cluster_status:"ready"}] : [{status:"ready",enabled:true}];
+      } else if (record_id === "current") selected = [{status:"unknown"}];
+      else if (record_id?.startsWith("res:")) selected = resources.filter((r) => "res:"+r.resource_id === record_id);
+      else if (category === "spec") selected = [{spec_id:"windows-x64",os:"windows",capacity:1}];
+      else {
+        if (input === "failure" && category === "resource" && filter?.state === "ready")
+          throw new Error("storage unavailable");
+        if (input === "truncated" && category === "allocation" && filter?.session_phase === "executing")
+          return { items:[], count:0, has_more:true };
+        if (input === "empty") selected = [];
+        else if (category === "resource") selected = resources;
+        else selected = allocs;
+      }
+      selected = selected.filter((row) => !filter ||
+        Object.entries(filter).every(([key, value]) => row[key] === value)).slice(0, limit);
+      return { items:selected.map((data) => ({data})), count:selected.length };
+    }
+  };
+  const bridge = new KernelBridge(domain, new SettingsSchemaRegistry());
+  let view = await bridge.getOverview();
+  assert.equal(view.view_status, "complete");
+  assert.equal(view.cluster.runners[0].daemon_state, "running");
+  assert.equal(view.cluster.runners.length, 1);
+  assert.equal(view.cluster.cleanup_obligations.length, 1);
+  assert.equal(view.resources.length, 50);
+  assert.equal(view.active_resource_count, 1);
+  assert.equal(view.resources[0].resource_id, "active-slot");
+  resource.runner_runtime.operations.create.id = "wrong";
+  assert.equal((await bridge.getOverview()).cluster.runners[0].daemon_state, "unknown");
+  resource.runner_runtime.operations.create.id = "create-active";
+
+  input = "failure";
+  view = await bridge.getOverview();
+  assert.equal(view.view_status, "incomplete");
+  assert.equal(view.active_resource_count, null);
+  assert.ok(view.unavailable_sources.includes(provider + ".resources"));
+  // Render the actual inline dashboard with a minimal DOM. Skip network/SSE startup.
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const content = { innerHTML: "", addEventListener() {}, classList:{toggle(){}} };
+  const document = { querySelector: () => content, addEventListener() {} };
+  const ctx = vm.createContext({ document, stateFromTest:view });
+  vm.runInContext(script + "\n;overview = stateFromTest; renderObserve();", ctx);
+  assert.match(content.innerHTML, /data-view-status="incomplete"/);
+  assert.match(content.innerHTML, /class="kpi-val">\?/);
+
+  input = "truncated";
+  assert.ok((await bridge.getOverview()).unavailable_sources.includes("cluster.allocations"));
+  input = "missing-meta";
+  view = await bridge.getOverview();
+  assert.equal(view.cluster.cluster_status, "unknown");
+  assert.equal(view.providers[0].status, "unknown");
+  input = "runtime";
+  view = await bridge.getOverview();
+  assert.equal(view.kernel_connected, false);
+  assert.equal(view.cluster.runtime_status, "unknown");
+  input = "empty";
+  view = await bridge.getOverview();
+  assert.equal(view.view_status, "complete");
+  assert.equal(view.active_resource_count, 0);
+  assert.equal(view.cluster.runners.length, 0);
 });

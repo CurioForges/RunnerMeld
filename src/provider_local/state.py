@@ -194,27 +194,28 @@ def validate_config_update(
 
     if "spec_capacities" in incoming:
         raw_list = incoming["spec_capacities"]
-        if not isinstance(raw_list, list):
-            raise ValueError("spec_capacities 必须为数组")
+        if not isinstance(raw_list, list) or not raw_list:
+            raise ValueError("spec_capacities must contain at least one specification; disable it instead to offer no capacity")
         parsed_specs: list[dict[str, Any]] = []
+        seen = set()
         for idx, item in enumerate(raw_list):
             if not isinstance(item, dict):
-                raise ValueError(f"spec_capacities[{idx}] 必须为对象")
-            sid = str(item.get("spec_id") or "").strip()
-            host = str(item.get("host") or "localhost").strip()
+                raise ValueError(f"spec_capacities[{idx}] must be an object")
+            sid = item.get("spec_id")
+            host = item.get("host", "localhost")
             cap = item.get("capacity")
-            if not sid or not host:
-                raise ValueError(f"spec_capacities[{idx}] 必须填写 spec_id 与 host")
-            if isinstance(cap, bool) or not isinstance(cap, (int, float)) or int(cap) != cap or not (1 <= int(cap) <= 32):
-                raise ValueError(f"spec_capacities[{idx}].capacity 必须为 1–32 的整数")
-            parsed_specs.append(
-                {
-                    "spec_id": sid,
-                    "host": host,
-                    "capacity": int(cap),
-                    "enabled": bool(item.get("enabled", True)),
-                }
-            )
+            enabled = item.get("enabled", True)
+            if not isinstance(sid, str) or not sid.strip() or not isinstance(host, str) or not host.strip():
+                raise ValueError(f"spec_capacities[{idx}] needs a spec ID and a hostname")
+            sid, host = sid.strip(), host.strip()
+            if sid in seen:
+                raise ValueError(f"duplicate spec_id: {sid}")
+            seen.add(sid)
+            if not isinstance(enabled, bool):
+                raise ValueError(f"spec_capacities[{idx}].enabled must be boolean")
+            if type(cap) not in (int, float) or not 1 <= cap <= 32 or int(cap) != cap:
+                raise ValueError(f"spec_capacities[{idx}].capacity must be an integer between 1 and 32")
+            parsed_specs.append({"spec_id": sid, "host": host, "capacity": int(cap), "enabled": enabled})
         spec_updates = parsed_specs
 
     return next_cfg, spec_updates

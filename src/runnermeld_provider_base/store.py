@@ -23,7 +23,7 @@ def fingerprint_payload(action: str, payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def extract_rows_strict(res: Any, context: str, *, require_complete: bool = False) -> list[dict[str, Any]]:
+def extract_rows_strict(res: Any, context: str, *, require_complete: bool = False, identity=None) -> list[dict[str, Any]]:
     """Strictly extract JSON object rows from a kernel `storage_query` response.
 
     Distinguishes a valid empty list `{"records": []}` from missing/non-array payloads,
@@ -40,26 +40,41 @@ def extract_rows_strict(res: Any, context: str, *, require_complete: bool = Fals
         raise StorageReadError(f"{context}: 存储查询响应缺少记录数组")
 
     if require_complete:
-        if res.get("truncated") is True or res.get("has_more") is True:
-            raise StorageReadError(f"{context}: 存储查询响应被截断，拒绝按不完整快照决策")
-        total = res.get("total")
-        if isinstance(total, int) and len(arr) < total:
-            raise StorageReadError(
-                f"{context}: 存储查询仅返回 {len(arr)}/{total} 条记录，拒绝按不完整快照决策"
-            )
+        for flag in ("truncated", "has_more"):
+            if flag in res and res[flag] is not False:
+                raise StorageReadError(f"{context}: incomplete or invalid {flag}")
+        for count in ("total", "count"):
+            if count in res and (type(res[count]) is not int or res[count] != len(arr)):
+                raise StorageReadError(f"{context}: length does not match {count}")
 
     rows: list[dict[str, Any]] = []
     for idx, item in enumerate(arr):
         if not isinstance(item, dict):
             raise StorageReadError(f"{context}: 第 {idx} 条记录不是 JSON 对象")
-        if "data" in item:
-            data = item["data"]
-            if not isinstance(data, dict):
-                raise StorageReadError(f"{context}: 第 {idx} 条记录的 data 字段不是 JSON 对象")
-            rows.append(dict(data))
-        else:
-            rows.append(dict(item))
+        data = item.get("data", item)
+        if not isinstance(data, dict):
+            raise StorageReadError(f"{context}: invalid record data at row {idx}")
+        if identity is not None and "record_id" in item:
+            expected = identity(data)
+            if item["record_id"] != expected:
+                raise StorageReadError(f"{context}: mismatched record_id at row {idx}")
+        rows.append(dict(data))
     return rows
+
+
+FULL_QUERY_LIMIT = (1 << 32) - 1
+
+
+def indexed_rows(res, context, field, prefix):
+    rows = extract_rows_strict(res, context, require_complete=True,
+                               identity=lambda row: f"{prefix}:{row.get(field)}")
+    result = {}
+    for row in rows:
+        key = row.get(field)
+        if not isinstance(key, str) or not key or key != key.strip() or key in result:
+            raise StorageReadError(f"{context}: invalid or duplicate {field}")
+        result[key] = row
+    return result
 
 
 class ProviderStore:
@@ -69,58 +84,43 @@ class ProviderStore:
         self.sdk = sdk_domain
         self.provider_id = provider_id
 
+    async def read_one(self, record_id: str) -> dict[str, Any] | None:
+        res = await self.sdk.storage_query(record_id=record_id, limit=2)
+        context = f"{self.provider_id}.{record_id}"
+        rows = extract_rows_strict(res, context, require_complete=True,
+                                   identity=lambda _: record_id)
+        if len(rows) > 1:
+            raise StorageReadError(f"{context}: duplicate singleton")
+        return rows[0] if rows else None
+
     async def load_config(self, default_fn: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], bool]:
-        res = await self.sdk.storage_query(record_id="global")
-        rows = extract_rows_strict(res, f"{self.provider_id}.load_config", require_complete=False)
-        if rows:
-            return {**default_fn(), **rows[0]}, True
-        return default_fn(), False
+        row = await self.read_one("global")
+        return ({**default_fn(), **row}, True) if row is not None else (default_fn(), False)
 
     async def load_specs(
         self,
         default_fn: Callable[[], dict[str, dict[str, Any]]],
     ) -> tuple[dict[str, dict[str, Any]], bool]:
-        res = await self.sdk.storage_query(category="spec")
-        rows = extract_rows_strict(res, f"{self.provider_id}.load_specs", require_complete=True)
-        if not rows:
-            return default_fn(), False
-        specs: dict[str, dict[str, Any]] = {}
-        for idx, row in enumerate(rows):
-            sid = row.get("spec_id")
-            if not isinstance(sid, str) or not sid:
-                raise StorageReadError(f"{self.provider_id}.load_specs: 第 {idx} 条规格缺少合法 spec_id")
-            specs[sid] = row
-        return specs, True
+        res = await self.sdk.storage_query(category="spec", limit=FULL_QUERY_LIMIT)
+        specs = indexed_rows(res, f"{self.provider_id}.load_specs", "spec_id", "spec")
+        return (specs, True) if specs else (default_fn(), False)
 
     async def load_quota(
         self,
         default_fn: Callable[[], dict[str, Any]],
     ) -> tuple[dict[str, Any], bool]:
-        res = await self.sdk.storage_query(record_id="current")
-        rows = extract_rows_strict(res, f"{self.provider_id}.load_quota", require_complete=False)
-        if rows:
-            return rows[0], True
-        return default_fn(), False
+        row = await self.read_one("current")
+        return (row, True) if row is not None else (default_fn(), False)
 
     async def load_resource(self, resource_id: str) -> dict[str, Any] | None:
-        res = await self.sdk.storage_query(record_id=f"res:{resource_id}")
-        rows = extract_rows_strict(
-            res,
-            f"{self.provider_id}.load_resource({resource_id})",
-            require_complete=False,
-        )
-        return rows[0] if rows else None
+        row = await self.read_one(f"res:{resource_id}")
+        if row is not None and row.get("resource_id") != resource_id:
+            raise StorageReadError(f"{self.provider_id}: resource identity mismatch")
+        return row
 
     async def load_resources(self) -> dict[str, dict[str, Any]]:
-        res = await self.sdk.storage_query(category="resource")
-        rows = extract_rows_strict(res, f"{self.provider_id}.load_resources", require_complete=True)
-        out: dict[str, dict[str, Any]] = {}
-        for idx, row in enumerate(rows):
-            rid = row.get("resource_id")
-            if not isinstance(rid, str) or not rid:
-                raise StorageReadError(f"{self.provider_id}.load_resources: 第 {idx} 条资源缺少合法 resource_id")
-            out[rid] = row
-        return out
+        res = await self.sdk.storage_query(category="resource", limit=FULL_QUERY_LIMIT)
+        return indexed_rows(res, f"{self.provider_id}.load_resources", "resource_id", "res")
 
     async def lookup_op_dedup(
         self,
@@ -131,11 +131,11 @@ class ProviderStore:
         """Return `(status, cached_result)` where status is `'miss' | 'hit' | 'conflict'`."""
         if not op_id:
             return "miss", None
-        res = await self.sdk.storage_query(record_id=f"op:{op_id}")
-        rows = extract_rows_strict(res, f"{self.provider_id}.lookup_op_dedup({op_id})", require_complete=False)
-        if not rows:
+        row = await self.read_one(f"op:{op_id}")
+        if row is None:
             return "miss", None
-        row = rows[0]
+        if row.get("operation_id", op_id) != op_id:
+            raise StorageReadError(f"{self.provider_id}: operation identity mismatch")
         fp = fingerprint_payload(action, payload)
         stored_action = row.get("action")
         stored_fp = row.get("fingerprint")
