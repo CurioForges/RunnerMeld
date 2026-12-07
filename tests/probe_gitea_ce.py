@@ -30,13 +30,18 @@ options.add_argument("--hold-claim-response", action="store_true",
                      help="Also test native shutdown while the isolated server's claim reply is undelivered")
 options.add_argument("--work-root", type=pathlib.Path, help="Parent for the disposable lab")
 options.add_argument("--cluster-supervisor", type=pathlib.Path, help="Use the production Local supervisor to deliver native shutdown")
+options.add_argument("--provider-supervisor", type=pathlib.Path,
+                     help="Use the standalone Local Provider helper (not a full Provider chain)")
 args = options.parse_args()
-if (args.hold_claim_response or args.cluster_supervisor) and not args.graceful:
-    options.error("--hold-claim-response and --cluster-supervisor require --graceful")
+if args.cluster_supervisor and args.provider_supervisor:
+    options.error("Choose a single supervisor")
+supervisor = args.provider_supervisor or args.cluster_supervisor
+if (args.hold_claim_response or supervisor) and not args.graceful:
+    options.error("--hold-claim-response and supervisor options require --graceful")
 
 # cmd.exe/CI may have no console. A hidden private console ensures the
 # Ctrl-Break targets only a test-owned Runner process group.
-if args.graceful and not args.cluster_supervisor and os.name == "nt" and os.environ.get("RM_TEST_PRIVATE_CONSOLE") != "1":
+if args.graceful and not supervisor and os.name == "nt" and os.environ.get("RM_TEST_PRIVATE_CONSOLE") != "1":
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = subprocess.SW_HIDE
@@ -49,15 +54,20 @@ if args.graceful and not args.cluster_supervisor and os.name == "nt" and os.envi
 
 supervisor_children = {}
 def launch_daemon(argv, dest, log):
-    if args.cluster_supervisor:
+    if supervisor:
         runtime = root / "supervised"
         rid = f"local-alloc-{uuid.uuid4()}"
         witness = runtime / "runners" / (rid + ".launch")
-        witness.mkdir(parents=True)
-        (witness / "lock").touch()
-        executable = str(args.cluster_supervisor.resolve(strict=True))
+        executable = str(supervisor.resolve(strict=True))
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        process = subprocess.Popen([executable, "--supervise-local", rid, argv[0], argv[-1]],
+        if args.provider_supervisor:
+            subprocess.run([executable, "prepare", str(witness)], check=True, creationflags=flags)
+            command = [executable, "run", str(witness), argv[0], argv[-1]]
+        else:
+            witness.mkdir(parents=True)
+            (witness / "lock").touch()
+            command = [executable, "--supervise-local", rid, argv[0], argv[-1]]
+        process = subprocess.Popen(command,
             cwd=dest, stdout=log, stderr=log, creationflags=flags,
             env={**os.environ, "RUNNERMELD_CLUSTER_RUNTIME_DIR":str(runtime)})
         supervisor_children[process.pid] = witness
@@ -76,7 +86,12 @@ def native_shutdown(process):
         raise AssertionError("Runner was not alive at signal delivery")
     if witness := supervisor_children.get(process.pid):
         assert (witness / "graceful_capable").exists()
-        (witness / "graceful_requested").touch()
+        if args.provider_supervisor:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            subprocess.run([str(args.provider_supervisor.resolve(strict=True)), "graceful", str(witness)],
+                           check=True, creationflags=flags)
+        else:
+            (witness / "graceful_requested").touch()
         return
     if os.name == "nt":
         import ctypes
