@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import threading
+import time
 import unittest
 from copy import deepcopy
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,6 +101,100 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(closed["runner_runtime"]["cleanup"], "pending")
                 self.assertEqual((await self.provider.create_resource(create))["resource_id"], rid)
                 self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 0)
+
+    async def test_pending_cleanup_replay_does_not_republish_or_notify(self):
+        with TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "binary"
+            binary.touch()
+            await self.provider.set_config({"values":{
+                "runner_binary": str(binary), "runner_supervisor": str(binary)}})
+            sid = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]["spec_id"]
+            base = {"runner_contract":1, "client_ref":"a", "spec_id":sid}
+            row = await self.provider.create_resource({**base, "operation_id":"create"})
+            rid = row["resource_id"]
+            persisted = await self.provider.store.load_resource(rid)
+            persisted["runner_runtime"].update({"phase":"exited", "cleanup":"pending",
+                "target":{"url":"http://localhost","name":"fixture"}, "gitea_runner_id":42})
+            await self.provider.store.save_resource(persisted)
+            host = Mock()
+            host.identity.return_value = 42
+            host.work = Path(tmp)
+            release = {**base, "resource_id":rid, "operation_id":"release", "admin_api_token":"lab"}
+            notify = AsyncMock()
+            with patch.object(self.provider, "_notify_changed", notify), patch.object(
+                    self.provider.store, "publish_supply", wraps=self.provider.store.publish_supply) as publish, patch.object(
+                    self.provider.managed, "host", return_value=host), patch(
+                    "provider_local.managed_runner.gitea_runner", return_value={"status":"online","busy":True}) as gitea:
+                closed = await self.provider.release_resource(release)
+                self.assertEqual(closed["state"], "released")
+                for _ in range(3):
+                    self.assertEqual((await self.provider.release_resource(release))["runner_runtime"]["cleanup"], "pending")
+                self.assertEqual(notify.await_count, 1)
+                self.assertEqual(publish.await_count, 1)
+                gitea.return_value = None  # Gitea auto-cleaned the identity.
+                self.assertEqual((await self.provider.release_resource(release))["runner_runtime"]["cleanup"], "complete")
+                self.assertEqual(notify.await_count, 2)
+                self.assertEqual(publish.await_count, 1)
+
+    async def test_slow_start_does_not_block_other_resource_or_config(self):
+        with TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "binary"
+            executable.touch()
+            await self.provider.set_config({"values":{
+                "runner_binary": str(executable), "runner_supervisor": str(executable)}})
+            sid = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]["spec_id"]
+            bases = []
+            for name in ("existing", "slow"):
+                base = {"runner_contract":1, "client_ref":name, "spec_id":sid}
+                row = await self.provider.create_resource({**base, "operation_id":f"create-{name}"})
+                bases.append({**base, "resource_id":row["resource_id"]})
+            existing, incoming = bases
+            row = await self.provider.store.load_resource(existing["resource_id"])
+            row["runner_runtime"].update({"phase":"running", "cleanup":"none"})
+            await self.provider.store.save_resource(row)
+            entered = threading.Event()
+            allow = threading.Event()
+            controls = []
+            host = Mock()
+            host.identity.return_value = 42
+            host.work = Path(tmp)
+            other_host = Mock()
+            other_host.control.side_effect = lambda op: controls.append(op) or "exited"
+            def slow(*_args):
+                entered.set()
+                if not allow.wait(5):
+                    raise AssertionError("fixture never released preparation")
+                return Mock()
+            host.spawn.side_effect = slow
+            target = {"mode":"ephemeral", "url":"http://localhost", "name":"fixture", "labels":[sid]}
+            with patch.object(self.provider.managed, "host", side_effect=lambda _c, r:
+                    host if r["resource_id"] == incoming["resource_id"] else other_host), patch(
+                    "provider_local.managed_runner.gitea_runner", return_value={"busy":False}):
+                task = asyncio.create_task(self.provider.start_resource({**incoming, "operation_id":"start-slow",
+                    "runner":target, "admin_api_token":"lab", "registration_token":"lab"}))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 3)
+                    started = time.monotonic()
+                    config, stopped = await asyncio.wait_for(asyncio.gather(
+                        self.provider.get_redacted_config(), self.provider.stop_resource(
+                            {**existing, "operation_id":"stop-existing", "mode":"graceful"})), timeout=1)
+                    released = await asyncio.wait_for(self.provider.release_resource(
+                        {**existing, "operation_id":"release-existing"}), timeout=1)
+                    self.assertLess(time.monotonic()-started, 1)
+                    self.assertTrue(config["values"]["enabled"])
+                    self.assertEqual(stopped["runner_runtime"]["phase"], "exited")
+                    self.assertEqual(released["state"], "released")
+                    self.assertEqual(controls, ["inspect"])
+                    self.assertFalse(task.done())
+                finally:
+                    allow.set()
+                    first = await task
+                self.assertEqual(first["runner_runtime"]["gitea_runner_id"], 42)
+                again = await self.provider.start_resource({**incoming, "operation_id":"start-slow",
+                    "runner":target, "admin_api_token":"lab", "registration_token":"lab"})
+                self.assertEqual(again["runner_runtime"]["gitea_runner_id"], 42)
+                host.register.assert_called_once()
+                host.spawn.assert_called_once()
 
     async def test_auto_detects_local_host_and_enforces_slot_capacity(self):
         self.assertEqual(self.sdk.store["state"]["data"]["status"], "ready")

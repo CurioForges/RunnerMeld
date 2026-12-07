@@ -54,7 +54,15 @@ options.add_argument("--hold-racing-claim", action="store_true",
                      help="In ordinary shrink, hold Gitea's committed FetchTask response instead of starting its body")
 options.add_argument("--sdk-node", type=pathlib.Path,
                      help="Also verify real Gitea-to-Web webhook delivery using this matching SDK tarball")
+options.add_argument("--observe-pending", choices=["baseline", "fixed"],
+                     help="Count activity during pending Gitea identity cleanup without manual wakes")
+options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
+                     help="Hold the second Local spawn preparation past the Cluster RPC wait")
 args = options.parse_args()
+if args.slow_preparation and (not args.t23 or args.observe_pending or args.claim_during_stop or args.restart_domains):
+    options.error("--slow-preparation requires standalone --t23")
+if args.observe_pending and not args.hold_racing_claim:
+    options.error("--observe-pending requires --hold-racing-claim")
 if args.sdk_node and (args.t23 or args.withdraw_before_start):
     options.error("--sdk-node runs in the two-successive-jobs scenario")
 is_windows = os.name == "nt"
@@ -161,6 +169,7 @@ release_fetch = threading.Event()
 
 class Gate(http.server.BaseHTTPRequestHandler):
     queue_reads = 0
+    runner_reads = 0
     """Stage native FetchTask before it reaches only the disposable loopback CE."""
     def log_message(self, *_):
         pass
@@ -168,6 +177,8 @@ class Gate(http.server.BaseHTTPRequestHandler):
     def proxy(self):
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/jobs"):
             Gate.queue_reads += 1
+        if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/runners"):
+            Gate.runner_reads += 1
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command != "GET" else None
         headers = {k:v for k,v in self.headers.items() if k.lower() in {
             "authorization", "content-type", "accept", "connect-protocol-version",
@@ -220,6 +231,7 @@ import asyncio
 import hmac
 import json
 import os
+import time
 from pathlib import Path
 from atelier_sdk import AtelierDomain
 
@@ -282,15 +294,34 @@ async def test():
             result.write_text("passed")
             return
         if Path("t23").exists():
-            plan = await call("cluster.reconcile", {})
-            assert len(await rows("cluster", "allocation")) == 4, plan
+            if Path("slow-preparation").exists():
+                async def config_latency():
+                    while not Path("slow-start-entered").exists():
+                        await asyncio.sleep(.03)
+                    before = time.monotonic()
+                    await domain.request("provider_local.get_config", "SmokeProbe", data={}, timeout=38)
+                    Path("config-seconds").write_text(str(time.monotonic() - before))
+                latency = asyncio.create_task(config_latency())
+                for _ in range(370):
+                    if len(await rows("cluster", "allocation")) == 4:
+                        break
+                    await asyncio.sleep(.2)
+                else:
+                    raise AssertionError("Slow start did not converge to four allocations")
+                await latency
+            else:
+                plan = await call("cluster.reconcile", {})
+                assert len(await rows("cluster", "allocation")) == 4, plan
             Path("four-allocated").touch()
             while not Path("work-cancelled").exists():
                 await asyncio.sleep(.1)
             rid = int(Path("idle-gitea-id").read_text())
+            if Path("observe-pending").exists():
+                await call("cluster.reconcile", {})  # one external wake to observe the cancellation
             for _ in range(500):
                 try:
-                    await call("cluster.reconcile", {})
+                    if not Path("observe-pending").exists():
+                        await call("cluster.reconcile", {})
                 except Exception:
                     if not int(os.environ["RM_FAULT_RESTART"]):
                         raise
@@ -473,7 +504,11 @@ try:
     provider_args = ["-m", "provider_local.domain"]
     if args.restart_domains:
         (root/"lose-release-reply").touch()
-    if args.restart_domains or args.withdraw_before_start or args.claim_during_stop:
+    if args.observe_pending:
+        (root/"observe-pending").touch()
+    if args.slow_preparation:
+        (root/"slow-preparation").touch()
+    if args.restart_domains or args.withdraw_before_start or args.claim_during_stop or args.slow_preparation:
         entry = root / "local_faults.py"
         entry.write_text(r"""
 import asyncio
@@ -481,6 +516,20 @@ import json
 from pathlib import Path
 from atelier_sdk import DomainExecutionFailed
 from provider_local import domain as local
+
+if Path("slow-preparation").exists():
+    import time
+    from provider_local.runtime import HostRuntime
+    real_spawn = HostRuntime.spawn
+    spawned = 0
+    def slow_spawn(self, *args):
+        global spawned
+        spawned += 1
+        if spawned == 2:
+            Path("slow-start-entered").touch()
+            time.sleep(26)
+        return real_spawn(self, *args)
+    HostRuntime.spawn = slow_spawn
 
 @local.domain.handler("create_resource")
 async def create_with_held_reply(msg):
@@ -509,8 +558,22 @@ async def stop_after_controlled_claim(msg):
             raise RuntimeError("fixture did not start a new job on the selected Runner")
     return await local.stop_resource(msg)
 
+def count(name):
+    with Path(name).open("a", encoding="utf-8") as out:
+        out.write("1\n")
+
+if Path("observe-pending").exists():
+    notify_changed = local.provider._notify_changed
+    async def track_notice(category, record_id=None):
+        if category == "resource":
+            count("resource-notices")
+        return await notify_changed(category, record_id)
+    local.provider._notify_changed = track_notice
+
 @local.domain.handler("release_resource")
 async def release_with_lost_reply(msg):
+    if Path("observe-pending").exists():
+        count("release-calls")
     row = await local.release_resource(msg)
     target = Path("idle-gitea-id")
     if Path("lose-release-reply").exists() and target.exists() and row.get("state") == "released" and row["runner_runtime"].get("gitea_runner_id") == int(target.read_text()):
@@ -596,6 +659,17 @@ jobs:
         print("Pre-start withdrawal: reserved one slot, canceled queued job, no Runner registered, exact slot returned", flush=True)
         raise SystemExit(0)
     if args.t23:
+        if args.slow_preparation:
+            wait_for(lambda: marker("slow-start-entered"))
+            assert any(row.get("status") == "online" for row in
+                request("/api/v1/admin/actions/runners")[1].get("runners", []))
+            wait_for(lambda: marker("config-seconds"))
+            delay = float((root/"config-seconds").read_text())
+            print(f"Config latency during 26s Local preparation: {delay:.3f}s", flush=True)
+            if args.slow_preparation == "fixed":
+                assert delay < 2, delay
+            else:
+                assert delay > 20, delay
         wait_for(lambda: marker("four-allocated"))
         def registrations():
             with closing(sqlite3.connect(root/"lab.sqlite")) as db:
@@ -662,6 +736,20 @@ jobs:
                 assert not (root/"race-body-entered").exists()
                 assert any(j["id"] == held_job and j["runner_id"] == idle_id
                            for j in request(jobs+"?status=in_progress")[1]["jobs"])
+                if args.observe_pending:
+                    def counters():
+                        return (Gate.queue_reads, Gate.runner_reads) + tuple(
+                            (root/name).read_text().count("\n") if (root/name).exists() else 0
+                            for name in ("release-calls", "resource-notices")
+                        )
+                    before = counters()
+                    time.sleep(10)
+                    delta = tuple(b-a for a,b in zip(before, counters()))
+                    print("Pending identity in 10s: queue reads, runner reads, release RPCs, resource notices =", delta, flush=True)
+                    if args.observe_pending == "fixed":
+                        assert delta[0] <= 4 and delta[2] <= 4 and delta[3] <= 2, delta
+                    else:
+                        assert delta[0] > 4 and delta[2] > 4, delta
                 release_fetch.set()
                 print("A06: committed FetchTask reply withheld; Runner did not execute; compute closed while Gitea was in_progress", flush=True)
         if args.restart_domains:

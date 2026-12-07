@@ -14,6 +14,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 import uuid
+from weakref import WeakValueDictionary
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from provider_peer_link import create_provider_peer_link
@@ -64,6 +65,16 @@ def _format_redacted_config(config: dict[str, Any], specs: dict[str, dict[str, A
     return {"values": values}
 
 
+def without_time(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k not in {"updated_at", "observed_at"}}
+
+
+def managed_facts(resource: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    runtime = deepcopy(resource["runner_runtime"])
+    runtime.pop("operations", None)
+    return resource["state"], without_time(runtime)
+
+
 class LocalComputeProvider:
     """Self-hosted local/LAN compute provider backed directly by `store_provider_local`."""
 
@@ -73,6 +84,7 @@ class LocalComputeProvider:
         self.managed = ManagedRunner(self.store)
         self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self.lock = asyncio.Lock()
+        self._runtime_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def _spawn(self, coro) -> asyncio.Task[Any]:
@@ -401,30 +413,61 @@ class LocalComputeProvider:
         lease_exp = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
         return {"resource_id": res_id, "state": "ready", "access": access, "lease_expires_at": lease_exp}
 
+    def _runtime_lock(self, resource_id: str) -> asyncio.Lock:
+        # Active callers hold the lock strongly; no process-lifetime map of old IDs.
+        return self._runtime_locks.setdefault(resource_id, asyncio.Lock())
+
+    async def _publish_runtime_supply_locked(self) -> bool:
+        cfg, specs, resources = await self._load_state_locked()
+        saved_specs = deepcopy(specs)
+        prior_meta = extract_rows_strict(
+            await self.sdk.storage_query(record_id="state"), "Local supply projection")
+        prior_quota, _ = await self.store.load_quota(dict)
+        meta, quota = recompute_spec_admission(cfg, specs, resources)
+        # Compare the persisted projection, excluding observation timestamps.
+        if (without_time(prior_meta[0] if prior_meta else {}) == without_time(meta)
+            and without_time(prior_quota) == without_time(quota)
+            and {sid: without_time(row) for sid, row in saved_specs.items()}
+                == {sid: without_time(row) for sid, row in specs.items()}):
+            return False
+        await self.store.publish_supply(config=None, meta=meta, quota=quota, specs=specs)
+        return True
+
     async def _managed_operation(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
         res_id = data.get("resource_id")
         if not isinstance(res_id, str) or not res_id:
             _fail("invalid_request", "Missing resource identity")
-        async with self.lock:
-            cfg, specs, resources = await self._load_state_locked()
-            res = resources.get(res_id)
-            if res is None or res.get("runner_contract") != VERSION:
-                _fail("not_found", "Managed resource not found")
+        # Keep one writer per resource; never hold the admission/settings lock
+        # across native preparation, signals, or Gitea identity I/O.
+        async with self._runtime_lock(res_id):
             try:
+                async with self.lock:
+                    cfg, _ = await self.store.load_config(default_config)
+                    res = await self.store.load_resource(res_id)
+                    if res is None or res.get("runner_contract") != VERSION:
+                        _fail("not_found", "Managed resource not found")
+                    spec = None
+                    if action == "start":
+                        specs, _ = await self.store.load_specs(default_specs)
+                        spec = specs.get(res.get("spec_id"))
+                        if not spec or spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
+                            _fail("not_supported", "Managed Runner capability unavailable")
+                before = managed_facts(res)
+                supply_changed = False
                 if action == "start":
-                    spec = specs.get(res.get("spec_id"))
-                    if not spec or spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
-                        _fail("not_supported", "Managed Runner capability unavailable")
                     output = await self.managed.start(data, res, cfg, spec)
                 elif action == "stop":
                     output = await self.managed.stop(data, res, cfg)
                 else:
                     output = await self.managed.release(data, res, cfg)
-                    meta, quota = recompute_spec_admission(cfg, specs, resources)
-                    await self.store.publish_supply(config=None, meta=meta, quota=quota, specs=specs)
+                    async with self.lock:
+                        supply_changed = await self._publish_runtime_supply_locked()
+            except StorageReadError as exc:
+                _fail("storage_error", str(exc), retryable=True)
             except ManagedError as exc:
                 _fail(exc.code, "Managed Runner operation was not applied")
-        await self._notify_changed("resource", f"res:{res_id}")
+        if supply_changed or before != managed_facts(output):
+            await self._notify_changed("resource", f"res:{res_id}")
         return output
 
     async def start_resource(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -442,13 +485,21 @@ class LocalComputeProvider:
         while True:
             changed: list[str] = []
             try:
-                async with self.lock:
-                    cfg, _ = await self.store.load_config(default_config)
-                    rows = await self.sdk.storage_query(category="resource",
-                        filter={"runner_contract": VERSION, "state":"ready"}, limit=2**32-1)
-                    for resource in extract_rows_strict(rows, "Local managed runtime observation", require_complete=True):
-                        if await self.managed.observe(resource, cfg, recover=recovery):
-                            changed.append(resource["resource_id"])
+                rows = await self.sdk.storage_query(category="resource",
+                    filter={"runner_contract": VERSION, "state":"ready"}, limit=2**32-1)
+                for resource in extract_rows_strict(rows, "Local managed runtime observation", require_complete=True):
+                    rid = resource["resource_id"]
+                    lock = self._runtime_lock(rid)
+                    if lock.locked():
+                        # In-flight work owns this resource. Other observations
+                        # should not queue behind its host or network I/O.
+                        continue
+                    async with lock:
+                        async with self.lock:
+                            cfg, _ = await self.store.load_config(default_config)
+                            current = await self.store.load_resource(rid)
+                        if current and await self.managed.observe(current, cfg, recover=recovery):
+                            changed.append(rid)
                 recovery = False
                 for rid in changed:
                     await self._notify_changed("resource", f"res:{rid}")

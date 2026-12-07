@@ -139,3 +139,13 @@ cargo build --locked --manifest-path src/provider_local/supervisor/Cargo.toml
 真实系统 hook 用 `config.is_system_webhook="true"` 创建，订阅 `workflow_job` / `workflow_run`，验证真实 Gitea 投递历史的 HTTP 响应。只在临时 Gitea 中允许回调至 `127.0.0.1/32`，不改运行中的服务配置。Web 依据 KernelBridge 回执的 `result.accepted` 区分 202（已接受）、200（已忽略），签名拒绝仍为 401。
 
 **补验记录：** Windows x64 和 Linux x64（WSL）均以实际系统 webhook 收到 HTTP 202，并完成无合成唤醒的第二单。Linux 也跑通四份 Allocation 的 T23，普通空闲回收通过原生 SIGTERM。此证据不覆盖原生 Linux 发行业务环境或三家云厂商。定向回归：Rust 18、Python 22（历史 v2 探针跳过 1 项）、Web 5。
+
+
+## 收尾审查：Local 无变化通知与慢准备
+
+只处理 [收尾审查](https://github.com/CurioForges/RunnerMeld/pull/2#issuecomment-7487355695) 的两项。未改变其他 Provider、Cluster 容量调度模型或 Kernel/SDK。
+
+- **已复现通知自激。** 隔离 Windows、真实 CE/Runner/Local，故意保留 Gitea 已派发但尚未执行的身份，先确认计算资源释放并关账。10 秒窗口没有外部手工 reconcile：原版读取作业队列/状态 62 次、读 Runner 63 次、release RPC 31 次、资源通知 32 次；修后分别为 4、5、3、0。每轮完整需求对账读取两类作业状态，下降与约 31→2 轮相符（非 Worker 入口直接计数）。既有 5 秒的恢复仍能重试身份清理。
+- **状态/供给有实质变化才通知。** Local 比较资源与 Runner 的业务事实，排除时间戳和重复操作标记；释放只在规格、配额或供给投影确实不同时发布。凭 Provider 持久化终态恢复关账成功，Cluster 明确重新唤醒容量求解；已关账且清理未变的重放不再写入同样账本/通知。
+- **已复现 Local 慢准备占住不相关操作。** 隔离 Windows 真链，另一个 Runner 已在线，第二个 Runner 的准备阶段注入 26 秒阻塞（超过 Cluster 20 秒 RPC 等待）。同样的独立 Local 配置读取，修前 27.272 秒、修后 0.026 秒。本机持久化授权、同资源操作互斥、释放证明不变；Provider 的全局锁只包短期配置/状态读取与发布，不跨注册、宿主准备、停止或 Gitea 清理。定向控制测试也验证：隔离的慢启动未返回时，其他资源停止与释放、配置读取均可继续；同一 operation_id 重放没有重复注册/启动。Cluster 仍保持单 Worker；控制面 state_lock 会等待单次 RPC，未把进程控制或并发调度迁回 Cluster。
+- 复跑：现有探针加 `--t23 --claim-during-stop --hold-racing-claim --observe-pending fixed`；慢准备加 `--t23 --slow-preparation fixed`；对原提交的同样隔离二进制/源码把模式值改为 `baseline`。这是针对这两项机制的证据，不代表覆盖所有故障组合，也不改变上游 FetchTask 窗口。

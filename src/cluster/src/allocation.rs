@@ -195,7 +195,11 @@ impl ClusterService {
             let old = a.gitea_runner_id;
             if !a.project_identity(&row) { continue; }
             if Self::close_if_released(&mut a, &row) {
-                self.persist_allocation(&a).await;
+                if self.persist_allocation(&a).await {
+                    // The release receipt may never have arrived. The durable
+                    // provider fact closed the slot; recalculate capacity once.
+                    self.request_reconcile();
+                }
                 continue;
             }
             if a.session_phase != "releasing"
@@ -252,9 +256,15 @@ impl ClusterService {
         if let Ok(result) = self.provider_rpc(&a, "release_resource", "ReleaseResource", json!({
             "operation_id": op, "admin_api_token": cfg.admin_api_token,
         })).await {
-            if a.owns(&result) && a.project_identity(&result) && Self::close_if_released(&mut a, &result) {
-                self.persist_allocation(&a).await;
+            let was_closed = a.session_phase == "closed";
+            let pending = a.cleanup_pending;
+            let runner_id = a.gitea_runner_id;
+            if a.owns(&result) && a.project_identity(&result) && Self::close_if_released(&mut a, &result)
+                && (!was_closed || pending != a.cleanup_pending || runner_id != a.gitea_runner_id)
+                && self.persist_allocation(&a).await
+            {
                 self.notify_changed("allocation", Some(&format!("alloc:{}", a.allocation_id))).await;
+                if !was_closed { self.request_reconcile(); }
             }
         }
     }
