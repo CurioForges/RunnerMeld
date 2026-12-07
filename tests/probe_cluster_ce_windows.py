@@ -58,7 +58,11 @@ options.add_argument("--observe-pending", choices=["baseline", "fixed"],
                      help="Count activity during pending Gitea identity cleanup without manual wakes")
 options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
                      help="Hold the second Local spawn preparation past the Cluster RPC wait")
+options.add_argument("--registration-contract", choices=["unknown", "accepted"],
+                     help="Probe the real Cluster against a held external registration outcome")
 args = options.parse_args()
+if args.registration_contract and any((args.t23, args.sdk_node, args.withdraw_before_start)):
+    options.error("--registration-contract is a standalone single-allocation scenario")
 if args.slow_preparation and (not args.t23 or args.observe_pending or args.claim_during_stop or args.restart_domains):
     options.error("--slow-preparation requires standalone --t23")
 if args.observe_pending and not args.hold_racing_claim:
@@ -256,9 +260,10 @@ async def test():
                 await call("provider_local.set_config", {"values":{"runner_binary": os.environ["RM_RUNNER"],
                     "runner_supervisor": os.environ["RM_SUPERVISOR"], "workspace_root": str(Path("provider-runtime").resolve())}})
                 await call("cluster.set_config", {"values": cfg})
-                if Path("t23").exists():
+                if Path("t23").exists() or Path("registration-contract").exists():
+                    capacity = 4 if Path("t23").exists() else 1
                     await call("provider_local.set_config", {"values":{"spec_capacities":[
-                        {"spec_id":os.environ["RM_LABEL"],"host":"localhost","capacity":4,"enabled":True}
+                        {"spec_id":os.environ["RM_LABEL"],"host":"localhost","capacity":capacity,"enabled":True}
                     ]}})
                 break
             except Exception:
@@ -279,6 +284,10 @@ async def test():
         assert "instance_token_mismatch" in rejected["incomplete_actions"], rejected
         assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
         await call("cluster.set_config", {"values":{"default_registration_token":os.environ["RM_REG"]}})
+        if Path("registration-contract").exists():
+            from probe_registration_contract import verify_cluster
+            await verify_cluster(call, rows, result)
+            return
         if Path("prestart").exists():
             for _ in range(300):
                 allocs = await rows("cluster", "allocation")
@@ -443,6 +452,10 @@ try:
     storage.mkdir()
     provider = root/"provider.py"
     provider.write_text(driver,encoding="utf-8")
+    if args.registration_contract:
+        fixture = pathlib.Path(__file__).with_name("probe_registration_contract.py")
+        shutil.copyfile(fixture, root / fixture.name)
+        (root/"registration-contract").write_text(args.registration_contract)
     boot = root/"boot.json"
     launcher = root / "launcher.py"
     launcher.write_text(
@@ -452,7 +465,8 @@ try:
         "raise SystemExit(child.wait())\n",
         encoding="utf-8")
     def d(name, executable, args_, env):
-        restart = args.restart_domains and name in {"cluster", "provider_local"}
+        restart = ((args.restart_domains and name in {"cluster", "provider_local"})
+                   or (args.registration_contract == "unknown" and name == "provider_local"))
         exe, argv = (sys.executable, [str(launcher), str(root / f"{name}.pid"), str(executable), *args_]) if restart else (executable, args_)
         return dict(domain_id=name,command=str(exe),args=argv,working_dir=str(root),auto_restart=restart,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
@@ -502,6 +516,8 @@ try:
         web_domain["ports"] = [{"name":"http", "listen":f"127.0.0.1:{web_port}"}]
         domains.append(web_domain)
     provider_args = ["-m", "provider_local.domain"]
+    if args.registration_contract:
+        provider_args = [str(root / "probe_registration_contract.py")]
     if args.restart_domains:
         (root/"lose-release-reply").touch()
     if args.observe_pending:
@@ -649,6 +665,29 @@ jobs:
     jobs="/api/v1/admin/actions/jobs"
     wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
     (root/"trigger").touch()
+    if args.registration_contract:
+        wait_for(lambda: marker("waiting-registration"))
+        queued = request(jobs+"?status=queued")[1]["jobs"]
+        assert len(queued) == 1
+        if args.registration_contract == "unknown":
+            wait_for(lambda: marker("release-held"))
+            assert request(jobs+"?status=queued")[1]["jobs"][0]["id"] == queued[0]["id"]
+            print("Demand still queued: Cluster already sent stop and release", flush=True)
+            pid_file = root / "provider_local.pid"
+            prior = int(pid_file.read_text())
+            # PID comes only from this disposable lab's own launcher.
+            os.kill(prior, 15)
+            wait_for(lambda: int(pid_file.read_text()) != prior)
+            print("Restarted only the isolated Provider before external release confirmation", flush=True)
+        run_path = urllib.parse.urlparse(queued[0]["run_url"]).path
+        match = re.search(r"^(?:/api/v1)?(/(?:repos/)?rmprobe/rmprobe/actions/runs/\d+)", run_path)
+        assert match, run_path
+        cancel_run(match[1].removeprefix("/repos"), password)
+        wait_for(lambda: request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued[0]['id']}")[1].get("conclusion") in {"cancelled", "canceled"})
+        (root/"demand-withdrawn").touch()
+        wait_for(lambda: marker("test-result"))
+        print((root/"registration-evidence").read_text(), flush=True)
+        raise SystemExit(0)
     if args.withdraw_before_start:
         wait_for(lambda: marker("provider-reserved"))
         queued = request(jobs+"?status=queued")[1]["jobs"]

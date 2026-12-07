@@ -1,7 +1,7 @@
 # Provider 基础包验收（PR #3）
 
 - 行为基线：`90031fe17b780d4cd72ec11faf68920d290bfb62`。
-- 本轮结论：**Local 参考实现与异构异步测试可验收；真实云未验收**。保持草稿，不合并、不部署。
+- 本轮结论：**Local 参考实现可验收；异构异步注册的普通撤销契约仍有缺口，真实云未验收**。保持草稿，不合并、不部署。
 - 实测使用隔离 Gitea CE 1.27.3、act_runner 0.2.13、Atelier SDK 0.0.4，未调用真实云或生产实例。
 
 | 门槛 | 证据与结论 |
@@ -37,3 +37,20 @@
 | 构建 / 原生工具 | +133 / -0 | +4 / -2 |
 | 测试 | +837 / -18 | +288 / -15 |
 | Cluster | 0 | 0 |
+
+
+## 最终核查：异步注册与 Cluster 调用序列（B04/B05、B09/B11）
+
+以 Windows x64 隔离实例运行真实 Cluster、Atelier Kernel 和 Gitea CE。装配真实的十个 ProviderDomain 处理器，外部注册、释放和身份查询由同一假适配器给定事实。真实提交产生 Gitea 队列需求并在隔离站点取消；探针不调用 start/stop/release 处理器、不手工补发 start。两个独立探针场景均只给一个规格槽位，便于核对原 Allocation 和 operation ID。
+
+| 场景 | 实测 |
+| --- | --- |
+| 注册提交后结果真正未知（当前实现） | 任务仍排队时，真实 Cluster 看到 `registration_unknown`，就发 stop 和 release；未确认外部释放时，Allocation 保持 `releasing`、资源仍占用。重启隔离 Provider 进程后继续原释放操作；外部释放确认后 Allocation 关闭，身份待清理；迟到身份可见后只清理一次，不重新注册或启动。 |
+| 正常受理，身份尚不可见（探针固定现有 `registering` 状态，不是生产修复） | Cluster 保持 `executing` 并把资源当作启动中，没有再次发 start。真实取消排队任务后连续三次真实 reconcile，已确认无匹配任务且目标容量为 0；仍未发 stop/release，原 Allocation 仍是 `executing`。探针不伪造启动或退出。 |
+| Local 对照 | 真实 Local 的 create 回执丢失、首单在 start 授权前取消：未注册 Runner，原槽位已归还。 |
+
+最小契约缺口：已获 start 授权但仍处于 **已明确受理、尚未获启动权威事实** 的 `registering` 资源，当前不满足 Cluster 普通缩容条件（既不是 `before_start`，也没有可验证的在线 Runner）。只让 Provider 在该状态继续恢复，无法知道调度方何时撤销需求；只将它映射到 `registration_unknown` 又会在需求仍持续时取消。不能把这两类事实互换。
+
+最小建议（本轮未实施）：复用 `registering` 与现有 stop/release 契约。Provider 只在有可重读、可信的受理凭据时持续发布 `registering`，按原操作 ID 查询并在验证准确身份后推进；真正未知保留原安全分支，不重发注册。Cluster 仅扩展现有普通缩容，允许权威需求明确减少且已验证归属的等待注册 Allocation 被选中，经原 stop/release 序列通知 Provider，不要求尚不存在的在线 Runner ID。Provider 收到并持久化撤销后，任何迟到回执只用于核实与清理，不再触发启动。无需新增 Handler、Kernel/SDK 修改、固定等待或第二协调器。正常异步启动/撤销端到端仍未通过验收，未用模拟证据宣称真实云支持。
+
+复现：用相同隔离参数运行 `tests/probe_cluster_ce_windows.py --registration-contract unknown` 和 `--registration-contract accepted`；Local 对照使用 `--withdraw-before-start --lose-create-reply`。
