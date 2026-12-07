@@ -57,3 +57,34 @@ python tests/probe_cluster_windows.py --kernel .runtime/kernel/atelier-kernel.ex
 - All 38 Cluster Rust tests passed on Windows. This is not a positive native
   daemon launch, real Gitea scheduling, live Provider, pause race, or full
   history migration acceptance test.
+
+## Windows Cluster with real Gitea and a real native Runner
+
+```powershell
+python tests/probe_cluster_ce_windows.py --gitea <verified-gitea.exe> --runner <verified-act_runner.exe> --kernel .runtime/kernel/atelier-kernel.exe --cluster src/cluster/target/debug/runnermeld-cluster.exe --sdk-python .runtime/sdk/python/atelier_sdk-0.0.4-py3-none-any.whl --work-root .runtime/tests
+```
+
+Prerequisites: Windows x64, the Cluster build from the previous section,
+PowerShell 7 on PATH, and the regular RunnerMeld host tools. If Node 22 or jq
+is absent, the unmodified Cluster host preparation can fetch its pinned tools.
+The probe creates fresh loopback Gitea and Kernel SQLite instances under
+the given work root and uses one synthetic job and one controlled Local Provider.
+
+With Kernel 0.0.5, SDK 0.0.4, Gitea CE 1.27.3 and act_runner 0.2.13:
+
+1. Idle reconciliation created no allocations.
+2. Before the Provider returned a slot, its handler read back the exact
+   `requesting` Allocation from the Kernel ledger. It then granted host access.
+3. Cluster registered and launched a real `act_runner`. The native Windows job
+   succeeded; a Gitea point read returned the same numeric Runner ID and name.
+4. Queue shrink did not release the slot: Cluster reported
+   `local_drain_unverified` and retained the executing Allocation.
+5. A separate, simulated Provider hard limit exercised the explicit stop path.
+   The Provider handler verified the persisted `releasing` intent and the
+   matching operation/resource IDs before acknowledging, after which the
+   Allocation was closed.
+
+The harness manually requests reconciliation. This is not a live-Provider
+test, webhook/trigger acceptance test, or proof of safe ordinary idle drain.
+The hard-limit path is not evidence that pause is a claim barrier. No Provider,
+Kernel/SDK, production settings or runtime code was changed by this test.
