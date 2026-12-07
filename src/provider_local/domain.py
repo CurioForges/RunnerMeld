@@ -17,8 +17,9 @@ import uuid
 from weakref import WeakValueDictionary
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
-from provider_peer_link import create_provider_peer_link
-from provider_store import ProviderStore, StorageReadError, extract_rows_strict
+from runnermeld_provider_base.handlers import register_handlers
+from runnermeld_provider_base.peer_link import create_provider_peer_link
+from runnermeld_provider_base.store import ProviderStore, StorageReadError, extract_rows_strict
 
 from .managed_runner import ManagedRunner, ManagedError, result as managed_result
 from .runtime import VERSION
@@ -562,62 +563,7 @@ class LocalComputeProvider:
 provider = LocalComputeProvider(domain)
 
 
-@domain.handler("get_config_schema")
-async def get_config_schema(_msg: Any) -> dict[str, Any]:
-    return provider.get_config_schema()
-
-
-@domain.handler("get_config")
-async def get_config(_msg: Any) -> dict[str, Any]:
-    return await provider.get_redacted_config()
-
-
-@domain.handler("set_config")
-async def set_config(msg: Any) -> dict[str, Any]:
-    return await provider.set_config(msg.data)
-
-
-@domain.handler("set_enabled")
-async def set_enabled(msg: Any) -> dict[str, Any]:
-    return await provider.set_enabled(msg.data)
-
-
-@domain.handler("create_resource")
-async def create_resource(msg: Any) -> dict[str, Any]:
-    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
-        _fail("unauthorized", "Managed control requires the Cluster domain")
-    return await provider.create_resource(msg.data)
-
-
-@domain.handler("acquire_access")
-async def acquire_access(msg: Any) -> dict[str, Any]:
-    return await provider.acquire_access(msg.data)
-
-
-@domain.handler("start_resource")
-async def start_resource(msg: Any) -> dict[str, Any]:
-    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
-        _fail("unauthorized", "Managed control requires the Cluster domain")
-    return await provider.start_resource(msg.data)
-
-
-@domain.handler("stop_resource")
-async def stop_resource(msg: Any) -> dict[str, Any]:
-    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
-        _fail("unauthorized", "Managed control requires the Cluster domain")
-    return await provider.stop_resource(msg.data)
-
-
-@domain.handler("release_resource")
-async def release_resource(msg: Any) -> dict[str, Any]:
-    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
-        _fail("unauthorized", "Managed control requires the Cluster domain")
-    return await provider.release_resource(msg.data)
-
-
-@domain.handler("reconcile")
-async def reconcile(msg: Any) -> dict[str, Any]:
-    return await provider.reconcile(msg.data)
+register_handlers(domain, provider)
 
 
 async def _on_start() -> None:

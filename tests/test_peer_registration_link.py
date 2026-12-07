@@ -11,7 +11,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from provider_peer_link import PeerRegistrationLink, create_provider_peer_link  # noqa: E402
+from runnermeld_provider_base.peer_link import PeerRegistrationLink, create_provider_peer_link  # noqa: E402
 
 
 class FakeObserverSdk:

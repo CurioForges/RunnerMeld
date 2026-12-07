@@ -3,6 +3,8 @@
 import ast
 import json
 import re
+import sys
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -43,7 +45,8 @@ def iter_domain_dirs() -> list[Path]:
     return sorted(
         path
         for path in SRC.iterdir()
-        if path.is_dir() and not path.name.startswith((".", "__"))
+        if path.is_dir() and path.name != "runnermeld_provider_base"
+        and not path.name.startswith((".", "__"))
     )
 
 
@@ -56,6 +59,12 @@ def find_domain_entrypoint(domain_dir: Path) -> Path:
 
 
 def registered_handlers(path: Path) -> set[str]:
+    if path == SRC / "provider_local/domain.py":
+        # Inspect the real SDK registration now that Local imports the library.
+        with patch.object(sys, "path", [str(SRC), *sys.path]):
+            from provider_local.domain import domain
+
+        return set(domain._handlers)
     text = path.read_text(encoding="utf-8")
     if path.suffix == ".py":
         tree = ast.parse(text, filename=str(path))

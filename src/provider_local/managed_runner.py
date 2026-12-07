@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from provider_store import fingerprint_payload
+from runnermeld_provider_base.store import fingerprint_payload
 from .runtime import HostRuntime, TERMINAL, VERSION, gitea_runner, parameters
 
 

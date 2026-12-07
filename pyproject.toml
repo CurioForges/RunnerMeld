@@ -30,4 +30,4 @@ Issues = "https://github.com/CurioForges/RunnerMeld/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["provider_*"]
+include = ["provider_*", "runnermeld_provider_base"]

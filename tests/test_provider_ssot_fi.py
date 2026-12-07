@@ -10,7 +10,7 @@ from provider_azure_pipelines.domain import AzurePipelinesComputeProvider
 from provider_circleci.domain import CircleCiComputeProvider
 from provider_cnb.domain import CnbComputeProvider
 from provider_local.domain import LocalComputeProvider
-from provider_store import StorageReadError, extract_rows_strict
+from runnermeld_provider_base.store import StorageReadError, extract_rows_strict
 
 
 class FaultyFakeSdk:

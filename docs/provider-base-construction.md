@@ -1,0 +1,45 @@
+# 统一 Provider 基础库：基线盘点与第一批迁移
+
+规范：[PR #3 正式构建方案](https://github.com/CurioForges/RunnerMeld/pull/3#issuecomment-7488291639)。
+行为基线：`90031fe17b780d4cd72ec11faf68920d290bfb62`；环境打包原型 `b056055` 是当前开发分支的前置提交，不是行为基线。
+
+## 基线输入、权威事实和迁移边界
+
+| 处理器 | Local 基线与失败语义 | 公共层 / 适配器 |
+| --- | --- | --- |
+| `get_config_schema` | 读取字段定义，不读真实配置值 | 公共入口，字段和约束由厂商提供 |
+| `get_config` | 从本域配置和规格投影，读取异常为 `storage_error` | 公共存储、脱敏；厂商特有字段投影 |
+| `set_config` | 合并 `values`，校验配置；活跃义务阻止更换 Runner 路径或重指向规格 | 统一存储与变更保护，厂商定义不可热切换的身份字段 |
+| `set_enabled` | 布尔开关，未知规格为 `not_found`；重算新容量，不等同释放已有资源 | 公共计算，适配器提供规格及供应事实 |
+| `create_resource` | `operation_id/client_ref/spec_id`；持久资源归属与预留，不注册 Runner；冲突、禁用、不支持或容量不足均不分配 | 公共准入和预写意图；适配器将预留绑定实际资源 |
+| `acquire_access` | `resource_id`；受管 Runner 不暴露接入；不存在/状态不合规分别拒绝 | 公共状态和受管限制，接入形式由适配器提供 |
+| `start_resource` | 核对原资源归属和生命周期契约；核对注册目标及宿主证据 | 公共授权和恢复；适配器部署并驱动宿主 |
+| `stop_resource` | 验证同一资源和请求身份；停止受理不是退出证据 | 公共操作意图；适配器负责原生停止通道和返回事实 |
+| `release_resource` | 要求 `operation_id/resource_id`；受管资源需要匹配契约和归属，退出证据与身份清理独立 | 公共退出门槛与关账；适配器核实实际释放、完成其资源侧清理 |
+| `reconcile` | 读取权威记录和事实，刷新规格与额度；不能把未知判成终态 | 公共重读和恢复；适配器返回外部事实 |
+
+`create/start/stop/release` 的受管请求按 SDK 信封的 `source_domain` 限制为 Cluster，不接受载荷自报身份。`runner_contract=1`、资源行与运行器/清理事实均保留。Local 的计算供给源于槽位及本域资源行；Azure、CircleCI、CNB 的供应观测、资源/构建 ID 和取消终态分别来自各自 API。现有云端控制不能证明原生 Runner 优雅退出，不视作 v1 受管实现。
+
+适配器接口草案只定义语义：供应观测、稳定资源预留/认领、宿主执行及观察、原生停止、资源释放及清理。先从 Local 操作链抽取这些事实进出点，再用异步适配测试验证；不凭空定下完整接口，不让适配器接管十个处理器或公共状态机。
+
+## 第一批实现与打包
+
+- 唯一源码在 `src/runnermeld_provider_base`。四家共用的存储和同伴连接实现原样迁入，没有启用新服务，也没有更改记录格式。三家云厂商仅改公共模块的 import，不改变它们的注册、业务或云调用行为。
+- Local 直接导入公共处理器装配；保留全部既有本地操作实现和受管授权。环境的 `runnermeld-base-v2` 执行定义也原样迁入；Local 用已安装或源代码包里的同一脚本执行准备。它仍能独立在宿主运行，不要求 SDK。
+- 原生 supervisor、公共生命周期、供给/准入与恢复归约尚未迁完。这一步不是完整发行，也不是云验收。Cluster、Kernel、SDK 和启动域清单不变。
+- 源码启动 `PYTHONPATH=src` 仍有效；`packages/provider-base` 提供独立 wheel 构建入口，通过临时目录打包唯一源码。主项目 wheel 过渡期包含同一个模块（不需要单独同装两个发行包）；分拆消费时再改为依赖独立发行包并取消主 wheel 内的模块。现有 Gitea CI 只针对私有 HTTP 依赖和客户端故障，不替代基础库的干净安装验证。
+
+```sh
+# 构建机预装 setuptools >=77 和 wheel；构建不下载依赖
+python packages/provider-base/build.py dist
+# 用现有 SDK 0.0.4 wheel 和基础库 wheel，在干净 Python 3.11+ 环境安装验证
+python -m pip install --no-index /path/to/atelier_sdk-0.0.4-py3-none-any.whl dist/runnermeld_provider_base-0.1.0.dev0-py3-none-any.whl
+python -m pip check
+python -m runnermeld_provider_base.runner_environment --help
+```
+
+## 当前验证范围
+
+- Windows x64，基线 24 个测试和 316 个子测试通过；第一批迁移后 28 个测试和 328 个子测试通过（Local、契约、环境、同伴连接及公共注册）。
+- 独立 wheel 已在隔离 venv 离线安装；SDK 固定为 0.0.4。公共存储、同伴连接和十个处理器注册入口可导入，宿主环境 CLI 可运行，`pip check` 无冲突。
+- 本轮环境缺少 CI 专用的 `atelier_provider_http` wheel，跨厂商 SSOT 测试未收集，不能计为通过。异步适配、Linux 实链与真实云验收单独记录。

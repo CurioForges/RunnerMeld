@@ -16,6 +16,9 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+from runnermeld_provider_base import runner_environment
+
+
 VERSION = 1
 TERMINAL = frozenset({"exited", "never_started"})
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -96,7 +99,7 @@ class HostRuntime:
 
     def spawn(self, os_name: str, arch: str) -> subprocess.Popen:
         preparation = subprocess.run(
-            [sys.executable, str(Path(__file__).with_name("runner_environment.py")), "prepare",
+            [sys.executable, str(Path(runner_environment.__file__).resolve()), "prepare",
              os_name, arch, str(self.work / "environment")],
             cwd=self.work, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=240, check=True, creationflags=FLAGS,

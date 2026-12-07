@@ -16,8 +16,8 @@ from typing import Any
 import uuid
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
-from provider_peer_link import create_provider_peer_link
-from provider_store import ProviderStore, StorageReadError
+from runnermeld_provider_base.peer_link import create_provider_peer_link
+from runnermeld_provider_base.store import ProviderStore, StorageReadError
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient
 from .state import (
