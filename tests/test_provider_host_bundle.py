@@ -14,12 +14,12 @@ from runnermeld_provider_base import host_bundle
 
 class HostBundleTests(unittest.TestCase):
     def test_verify_detects_wrong_target_and_changed_payload(self):
-        names = ["LICENSE", "runner_environment.py", "host_bundle.py", "runnermeld-local-supervisor"]
+        names = host_bundle.payload_files("linux")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in names:
                 (root / name).write_bytes(name.encode())
-            manifest = {"format": 1, "os": "linux", "arch": "x64",
+            manifest = {"format": 2, "os": "linux", "arch": "x64",
                         "sha256": {name: host_bundle.sha256(root / name) for name in names}}
             (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
             with patch.object(host_bundle, "host_target", return_value=("linux", "arm64")):
@@ -39,7 +39,7 @@ class HostBundleTests(unittest.TestCase):
             zip_path = root / "job.zip"
             dest = root / "installed"
             payload = {name: name.encode() for name in host_bundle.payload_files("linux")}
-            manifest = {"format": 1, "os": "linux", "arch": "x64",
+            manifest = {"format": 2, "os": "linux", "arch": "x64",
                         "sha256": {name: hashlib.sha256(data).hexdigest()
                                    for name, data in payload.items()}}
             with zipfile.ZipFile(zip_path, "w") as package:

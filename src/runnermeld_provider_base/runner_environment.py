@@ -14,7 +14,6 @@ import zipfile
 
 
 PROFILE = "runnermeld-base-v2"
-RUNNER_VERSION = "0.2.13"
 NODE_VERSION = "22.23.5"
 NODE_HASHES = {
     ("linux", "x64"): "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1",
@@ -213,32 +212,9 @@ def prepare(os_name, arch, work):
     return {"profile": PROFILE, "os": os_name, "arch": arch, "node": node, "npm": npm, "jq": jq, "pip": pip}
 
 
-def launch(os_name, arch, work):
-    labels = [label.strip() for label in os.environ["RM_LABELS"].split(",") if label.strip()]
-    if any(":" in label and label.split(":", 1)[1] != "host" for label in labels):
-        raise SystemExit("runner environment requires host executor labels")
-    labels = [label if ":" in label else f"{label}:host" for label in labels]
-    suffix = ".exe" if os_name == "windows" else ""
-    runner = work / ("act_runner" + suffix)
-    release_os = "darwin" if os_name == "macos" else os_name
-    release_arch = "amd64" if arch == "x64" else arch
-    release = f"act_runner-{RUNNER_VERSION}-{release_os}-{release_arch}{suffix}"
-    download(f"https://dl.gitea.com/gitea-runner/{RUNNER_VERSION}/{release}", runner)
-    runner.chmod(0o755)
-    registration = subprocess.run(
-        [str(runner), "register", "--no-interactive", "--instance", os.environ["RM_ENDPOINT"],
-         "--token", os.environ.pop("RM_TOKEN"), "--name", os.environ["RM_INSTANCE_NAME"],
-         "--labels", ",".join(labels), "--ephemeral"],
-        cwd=work,
-    )
-    if registration.returncode:
-        sys.exit(registration.returncode)
-    subprocess.run([str(runner), "daemon"], cwd=work, check=True)
-
-
 def main():
     cli = argparse.ArgumentParser()
-    cli.add_argument("mode", choices=["prepare", "bootstrap", "build"])
+    cli.add_argument("mode", choices=["prepare", "build"])
     cli.add_argument("os")
     cli.add_argument("arch")
     cli.add_argument("work", type=Path)
@@ -250,16 +226,10 @@ def main():
             print(json.dumps(build_bundle(args.os, args.arch, work)), flush=True)
             return
         evidence = prepare(args.os, args.arch, work)
-        if args.mode == "prepare":
-            print(json.dumps({"path": os.environ["PATH"], "pythonpath": os.environ.get("PYTHONPATH"), **evidence}),
+        print(json.dumps({"path": os.environ["PATH"], "pythonpath": os.environ.get("PYTHONPATH"), **evidence}),
                   flush=True)
-        else:
-            print(json.dumps(evidence), flush=True)
     except (RuntimeError, OSError, subprocess.CalledProcessError, ValueError) as error:
         cli.exit(1, f"{PROFILE} {args.mode} failed: {error}\n")
-    if args.mode == "bootstrap":
-        os.environ["RUNNERMELD_ENVIRONMENT"] = PROFILE
-        launch(args.os, args.arch, work)
 
 
 if __name__ == "__main__":

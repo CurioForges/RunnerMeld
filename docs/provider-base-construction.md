@@ -80,3 +80,17 @@ Local 继续通过现有 `runner_supervisor` 配置引用解压后的 helper；�
 | --- | --- |
 | Windows x64 | 06e5528f3b0d2e93adc0ec235f96aa76f8596d3002312baa710ec5eb377ab8ce |
 | Linux x64 | 463c75fbd22a5cf4f31b6d6493edcccf3c5ec9aa6ba2571558f31ba73e58fbf0 |
+
+
+## PR #3 收尾：统一投影与宿主入口
+
+- 新分配仅接受 `healthy`。`soft_limit`、`hard_limit`、`blocked` 或不完整事实均拒绝；软限本身不发停止指令，也不改变已持有资源的退出和释放。
+- `SupplyFacts` 是同一投影的输入。同步适配器提供本机关联事实，异步适配器通过 `fetch_supply(config, specs)` 在启动与显式 reconcile 时采集真实供应快照（额度可信度、规格容量/阶段与共享池外部占用）。外部 I/O 不占配置/准入锁；配置/规格变更使旧请求结果失效；适配器用 `AdapterUnavailable` 表示缺少权威结果，共同投影阻断新增但保留已有资源账。无语义变化不重新发布、不唤醒 Cluster。
+- 供应与执行仍是同一套处理器。可在 create 持久化 `creating` 逻辑预留并计入占用（Local 的权威本机槽位仍是 `ready`）；有确切运行证据才把逻辑预留标为 `ready`。stop/release 都不经新资源准入。
+- `host_runtime.py` 统一生成原生配置，注册实例级 ephemeral Runner、验证精确身份、复用 v2 工具准备/环境继承并通过原生 supervisor 启停。Local 只映射资源工作目录、可信本机工具路径和执行通道。原 `runner_environment.py bootstrap` 独立下载/注册/启动路径无仓库运行方，已移除；`prepare` 和 `build` 保留。
+- 独立宿主 ZIP 清单格式 2 包含 `host_runtime.py`、`runner.py`、`runner_environment.py`、`host_bundle.py` 与原生 supervisor；一并锁定目标平台、act_runner 参考版本（0.2.13）及文件 SHA-256。独立入口只用标准库；`register` / `spawn` 要求可信摘要与匹配版本，`register` 的目标与令牌通过私有 stdin JSON 送入（不要写入公开参数或日志）。Local 仍支持明确配置可信 Runner 路径。ZIP 不含 Runner 二进制或云凭据；宿主环境仍是 `runnermeld-base-v2`。
+
+```sh
+python -I /path/to/verified/host_runtime.py --help
+python -I /path/to/verified/host_runtime.py --work /path/to/work --witness /path/to/control inspect
+```

@@ -15,18 +15,16 @@ SPEC.loader.exec_module(env)
 
 
 class RunnerEnvironmentTests(TestCase):
-    def test_wrong_arch_exits_before_registering(self):
+    def test_wrong_arch_cannot_prepare(self):
         with (
             TemporaryDirectory() as work,
-            patch.object(sys, "argv", [str(SOURCE), "bootstrap", "linux", "arm64", work]),
+            patch.object(sys, "argv", [str(SOURCE), "prepare", "linux", "arm64", work]),
             patch.object(env.platform, "system", return_value="Linux"),
             patch.object(env.platform, "machine", return_value="x86_64"),
-            patch.object(env, "launch") as launch,
         ):
             with self.assertRaises(SystemExit) as failure:
                 env.main()
             self.assertEqual(failure.exception.code, 1)
-            launch.assert_not_called()
 
     def test_satisfied_profile_skips_download(self):
         with (

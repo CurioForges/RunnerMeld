@@ -82,7 +82,9 @@ class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
                 cfg = module.default_config()
                 resource = {"resource_id": "unconfirmed", "spec_id": sid, "state": "uncertain"}
                 if module is local:
-                    meta, _ = module.recompute_spec_admission(cfg, specs, {"unconfirmed": resource})
+                    rows = {"unconfirmed": resource}
+                    meta, _ = module.local_supply_facts(cfg, specs, rows).project(
+                        cfg, specs, rows, module.PROVIDER_ID)
                 else:
                     meta = module.recompute_spec_admission(cfg, module.default_quota(), specs, {"unconfirmed": resource})
                 self.assertEqual(specs[sid]["active_count"], 1)

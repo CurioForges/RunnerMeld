@@ -35,13 +35,13 @@ def supervisor_filename(os_name):
 
 
 def payload_files(os_name):
-    return {"LICENSE", "runner_environment.py", "host_bundle.py", supervisor_filename(os_name)}
+    return {"LICENSE", "runner_environment.py", "host_bundle.py", "host_runtime.py", "runner.py", supervisor_filename(os_name)}
 
 
 def verify(directory: Path) -> dict:
     os_name, arch = host_target()
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("format") != 1 or (manifest.get("os"), manifest.get("arch")) != (os_name, arch):
+    if manifest.get("format") != 2 or (manifest.get("os"), manifest.get("arch")) != (os_name, arch):
         raise ValueError("host artifact manifest format or target does not match")
     expected = payload_files(os_name)
     files = manifest.get("sha256")

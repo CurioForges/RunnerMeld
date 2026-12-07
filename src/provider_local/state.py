@@ -15,7 +15,7 @@ from pathlib import Path
 from copy import deepcopy
 from typing import Any
 
-from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, project_supply, utc_now
+from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts, utc_now
 
 
 PROVIDER_ID = "provider_local"
@@ -220,11 +220,11 @@ def validate_config_update(
     return next_cfg, spec_updates
 
 
-def recompute_spec_admission(
+def local_supply_facts(
     cfg: dict[str, Any],
     specs: dict[str, dict[str, Any]],
     resources: dict[str, dict[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> SupplyFacts:
     host_os, host_arch, _ = detect_local_platform()
     managed_ready = host_os in {"windows", "linux"} and all(
         bool(cfg.get(key)) and Path(cfg[key]).is_absolute() and Path(cfg[key]).is_file()
@@ -239,14 +239,13 @@ def recompute_spec_admission(
         else:
             capabilities.pop("runner_lifecycle_version", None)
 
-    meta = project_supply(
-        cfg, specs, resources, provider_id=PROVIDER_ID,
-        pools=[{"pool_id": "local-slots", "name": "本机共享并发槽",
-                "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": specs.keys()}],
+    return SupplyFacts(
+        quota=build_local_quota(specs, resources),
+        pools=({"pool_id": "local-slots", "name": "本机共享并发槽",
+                "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": tuple(specs)},),
         stages={sid: ("healthy", None) for sid in specs},
         status_reasons={"disabled": "本机算力池开关已关闭", "degraded": "所有节点规格均已停用"},
     )
-    return meta, build_local_quota(specs, resources)
 
 
 def format_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:

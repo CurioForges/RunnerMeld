@@ -23,11 +23,11 @@ class SupplyProjectionTests(unittest.TestCase):
             cfg, specs, resources, provider_id="provider_fixture",
             pools=[{"pool_id": "shared", "name": "Shared", "spec_ids": ["known", "unknown", "removed"],
                     "externally_active": 1, "limit": 3}],
-            stages={"known": ("soft_limit", "budget_low")}, status_reasons={},
+            stages={"known": ("healthy", None)}, status_reasons={},
         )
         self.assertEqual(meta["status"], "ready")
         self.assertEqual(specs["known"]["active_count"], 2)
-        self.assertEqual(specs["known"]["allocatable_reason"], "budget_low")
+        self.assertTrue(specs["known"]["allocatable"])
         self.assertFalse(specs["unknown"]["allocatable"])
         self.assertEqual(specs["unknown"]["allocatable_reason"], "supply_unknown")
         self.assertEqual(meta["shared_pools"], [

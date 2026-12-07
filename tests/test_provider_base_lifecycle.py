@@ -191,7 +191,7 @@ class AsyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
             artifact = root / "handoff.zip"
             platform, arch = host_bundle.host_target()
             files = {name: name.encode() for name in host_bundle.payload_files(platform)}
-            manifest = {"format": 1, "os": platform, "arch": arch, "sha256": {
+            manifest = {"format": 2, "os": platform, "arch": arch, "sha256": {
                 name: hashlib.sha256(data).hexdigest() for name, data in files.items()
             }}
             with ZipFile(artifact, "w") as bundle:

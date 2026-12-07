@@ -519,7 +519,7 @@ from provider_local import domain as local
 
 if Path("slow-preparation").exists():
     import time
-    from provider_local.runtime import HostRuntime
+    from runnermeld_provider_base.host_runtime import HostRuntime
     real_spawn = HostRuntime.spawn
     spawned = 0
     def slow_spawn(self, *args):

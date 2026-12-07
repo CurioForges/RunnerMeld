@@ -10,8 +10,8 @@ from typing import Any
 from atelier_sdk import DomainExecutionFailed
 
 from .admission import AdmissionDenied
-from .lifecycle import ManagedError, ManagedRunner, VERSION
-from .publication import publish_changed, utc_now, without_time
+from .lifecycle import AdapterUnavailable, ManagedError, ManagedRunner, VERSION
+from .publication import SupplyFacts, publish_changed, unknown_supply, utc_now, without_time
 from .reservation import reserve_resource
 from .peer_link import create_provider_peer_link
 from .store import ProviderStore, StorageReadError, extract_rows_strict
@@ -40,8 +40,8 @@ class ProviderDomain:
     """Common in-process configuration and domain bootstrap for migrated Providers."""
 
     def __init__(self, sdk, provider_id, *, default_config, default_specs, settings_schema,
-                 validate_config, apply_spec_updates, format_config, project,
-                 runtime_adapter, allocate_identity, legacy_access=None):
+                 validate_config, apply_spec_updates, format_config, runtime_adapter, allocate_identity,
+                 supply_facts=None, legacy_access=None, fetch_supply=None):
         self.sdk = sdk
         self.store = ProviderStore(sdk, provider_id)
         self.peer_link = create_provider_peer_link(sdk, provider_id, settings_schema)
@@ -51,7 +51,13 @@ class ProviderDomain:
         self.validate_config = validate_config
         self.apply_spec_updates = apply_spec_updates
         self.format_config = format_config
-        self.project = project
+        if (supply_facts is None) == (fetch_supply is None):
+            raise ValueError("specify one supply fact source")
+        self.supply_facts = supply_facts or (lambda _cfg, _specs, _rows: self._supply)
+        self.fetch_supply = fetch_supply
+        self._supply = unknown_supply()
+        self._supply_generation = 0
+        self._supply_refresh = asyncio.Lock()
         self.managed = ManagedRunner(self.store, runtime_adapter)
         self.allocate_identity = allocate_identity
         self.legacy_access = legacy_access
@@ -61,7 +67,7 @@ class ProviderDomain:
 
     async def start_domain(self, *background) -> None:
         await self.bootstrap()
-        for task in (*background, self.register_settings_with_ui):
+        for task in (self.observe_managed, *background, self.register_settings_with_ui):
             self._spawn(task())
 
     async def close_domain(self) -> None:
@@ -103,7 +109,33 @@ class ProviderDomain:
             fail("conflict", f"operation_id '{op_id}' 已被用于不同的操作或参数载荷")
         return None
 
+    def project(self, config, specs, resources):
+        snapshot = self.supply_facts(config, specs, resources)
+        return snapshot.project(config, specs, resources, self.store.provider_id)
+
+    def _invalidate_supply_locked(self):
+        if self.fetch_supply is not None:
+            self._supply_generation += 1
+            self._supply = unknown_supply()
+
+    async def _refresh_supply(self) -> None:
+        if self.fetch_supply is None:
+            return
+        # Serialize refreshes without holding the lock for admission/settings.
+        async with self._supply_refresh:
+            async with self.lock:
+                config, specs, _ = await self._load_state_locked()
+                generation = self._supply_generation
+            try:
+                facts = await self.fetch_supply(config, specs)
+            except AdapterUnavailable:
+                facts = unknown_supply()
+            async with self.lock:
+                if generation == self._supply_generation:
+                    self._supply = facts if isinstance(facts, SupplyFacts) else unknown_supply()
+
     async def bootstrap(self) -> None:
+        await self._refresh_supply()
         async with self.lock:
             config, has_cfg = await self.store.load_config(self.default_config)
             specs, _ = await self.store.load_specs(self.default_specs)
@@ -164,12 +196,21 @@ class ProviderDomain:
             except ValueError as exc:
                 fail("invalid_request", str(exc))
 
+            saved_specs = deepcopy(specs)
             removed_ids = self.apply_spec_updates(config, next_cfg, specs, resources, spec_updates)
-
+            settings_changed = next_cfg != config or (
+                {sid: without_time(row) for sid, row in saved_specs.items()} !=
+                {sid: without_time(row) for sid, row in specs.items()}
+            )
+            if settings_changed:
+                self._invalidate_supply_locked()
             meta, quota = self.project(next_cfg, specs, resources)
-            for sid in removed_ids:
-                await self.sdk.storage_delete(record_id=f"spec:{sid}")
-            await self.store.publish_supply(config=next_cfg, meta=meta, quota=quota, specs=specs)
+            if settings_changed:
+                for sid in removed_ids:
+                    await self.sdk.storage_delete(record_id=f"spec:{sid}")
+                await self.store.publish_supply(config=next_cfg, meta=meta, quota=quota, specs=specs)
+            else:
+                settings_changed = await publish_changed(self.store, saved_specs, specs, (meta, quota))
             result = {
                 "updated": True,
                 "provider_status": meta["status"],
@@ -177,7 +218,8 @@ class ProviderDomain:
             }
             await self.store.record_op_dedup(op_id, "set_config", data, result)
 
-        await self._notify_changed("spec", "state")
+        if settings_changed:
+            await self._notify_changed("spec", "state")
         return result
 
     async def set_enabled(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -192,17 +234,23 @@ class ProviderDomain:
             if cached is not None:
                 return cached
             config, specs, resources = await self._load_state_locked()
+            saved_specs = deepcopy(specs)
             if spec_id is not None:
                 sid = str(spec_id)
                 if sid not in specs:
                     fail("not_found", f"未知算力规格 '{sid}'")
+                changed = specs[sid].get("enabled", True) != enabled
                 specs[sid]["enabled"] = enabled
                 write_cfg = None
             else:
+                changed = config.get("enabled", True) != enabled
                 config["enabled"] = enabled
                 write_cfg = config
             meta, quota = self.project(config, specs, resources)
-            await self.store.publish_supply(config=write_cfg, meta=meta, quota=quota, specs=specs)
+            if changed:
+                await self.store.publish_supply(config=write_cfg, meta=meta, quota=quota, specs=specs)
+            else:
+                changed = await publish_changed(self.store, saved_specs, specs, (meta, quota))
             result = {
                 "provider_id": self.store.provider_id,
                 "spec_id": spec_id,
@@ -211,7 +259,8 @@ class ProviderDomain:
             }
             await self.store.record_op_dedup(op_id, "set_enabled", data, result)
 
-        await self._notify_changed("spec", f"spec:{spec_id}" if spec_id else "state")
+        if changed:
+            await self._notify_changed("spec", f"spec:{spec_id}" if spec_id else "state")
         return result
 
     async def create_resource(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -292,6 +341,7 @@ class ProviderDomain:
                     output = await self.managed.stop(data, res, cfg)
                 else:
                     output = await self.managed.release(data, res, cfg)
+                if action == "release" or output["state"] != before[0]:
                     async with self.lock:
                         supply_changed = await self._publish_runtime_supply_locked()
             except StorageReadError as exc:
@@ -312,29 +362,43 @@ class ProviderDomain:
             return await self._managed_operation("stop", data)
         fail("invalid_request", "stop_resource requires a managed Runner allocation")
 
+    async def _observe_managed_once(self, *, recover=False) -> list[str]:
+        changed = []
+        resources = {}
+        for state in ("ready", "creating", "starting"):
+            rows = await self.sdk.storage_query(category="resource",
+                filter={"runner_contract": VERSION, "state": state}, limit=2**32-1)
+            for resource in extract_rows_strict(rows, f"{self.store.provider_id} managed observation",
+                                               require_complete=True):
+                if resource.get("runner_contract") == VERSION and resource.get("state") == state:
+                    resources[resource["resource_id"]] = resource
+        for rid in resources:
+            lock = self._runtime_lock(rid)
+            if lock.locked():
+                continue
+            async with lock:
+                async with self.lock:
+                    cfg, _ = await self.store.load_config(self.default_config)
+                    current = await self.store.load_resource(rid)
+                if current is None:
+                    continue
+                prior_state = current["state"]
+                if await self.managed.observe(current, cfg, recover=recover):
+                    if current["state"] != prior_state:
+                        async with self.lock:
+                            await self._publish_runtime_supply_locked()
+                    changed.append(rid)
+        for rid in changed:
+            await self._notify_changed("resource", f"res:{rid}")
+        return changed
+
     async def observe_managed(self) -> None:
         recovery = True
         while True:
-            changed: list[str] = []
+            changed = []
             try:
-                rows = await self.sdk.storage_query(category="resource",
-                    filter={"runner_contract": VERSION, "state":"ready"}, limit=2**32-1)
-                for resource in extract_rows_strict(rows, f"{self.store.provider_id} managed runtime observation", require_complete=True):
-                    rid = resource["resource_id"]
-                    lock = self._runtime_lock(rid)
-                    if lock.locked():
-                        # In-flight work owns this resource. Other observations
-                        # should not queue behind its host or network I/O.
-                        continue
-                    async with lock:
-                        async with self.lock:
-                            cfg, _ = await self.store.load_config(self.default_config)
-                            current = await self.store.load_resource(rid)
-                        if current and await self.managed.observe(current, cfg, recover=recovery):
-                            changed.append(rid)
+                changed = await self._observe_managed_once(recover=recovery)
                 recovery = False
-                for rid in changed:
-                    await self._notify_changed("resource", f"res:{rid}")
             except (StorageReadError, DomainExecutionFailed):
                 pass
             await asyncio.sleep(1 if changed else 3)
@@ -378,10 +442,16 @@ class ProviderDomain:
         return result
 
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
+        await self._refresh_supply()
+        try:
+            await self._observe_managed_once()
+        except StorageReadError as exc:
+            fail("storage_error", str(exc), retryable=True)
         async with self.lock:
             config, specs, resources = await self._load_state_locked()
+            saved_specs = deepcopy(specs)
             meta, quota = self.project(config, specs, resources)
-            await self.store.publish_supply(config=None, meta=meta, quota=quota, specs=specs)
+            changed = await publish_changed(self.store, saved_specs, specs, (meta, quota))
             out = {
                 "provider_id": self.store.provider_id,
                 "reconciled": True,
@@ -389,5 +459,6 @@ class ProviderDomain:
                 "specs_count": len(specs),
                 "observed_at": quota["observed_at"],
             }
-        await self._notify_changed("quota", "current")
+        if changed:
+            await self._notify_changed("quota", "current")
         return out

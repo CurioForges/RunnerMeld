@@ -2,10 +2,18 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 
 from .admission import AdmissionDenied, require_capacity
 from .lifecycle import VERSION, result as managed_result
 from .publication import ACTIVE_RESOURCE_STATES, publish_changed, utc_now
+
+
+@dataclass(frozen=True)
+class ReservationIdentity:
+    resource_id: str
+    instance_ref: str
+    state: str = "ready"
 
 
 async def reserve_resource(data, store, load_state, project, allocate_identity) -> tuple[dict, str | None]:
@@ -61,7 +69,10 @@ async def reserve_resource(data, store, load_state, project, allocate_identity) 
         raise AdmissionDenied("not_supported", "Managed Runner unavailable for this specification")
     require_capacity(config, spec, meta)
 
-    rid, instance_ref = allocate_identity(spec)
+    identity = allocate_identity(spec)
+    rid = identity.resource_id
+    if identity.state not in {"ready", "creating"} or (version is None and identity.state != "ready"):
+        raise AdmissionDenied("invalid_request", "Invalid resource reservation state")
     if not rid or rid in resources:
         raise AdmissionDenied("conflict", "Provider resource identity already exists")
     now = utc_now()
@@ -70,9 +81,9 @@ async def reserve_resource(data, store, load_state, project, allocate_identity) 
         "provider_id": store.provider_id,
         "spec_id": spec_id,
         "lifecycle_mode": "ephemeral",
-        "state": "ready",
+        "state": identity.state,
         "client_ref": client_ref,
-        "provider_instance_ref": instance_ref,
+        "provider_instance_ref": identity.instance_ref,
         "created_at": now,
         "updated_at": now,
         "last_error": None,

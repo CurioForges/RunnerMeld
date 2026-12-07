@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 
+def admits_new(stage: object) -> bool:
+    return stage == "healthy"
+
+
 class AdmissionDenied(Exception):
     def __init__(self, code: str, message: str, *, retryable: bool = False, details: dict | None = None):
         super().__init__(message)
@@ -15,7 +19,7 @@ def require_capacity(config: dict, spec: dict, meta: dict) -> None:
     spec_id = spec["spec_id"]
     if not config.get("enabled", True) or not spec.get("enabled", True):
         raise AdmissionDenied("disabled", f"本机算力池或规格 '{spec_id}' 已停用")
-    if spec.get("allocatable") is not True or spec.get("supply_stage") not in {"healthy", "soft_limit"}:
+    if spec.get("allocatable") is not True or not admits_new(spec.get("supply_stage")):
         raise AdmissionDenied(
             "capacity_unavailable", "Provider supply is blocked or unverified", retryable=True,
             details={"reason": spec.get("allocatable_reason")},

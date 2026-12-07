@@ -1,0 +1,272 @@
+"""Full non-local Provider through the ten actual registered handlers."""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+import unittest
+
+from atelier_sdk import DomainExecutionFailed
+from runnermeld_provider_base.domain import ProviderDomain
+from runnermeld_provider_base.handlers import register_handlers
+from runnermeld_provider_base.lifecycle import AdapterUnavailable, RunnerFact
+from runnermeld_provider_base.publication import SupplyFacts, utc_now
+from runnermeld_provider_base.reservation import ReservationIdentity
+from test_provider_local import FakeSdk
+
+
+class Wire(FakeSdk):
+    def __init__(self):
+        super().__init__()
+        self.handlers = {}
+
+    def handler(self, name):
+        def bind(callback):
+            self.handlers[name] = callback
+        return bind
+
+    async def call(self, name, data=None, *, source="cluster"):
+        return await self.handlers[name](SimpleNamespace(data=data or {}, source_domain=source))
+
+
+class External:
+    """Simulated vendor control plane, independent from the Provider's storage."""
+    def __init__(self, check_intent):
+        self.check_intent = check_intent
+        self.external_occupancy = 0
+        self.capacity = 2
+        self.stage = "healthy"
+        self.unreachable = False
+        self.registration_visible = False
+        self.runner_exists = True
+        self.state = "unknown"
+        self.external_lease = False
+        self.launches = []
+        self.registrations = []
+        self.stops = []
+        self.releases = []
+        self.supply_gate = None
+        self.fetch_entered = asyncio.Event()
+
+    async def fetch_supply(self, config, specs):
+        self.fetch_entered.set()
+        if self.supply_gate is not None:
+            await self.supply_gate.wait()
+        else:
+            await asyncio.sleep(0)
+        if self.unreachable:
+            raise AdapterUnavailable()
+        return SupplyFacts(
+            {"status": "authoritative", "dimensions": [], "observed_at": utc_now()},
+            ({"pool_id": "vendor", "name": "Vendor", "limit": 2,
+              "externally_active": self.external_occupancy, "spec_ids": tuple(specs)},),
+            {sid: (self.stage, None) for sid in specs},
+            {sid: self.capacity for sid in specs},
+        )
+
+    def open_resource(self, cfg, resource):
+        assert resource["resource_id"] == "ext-1"
+        return self
+
+    async def register(self, target, token, operation_id):
+        await self.check_intent("start", operation_id)
+        self.registrations.append(operation_id)
+        raise AdapterUnavailable("registration accepted, reply not delivered")
+
+    async def identity(self, target):
+        await asyncio.sleep(0)
+        return 73 if self.registration_visible else None
+
+    async def prepare_launch(self):
+        await asyncio.sleep(0)
+
+    async def launch(self, spec, operation_id):
+        await self.check_intent("start", operation_id)
+        self.launches.append(operation_id)
+        self.external_lease = True
+        self.state = "running"
+        raise AdapterUnavailable("launch accepted, reply not delivered")
+
+    async def inspect(self):
+        await asyncio.sleep(0)
+        return RunnerFact(self.state)
+
+    async def fence_launch(self):
+        return False
+
+    async def request_stop(self, mode, operation_id):
+        await self.check_intent("stop", operation_id)
+        self.stops.append((mode, operation_id))
+        self.state = "stopping"
+        raise AdapterUnavailable("stop accepted, reply not delivered")
+
+    async def release_compute(self, cfg, resource, operation_id):
+        await self.check_intent("release", operation_id)
+        self.releases.append(operation_id)
+        if self.external_lease:
+            self.external_lease = False
+            raise AdapterUnavailable("release accepted, reply not delivered")
+        return True
+
+    async def lookup_runner(self, target, admin, rid):
+        assert rid == 73
+        return {"busy": False, "status": "offline"} if self.runner_exists else None
+
+    async def delete_runner(self, target, admin, rid):
+        assert rid == 73
+        self.runner_exists = False
+
+    async def finish_identity_cleanup(self):
+        pass
+
+
+class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.wire = Wire()
+
+        async def check_intent(action, op_id):
+            row = await self.provider.store.load_resource("ext-1")
+            self.assertEqual(row["runner_runtime"]["operations"][action]["id"], op_id)
+
+        self.external = External(check_intent)
+        await self.restart()
+
+    async def restart(self):
+        api = self.external
+        self.provider = ProviderDomain(
+            self.wire, "provider_async_fixture",
+            default_config=lambda: {"enabled": True, "display_name": "Remote"},
+            default_specs=lambda: {"sku": {"spec_id": "sku", "enabled": True, "os": "linux",
+                                           "arch": "x64", "capacity": 2,
+                                           "capabilities": {"runner_lifecycle_version": 1}}},
+            settings_schema=lambda: {"title": "Remote"},
+            validate_config=lambda cfg, values: ({**cfg, **values}, None),
+            apply_spec_updates=lambda *_: [],
+            format_config=lambda cfg, specs: {"values": cfg},
+            fetch_supply=api.fetch_supply, runtime_adapter=api,
+            allocate_identity=lambda spec: ReservationIdentity("ext-1", "logical:1", "creating"),
+        )
+        register_handlers(self.wire, self.provider)
+        await self.provider.bootstrap()
+
+    async def rejected(self, action, payload, code, **kwargs):
+        with self.assertRaises(DomainExecutionFailed) as caught:
+            await self.wire.call(action, payload, **kwargs)
+        info = caught.exception.payload["error"]
+        self.assertEqual(info["code"], code)
+        return info
+
+    def spec(self):
+        return self.wire.store["spec:sku"]["data"]
+
+    async def test_wire_contract_and_recovery_without_host_files(self):
+        w, api = self.wire, self.external
+        self.assertEqual(set(w.handlers), {
+            "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
+            "acquire_access", "start_resource", "stop_resource", "release_resource", "reconcile",
+        })
+        self.assertEqual(await w.call("get_config_schema"), {"title": "Remote"})
+        self.assertEqual((await w.call("get_config"))["values"]["display_name"], "Remote")
+        await w.call("set_config", {"values": {"display_name": "Changed"}})
+        self.assertEqual((await w.call("get_config"))["values"]["display_name"], "Changed")
+        self.assertFalse(self.spec()["allocatable"])
+        await w.call("reconcile")
+
+        c = {"spec_id": "sku", "client_ref": "first", "runner_contract": 1, "operation_id": "create"}
+        await self.rejected("create_resource", c, "unauthorized", source="web")
+        await w.call("set_enabled", {"enabled": False, "spec_id": "sku"})
+        await self.rejected("create_resource", c, "disabled")
+        await w.call("set_enabled", {"enabled": True, "spec_id": "sku"})
+        for stage in ("soft_limit", "hard_limit", "blocked", "unknown"):
+            api.stage = stage
+            await w.call("reconcile")
+            self.assertFalse(self.spec()["allocatable"])
+            await self.rejected("create_resource", c, "capacity_unavailable")
+            self.assertFalse(await self.provider.store.load_resources())
+            self.assertEqual(api.registrations + api.launches + api.releases, [])
+        api.stage = "healthy"
+        api.capacity = 4
+        api.external_occupancy = 2
+        await w.call("reconcile")
+        self.assertEqual(self.spec()["capacity"], 4)
+        error = await self.rejected("create_resource", c, "capacity_unavailable")
+        self.assertEqual(error["details"]["occupied"], 2)
+        api.external_occupancy = 1
+        await w.call("reconcile")
+        reserve = await w.call("create_resource", c)
+        self.assertEqual(reserve["state"], "creating")
+        self.assertFalse(api.external_lease)
+        self.assertEqual(self.spec()["active_count"], 1)
+        self.assertEqual(w.store["state"]["data"]["shared_pools"][0]["reserved"], 1)
+        self.assertEqual((await w.call("create_resource", c))["resource_id"], reserve["resource_id"])
+        await self.rejected("acquire_access", {"resource_id": reserve["resource_id"]}, "not_supported")
+        common = {"client_ref": c["client_ref"], "resource_id": reserve["resource_id"], "runner_contract": 1}
+        start = {**common, "operation_id": "start", "registration_token": "registration-secret",
+                 "admin_api_token": "admin-secret", "runner": {"url": "https://git.example",
+                 "labels": ["test"], "name": "one", "mode": "ephemeral"}}
+        pending = await w.call("start_resource", start)
+        self.assertEqual(pending["runner_runtime"]["phase"], "registration_unknown")
+        await self.restart()
+        api.registration_visible = True
+        ready = await w.call("start_resource", start)
+        self.assertEqual((ready["state"], ready["runner_runtime"]["phase"]), ("ready", "running"))
+        self.assertTrue(api.external_lease)
+        self.assertEqual(api.registrations, ["start"])
+        self.assertEqual(api.launches, ["start"])
+        self.assertNotIn("registration-secret", repr(w.store))
+        self.assertNotIn("admin-secret", repr(w.store))
+
+        # A soft limit and then an unavailable quota endpoint do not touch an
+        # active resource. Both reject new capacity without hiding obligations.
+        api.stage = "soft_limit"
+        await w.call("reconcile")
+        other = {**c, "client_ref": "another", "operation_id": "another-create"}
+        await self.rejected("create_resource", other, "capacity_unavailable")
+        self.assertEqual(api.stops, [])
+        await w.call("stop_resource", {**common, "operation_id": "stop", "mode": "graceful"})
+        self.assertEqual(api.stops, [("graceful", "stop")])
+        api.unreachable = True
+        await w.call("reconcile")
+        count = len(w.notifications)
+        await w.call("reconcile")
+        self.assertEqual(len(w.notifications), count)
+        self.assertFalse(self.spec()["allocatable"])
+        self.assertEqual(self.spec()["active_count"], 1)
+        await self.rejected("create_resource", other, "capacity_unavailable")
+        release = {**common, "operation_id": "release", "admin_api_token": "admin-secret"}
+        self.assertEqual((await w.call("release_resource", release))["state"], "ready")
+        self.assertEqual(api.releases, [])
+        api.state = "exited"
+        await w.call("reconcile")
+        self.assertEqual((await self.provider.store.load_resource("ext-1"))["runner_runtime"]["phase"], "exited")
+        self.assertEqual((await w.call("release_resource", release))["state"], "ready")
+        self.assertEqual(self.spec()["active_count"], 1)
+        await self.restart()
+        closed = await w.call("release_resource", release)
+        self.assertEqual((closed["state"], closed["runner_runtime"]["cleanup"]), ("released", "complete"))
+        self.assertEqual(api.releases, ["release", "release"])
+        self.assertFalse(api.runner_exists)
+        self.assertEqual(self.spec()["active_count"], 0)
+
+    async def test_slow_supply_does_not_hold_domain_lock_or_publish_obsolete_config(self):
+        w, api = self.wire, self.external
+        api.fetch_entered.clear()
+        api.capacity = 99
+        api.supply_gate = asyncio.Event()
+        task = asyncio.create_task(w.call("reconcile"))
+        try:
+            await asyncio.wait_for(api.fetch_entered.wait(), 1)
+            await asyncio.wait_for(w.call("get_config"), 1)
+            await asyncio.wait_for(w.call("set_config", {"values": {"display_name": "New"}}), 1)
+            self.assertFalse(self.spec()["allocatable"])
+        finally:
+            api.supply_gate.set()
+            await task
+        self.assertEqual(w.store["state"]["data"]["display_name"], "New")
+        self.assertFalse(self.spec()["allocatable"])
+        self.assertNotEqual(self.spec()["capacity"], 99)
+        await w.call("reconcile")
+        self.assertEqual(self.spec()["capacity"], 99)
+        self.assertTrue(self.spec()["allocatable"])
+        previous = len(w.notifications)
+        await w.call("reconcile")
+        self.assertEqual(len(w.notifications), previous)

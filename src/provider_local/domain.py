@@ -23,7 +23,7 @@ from .state import (
     default_config,
     default_specs,
     format_config,
-    recompute_spec_admission,
+    local_supply_facts,
     validate_config_update,
 )
 
@@ -37,7 +37,7 @@ class LocalComputeProvider(ProviderDomain):
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
-            apply_spec_updates=apply_spec_updates, format_config=format_config, project=recompute_spec_admission,
+            apply_spec_updates=apply_spec_updates, format_config=format_config, supply_facts=local_supply_facts,
             runtime_adapter=LocalRunnerAdapter(), allocate_identity=reservation_identity,
             legacy_access=legacy_access_descriptor,
         )
@@ -49,7 +49,7 @@ register_handlers(domain, provider)
 
 
 async def _on_start() -> None:
-    await provider.start_domain(provider.observe_managed)
+    await provider.start_domain()
 
 
 _on_close = provider.close_domain

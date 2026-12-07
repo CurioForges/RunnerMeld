@@ -91,7 +91,8 @@ def match_operation(data: dict, res: dict, action: str, body: dict) -> bool:
     return True
 
 
-async def refresh(runtime: dict, resource: RuntimeResource, *, fence: bool = False) -> None:
+async def refresh(res: dict, resource: RuntimeResource, *, fence: bool = False) -> None:
+    runtime = res["runner_runtime"]
     if runtime["phase"] in TERMINAL | PRE_LAUNCH:
         return
     fact = await resource.inspect()
@@ -106,6 +107,8 @@ async def refresh(runtime: dict, resource: RuntimeResource, *, fence: bool = Fal
             runtime["diagnostic"] = fact.diagnostic
     elif fact.phase == "running" and runtime["phase"] != "stopping":
         runtime["phase"] = "running"
+        if res["state"] in {"creating", "starting"}:
+            res["state"] = "ready"
         runtime.pop("diagnostic", None)
     elif fact.phase == "unknown":
         runtime["diagnostic"] = "runner_exit_unverified"
@@ -162,11 +165,11 @@ class ManagedRunner:
             try:
                 await resource.launch(spec, data["operation_id"])
             except AdapterUnavailable:
-                await refresh(runtime, resource, fence=True)
+                await refresh(res, resource, fence=True)
         else:
             # After a crash or missing launch acknowledgement, observe/fence
             # the original authorization. Do not start a replacement.
-            await refresh(runtime, resource, fence=True)
+            await refresh(res, resource, fence=True)
         await self.store.save_resource(res)
         return result(res)
 
@@ -185,7 +188,7 @@ class ManagedRunner:
             await self.store.save_resource(res)
             try:
                 resource = self.adapter.open_resource(cfg, res)
-                await refresh(runtime, resource, fence=True)
+                await refresh(res, resource, fence=True)
                 if runtime["phase"] not in TERMINAL:
                     await resource.request_stop(mode, data["operation_id"])
             except AdapterUnavailable:
@@ -197,20 +200,20 @@ class ManagedRunner:
         if res.get("runner_contract") != VERSION or res.get("state") == "released":
             return False
         runtime = res["runner_runtime"]
-        before = deepcopy(runtime)
+        before = res["state"], deepcopy(runtime)
         if recover and runtime["phase"] == "registering":
             runtime.update({"phase": "registration_unknown", "diagnostic": "registration_unverified"})
         try:
             if runtime["phase"] not in PRE_LAUNCH | TERMINAL:
                 resource = self.adapter.open_resource(cfg, res)
-                await refresh(runtime, resource, fence=recover)
+                await refresh(res, resource, fence=recover)
                 stop = runtime.get("operations", {}).get("stop")
                 if (recover and runtime["phase"] == "stopping"
                     and runtime.get("stop_mode") in STOP_MODES and stop):
                     await resource.request_stop(runtime["stop_mode"], stop["id"])
         except AdapterUnavailable:
             runtime["diagnostic"] = "runner_exit_unverified"
-        if before != runtime:
+        if before != (res["state"], runtime):
             await self.store.save_resource(res)
             return True
         return False

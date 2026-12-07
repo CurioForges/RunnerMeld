@@ -16,16 +16,17 @@ class AdmissionTests(unittest.TestCase):
             ({"enabled": False}, facts, "disabled"),
             ({}, {**facts, "enabled": False}, "disabled"),
             ({}, {**facts, "allocatable": False, "allocatable_reason": "quota_unknown"}, "capacity_unavailable"),
-            ({}, {**facts, "supply_stage": "hard_limit"}, "capacity_unavailable"),
+            *(({}, {**facts, "supply_stage": stage}, "capacity_unavailable")
+              for stage in ("soft_limit", "hard_limit", "blocked", "unknown", None)),
             ({}, {**facts, "active_count": 2}, "capacity_unavailable"),
         ):
             with self.subTest(spec=spec), self.assertRaises(AdmissionDenied) as denied:
                 require_capacity(config, spec, {})
             self.assertEqual(denied.exception.code, code)
 
-    def test_soft_limit_and_every_enclosing_pool(self):
+    def test_every_enclosing_pool(self):
         spec = {"spec_id": "machine", "capacity": 3, "active_count": 1,
-                "allocatable": True, "supply_stage": "soft_limit"}
+                "allocatable": True, "supply_stage": "healthy"}
         pool = {"pool_id": "shared", "spec_ids": ["machine", "other"],
                 "active": 1, "reserved": 1, "limit": 2}
         require_capacity({}, spec, {"shared_pools": [{**pool, "limit": 3}]})

@@ -3,18 +3,20 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import uuid
 
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, RunnerFact
+from runnermeld_provider_base.reservation import ReservationIdentity
 from runnermeld_provider_base.runner import gitea_runner
 
-from .runtime import HostRuntime
+from runnermeld_provider_base.host_runtime import HostRuntime, native_fact
 
 
-def reservation_identity(spec: dict) -> tuple[str, str]:
-    return f"loc-{uuid.uuid4().hex}", spec.get("host", "localhost")
+def reservation_identity(spec: dict) -> ReservationIdentity:
+    return ReservationIdentity(f"loc-{uuid.uuid4().hex}", spec.get("host", "localhost"))
 
 
 def runtime_root(config: dict) -> Path:
@@ -55,15 +57,7 @@ class LocalRuntimeResource:
 
     async def inspect(self):
         fact = await _host_call(self.host.control, "inspect")
-        if fact == "exited":
-            return RunnerFact("exited")
-        if fact == "never_started":
-            return RunnerFact("never_started")
-        if fact == "running":
-            return RunnerFact("running")
-        if fact.startswith("runner_graceful"):
-            return RunnerFact("stopping", fact)
-        return RunnerFact("unknown")
+        return RunnerFact(*native_fact(fact))
 
     async def fence_launch(self):
         return await _host_call(self.host.control, "fence") == "true"
@@ -72,12 +66,17 @@ class LocalRuntimeResource:
         await _host_call(self.host.control, "force" if mode == "hard_limit" else "graceful")
 
     async def finish_identity_cleanup(self):
-        await _host_call(lambda: (self.host.work / ".runner").unlink(missing_ok=True))
+        await _host_call(self.host.cleanup_identity)
 
 
 class LocalRunnerAdapter:
     def host(self, config, res):
-        return HostRuntime(config, runtime_root(config), res["resource_id"])
+        rid = res["resource_id"]
+        if not re.fullmatch(r"loc-[0-9a-f]{8,32}", rid):
+            raise ValueError("invalid Local resource identity")
+        root = runtime_root(config)
+        return HostRuntime(root / "work" / rid, root / "control" / rid,
+                           Path(config["runner_supervisor"]), Path(config["runner_binary"]))
 
     def open_resource(self, config, resource):
         return LocalRuntimeResource(self._open_host(config, resource))

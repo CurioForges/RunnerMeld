@@ -2,13 +2,39 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from .admission import admits_new
 from .store import ProviderStore, extract_rows_strict
 
 RESERVED = frozenset({"creating", "starting"})
 ACTIVE = frozenset({"ready", "stopping", "releasing", "uncertain"})
 ACTIVE_RESOURCE_STATES = ACTIVE | RESERVED
+
+
+@dataclass(frozen=True)
+class SupplyFacts:
+    """External observations for the current configured specifications."""
+    quota: dict
+    pools: tuple[dict, ...] = ()
+    stages: dict | None = None
+    capacities: dict | None = None
+    status_reasons: dict | None = None
+
+    def project(self, config, specs, resources, provider_id):
+        for sid, capacity in (self.capacities or {}).items():
+            if sid in specs:
+                specs[sid]["capacity"] = capacity
+        meta = project_supply(config, specs, resources, provider_id=provider_id,
+                              pools=self.pools,
+                              stages=(self.stages or {}) if self.quota.get("status") in
+                              {"authoritative", "estimated"} else {}, status_reasons=self.status_reasons or {})
+        return meta, self.quota
+
+
+def unknown_supply():
+    return SupplyFacts({"status": "unknown", "dimensions": [], "observed_at": utc_now()})
 
 
 def utc_now() -> str:
@@ -36,7 +62,7 @@ def project_supply(config, specs, resources, *, provider_id, pools, stages, stat
         elif not spec.get("enabled", True):
             stage, reason = "blocked", "spec_disabled"
         spec.update(active_count=active[sid] + reserved[sid], updated_at=now,
-                    supply_stage=stage, allocatable=stage in {"healthy", "soft_limit"},
+                    supply_stage=stage, allocatable=admits_new(stage),
                     allocatable_reason=reason, pool_id=None)
 
     shared = []

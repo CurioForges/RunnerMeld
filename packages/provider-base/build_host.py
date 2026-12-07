@@ -14,7 +14,7 @@ PROJECT = Path(__file__).resolve().parent
 REPO = PROJECT.parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from runnermeld_provider_base import host_bundle, runner_environment
+from runnermeld_provider_base import host_bundle, host_runtime, runner, runner_environment
 
 
 def build(output: Path, target_dir: Path, offline: bool) -> Path:
@@ -40,10 +40,12 @@ def build(output: Path, target_dir: Path, offline: bool) -> Path:
         "LICENSE": REPO / "LICENSE",
         "runner_environment.py": Path(runner_environment.__file__),
         "host_bundle.py": Path(host_bundle.__file__),
+        "host_runtime.py": Path(host_runtime.__file__),
+        "runner.py": Path(runner.__file__),
         supervisor: binary,
     }
     manifest = {
-        "format": 1, "environment": runner_environment.PROFILE,
+        "format": 2, "runner_version": host_runtime.RUNNER_VERSION, "environment": runner_environment.PROFILE,
         "supervisor_version": version, "os": os_name, "arch": arch, "rust_target": target,
         "sha256": {name: host_bundle.sha256(path) for name, path in sources.items()},
     }
