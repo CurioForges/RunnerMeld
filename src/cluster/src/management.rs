@@ -6,7 +6,7 @@
 
 use crate::daemon_manager::{inspect_local_runner_identity, LocalRunnerIdentity};
 use crate::reconciler::{redacted_config_json, validate_config_update, ClusterConfig};
-use crate::service::{fail, ClusterService, OpDedupLookup};
+use crate::service::{extract_rows_strict, fail, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
@@ -320,7 +320,28 @@ impl ClusterService {
             let current_cfg = self.load_config().await?;
             let next_cfg = validate_config_update(&current_cfg, values)
                 .map_err(|e| fail("invalid_request", e, false))?;
-            let runtime_changed = serde_json::to_value(&current_cfg).ok() != serde_json::to_value(&next_cfg).ok();
+            if crate::daemon_manager::normalize_gitea_url(&current_cfg.gitea_url)
+                != crate::daemon_manager::normalize_gitea_url(&next_cfg.gitea_url)
+            {
+                let allocations = self.load_open_allocations().await?;
+                let runners = self.load_all_runners().await?;
+                let cleanup = self.sdk.storage_query(json!({
+                    "category": "pending_cleanup", "limit": u32::MAX,
+                })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+                let cleanup = extract_rows_strict(&cleanup, "gitea_url transition cleanup guard", true)
+                    .map_err(|e| fail("storage_error", e, true))?;
+                if !allocations.is_empty() || !cleanup.is_empty() || runners.values().any(|r|
+                    r.provider_id == "provider_local"
+                        && (r.registration_state == "registered"
+                            || !current_cfg.gitea_url.trim().is_empty()
+                            || crate::daemon_manager::inspect_local_runner_identity(&r.runner_id).is_some()
+                        ))
+                {
+                    return Err(fail("gitea_url_change_blocked",
+                        "存在开放分配、本地 Runner 身份或清理义务；必须先证明旧 Gitea 实例已安全退出", false));
+                }
+            }
+            let runtime_changed = current_cfg != next_cfg;
 
             self.persist_config(&next_cfg).await?;
 

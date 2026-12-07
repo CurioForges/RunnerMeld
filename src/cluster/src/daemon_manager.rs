@@ -19,8 +19,7 @@ use tokio::{
 
 #[derive(Clone, Debug)]
 pub enum DaemonEvent {
-    TaskStarted { runner_id: String, line: String },
-    TaskFinished { runner_id: String, line: String },
+    Wake,
     LogLine { runner_id: String, line: String },
 }
 
@@ -313,7 +312,7 @@ impl DaemonManager {
             }
             let work_dir = runner_work_dir(runner_id);
             if !work_dir.join(".runner").exists() {
-                return Ok(());
+                return Err("本地 Runner 身份文件缺失".into());
             }
             let config_path = ensure_runner_config_vfs(sdk, runner_id, labels).await?;
             let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
@@ -341,6 +340,7 @@ impl DaemonManager {
                     while let Ok(Some(line)) = lines.next_line().await {
                         dispatch_line(&tx, &rid, line);
                     }
+                    let _ = tx.send(DaemonEvent::Wake);
                 });
             }
             if let Some(stderr) = child.stderr.take() {
@@ -363,8 +363,15 @@ impl DaemonManager {
         }
     }
 
-    pub fn is_running(&self, runner_id: &str) -> bool {
-        self.children.contains_key(runner_id)
+    pub fn is_running(&mut self, runner_id: &str) -> bool {
+        match self.children.get_mut(runner_id).map(Child::try_wait) {
+            Some(Ok(None)) | Some(Err(_)) => true,
+            Some(Ok(Some(_))) => {
+                self.children.remove(runner_id);
+                false
+            }
+            None => false,
+        }
     }
 
     pub async fn stop_daemon(&mut self, runner_id: &str) {
@@ -388,17 +395,8 @@ fn dispatch_line(tx: &UnboundedSender<DaemonEvent>, runner_id: &str, line: Strin
         return;
     }
     match classify_daemon_line(trimmed) {
-        Some("started") => {
-            let _ = tx.send(DaemonEvent::TaskStarted {
-                runner_id: runner_id.to_string(),
-                line: trimmed.to_string(),
-            });
-        }
-        Some("finished") => {
-            let _ = tx.send(DaemonEvent::TaskFinished {
-                runner_id: runner_id.to_string(),
-                line: trimmed.to_string(),
-            });
+        Some("started" | "finished") => {
+            let _ = tx.send(DaemonEvent::Wake);
         }
         _ => {
             let lower = trimmed.to_ascii_lowercase();

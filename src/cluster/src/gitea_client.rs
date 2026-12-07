@@ -168,6 +168,7 @@ pub async fn list_gitea_actions_jobs(
     }
 }
 
+#[cfg(test)]
 pub async fn delete_gitea_runner(url: &str, token: &str, id: u64) -> Result<(), String> {
     let id_seg = id.to_string();
     let endpoint = build_gitea_api_url(
@@ -237,6 +238,7 @@ pub async fn list_gitea_runners(url: &str, token: &str) -> Result<Vec<GiteaRunne
 }
 
 /// Stop this registered runner from receiving new work. Gitea lets its current task finish.
+#[cfg(test)]
 pub async fn pause_gitea_runner(url: &str, token: &str, runner: &GiteaRunner) -> Result<(), String> {
     if runner.disabled {
         return Ok(());

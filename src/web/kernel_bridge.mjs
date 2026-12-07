@@ -66,6 +66,52 @@ function extractDomains(runtimePayload) {
   return result;
 }
 
+// The allocation is the binding. Cloud rows are a view, not registration or
+// availability claims. A Local identity with conflicting allocations is unknown.
+export function projectRunners(identities, allocations, providers) {
+  const open = allocations.filter((a) => a.session_phase !== "closed");
+  const local = new Map();
+  for (const a of open) {
+    if (a.provider_id !== "provider_local") continue;
+    const group = local.get(a.runner_id) ?? [];
+    group.push(a);
+    local.set(a.runner_id, group);
+  }
+  const result = identities.filter((r) => !r.provider_id || r.provider_id === "provider_local").map((r) => {
+    const matches = (local.get(r.runner_id) ?? []).filter((a) => a.spec_id === r.spec_id);
+    const ambiguous = (local.get(r.runner_id)?.length ?? 0) > 1 || (
+      (local.get(r.runner_id)?.length ?? 0) !== matches.length);
+    return {
+      ...r,
+      active_allocation_id: !ambiguous && matches.length === 1 ? matches[0].allocation_id : null,
+      ...(ambiguous ? { matrix_state: "unknown", constrained_reason: "本地身份与分配归属冲突" } : {}),
+    };
+  });
+  for (const a of open) {
+    if (!a.provider_id || a.provider_id === "provider_local" || !a.allocation_id) continue;
+    const p = providers.find((provider) => provider.provider_id === a.provider_id);
+    const spec = p?.specs?.find((item) => item.spec_id === a.spec_id);
+    const pool = p?.shared_pools?.find((item) => item.spec_ids?.includes(a.spec_id));
+    result.push({
+      runner_id: a.runner_id?.startsWith("cloud-") ? a.runner_id : `cloud-${a.allocation_id}`,
+      provider_id: a.provider_id,
+      spec_id: a.spec_id,
+      display_name: a.gitea_runner_name ?? a.allocation_id,
+      gitea_runner_name: a.gitea_runner_name ?? null,
+      active_allocation_id: a.allocation_id,
+      registration_state: "unknown",
+      daemon_state: "unknown",
+      matrix_state: "unknown",
+      constrained_reason: "分配记录不代表 Runner 当前在线",
+      os: spec?.os,
+      arch: spec?.arch,
+      pool_id: pool?.pool_id,
+      updated_at: a.finished_at ?? a.started_at,
+    });
+  }
+  return result;
+}
+
 export function formatDomainError(err) {
   const payload = err && typeof err.data === "object" && err.data !== null ? err.data : {};
   const nested = payload.error && typeof payload.error === "object" ? payload.error : null;
@@ -188,8 +234,8 @@ export class KernelBridge {
         this.safeQuery({ domain: "cluster", category: "allocation" }),
       ]);
       clusterMeta = clusterMetaRows[0] || {};
-      runners = rawRunners.filter((r) => !r.provider_id || activeDomainSet.has(r.provider_id));
-      allocations = rawAllocations.filter((a) => !a.provider_id || activeDomainSet.has(a.provider_id));
+      allocations = rawAllocations;
+      runners = projectRunners(rawRunners, allocations, providers);
     }
 
     runners.sort((a, b) => {

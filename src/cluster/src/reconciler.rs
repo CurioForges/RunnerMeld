@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterConfig {
     pub gitea_url: String,
     #[serde(default)]
@@ -482,7 +482,7 @@ pub fn reconcile_runners(
     sorted_specs.sort_by(|a, b| a.provider_id.cmp(&b.provider_id).then_with(|| a.spec_id.cmp(&b.spec_id)));
 
     for sup in sorted_specs {
-        if !active_providers.contains(&sup.provider_id) || sup.capacity == 0 {
+        if sup.provider_id != "provider_local" || !active_providers.contains(&sup.provider_id) || sup.capacity == 0 {
             continue;
         }
         let key = (sup.provider_id.clone(), sup.spec_id.clone());
@@ -807,32 +807,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_creates_target_runners_from_empty_pool_idempotently() {
+    fn no_cloud_logical_runners_are_precreated() {
         let mut runners = HashMap::new();
         let active = HashSet::from(["provider_cnb".to_string()]);
-        let mut supply = HashMap::new();
-        supply.insert(
+        let supply = HashMap::from([(
             ("provider_cnb".into(), "linux-x64".into()),
             mk_supply("provider_cnb", "linux-x64", "linux", "x64", 2, None),
-        );
-        let pools = HashMap::new();
-        let cfg = ClusterConfig::default();
-
-        let out = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:00:00Z");
-        assert_eq!(out.to_create.len(), 2);
-        assert_eq!(out.to_create[0].runner_id, "runner-cnb-linux-x64-01");
-        assert_eq!(out.to_create[1].runner_id, "runner-cnb-linux-x64-02");
-
-        // Register them and re-reconcile -> zero duplicates
-        for mut r in out.to_create {
-            r.registration_state = "registered".into();
-            runners.insert(r.runner_id.clone(), r);
-        }
-        let out2 = reconcile_runners(&mut runners, &active, &supply, &pools, &cfg, "2026-12-03T01:00:01Z");
-        assert!(out2.to_create.is_empty());
-        assert!(out2.to_remove.is_empty());
-        assert_eq!(runners["runner-cnb-linux-x64-01"].matrix_state, "idle");
-        assert_eq!(runners["runner-cnb-linux-x64-02"].matrix_state, "idle");
+        )]);
+        let out = reconcile_runners(&mut runners, &active, &supply, &HashMap::new(),
+            &ClusterConfig::default(), "2026-12-03T01:00:00Z");
+        assert!(out.to_create.is_empty());
+        assert!(runners.is_empty());
     }
 
     #[test]

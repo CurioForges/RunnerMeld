@@ -5,8 +5,9 @@
 //! with zero resident in-memory business replicas.
 
 use crate::gitea_client::GiteaRunner;
-use crate::reconciler::RunnerRecord;
-use crate::service::{extract_rows_strict, now_iso, ClusterService};
+use crate::reconciler::{ClusterConfig, RunnerRecord};
+use crate::daemon_manager::normalize_gitea_url;
+use crate::service::{now_iso, ClusterService};
 use atelier_sdk::DomainRequestError;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -28,10 +29,10 @@ pub fn create_failure_cooldown(error: &DomainRequestError) -> Duration {
 }
 
 pub fn is_uncertain_create_error(error: &DomainRequestError) -> bool {
-    if error.status == "execution_failed" {
-        return error.data["error"]["code"].as_str() == Some("uncertain");
-    }
-    true
+    !(error.status == "execution_failed" && matches!(
+        error.data["error"]["code"].as_str(),
+        Some("capacity_unavailable" | "spec_not_found" | "invalid_request")
+    ))
 }
 
 pub fn runner_confirms_job_still_busy(
@@ -63,6 +64,8 @@ pub struct AllocationRecord {
     pub gitea_job_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitea_runner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitea_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_gitea_job_id: Option<u64>,
     pub create_op_id: String,
@@ -100,237 +103,151 @@ impl AllocationRecord {
     }
 }
 
-pub(crate) fn runner_has_blocking_open_allocation(open_allocs: &[AllocationRecord], runner_id: &str) -> bool {
+#[cfg(test)]
+fn runner_has_blocking_open_allocation(open_allocs: &[AllocationRecord], runner_id: &str) -> bool {
     open_allocs
         .iter()
         .any(|a| a.runner_id == runner_id && a.session_phase != "closed")
 }
 
 impl ClusterService {
-    /// Invoked when a native `act_runner` picks up a Gitea Actions job.
-    pub async fn handle_task_started(&self, runner_id: &str, trigger_line: &str) {
-        let (alloc, provider_id, spec_id, acquire_timeout) = {
+    /// Acquire Local capacity before making a daemon eligible to take work.
+    /// An existing live allocation can be reused, but unknown/releasing still
+    /// owns the identity and must not cause a replacement create.
+    pub async fn ensure_local_capacity(
+        &self,
+        runner: &RunnerRecord,
+        expected: &ClusterConfig,
+    ) -> Result<(), &'static str> {
+        let (alloc, fresh) = {
             let _guard = self.state_lock.lock().await;
-            let Ok(Some(mut rec)) = self.load_runner(runner_id).await else {
-                return;
-            };
-            if rec.active_allocation_id.is_some() {
-                return;
+            let cfg = self.load_config().await.map_err(|_| "local_config_unavailable")?;
+            if &cfg != expected || cfg.runner_mode != "native" || runner.provider_id != "provider_local" {
+                return Err("local_config_changed");
             }
-            // Guard against partial-commit crashes where an open allocation exists even if runner
-            // binding was not persisted yet (R10).
-            if let Ok(open_allocs) = self.load_open_allocations().await {
-                if runner_has_blocking_open_allocation(&open_allocs, runner_id) {
-                    return;
+            let open = self.load_open_allocations().await.map_err(|_| "local_allocations_unknown")?;
+            let mut owned = open.into_iter().filter(|a| a.runner_id == runner.runner_id);
+            if let Some(a) = owned.next() {
+                if owned.next().is_some() || a.provider_id != "provider_local" || a.spec_id != runner.spec_id
+                    || a.gitea_url.as_deref() != Some(normalize_gitea_url(&cfg.gitea_url).as_str())
+                    || !matches!(a.session_phase.as_str(), "requesting" | "executing")
+                    || a.resource_id.is_none()
+                {
+                    return Err("local_allocation_unresolved");
                 }
+                (a, false)
             } else {
-                return;
+                let id = format!("alloc-{}", Uuid::new_v4());
+                let a = AllocationRecord {
+                    runner_id: runner.runner_id.clone(),
+                    provider_id: "provider_local".into(),
+                    spec_id: runner.spec_id.clone(),
+                    resource_id: None,
+                    gitea_job_id: None,
+                    gitea_runner_name: Some(runner.gitea_runner_name.clone()),
+                    gitea_url: Some(normalize_gitea_url(&cfg.gitea_url)),
+                    assigned_gitea_job_id: None,
+                    create_op_id: format!("op-cr-{id}"),
+                    release_op_id: None,
+                    session_phase: "requesting".into(),
+                    started_at: now_iso(),
+                    finished_at: None,
+                    allocation_id: id,
+                };
+                if !self.persist_allocation(&a).await {
+                    return Err("local_intent_persist_failed");
+                }
+                (a, true)
             }
-            let alloc_id = format!("alloc-{}", Uuid::new_v4());
-            let create_op_id = format!("op-cr-{alloc_id}");
-            let mut alloc = AllocationRecord {
-                allocation_id: alloc_id.clone(),
-                runner_id: runner_id.to_string(),
-                provider_id: rec.provider_id.clone(),
-                spec_id: rec.spec_id.clone(),
-                resource_id: None,
-                gitea_job_id: None,
-                gitea_runner_name: None,
-                assigned_gitea_job_id: None,
-                create_op_id,
-                release_op_id: None,
-                session_phase: "requesting".to_string(),
-                started_at: now_iso(),
-                finished_at: None,
-            };
-            let pid = rec.provider_id.clone();
-            let sid = rec.spec_id.clone();
-            let acq_timeout = rec.acquire_timeout_seconds.max(30);
-
-            if !self.persist_allocation(&alloc).await {
-                let _ = self
-                    .sdk
-                    .log(
-                        "ERROR",
-                        &format!("[{runner_id}] Aborting create_resource: failed to persist allocation {alloc_id}"),
-                        json!({}),
-                    )
-                    .await;
-                return;
-            }
-            rec.daemon_state = "online_busy".to_string();
-            rec.matrix_state = "busy".to_string();
-            rec.constrained_reason = None;
-            rec.active_allocation_id = Some(alloc_id.clone());
-            rec.updated_at = now_iso();
-            if !self.persist_runner_checked(&rec).await {
-                alloc.session_phase = "closed".to_string();
-                alloc.finished_at = Some(now_iso());
-                let _ = self.persist_allocation(&alloc).await;
-                let _ = self
-                    .sdk
-                    .log(
-                        "ERROR",
-                        &format!("[{runner_id}] Aborting create_resource: failed to bind runner to allocation {alloc_id}"),
-                        json!({}),
-                    )
-                    .await;
-                return;
-            }
-            (alloc, pid, sid, acq_timeout)
         };
+        let id = if fresh {
+            self.create_capacity_resource(&alloc, expected.default_acquire_timeout_seconds, None, None).await?
+        } else {
+            alloc.resource_id.clone().ok_or("local_resource_unknown")?
+        };
+        let access = self.sdk.request(
+            "provider_local.acquire_access", "AcquireResourceAccess", json!({}),
+            json!({"resource_id": id}), Some(Duration::from_secs(10)),
+        ).await.map_err(|_| "local_access_unconfirmed")?;
+        if access.data["resource_id"].as_str() != Some(id.as_str())
+            || access.data["state"].as_str() != Some("ready")
+            || access.data["access"]["protocol"].as_str() != Some("host")
+        {
+            return Err("local_access_unconfirmed");
+        }
+        let _guard = self.state_lock.lock().await;
+        if &self.load_config().await.map_err(|_| "local_config_unavailable")? != expected {
+            return Err("local_config_changed");
+        }
+        let Some(mut current) = self.load_allocation(&alloc.allocation_id).await
+            .map_err(|_| "local_allocations_unknown")? else {
+            return Err("local_allocations_unknown");
+        };
+        if !matches!(current.session_phase.as_str(), "requesting" | "executing")
+            || current.resource_id.as_deref() != Some(&id)
+        {
+            return Err("local_allocation_unresolved");
+        }
+        current.session_phase = "executing".into();
+        if !self.persist_allocation(&current).await {
+            return Err("local_slot_confirmation_persist_failed");
+        }
+        Ok(())
+    }
 
-        let _ = self
-            .sdk
-            .log(
-                "INFO",
-                &format!(
-                    "[{runner_id}] Gitea dispatched job ({trigger_line}); requesting {provider_id}/{spec_id} ({})",
-                    alloc.allocation_id
-                ),
-                json!({}),
-            )
-            .await;
-        self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
-        self.request_reconcile();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(acquire_timeout);
-        let mut resource_id: Option<String> = None;
-        let mut create_uncertain = false;
-        loop {
-            if let Ok(Some(a)) = self.load_allocation(&alloc.allocation_id).await {
-                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
-                    return;
-                }
-            }
-
-            let create_res = self
-                .sdk
-                .request(
-                    &format!("{provider_id}.create_resource"),
-                    "CreateResource",
-                    json!({}),
-                    json!({
-                        "operation_id": alloc.create_op_id,
-                        "client_ref": alloc.allocation_id,
-                        "spec_id": spec_id,
-                    }),
-                    Some(Duration::from_secs(15)),
-                )
-                .await;
-
-            match create_res {
-                Ok(resp) => {
-                    resource_id = resp
-                        .data
-                        .get("resource_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                    break;
-                }
-                Err(e) => {
-                    let err_text = e.to_string();
-                    let is_capacity_wait = err_text.contains("capacity_unavailable");
-                    if is_capacity_wait && tokio::time::Instant::now() < deadline {
-                        {
-                            let _guard = self.state_lock.lock().await;
-                            if let Ok(Some(mut a)) = self.load_allocation(&alloc.allocation_id).await {
-                                if !matches!(
-                                    a.session_phase.as_str(),
-                                    "waiting_capacity" | "releasing" | "uncertain" | "closed"
-                                ) {
-                                    a.session_phase = "waiting_capacity".to_string();
-                                    let _ = self.persist_allocation(&a).await;
-                                }
-                            }
-                        }
-                        self.notify_changed("allocation", Some(&format!("alloc:{}", alloc.allocation_id)))
-                            .await;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        continue;
+    pub(crate) async fn create_capacity_resource(
+        &self, alloc: &AllocationRecord, timeout: u64,
+        bootstrap: Option<(String, Value)>, established_phase: Option<&str>,
+    ) -> Result<String, &'static str> {
+        let mut data = json!({
+            "operation_id": alloc.create_op_id,
+            "client_ref": alloc.allocation_id,
+            "spec_id": alloc.spec_id,
+        });
+        if let Some((script, env)) = bootstrap {
+            data["startup_script"] = json!(script);
+            data["startup_env"] = env;
+        }
+        let result = self.sdk.request(
+            &format!("{}.create_resource", alloc.provider_id),
+            "CreateResource",
+            json!({}),
+            data,
+            Some(Duration::from_secs(timeout.clamp(1, 20))),
+        ).await;
+        match result {
+            Ok(receipt) => {
+                if let Some(id) = receipt.data.get("resource_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    if self.bind_created_resource(&alloc.allocation_id, id, established_phase).await {
+                        self.notify_changed("allocation", Some(&format!("alloc:{}", alloc.allocation_id))).await;
+                        return Ok(id.to_owned());
                     }
-                    create_uncertain = is_uncertain_create_error(&e);
-                    let _ = self
-                        .sdk
-                        .log("WARN", &format!("[{runner_id}] create_resource failed: {err_text}"), json!({}))
-                        .await;
-                    break;
                 }
+                self.handle_uncertain_create_failure(&alloc.runner_id, &alloc.allocation_id, "missing resource identity or uncommitted confirmation").await;
+                Err("allocation_create_unknown")
             }
-        }
-
-        let Some(res_id) = resource_id else {
-            if create_uncertain {
-                self.handle_uncertain_create_failure(
-                    runner_id,
-                    &alloc.allocation_id,
-                    "create_resource timed out or returned uncertain error",
-                )
-                .await;
-            } else {
-                self.handle_task_finished(runner_id, Some(&alloc.allocation_id), "create_resource failed")
-                    .await;
-            }
-            return;
-        };
-
-        if !self.bind_created_resource(&alloc.allocation_id, &res_id, None).await {
-            return;
-        }
-
-        for _ in 0..40 {
-            if let Ok(Some(a)) = self.load_allocation(&alloc.allocation_id).await {
-                if matches!(a.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
-                    break;
-                }
-            }
-            if let Ok(q) = self
-                .sdk
-                .storage_query(json!({ "domain": provider_id, "record_id": format!("res:{res_id}"), "limit": 1 }))
-                .await
-            {
-                let state = extract_rows_strict(&q, &format!("poll_res({provider_id}/{res_id})"), false)
-                    .ok()
-                    .and_then(|rows| rows.into_iter().next())
-                    .and_then(|r| r.get("state").and_then(Value::as_str).map(ToString::to_string))
-                    .unwrap_or_default();
-                if state == "ready" {
-                    let _ = self
-                        .sdk
-                        .request(
-                            &format!("{provider_id}.acquire_access"),
-                            "AcquireResourceAccess",
-                            json!({}),
-                            json!({ "resource_id": res_id }),
-                            Some(Duration::from_secs(10)),
-                        )
-                        .await;
-                    {
-                        let _guard = self.state_lock.lock().await;
-                        if let Ok(Some(mut a)) = self.load_allocation(&alloc.allocation_id).await {
-                            if a.session_phase == "requesting" {
-                                a.session_phase = "executing".to_string();
-                                let _ = self.persist_allocation(&a).await;
+            Err(error) => {
+                let cooldown = create_failure_cooldown(&error);
+                self.runtime.lock().await.spec_failure_cooldowns.insert(
+                    (alloc.provider_id.clone(), alloc.spec_id.clone()), tokio::time::Instant::now() + cooldown,
+                );
+                // Only a confirmed pre-create rejection proves no resource was
+                // requested. All other failures retain the ownership obligation.
+                if !is_uncertain_create_error(&error) {
+                    let _guard = self.state_lock.lock().await;
+                    if let Ok(Some(mut current)) = self.load_allocation(&alloc.allocation_id).await {
+                        if current.session_phase == "requesting" && current.resource_id.is_none() {
+                            current.session_phase = "closed".into();
+                            current.finished_at = Some(now_iso());
+                            if self.persist_allocation(&current).await {
+                                return Err("allocation_create_rejected");
                             }
                         }
                     }
-                    let _ = self
-                        .sdk
-                        .log(
-                            "INFO",
-                            &format!("[{runner_id}] Resource {res_id} ready & access acquired; executing job"),
-                            json!({}),
-                        )
-                        .await;
-                    self.notify_changed("allocation", Some(&format!("alloc:{}", alloc.allocation_id)))
-                        .await;
-                    break;
                 }
-                if state == "failed" || state == "released" {
-                    break;
-                }
+                self.handle_uncertain_create_failure(&alloc.runner_id, &alloc.allocation_id, "cloud creation outcome unknown").await;
+                Err("allocation_create_unknown")
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -386,9 +303,14 @@ impl ClusterService {
             Ok(receipt) if receipt.data.get("state").and_then(Value::as_str) == Some("released") => {
                 let _guard = self.state_lock.lock().await;
                 if let Ok(Some(mut current)) = self.load_allocation(&allocation.allocation_id).await {
-                    current.session_phase = "closed".to_string();
-                    current.finished_at = Some(now_iso());
-                    let _ = self.persist_allocation(&current).await;
+                    if current.session_phase == "releasing"
+                        && current.release_op_id == allocation.release_op_id
+                        && current.resource_id == allocation.resource_id
+                    {
+                        current.session_phase = "closed".to_string();
+                        current.finished_at = Some(now_iso());
+                        let _ = self.persist_allocation(&current).await;
+                    }
                 }
             }
             result => {
@@ -415,7 +337,7 @@ impl ClusterService {
             let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
                 return false;
             };
-            if matches!(allocation.session_phase.as_str(), "releasing" | "uncertain" | "closed") {
+            if matches!(allocation.session_phase.as_str(), "releasing" | "uncertain" | "unresolved_uncertain" | "closed") {
                 self.prepare_allocation_release(&mut allocation, Some(resource_id)).await
             } else {
                 allocation.resource_id = Some(resource_id.to_string());
@@ -434,13 +356,12 @@ impl ClusterService {
     pub async fn handle_uncertain_create_failure(&self, runner_id: &str, allocation_id: &str, reason: &str) {
         let pending_release = {
             let _guard = self.state_lock.lock().await;
-            if let Ok(Some(mut runner)) = self.load_runner(runner_id).await {
-                self.detach_runner_allocation(&mut runner, allocation_id).await;
-            }
             let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
                 return;
             };
-            if matches!(allocation.session_phase.as_str(), "releasing" | "closed") {
+            if allocation.runner_id != runner_id
+                || matches!(allocation.session_phase.as_str(), "releasing" | "closed")
+            {
                 return;
             }
             match self.find_created_resource(&allocation).await {
@@ -516,7 +437,7 @@ impl ClusterService {
                 let pending_release = {
                     let _guard = self.state_lock.lock().await;
                     match self.load_allocation(&alloc.allocation_id).await {
-                        Ok(Some(mut current)) if current.session_phase == "releasing" => {
+                        Ok(Some(mut current)) if current.session_phase == "releasing" && recovered_id.is_some() => {
                             self.prepare_allocation_release(&mut current, recovered_id).await
                         }
                         _ => None,
@@ -613,44 +534,41 @@ impl ClusterService {
     pub async fn handle_task_finished(&self, runner_id: &str, allocation_id: Option<&str>, trigger_line: &str) {
         let release_ctx = {
             let _guard = self.state_lock.lock().await;
-            let Ok(Some(mut rec)) = self.load_runner(runner_id).await else {
+            let mut runner = match self.load_runner(runner_id).await {
+                Ok(row) => row,
+                Err(_) => return,
+            };
+            let Some(id) = allocation_id.or_else(|| runner.as_ref()?.active_allocation_id.as_deref()) else {
                 return;
             };
-            let Some(alloc_id) = rec.active_allocation_id.clone() else {
+            let Ok(Some(mut allocation)) = self.load_allocation(id).await else {
                 return;
             };
-            if allocation_id.is_some_and(|expected| expected != alloc_id) {
+            if allocation.runner_id != runner_id
+                || matches!(allocation.session_phase.as_str(), "closed" | "releasing" | "uncertain" | "unresolved_uncertain")
+            {
                 return;
             }
-            if !self.detach_runner_allocation(&mut rec, &alloc_id).await {
-                let _ = self
-                    .sdk
-                    .log(
-                        "WARN",
-                        &format!("[{runner_id}] Failed to persist runner unbind for {alloc_id}; continuing release and queueing reconcile"),
-                        json!({}),
-                    )
-                    .await;
-            }
-
-            if let Ok(Some(mut allocation)) = self.load_allocation(&alloc_id).await {
-                let recovered = if allocation.resource_id.is_none() && allocation.gitea_job_id.is_some() {
-                    self.find_created_resource(&allocation).await
-                } else {
-                    Ok(None)
-                };
-                match recovered {
-                    Ok(resource) => {
-                        let recovered_id = resource
-                            .as_ref()
-                            .and_then(|row| row.get("resource_id"))
-                            .and_then(Value::as_str);
-                        self.prepare_allocation_release(&mut allocation, recovered_id).await
-                    }
-                    Err(_) => None,
+            let recovered = if allocation.resource_id.is_none() {
+                match self.find_created_resource(&allocation).await {
+                    Ok(Some(resource)) => resource.get("resource_id").and_then(Value::as_str).map(str::to_owned),
+                    _ => None,
                 }
             } else {
                 None
+            };
+            if allocation.resource_id.is_none() && recovered.is_none() {
+                // A missing/late receipt does not disprove creation.
+                let _ = self.mark_allocation_uncertain(&mut allocation).await;
+                None
+            } else {
+                let release = self.prepare_allocation_release(&mut allocation, recovered.as_deref()).await;
+                if release.is_some() {
+                    if let Some(rec) = &mut runner {
+                        self.detach_runner_allocation(rec, &allocation.allocation_id).await;
+                    }
+                }
+                release
             }
         };
 
@@ -836,9 +754,9 @@ mod allocation_tests {
         };
         assert!(!is_uncertain_create_error(&err(
             "execution_failed",
-            json!({"error": {"code": "quota_exceeded", "retryable": false}}),
+            json!({"error": {"code": "capacity_unavailable", "retryable": true}}),
         )));
-        assert!(!is_uncertain_create_error(&err(
+        assert!(is_uncertain_create_error(&err(
             "execution_failed",
             json!({"error": {"code": "provider_error", "retryable": true}}),
         )));
@@ -964,6 +882,7 @@ mod allocation_tests {
             resource_id: None,
             gitea_job_id: Some(1),
             gitea_runner_name: None,
+                gitea_url: None,
             assigned_gitea_job_id: None,
             create_op_id: format!("op-{id}"),
             release_op_id: None,

@@ -415,6 +415,7 @@ const MATRIX_LABELS = {
   busy: "执行中",
   constrained: "并发受限",
   offline: "离线",
+  unknown: "未知",
 };
 
 const DAEMON_LABELS = {
@@ -507,7 +508,7 @@ function vendorShortLabel(providerId, displayName) {
 
 function normalizeMatrixState(r) {
   const ms = String(r?.matrix_state || "").toLowerCase();
-  if (ms === "idle" || ms === "busy" || ms === "constrained" || ms === "offline") return ms;
+  if (ms === "idle" || ms === "busy" || ms === "constrained" || ms === "offline" || ms === "unknown") return ms;
   return "offline";
 }
 
@@ -1002,7 +1003,7 @@ function openRunnerDetailModal(runnerId) {
         <dt>静态绑定</dt><dd>\${esc(p?.display_name || r.provider_id)} / <code>\${esc(r.spec_id)}</code></dd>
         <dt>平台与架构</dt><dd>\${esc(String(r.os || "—").toUpperCase())} / \${esc(String(r.arch || "—").toUpperCase())}</dd>
         <dt>Gitea 标签</dt><dd>\${(r.labels || []).map((l) => \`<span class="tag">\${esc(l)}</span>\`).join("") || "—"}</dd>
-        <dt>当前执行任务</dt><dd>\${alloc ? \`<code>\${esc(alloc.allocation_id)}</code>（阶段：\${esc(alloc.session_phase || "—")}）\` : "当前无活跃任务"}</dd>
+        <dt>当前容量分配</dt><dd>\${alloc ? \`<code>\${esc(alloc.allocation_id)}</code>（阶段：\${esc(alloc.session_phase || "—")}）\` : "当前无已知分配"}</dd>
         <dt>关联计算资源</dt><dd>\${res ? \`<code>\${esc(res.resource_id)}</code> · \${esc(res.state)}\${res.provider_instance_ref ? \` (\${esc(res.provider_instance_ref)})\` : ""}\` : (alloc?.resource_id ? \`<code>\${esc(alloc.resource_id)}</code>\` : "—")}</dd>
         <dt>共享并发池</dt><dd>\${pool ? \`\${esc(pool.name || pool.pool_id)}（\${Number(pool.active || 0) + Number(pool.reserved || 0)} / \${Number(pool.limit || 0)}）\` : "无跨规格共享池限制"}</dd>
         <dt>最近更新时间</dt><dd>\${esc(fmtTime(r.updated_at))}</dd>

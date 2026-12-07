@@ -199,8 +199,21 @@ impl ClusterService {
     /// so an `accepted` reconcile intent is never silently dropped (fixes R03/R04).
     pub async fn run_reconcile_worker(self: Arc<Self>) {
         let retry_delays_ms = [1000u64, 2000, 4000, 8000];
+        let mut recovery_tick = tokio::time::interval(Duration::from_secs(5));
+        recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks = 0u64;
         loop {
-            self.reconcile_wakeup.notified().await;
+            tokio::select! {
+                _ = self.reconcile_wakeup.notified() => {},
+                _ = recovery_tick.tick() => {
+                    // This reads only durable unfinished allocations, not Gitea demand.
+                    self.retry_pending_releases_and_uncertain().await;
+                    ticks = ticks.wrapping_add(1);
+                    if ticks % 6 != 0 || !self.reconcile_unconverged.load(Ordering::Acquire) {
+                        continue;
+                    }
+                }
+            }
             let mut consecutive_failures = 0usize;
             while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
                 let callers = self.reconcile_waiters.begin_pass();
@@ -434,7 +447,12 @@ impl ClusterService {
     }
 
     pub async fn load_open_allocations(&self) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
-        self.load_allocations_by_phases(&OPEN_ALLOCATION_PHASES).await
+        let res = self.sdk.storage_query(json!({ "category": "allocation", "limit": u32::MAX }))
+            .await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+        let mut allocations = parse_rows_strict::<AllocationRecord>(&res, "open allocation evidence", true)
+            .map_err(|e| fail("storage_error", e, true))?;
+        allocations.retain(|row| row.session_phase != "closed");
+        Ok(allocations)
     }
 
     pub async fn persist_meta(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
@@ -487,13 +505,6 @@ impl ClusterService {
         }
     }
 
-    pub async fn delete_runner_record_strict(&self, runner_id: &str) -> Result<(), DomainExecutionFailed> {
-        self.sdk
-            .storage_delete(json!({ "record_id": format!("runner:{runner_id}") }))
-            .await
-            .map_err(|e| fail("storage_error", e.to_string(), true))?;
-        Ok(())
-    }
 
     pub async fn persist_allocation(&self, allocation: &AllocationRecord) -> bool {
         match self
@@ -625,12 +636,26 @@ impl ClusterService {
                 "domain": allocation.provider_id,
                 "category": "resource",
                 "filter": { "client_ref": allocation.allocation_id },
-                "limit": 1,
+                "limit": 2,
             }))
             .await;
         match result {
-            Ok(rows) => extract_rows_strict(&rows, &format!("find_created_resource({})", allocation.allocation_id), false)
-                .map(|mut r| r.pop()),
+            Ok(rows) => {
+                let mut records = extract_rows_strict(&rows,
+                    &format!("find_created_resource({})", allocation.allocation_id), true)?;
+                if records.len() > 1 {
+                    return Err("多个厂商资源使用同一个分配 client_ref".into());
+                }
+                if let Some(row) = records.first() {
+                    if row.get("client_ref").and_then(Value::as_str) != Some(allocation.allocation_id.as_str())
+                        || row.get("spec_id").and_then(Value::as_str) != Some(allocation.spec_id.as_str())
+                        || !row.get("resource_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
+                    {
+                        return Err("厂商资源身份与创建意图不一致".into());
+                    }
+                }
+                Ok(records.pop())
+            }
             Err(err) => {
                 let _ = self
                     .sdk

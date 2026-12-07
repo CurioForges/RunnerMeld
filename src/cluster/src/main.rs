@@ -6,6 +6,7 @@
 //! and zero secondary scheduling.
 
 mod allocation;
+mod authority;
 mod capacity_solver;
 mod cloud_dispatch;
 mod daemon_manager;
@@ -21,7 +22,7 @@ use daemon_manager::DaemonEvent;
 use reconciler::build_settings_schema;
 use serde_json::json;
 use service::ClusterService;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -36,17 +37,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             while let Some(ev) = daemon_rx.recv().await {
                 match ev {
-                    DaemonEvent::TaskStarted { runner_id, line } => {
-                        let s2 = s.clone();
-                        tokio::spawn(async move {
-                            s2.handle_task_started(&runner_id, &line).await;
-                        });
-                    }
-                    DaemonEvent::TaskFinished { runner_id, line } => {
-                        let s2 = s.clone();
-                        tokio::spawn(async move {
-                            s2.handle_task_finished(&runner_id, None, &line).await;
-                        });
+                    DaemonEvent::Wake => {
+                        s.request_reconcile();
                     }
                     DaemonEvent::LogLine { runner_id, line } => {
                         let _ = d.log("INFO", &format!("[{runner_id}] {line}"), json!({})).await;
@@ -121,7 +113,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let svc_start = svc.clone();
     let svc_close = svc.clone();
-    let d_start = domain.clone();
     domain
         .run_with(
             move || async move {
@@ -129,36 +120,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let worker = svc_start.clone();
                 tokio::spawn(async move { worker.run_reconcile_worker().await; });
                 let s_bg = svc_start.clone();
-                let d_bg = d_start.clone();
                 tokio::spawn(async move {
                     let _ = s_bg.ensure_observer_subscribed().await;
                     let _ = s_bg.register_settings_with_ui(None).await;
-                    // A01: Startup recovery for in-flight allocations, pending releases, uncertain
-                    // resources, and retired cloud runners.
-                    s_bg.recover_inflight_cloud_allocations(None).await;
-                    s_bg.retry_pending_releases_and_uncertain().await;
-                    if let Err(error) = s_bg.cleanup_retired_cloud_runners().await {
-                        let _ = d_bg
-                            .log("WARN", &format!("启动清理临时 Gitea runner 失败: {error}"), json!({}))
-                            .await;
-                    }
                     // Route initial startup convergence through `reconcile_worker` so transient
                     // startup failures are retried and never silently dropped (R13/A01).
                     s_bg.request_reconcile();
-                    // A01: Pure event-driven capacity discovery — NO periodic Gitea queue polling!
-                    // This loop ONLY retries already-known in-flight release/uncertain obligations
-                    // and wakes `reconcile_worker` if a previous pass ended unconverged.
-                    let mut slow_recovery_ticks = 0u64;
-                    loop {
-                        s_bg.retry_pending_releases_and_uncertain().await;
-                        slow_recovery_ticks += 1;
-                        if s_bg.reconcile_unconverged.load(std::sync::atomic::Ordering::Acquire)
-                            && slow_recovery_ticks % 6 == 0
-                        {
-                            s_bg.reconcile_wakeup.notify_one();
-                        }
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
                 });
                 Ok(())
             },
