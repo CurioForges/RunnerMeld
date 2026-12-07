@@ -71,3 +71,10 @@ python -I /path/to/extracted/runner_environment.py prepare linux x64 /path/to/is
 ```
 
 Local 继续通过现有 `runner_supervisor` 配置引用解压后的 helper；运行环境的受控执行入口不变。不把未验的 ARM64 或 macOS 当作已交付目标。
+
+验证：35 个定向测试、333 个子测试通过。独立 wheel 在干净 venv 离线安装，pip check 和预留/供给模块导入通过。Windows x64（MSVC）与 Linux x64（WSL/glibc）宿主 ZIP 均在独立目录解压并校验、运行环境准备和 supervisor 检查通过；用 ZIP 中的原生 supervisor 实跑 T23，注入 Cluster/Local 重启与释放回执丢失后，两平台各四个 Allocation 全部收尾。Windows 另通过创建回执丢失后的启动前撤销：未注册 Runner，原槽位归还。
+
+| 实测宿主 ZIP | SHA-256 |
+| --- | --- |
+| Windows x64 | 06e5528f3b0d2e93adc0ec235f96aa76f8596d3002312baa710ec5eb377ab8ce |
+| Linux x64 | 463c75fbd22a5cf4f31b6d6493edcccf3c5ec9aa6ba2571558f31ba73e58fbf0 |
