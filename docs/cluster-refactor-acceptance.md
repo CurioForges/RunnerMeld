@@ -70,7 +70,7 @@
 | A11 | 既有 T08 与授权配置 | 实例级准入、错误令牌拒绝、密钥读取/脱敏/空值不覆盖、配置切换防护回归；不访问生产。 |
 | A12 | 事件与容量 | 无需求不周期查询全部作业；真实通知触发唯一 Worker；共享池、外部资源占用、额度与准入变化正确；必要未决操作恢复不等于全量轮询。 |
 
-T06 对应 A02；T16/T23 对应 A03–A06；T14–T20/T29 对应 A07–A10，保留既有故障回归并报告未覆盖项。T08 对应 A11：授权和实例令牌匹配才允许申请新容量，错误或不匹配拒绝；空值不覆盖密钥，URL 变化默认撤回授权。当前阶段 A01–A12 均未在新架构验收。Linux 完整链路、真实 Gitea→Web 和未适配云端单列，不借旧探针标通过。
+T06 对应 A02；T16/T23 对应 A03–A06；T14–T20/T29 对应 A07–A10，保留既有故障回归并报告未覆盖项。T08 对应 A11：授权和实例令牌匹配才允许申请新容量，错误或不匹配拒绝；空值不覆盖密钥，URL 变化默认撤回授权。逐项运行结果见下文；未适配的云端单列，不借旧探针标通过。
 
 
 ### P2 增量验证（不计为 P4）
@@ -96,15 +96,15 @@ Windows Local Provider 已实现 `runner_contract=1`，仅在匹配本机平台�
 | A09 | 通过已测故障 | 实际杀死并由 Kernel 重启隔离 Cluster 和 Local Provider，原生 Runner 正常收尾、账本所有四份完成。对于监督器自身丢失、文件证据毁坏仍保留未知占用；损坏组合未穷尽。 |
 | A10 | 部分验证 | 公共契约要求已知 OS/arch/版本；未适配 Provider 显式阻塞；单测拒绝身份或操作 ID 冲突，不凭 PID 或超时释放。云厂商尚未改造。 |
 | A11 | 通过本机覆盖 | 真 CE 实例级 token 准入、仓库级 token 拒绝；Rust 配置/脱敏测试保留。 |
-| A12 | 部分验证 | 同一 Worker、同一求解器；真实签名 fixture 唤醒，两单正常；T23 检查闲置恢复 tick 不查询作业队列；共享池、外部占用与配额优先级单测。默认测试未用真实 Web webhook 投递，未同步迭代云端额度适配。 |
+| A12 | 部分验证 | 同一 Worker、同一求解器；真实签名 fixture 唤醒，两单正常；T23 检查闲置恢复 tick 不查询作业队列；共享池、外部占用与配额优先级单测。真实 Gitea 系统 webhook 已通过 Web → Kernel → Cluster 触发第二单；三家云厂商额度适配不在本轮范围。 |
 
 - 真实测试：`tests/probe_cluster_ce_windows.py` 默认双任务；`--t23`；`--t23 --restart-domains`（含释放回执丢失）；`--withdraw-before-start` 及 `--lose-create-reply`；`--t23 --abort-runner`；`--t23 --claim-during-stop` 及追加 `--hold-racing-claim`。均使用独立 Local supervisor、测试 Kernel 和一次性 loopback Gitea；不访问生产或消耗云额度。
 - 自动回归：Cluster Rust 单测、Provider/契约/peer Python 定向测试、Web Node 测试；全量 Python 收集另受本机缺少私有 `atelier_provider_http` 限制（匿名下载为 401），不能标已通过。旧 v2 两项 E2E fixture 标明历史模式，不以其通过率计算 v3。
-- Linux Cluster 完整链路、真实 Gitea→Web 投递、其他 Provider 和剩余故障组合仍未验。T14–T20/T29 保留已有证据并映射 A07–A10，不能据上述结果给所有故障组合打勾。
+- 三家云 Provider 和未覆盖的 Local 故障组合不计入通过。T14–T20/T29 保留已有证据并映射 A07–A10，不能据上述结果给所有故障组合打勾。
 - 迁移顺序：先停止旧版本新建工作，核对 Gitea、各 Provider、未决释放与清理全部完结，做备份，保留授权配置后启用新版本账本。拒绝旧 v2 状态继续接手，未对生产执行迁移。
 
 
-### 归约统计
+### 第三轮主体归约统计（不含后续复跑补丁）
 
 使用 `git diff --numstat --no-renames`，迁移文件分别计为增删，独立 supervisor 含 Cargo 清单及锁文件；文档变动不计入下表。行数不是通过条件。
 
@@ -115,3 +115,27 @@ Windows Local Provider 已实现 `runner_contract=1`，仅在匹配本机平台�
 | Provider 执行辅助（监督器） | +437 / −0 | +437 / −0 |
 | Web | +11 / −10 | +82 / −69 |
 | 测试 | +442 / −31 | +1980 / −12 |
+
+
+## Local 审查复跑入口
+
+本轮只验 Local。Azure Pipelines、CircleCI、CNB 不参与部署或验证，生产未切换。使用同版本 Atelier Kernel 和 SDK 0.0.4、Gitea CE 1.27.3、act_runner 0.2.13；Web 需匹配的 Node SDK tarball。Windows 和 Linux x64 共用同一探针，为兼容旧调用保留文件原名。Linux 以非 root 用户运行，临时工作目录须可写；主机环境按 `运行器基础环境.md` 准备。
+
+构建探针所需的两个本仓库二进制：
+
+```sh
+cargo build --locked --manifest-path src/cluster/Cargo.toml
+cargo build --locked --manifest-path src/provider_local/supervisor/Cargo.toml
+```
+
+公共参数：`--gitea <Gitea 二进制> --runner <act_runner 二进制> --kernel <Kernel 二进制> --cluster <Cluster 二进制> --supervisor <Local supervisor 二进制> --sdk-python <Python SDK wheel> --work-root <独立已建临时父目录> --real-local-provider-src src`。在 Windows 给二进制路径加 `.exe`。
+
+| 运行项 | 命令（附加上述公共参数） | 通过条件 |
+| --- | --- | --- |
+| Gitea → Web → Kernel → Cluster → Local | `python tests/probe_cluster_ce_windows.py --sdk-node <Node SDK tarball>` | 真实 Gitea Actions 系统 hook 返回 HTTP 202；第二单没有注入合成唤醒或手动 reconcile；两单分别运行与回收。 |
+| 空闲缩容 | `python tests/probe_cluster_ce_windows.py --t23` | 三单成功、一单排队撤销、四份资源关闭；闲置 Runner 使用 Windows Ctrl-Break / Linux SIGTERM，禁止硬杀兜底。 |
+| 故障注入复跑 | `--t23 --restart-domains`、`--withdraw-before-start --lose-create-reply`、`--t23 --abort-runner`、`--t23 --claim-during-stop`（可加 `--hold-racing-claim`） | 对照 A03、A05–A09 的资源状态、身份与回执证据；这些故障族已在 Windows 真链运行，不把 Windows 结果外推到 Linux。 |
+
+真实系统 hook 用 `config.is_system_webhook="true"` 创建，订阅 `workflow_job` / `workflow_run`，验证真实 Gitea 投递历史的 HTTP 响应。只在临时 Gitea 中允许回调至 `127.0.0.1/32`，不改运行中的服务配置。Web 依据 KernelBridge 回执的 `result.accepted` 区分 202（已接受）、200（已忽略），签名拒绝仍为 401。
+
+**补验记录：** Windows x64 和 Linux x64（WSL）均以实际系统 webhook 收到 HTTP 202，并完成无合成唤醒的第二单。Linux 也跑通四份 Allocation 的 T23，普通空闲回收通过原生 SIGTERM。此证据不覆盖原生 Linux 发行业务环境或三家云厂商。定向回归：Rust 18、Python 22（历史 v2 探针跳过 1 项）、Web 5。

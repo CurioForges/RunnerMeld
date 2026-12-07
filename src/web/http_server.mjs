@@ -153,7 +153,7 @@ export class WebHttpServer {
         },
         { injectOperationId: false }
       );
-      const httpStatus = out.status === 200 && out.body?.accepted ? 202 : out.status;
+      const httpStatus = out.status === 200 && out.body?.result?.accepted === true ? 202 : out.status;
       sendJson(res, httpStatus, out.body);
       return;
     }

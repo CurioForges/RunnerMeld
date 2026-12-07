@@ -319,6 +319,44 @@ test("WebHttpServer serves sidebar-free CurioForge UI, stateless overview, setti
 });
 
 
+test("Gitea webhook returns 202 only when Cluster accepts the wrapped request", async () => {
+  const calls = [];
+  const domain = {
+    async request(target, messageType, _params, data) {
+      calls.push({ target, messageType, data });
+      const { event, signature } = data;
+      if (signature !== "fixture-signature") {
+        const error = new Error("Invalid signature");
+        error.status = "execution_failed";
+        error.data = { error: { code: "unauthorized", message: "Invalid signature" } };
+        throw error;
+      }
+      const accepted = event === "workflow_job";
+      return { status: "completed", data: { accepted, ignored: !accepted } };
+    },
+  };
+  const server = new WebHttpServer(new KernelBridge(domain, new SettingsSchemaRegistry()),
+    { host: "127.0.0.1", port: 0 });
+  const { port } = await server.start();
+  const raw = '{  "action": "queued" }';
+  const post = (event, signature) => fetch(`http://127.0.0.1:${port}/api/webhooks/gitea`, {
+    method: "POST",
+    headers: { "x-gitea-event": event, "x-gitea-signature": signature, "x-gitea-delivery": "fixture-delivery" },
+    body: raw,
+  });
+  try {
+    const accepted = await post("workflow_job", "fixture-signature");
+    assert.equal(accepted.status, 202);
+    assert.equal((await accepted.json()).result.accepted, true);
+    assert.deepEqual(calls[0], { target: "cluster.handle_gitea_webhook", messageType: "HandleGiteaWebhook",
+      data: { event: "workflow_job", delivery_id: "fixture-delivery", signature: "fixture-signature", raw_body: raw } });
+    assert.equal((await post("ping", "fixture-signature")).status, 200);
+    assert.equal((await post("workflow_job", "not-a-valid-signature")).status, 401);
+  } finally {
+    await server.stop();
+  }
+});
+
 test("Cloud Runner view includes only open one-shot allocations", () => {
   const c = { runner_id: "cloud-alloc-1", provider_id: "provider_cnb", spec_id: "linux", allocation_id: "alloc-1", session_phase: "executing" };
   const out = projectRunners([c, { ...c, allocation_id: "retired", session_phase: "closed" }], []);

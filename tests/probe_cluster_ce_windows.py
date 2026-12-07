@@ -1,4 +1,4 @@
-"""Real Windows Kernel, Cluster, Gitea CE and native Runner integration probe.
+"""Real Windows/Linux Kernel, Cluster, Gitea CE and native Runner integration probe.
 
 Uses a disposable loopback-only Gitea instance, synthetic host job, and a
 real Local Provider. Never uses production credentials or a cloud slot.
@@ -17,6 +17,8 @@ import json
 import os
 import pathlib
 import secrets
+import shutil
+import tarfile
 import socket
 import sqlite3
 import subprocess
@@ -50,7 +52,22 @@ options.add_argument("--claim-during-stop", action="store_true",
                      help="Start a real job after Cluster has selected an idle Runner but before Provider sends Ctrl-Break")
 options.add_argument("--hold-racing-claim", action="store_true",
                      help="In ordinary shrink, hold Gitea's committed FetchTask response instead of starting its body")
+options.add_argument("--sdk-node", type=pathlib.Path,
+                     help="Also verify real Gitea-to-Web webhook delivery using this matching SDK tarball")
 args = options.parse_args()
+if args.sdk_node and (args.t23 or args.withdraw_before_start):
+    options.error("--sdk-node runs in the two-successive-jobs scenario")
+is_windows = os.name == "nt"
+if not is_windows and not sys.platform.startswith("linux"):
+    options.error("this fixture supports Windows and Linux")
+if not is_windows and os.getuid() == 0:
+    options.error("run as an unprivileged user: Gitea will not start as root")
+native_label = "windows-x64" if is_windows else "linux-x64"
+step_shell = "pwsh" if is_windows else "bash"
+def sleep_step(seconds):
+    return f"Start-Sleep -Seconds {seconds}" if is_windows else f"sleep {seconds}"
+
+hidden_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 if args.hold_racing_claim and not args.claim_during_stop:
     options.error("--hold-racing-claim requires --claim-during-stop")
 if args.claim_during_stop and (not args.t23 or args.abort_runner or args.restart_domains):
@@ -63,8 +80,6 @@ if args.withdraw_before_start and args.t23:
     options.error("--withdraw-before-start is a separate, single-slot scenario")
 if args.restart_domains and not args.t23:
     options.error("--restart-domains requires --t23")
-if os.name != "nt":
-    options.error("this fixture requires Windows")
 gitea_bin = args.gitea.resolve(strict=True)
 runner_bin = args.runner.resolve(strict=True)
 os.umask(0o077)
@@ -97,6 +112,7 @@ ROOT={root_ini}/repos
 DEFAULT_REPO_UNITS=repo.code,repo.actions
 [security]
 INSTALL_LOCK=true
+ALLOWED_HOST_LIST=127.0.0.1/32
 [service]
 DISABLE_REGISTRATION=true
 [actions]
@@ -230,7 +246,7 @@ async def test():
                 await call("cluster.set_config", {"values": cfg})
                 if Path("t23").exists():
                     await call("provider_local.set_config", {"values":{"spec_capacities":[
-                        {"spec_id":"windows-x64","host":"localhost","capacity":4,"enabled":True}
+                        {"spec_id":os.environ["RM_LABEL"],"host":"localhost","capacity":4,"enabled":True}
                     ]}})
                 break
             except Exception:
@@ -305,11 +321,12 @@ async def test():
             if ordinal == 2:
                 while not Path("trigger-second").exists():
                     await asyncio.sleep(.1)
-            body = json.dumps({"action": "queued"})
-            signature = hmac.digest(cfg["webhook_secret"].encode(), body.encode(), "sha256").hex()
-            reply = await call("cluster.handle_gitea_webhook", {"event":"workflow_job",
-                "delivery_id":f"fixture-queued-{ordinal}", "signature":signature, "raw_body":body})
-            assert reply["accepted"]
+            if ordinal == 1 or not int(os.environ["RM_REAL_WEBHOOK"]):
+                body = json.dumps({"action": "queued"})
+                signature = hmac.digest(cfg["webhook_secret"].encode(), body.encode(), "sha256").hex()
+                reply = await call("cluster.handle_gitea_webhook", {"event":"workflow_job",
+                    "delivery_id":f"fixture-queued-{ordinal}", "signature":signature, "raw_body":body})
+                assert reply["accepted"]
             while not Path(marker).exists():
                 await asyncio.sleep(.15)
             gid, jid = map(int, Path(marker).read_text().split(","))
@@ -346,6 +363,14 @@ asyncio.run(domain.run_async(on_start=on_start))
 
 
 def shutdown_kernel(proc):
+    if not is_windows:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        return
     api = ctypes.WinDLL("kernel32", use_last_error=True)
     api.OpenEventW.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_wchar_p)
     api.OpenEventW.restype = ctypes.c_void_p
@@ -412,8 +437,9 @@ try:
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
-    driver_env = dict(RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
-                      RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=secrets.token_hex(32))
+    hook_secret = secrets.token_hex(32)
+    driver_env = dict(RM_LABEL=native_label, RM_REAL_WEBHOOK=str(int(bool(args.sdk_node))), RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
+                      RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=hook_secret)
     domains = [
         d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
@@ -421,6 +447,29 @@ try:
     src_dir = args.real_local_provider_src.resolve(strict=True)
     if not (src_dir/"provider_local"/"domain.py").is_file():
         raise ValueError("Expected the RunnerMeld src directory")
+    if args.sdk_node:
+        web_src = root / "web"
+        web_src.mkdir()
+        for file in (src_dir / "web").glob("*.mjs"):
+            shutil.copyfile(file, web_src / file.name)
+        package_dir = web_src / "node_modules" / "atelier-sdk"
+        package_dir.mkdir(parents=True)
+        with tarfile.open(args.sdk_node.resolve(strict=True), "r:gz") as package:
+            for entry in package.getmembers():
+                if entry.isfile() and entry.name.startswith("package/"):
+                    path = pathlib.PurePosixPath(entry.name).relative_to("package")
+                    if not path.parts or ".." in path.parts or any(":" in part or "\\" in part for part in path.parts):
+                        raise ValueError("unsafe SDK archive entry")
+                    dest = package_dir.joinpath(*path.parts)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(package.extractfile(entry).read())
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            web_port = sock.getsockname()[1]
+        web_url = f"http://127.0.0.1:{web_port}/api/webhooks/gitea"
+        web_domain = d("web", shutil.which("node"), [str(web_src / "domain.mjs")], {})
+        web_domain["ports"] = [{"name":"http", "listen":f"127.0.0.1:{web_port}"}]
+        domains.append(web_domain)
     provider_args = ["-m", "provider_local.domain"]
     if args.restart_domains:
         (root/"lose-release-reply").touch()
@@ -500,14 +549,14 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
     source = root/"fixture"
     workflow = source/".gitea"/"workflows"
     workflow.mkdir(parents=True)
-    (workflow/"acceptance.yml").write_text("""name: RunnerMeld local acceptance
+    (workflow/"acceptance.yml").write_text(f"""name: RunnerMeld local acceptance
 on: [push]
 jobs:
   windows:
-    runs-on: windows-x64
+    runs-on: {native_label}
     steps:
-      - shell: pwsh
-        run: Start-Sleep -Seconds 4
+      - shell: {step_shell}
+        run: {sleep_step(4)}
 """,encoding="ascii")
     if args.t23:
         (workflow/"acceptance.yml").unlink()
@@ -516,10 +565,10 @@ jobs:
 on: [push]
 jobs:
   windows:
-    runs-on: windows-x64
+    runs-on: {native_label}
     steps:
-      - shell: pwsh
-        run: Start-Sleep -Seconds 60
+      - shell: {step_shell}
+        run: {sleep_step(60)}
 """, encoding="ascii")
     git=["git","-C",str(source)]
     run(git+["init","-b","master"])
@@ -576,16 +625,18 @@ jobs:
             wait_for(lambda: marker("idle-selected"))
             for original in workflow.glob("t23-*.yml"):
                 original.unlink()
+            marker_path = root / "race-body-entered"
+            race_marker_command = f"New-Item -ItemType File -Path '{marker_path}' -Force" if is_windows else f"touch '{marker_path}'"
             (workflow/"racing.yml").write_text(f"""name: Starts before graceful stop
 on: [push]
 jobs:
   windows:
-    runs-on: windows-x64
+    runs-on: {native_label}
     steps:
-      - shell: pwsh
+      - shell: {step_shell}
         run: |
-          New-Item -ItemType File -Path '{root/"race-body-entered"}' -Force
-          Start-Sleep -Seconds 25
+          {race_marker_command}
+          {sleep_step(25)}
 """, encoding="utf-8")
             run(git+["add","."])
             run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid","commit","-qm","racing fixture job"])
@@ -636,7 +687,7 @@ jobs:
             else:
                 raise AssertionError("missing fixture Runner identity")
             subprocess.run([str(args.supervisor.resolve(strict=True)), "force", str(witness)],
-                           check=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                           check=True, timeout=5, creationflags=hidden_flags)
             def abnormal_closed():
                 with closing(sqlite3.connect(storage/"test.db")) as ledger:
                     rows = ledger.execute(
@@ -658,7 +709,7 @@ jobs:
         if args.restart_domains:
             assert (root / "lost-release.json").exists()
             assert (root / "release-reobserved").exists()
-        print("T23: four native allocations closed; idle Runner exited via Ctrl-Break",flush=True)
+        print("T23: four native allocations closed; idle Runner exited via " + ("Ctrl-Break" if is_windows else "SIGTERM"),flush=True)
         raise SystemExit(0)
 
     def done():
@@ -672,10 +723,18 @@ jobs:
     (root/"job-finished").write_text(f"{detail['runner_id']},{detail['id']}", encoding="ascii")
     wait_for(lambda: marker("ledger-1-closed"))
     print("First native job finished; exact one-shot allocation and real Local slot released", flush=True)
+    if args.sdk_node:
+        status, hook = request("/api/v1/admin/hooks", "POST", {
+            "type": "gitea", "active": True, "events": ["workflow_job", "workflow_run"],
+            "config": {"url":web_url, "content_type":"json", "secret":hook_secret, "is_system_webhook":"true"},
+        })
+        assert status == 201 and hook.get("id"), (status, {k:v for k,v in hook.items() if k != "config"})
+        hook_id = hook["id"]
     run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
              "commit","--allow-empty","-qm","second synthetic native job"])
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
-    wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
+    if not args.sdk_node:
+        wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
     (root/"trigger-second").touch()
     def other_finished():
         if result.exists():
@@ -689,6 +748,15 @@ jobs:
     (root/"second-job-finished").write_text(f"{exact['runner_id']},{exact['id']}", encoding="ascii")
     wait_for(lambda: marker("test-result"))
     assert result.read_text() == "passed"
+    if args.sdk_node:
+        with closing(sqlite3.connect(root/"lab.sqlite")) as db:
+            delivered = db.execute(
+                "select event_type, response_content from hook_task where hook_id=? and is_succeed=1",
+                (hook_id,),
+            ).fetchall()
+        assert any(event in ("workflow_job", "workflow_run") and
+                   json.loads(response).get("status") == 202 for event, response in delivered), delivered
+        print("Real Gitea system hook delivered a signed event to Web (HTTP 202); no synthetic second-job wake", flush=True)
     print("Second job used a distinct one-shot Runner, Allocation and real Local slot; both closed", flush=True)
 
 except Exception:
@@ -718,7 +786,7 @@ finally:
         for witness in (root / "provider-runtime" / "managed-v1" / "control").glob("loc-*"):
             if witness.is_dir() and not (witness / "exited").exists() and not (witness / "never_started").exists():
                 subprocess.run([supervisor,"force",str(witness)], capture_output=True,
-                               timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                               timeout=5, creationflags=hidden_flags)
     if server is not None and server.poll() is None:
         server.terminate()
         server.wait(timeout=10)
