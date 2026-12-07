@@ -196,6 +196,16 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
                 host.register.assert_called_once()
                 host.spawn.assert_called_once()
 
+    async def test_config_does_not_remove_a_spec_when_projection_is_stale(self):
+        sid = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]["spec_id"]
+        await self.provider.create_resource({"operation_id": "reserve", "client_ref": "a", "spec_id": sid})
+        # A committed resource can be newer than the derived supply snapshot.
+        self.sdk.store[f"spec:{sid}"]["data"]["active_count"] = 0
+        with self.assertRaises(DomainExecutionFailed) as caught:
+            await self.provider.set_config({"values": {"spec_capacities": []}})
+        self.assertEqual(caught.exception.payload["error"]["code"], "conflict")
+        self.assertIn(f"spec:{sid}", self.sdk.store)
+
     async def test_reservation_replay_repairs_partial_projection_without_reallocating(self):
         with TemporaryDirectory() as tmp:
             binary = Path(tmp) / "binary"

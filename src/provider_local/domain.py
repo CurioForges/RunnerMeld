@@ -18,8 +18,8 @@ from weakref import WeakValueDictionary
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from runnermeld_provider_base.admission import AdmissionDenied
 from runnermeld_provider_base.handlers import register_handlers
-from runnermeld_provider_base.peer_link import create_provider_peer_link
-from runnermeld_provider_base.store import ProviderStore, StorageReadError, extract_rows_strict
+from runnermeld_provider_base.domain import ProviderDomain, fail as _fail
+from runnermeld_provider_base.store import StorageReadError, extract_rows_strict
 
 from runnermeld_provider_base.lifecycle import ManagedRunner, ManagedError, VERSION
 
@@ -31,10 +31,11 @@ from .adapter import LocalRunnerAdapter, reservation_identity
 from .state import (
     ACTIVE_RESOURCE_STATES,
     PROVIDER_ID,
+    apply_spec_updates,
     build_settings_schema,
     default_config,
     default_specs,
-    detect_local_platform,
+    format_config,
     recompute_spec_admission,
     utc_now,
     validate_config_update,
@@ -43,244 +44,23 @@ from .state import (
 domain = AtelierDomain("provider_local")
 
 
-def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
-    raise DomainExecutionFailed(
-        {
-            "error": {
-                "code": code,
-                "message": message,
-                "retryable": retryable,
-                "details": details or {},
-            }
-        }
-    )
-
-
-def _format_redacted_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    values = deepcopy(config)
-    values["spec_capacities"] = [
-        {
-            "spec_id": spec["spec_id"],
-            "host": spec.get("host", "localhost"),
-            "capacity": int(spec["capacity"]),
-            "enabled": bool(spec["enabled"]),
-        }
-        for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
-    ]
-    return {"values": values}
-
-
 def managed_facts(resource: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     runtime = deepcopy(resource["runner_runtime"])
     runtime.pop("operations", None)
     return resource["state"], without_time(runtime)
 
 
-class LocalComputeProvider:
+class LocalComputeProvider(ProviderDomain):
     """Self-hosted local/LAN compute provider backed directly by `store_provider_local`."""
 
     def __init__(self, sdk_domain: Any) -> None:
-        self.sdk = sdk_domain
-        self.store = ProviderStore(sdk_domain, PROVIDER_ID)
-        self.managed = ManagedRunner(self.store, LocalRunnerAdapter())
-        self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
-        self.lock = asyncio.Lock()
-        self._runtime_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        self._bg_tasks: set[asyncio.Task[Any]] = set()
-
-    def _spawn(self, coro) -> asyncio.Task[Any]:
-        task = asyncio.create_task(coro)
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
-        return task
-
-    async def _load_state_locked(self) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-        try:
-            config, _ = await self.store.load_config(default_config)
-            specs, _ = await self.store.load_specs(default_specs)
-            resources = await self.store.load_resources()
-            return config, specs, resources
-        except StorageReadError as exc:
-            _fail("storage_error", str(exc), retryable=True)
-            raise  # unreachable
-
-    async def _check_op_dedup_locked(
-        self,
-        op_id: str,
-        action: str,
-        payload: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        try:
-            status, cached = await self.store.lookup_op_dedup(op_id, action, payload)
-        except StorageReadError as exc:
-            _fail("storage_error", str(exc), retryable=True)
-            return None
-        if status == "hit" and cached is not None:
-            return deepcopy(cached)
-        if status == "conflict":
-            _fail("conflict", f"operation_id '{op_id}' 已被用于不同的操作或参数载荷")
-        return None
-
-    async def bootstrap(self) -> None:
-        async with self.lock:
-            config, has_cfg = await self.store.load_config(default_config)
-            specs, _ = await self.store.load_specs(default_specs)
-            resources = await self.store.load_resources()
-            meta, quota = recompute_spec_admission(config, specs, resources)
-            await self.store.publish_supply(
-                config=config if not has_cfg else None,
-                meta=meta,
-                quota=quota,
-                specs=specs,
-            )
-
-    async def _notify_changed(self, category: str, record_id: str | None = None) -> None:
-        try:
-            await self.sdk.notify(
-                "info",
-                f"{PROVIDER_ID} {category} updated",
-                title="StateChanged",
-                details={"category": category, "record_id": record_id},
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        await self.peer_link.notify_peer(
-            "cluster",
-            "cluster.notify_provider_changed",
-            "NotifyProviderChanged",
-            {"provider_id": PROVIDER_ID, "category": category, "record_id": record_id},
+        super().__init__(
+            sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
+            settings_schema=build_settings_schema, validate_config=validate_config_update,
+            apply_spec_updates=apply_spec_updates, format_config=format_config, project=recompute_spec_admission,
         )
-
-    async def register_settings_with_ui(self) -> None:
-        await self.peer_link.start()
-
-    def get_config_schema(self) -> dict[str, Any]:
-        return build_settings_schema()
-
-    async def get_redacted_config(self) -> dict[str, Any]:
-        async with self.lock:
-            try:
-                config, _ = await self.store.load_config(default_config)
-                specs, _ = await self.store.load_specs(default_specs)
-            except StorageReadError as exc:
-                _fail("storage_error", str(exc), retryable=True)
-            return _format_redacted_config(config, specs)
-
-    async def set_config(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict):
-            _fail("invalid_request", "请求载荷必须为对象")
-        values = data.get("values") if isinstance(data.get("values"), dict) else data
-        op_id = str(data.get("operation_id") or "")
-
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "set_config", data)
-            if cached is not None:
-                return cached
-            config, specs, resources = await self._load_state_locked()
-            try:
-                next_cfg, spec_updates = validate_config_update(config, values)
-            except ValueError as exc:
-                _fail("invalid_request", str(exc))
-
-            if any(config.get(k) != next_cfg.get(k) for k in ("workspace_root", "runner_binary", "runner_supervisor")):
-                if any(r.get("runner_contract") == VERSION and (
-                    r["state"] != "released" or r["runner_runtime"]["cleanup"] == "pending"
-                ) for r in resources.values()):
-                    _fail("conflict", "Cannot change Local Runner paths while managed obligations remain")
-
-            removed_ids: list[str] = []
-            if spec_updates is not None:
-                incoming_ids = {item["spec_id"] for item in spec_updates}
-                removed_ids = [sid for sid in list(specs.keys()) if sid not in incoming_ids]
-                for sid in removed_ids:
-                    if int(specs[sid].get("active_count", 0)) > 0:
-                        _fail("conflict", f"规格 '{sid}' 仍有活跃资源，无法删除")
-                for sid in removed_ids:
-                    specs.pop(sid, None)
-                now = utc_now()
-                for item in spec_updates:
-                    sid = item["spec_id"]
-                    host = item["host"]
-                    if sid in specs:
-                        if specs[sid].get("host") != host and any(r.get("spec_id") == sid
-                            and r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()):
-                            _fail("conflict", "Cannot repoint a specification with active allocations")
-                        specs[sid]["host"] = host
-                        specs[sid]["capacity"] = item["capacity"]
-                        specs[sid]["enabled"] = item["enabled"]
-                        is_local = host in ("localhost", "127.0.0.1")
-                        os_name, arch, _ = detect_local_platform() if is_local else ("unknown", "unknown", 0)
-                        specs[sid].update({"os":os_name, "arch":arch, "execution_protocols":["host" if is_local else "ssh"]})
-                    else:
-                        is_local = host in ("localhost", "127.0.0.1")
-                        os_name, arch, _ = detect_local_platform() if is_local else ("unknown", "unknown", 0)
-                        specs[sid] = {
-                            "spec_id": sid,
-                            "display_name": f"{'Local' if is_local else 'LAN'} {sid} ({host})",
-                            "host": host,
-                            "enabled": item["enabled"],
-                            "allocatable": True,
-                            "supply_stage": "healthy",
-                            "allocatable_reason": None,
-                            "capacity": item["capacity"],
-                            "active_count": 0,
-                            "os": os_name,
-                            "arch": arch,
-                            "lifecycle_mode": "ephemeral",
-                            "execution_protocols": ["host"] if is_local else ["ssh"],
-                            "hardware": {"cpu_cores": 4, "memory_mb": 16384, "disk_gb": 100, "gpu": None},
-                            "boot_timeout_seconds": 30,
-                            "capabilities": {"stoppable": False, "persistent_workspace": True},
-                            "updated_at": now,
-                        }
-
-            meta, quota = recompute_spec_admission(next_cfg, specs, resources)
-            for sid in removed_ids:
-                await self.sdk.storage_delete(record_id=f"spec:{sid}")
-            await self.store.publish_supply(config=next_cfg, meta=meta, quota=quota, specs=specs)
-            result = {
-                "updated": True,
-                "provider_status": meta["status"],
-                "values": _format_redacted_config(next_cfg, specs)["values"],
-            }
-            await self.store.record_op_dedup(op_id, "set_config", data, result)
-
-        await self._notify_changed("spec", "state")
-        return result
-
-    async def set_enabled(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
-            _fail("invalid_request", "enabled 必须为布尔值")
-        enabled = data["enabled"]
-        spec_id = data.get("spec_id")
-        op_id = str(data.get("operation_id") or "")
-
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "set_enabled", data)
-            if cached is not None:
-                return cached
-            config, specs, resources = await self._load_state_locked()
-            if spec_id is not None:
-                sid = str(spec_id)
-                if sid not in specs:
-                    _fail("not_found", f"未知算力规格 '{sid}'")
-                specs[sid]["enabled"] = enabled
-                write_cfg = None
-            else:
-                config["enabled"] = enabled
-                write_cfg = config
-            meta, quota = recompute_spec_admission(config, specs, resources)
-            await self.store.publish_supply(config=write_cfg, meta=meta, quota=quota, specs=specs)
-            result = {
-                "provider_id": PROVIDER_ID,
-                "spec_id": spec_id,
-                "enabled": enabled,
-                "provider_status": meta["status"],
-            }
-            await self.store.record_op_dedup(op_id, "set_enabled", data, result)
-
-        await self._notify_changed("spec", f"spec:{spec_id}" if spec_id else "state")
-        return result
+        self.managed = ManagedRunner(self.store, LocalRunnerAdapter())
+        self._runtime_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def create_resource(self, data: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -469,14 +249,10 @@ register_handlers(domain, provider)
 
 
 async def _on_start() -> None:
-    await provider.bootstrap()
-    provider._spawn(provider.observe_managed())
-    provider._spawn(provider.register_settings_with_ui())
+    await provider.start_domain(provider.observe_managed)
 
 
-async def _on_close() -> None:
-    for task in list(provider._bg_tasks):
-        task.cancel()
+_on_close = provider.close_domain
 
 
 if __name__ == "__main__":

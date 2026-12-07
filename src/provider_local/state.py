@@ -8,6 +8,8 @@ adding extra LAN/SSH hosts via declarative UI settings.
 from __future__ import annotations
 
 import os
+from runnermeld_provider_base.domain import fail
+from runnermeld_provider_base.lifecycle import VERSION
 import platform
 from pathlib import Path
 from copy import deepcopy
@@ -245,3 +247,74 @@ def recompute_spec_admission(
         status_reasons={"disabled": "本机算力池开关已关闭", "degraded": "所有节点规格均已停用"},
     )
     return meta, build_local_quota(specs, resources)
+
+
+def format_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    values = deepcopy(config)
+    values["spec_capacities"] = [
+        {
+            "spec_id": spec["spec_id"],
+            "host": spec.get("host", "localhost"),
+            "capacity": int(spec["capacity"]),
+            "enabled": bool(spec["enabled"]),
+        }
+        for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
+    ]
+    return {"values": values}
+
+
+def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
+    if any(config.get(k) != next_cfg.get(k) for k in ("workspace_root", "runner_binary", "runner_supervisor")):
+        if any(r.get("runner_contract") == VERSION and (
+            r["state"] != "released" or r["runner_runtime"]["cleanup"] == "pending"
+        ) for r in resources.values()):
+            fail("conflict", "Cannot change Local Runner paths while managed obligations remain")
+
+    removed_ids: list[str] = []
+    if spec_updates is not None:
+        incoming_ids = {item["spec_id"] for item in spec_updates}
+        removed_ids = [sid for sid in list(specs.keys()) if sid not in incoming_ids]
+        for sid in removed_ids:
+            if any(r.get("spec_id") == sid and r.get("state") in ACTIVE_RESOURCE_STATES
+                   for r in resources.values()):
+                fail("conflict", f"规格 '{sid}' 仍有活跃资源，无法删除")
+        for sid in removed_ids:
+            specs.pop(sid, None)
+        now = utc_now()
+        for item in spec_updates:
+            sid = item["spec_id"]
+            host = item["host"]
+            if sid in specs:
+                if specs[sid].get("host") != host and any(r.get("spec_id") == sid
+                    and r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()):
+                    fail("conflict", "Cannot repoint a specification with active allocations")
+                specs[sid]["host"] = host
+                specs[sid]["capacity"] = item["capacity"]
+                specs[sid]["enabled"] = item["enabled"]
+                is_local = host in ("localhost", "127.0.0.1")
+                os_name, arch, _ = detect_local_platform() if is_local else ("unknown", "unknown", 0)
+                specs[sid].update({"os":os_name, "arch":arch, "execution_protocols":["host" if is_local else "ssh"]})
+            else:
+                is_local = host in ("localhost", "127.0.0.1")
+                os_name, arch, _ = detect_local_platform() if is_local else ("unknown", "unknown", 0)
+                specs[sid] = {
+                    "spec_id": sid,
+                    "display_name": f"{'Local' if is_local else 'LAN'} {sid} ({host})",
+                    "host": host,
+                    "enabled": item["enabled"],
+                    "allocatable": True,
+                    "supply_stage": "healthy",
+                    "allocatable_reason": None,
+                    "capacity": item["capacity"],
+                    "active_count": 0,
+                    "os": os_name,
+                    "arch": arch,
+                    "lifecycle_mode": "ephemeral",
+                    "execution_protocols": ["host"] if is_local else ["ssh"],
+                    "hardware": {"cpu_cores": 4, "memory_mb": 16384, "disk_gb": 100, "gpu": None},
+                    "boot_timeout_seconds": 30,
+                    "capabilities": {"stoppable": False, "persistent_workspace": True},
+                    "updated_at": now,
+                }
+
+    return removed_ids

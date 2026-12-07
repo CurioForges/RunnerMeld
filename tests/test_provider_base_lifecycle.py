@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -176,3 +177,49 @@ class AsyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleaned["runner_runtime"]["cleanup"], "complete")
         self.assertEqual(self.adapter.release_calls, ["release-1"] * 3)
         self.assertEqual(self.adapter.deletes, [73])
+
+    async def test_async_artifact_delivery_checks_digest_before_authorizing_launch(self):
+        from tempfile import TemporaryDirectory
+        from zipfile import ZipFile
+        import hashlib
+        import json
+
+        from runnermeld_provider_base import host_bundle
+
+        with TemporaryDirectory() as temp, patch.object(host_bundle, "host_target", return_value=("linux", "x64")):
+            root = Path(temp)
+            artifact = root / "handoff.zip"
+            platform, arch = host_bundle.host_target()
+            files = {name: name.encode() for name in host_bundle.payload_files(platform)}
+            manifest = {"format": 1, "os": platform, "arch": arch, "sha256": {
+                name: hashlib.sha256(data).hexdigest() for name, data in files.items()
+            }}
+            with ZipFile(artifact, "w") as bundle:
+                bundle.writestr("manifest.json", json.dumps(manifest))
+                for name, data in files.items():
+                    bundle.writestr(name, data)
+            expected = host_bundle.sha256(artifact)
+            received = root / "transport.zip"
+            received.write_bytes(b"wrong payload")
+            installed = root / "host-artifact"
+
+            async def delivered():
+                try:
+                    await asyncio.to_thread(host_bundle.stage_archive, received, expected, installed)
+                except ValueError as exc:
+                    raise AdapterUnavailable() from exc
+
+            self.adapter.prepare_launch = delivered
+            self.adapter.identified = True
+            first = await self.start()
+            self.assertEqual(first["runner_runtime"]["phase"], "registration_unknown")
+            self.assertFalse(installed.exists())
+            self.assertEqual(self.adapter.launch_calls, [])
+
+            received.write_bytes(artifact.read_bytes())
+            self.restart()
+            second = await self.start()
+            self.assertEqual(second["runner_runtime"]["phase"], "start_authorized")
+            self.assertEqual(host_bundle.verify(installed), manifest)
+            self.assertEqual(self.adapter.register_calls, ["start-1"])
+            self.assertEqual(self.adapter.launch_calls, ["start-1"])
