@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import call, patch
 
 
-SOURCE = Path(__file__).resolve().parents[1] / "src/cluster/src/runner_environment.py"
+SOURCE = Path(__file__).resolve().parents[1] / "src/provider_local/runner_environment.py"
 SPEC = importlib.util.spec_from_file_location("runner_environment", SOURCE)
 env = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(env)

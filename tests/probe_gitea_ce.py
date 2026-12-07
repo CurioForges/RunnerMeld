@@ -32,7 +32,11 @@ options.add_argument("--work-root", type=pathlib.Path, help="Parent for the disp
 options.add_argument("--cluster-supervisor", type=pathlib.Path, help="Use the production Local supervisor to deliver native shutdown")
 options.add_argument("--provider-supervisor", type=pathlib.Path,
                      help="Use the standalone Local Provider helper (not a full Provider chain)")
+options.add_argument("--local-provider", action="store_true",
+                     help="Exercise Local Provider with a fixture store and real CE/native Runner")
 args = options.parse_args()
+if args.local_provider and not args.provider_supervisor:
+    options.error("--local-provider requires --provider-supervisor")
 if args.cluster_supervisor and args.provider_supervisor:
     options.error("Choose a single supervisor")
 supervisor = args.provider_supervisor or args.cluster_supervisor
@@ -239,6 +243,95 @@ try:
         raise RuntimeError(f"fixture repository create HTTP {rc}")
     print("runner", run([str(runner_bin), "--version"]), flush=True)
     print("fixture created; registration mode: ephemeral", flush=True)
+    if args.local_provider:
+        import asyncio
+        from copy import deepcopy
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+        from provider_local.domain import LocalComputeProvider
+        from test_provider_local import FakeSdk
+
+        class RestartableStore(FakeSdk):
+            # Avoid sharing mutable record dictionaries across reads/restarts.
+            async def storage_query(self, *a, **kw):
+                return deepcopy(await super().storage_query(*a, **kw))
+
+            async def storage_insert(self, record_id, category, data, upsert=True):
+                return await super().storage_insert(record_id, category, deepcopy(data), upsert)
+
+        async def provider_probe():
+            sdk = RestartableStore()
+            provider = LocalComputeProvider(sdk)
+            await provider.bootstrap()
+            cfg = {"workspace_root": str(root / "local-provider"), "runner_binary": str(runner_bin),
+                   "runner_supervisor": str(args.provider_supervisor.resolve(strict=True))}
+            settings = (await provider.get_redacted_config())["values"]
+            sid = settings["spec_capacities"][0]["spec_id"]
+            await provider.set_config({"values": cfg})
+            common = {"runner_contract": 1, "client_ref": "alloc-provider-probe"}
+            create = {**common, "operation_id": "create", "spec_id": sid}
+            reserve = await provider.create_resource(create)
+            rid = reserve["resource_id"]
+            common["resource_id"] = rid
+            start = {**common, "operation_id": "start", "registration_token": runner_token,
+                     "admin_api_token": token, "runner": {"url": url, "name": "rm-provider-probe",
+                     "labels": ["rm-provider-idle"], "mode": "ephemeral"}}
+            stop = {**common, "operation_id": "stop", "mode": "graceful"}
+            release = {**common, "operation_id": "release", "admin_api_token": token}
+            try:
+                record = await provider.start_resource(start)
+                assert record["runner_runtime"]["phase"] in {"start_authorized", "running"}, record
+                gids = record["runner_runtime"]["gitea_runner_id"]
+                for _ in range(100):
+                    record = await provider.store.load_resource(rid)
+                    await provider.managed.observe(record, cfg)
+                    code, row = request(f"{runner_api}/{gids}")
+                    if record["runner_runtime"]["phase"] == "running" and code == 200 and row.get("status") == "online":
+                        break
+                    await asyncio.sleep(.2)
+                else:
+                    raise AssertionError("native Local Provider Runner did not become online")
+                assert (await provider.release_resource(release))["state"] == "ready", "no trustworthy exit yet"
+                # Recreate Provider over the same store; the standalone helper still owns the child.
+                provider = LocalComputeProvider(sdk)
+                await provider.bootstrap()
+                assert (await provider.create_resource(create))["resource_id"] == rid
+                await provider.stop_resource(stop)
+                await provider.stop_resource(stop)
+                for _ in range(100):
+                    record = await provider.release_resource(release)
+                    if record["state"] == "released":
+                        break
+                    await asyncio.sleep(.2)
+                else:
+                    raise AssertionError(f"Local Provider did not confirm release: {record}")
+                assert record["runner_runtime"]["phase"] == "exited"
+                assert record["runner_runtime"]["gitea_runner_id"] == gids
+                # Gitea still reports an idle stopped Runner online until the
+                # server expires its heartbeat. That must not occupy compute.
+                for _ in range(100):
+                    if record["runner_runtime"]["cleanup"] == "complete":
+                        break
+                    assert record["state"] == "released"
+                    await asyncio.sleep(1)
+                    record = await provider.release_resource(release)
+                else:
+                    raise AssertionError(f"identity cleanup did not settle: {record}; Gitea status={request(f'{runner_api}/{gids}')[1].get('status')}")
+                assert request(f"{runner_api}/{gids}")[0] == 404
+                assert str(token) not in json.dumps(sdk.store) and str(runner_token) not in json.dumps(sdk.store)
+                print("Local Provider: real registration/start, stable identity across reconstruction, graceful stop, exact exit and release, cleanup confirmed", flush=True)
+            finally:
+                record = await provider.store.load_resource(rid)
+                if record and record["runner_runtime"]["phase"] not in {"reserved", "never_started", "exited"}:
+                    try:
+                        provider.managed.host(cfg, record).control("force")
+                        for _ in range(100):
+                            if provider.managed.host(cfg, record).control("inspect") in {"exited", "never_started"}:
+                                break
+                            await asyncio.sleep(.1)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
+        asyncio.run(provider_probe())
     names = ("alpha", "beta", "idle") if args.graceful else ("alpha", "beta")
     for name in names:
         dest = root / name

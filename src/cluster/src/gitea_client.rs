@@ -387,7 +387,7 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
     Ok(jobs)
 }
 
-pub const RUNNER_ENVIRONMENT: &str = include_str!("runner_environment.py");
+pub const RUNNER_ENVIRONMENT: &str = include_str!("../../provider_local/runner_environment.py");
 
 /// Cloud transports run this wrapper in the same host execution environment as the daemon.
 pub fn build_ephemeral_bootstrap_script(os: &str, arch: &str) -> String {

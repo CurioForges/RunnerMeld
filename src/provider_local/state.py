@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import platform
+from pathlib import Path
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
@@ -44,6 +45,8 @@ def default_config() -> dict[str, Any]:
         "display_name": "Local Host",
         "enabled": True,
         "workspace_root": "",
+        "runner_binary": "",
+        "runner_supervisor": "",
         "max_concurrent_slots": 4,
     }
 
@@ -132,6 +135,8 @@ def build_settings_schema() -> dict[str, Any]:
                         "max_length": 240,
                         "required": False,
                     },
+                    {"key": "runner_binary", "widget": "text", "label": "Native act_runner binary", "required": False},
+                    {"key": "runner_supervisor", "widget": "text", "label": "Local Provider supervisor binary", "required": False},
                 ],
             },
             {
@@ -191,6 +196,13 @@ def validate_config_update(
             raise ValueError("workspace_root 必须为不超过 240 字符的字符串")
         next_cfg["workspace_root"] = val.strip()
 
+    for key in ("runner_binary", "runner_supervisor"):
+        if key in incoming:
+            path = incoming[key]
+            if not isinstance(path, str) or len(path) > 500 or (path.strip() and not Path(path.strip()).is_absolute()):
+                raise ValueError(f"{key} must be empty or an absolute Provider host path")
+            next_cfg[key] = path.strip()
+
     if "spec_capacities" in incoming:
         raw_list = incoming["spec_capacities"]
         if not isinstance(raw_list, list):
@@ -232,10 +244,22 @@ def recompute_spec_admission(
             if sid in active_by_spec:
                 active_by_spec[sid] += 1
 
+    host_os, host_arch, _ = detect_local_platform()
+    managed_ready = host_os in {"windows", "linux"} and all(
+        bool(cfg.get(key)) and Path(cfg[key]).is_absolute() and Path(cfg[key]).is_file()
+        for key in ("runner_binary", "runner_supervisor")
+    )
+
     any_allocatable = False
     for sid, spec in specs.items():
         spec["active_count"] = active_by_spec.get(sid, 0)
         spec["updated_at"] = now
+        capabilities = spec.setdefault("capabilities", {})
+        if (managed_ready and spec.get("host") in {"localhost", "127.0.0.1"}
+                and (spec.get("os"), spec.get("arch")) == (host_os, host_arch)):
+            capabilities["runner_lifecycle_version"] = 1
+        else:
+            capabilities.pop("runner_lifecycle_version", None)
 
         if not cfg.get("enabled", True):
             spec["supply_stage"] = "blocked"

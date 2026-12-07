@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import sys
 import unittest
+from copy import deepcopy
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +34,7 @@ class FakeSdk:
         self.notifications: list[dict] = []
 
     async def storage_insert(self, record_id, category, data, upsert=True):
-        self.store[record_id] = {"record_id": record_id, "category": category, "data": data}
+        self.store[record_id] = {"record_id": record_id, "category": category, "data": deepcopy(data)}
         return {"ok": True}
 
     async def storage_delete(self, record_id=None, category=None):
@@ -45,7 +48,7 @@ class FakeSdk:
             rows = [r for r in rows if r["record_id"] == record_id]
         if category is not None:
             rows = [r for r in rows if r["category"] == category]
-        return {"records": rows[:limit]}
+        return {"records": deepcopy(rows[:limit])}
 
     async def notify(self, level, message, title="", details=None):
         self.notifications.append({"level": level, "message": message, "title": title, "details": details or {}})
@@ -60,6 +63,41 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         self.sdk = FakeSdk()
         self.provider = LocalComputeProvider(self.sdk)
         await self.provider.bootstrap()
+
+    async def test_managed_release_uses_exact_exit_and_keeps_cleanup_independent(self):
+        with TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "test-binary"
+            fake.touch()
+            await self.provider.set_config({"values": {"runner_binary": str(fake), "runner_supervisor": str(fake)}})
+            sid = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]["spec_id"]
+            create = {"runner_contract": 1, "operation_id": "c1", "client_ref": "alloc-1", "spec_id": sid}
+            reserved = await self.provider.create_resource(create)
+            rid = reserved["resource_id"]
+            base = {"runner_contract": 1, "client_ref": "alloc-1", "resource_id": rid}
+            stop = {**base, "operation_id": "s1", "mode": "graceful"}
+            release = {**base, "operation_id": "r1"}
+            res = await self.provider.store.load_resource(rid)
+            res["runner_runtime"].update({"phase": "start_authorized", "cleanup": "pending",
+                "target": {"name":"rm-probe", "url":"https://git.example"}, "gitea_runner_id": 41})
+            await self.provider.store.save_resource(res)
+            host = Mock()
+            host.control.side_effect = lambda action: {"inspect": "unverified", "fence": "false", "graceful": ""}[action]
+            with patch.object(self.provider.managed, "host", return_value=host):
+                self.assertEqual((await self.provider.release_resource(release))["state"], "ready")
+                with self.assertRaises(DomainExecutionFailed):
+                    await self.provider.release_resource({**release, "client_ref": "not-owner"})
+                with self.assertRaises(DomainExecutionFailed):
+                    await self.provider.release_resource({"resource_id": rid, "operation_id": "legacy"})
+                await self.provider.stop_resource(stop)
+                self.assertEqual((await self.provider.create_resource(create))["resource_id"], rid)
+                with self.assertRaises(DomainExecutionFailed):
+                    await self.provider.stop_resource({**stop, "mode": "hard_limit"})
+                host.control.side_effect = lambda action: {"inspect": "exited"}[action]
+                closed = await self.provider.release_resource(release)
+                self.assertEqual(closed["state"], "released")
+                self.assertEqual(closed["runner_runtime"]["cleanup"], "pending")
+                self.assertEqual((await self.provider.create_resource(create))["resource_id"], rid)
+                self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 0)
 
     async def test_auto_detects_local_host_and_enforces_slot_capacity(self):
         self.assertEqual(self.sdk.store["state"]["data"]["status"], "ready")

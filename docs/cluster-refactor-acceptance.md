@@ -71,3 +71,12 @@
 | A12 | 事件与容量 | 无需求不周期查询全部作业；真实通知触发唯一 Worker；共享池、外部资源占用、额度与准入变化正确；必要未决操作恢复不等于全量轮询。 |
 
 T06 对应 A02；T16/T23 对应 A03–A06；T14–T20/T29 对应 A07–A10，保留既有故障回归并报告未覆盖项。T08 对应 A11：授权和实例令牌匹配才允许申请新容量，错误或不匹配拒绝；空值不覆盖密钥，URL 变化默认撤回授权。当前阶段 A01–A12 均未在新架构验收。Linux 完整链路、真实 Gitea→Web 和未适配云端单列，不借旧探针标通过。
+
+
+### P2 增量验证（不计为 P4）
+
+Windows Local Provider 已实现 `runner_contract=1`，仅在匹配本机平台、配置原生 Runner 及独立 supervisor 的规格上声明能力。Cloud 尚未接入。本步保留旧 Cluster 接入作为待删迁移桥；没有改默认启动或生产配置。
+
+- Windows 真实 CE 1.27.3 + 原生 act_runner v0.2.13：`tests/probe_gitea_ce.py --graceful --hold-claim-response --provider-supervisor <exe> --local-provider`。以可重建的 fixture store 调用真实 Local Provider，验证确切注册、原生启动、重建 Provider 对象后同一资源 ID、重复普通停止、退出前阻止释放、可信退出后归还计算资源、等待 Gitea 下线后清理身份，无令牌进入模拟业务表。它不是实际杀掉/重启 Provider 进程或真实 Kernel 传输测试。
+- 普通退出后仍有旧在线心跳时，身份清理可以待办；计算资源已释放，不等待任务或心跳。独立的原生竞态探针不是新架构 A05/A06 的完整链路。
+- P3 仍须移除 Cluster 中的临时原生执行及云脚本路径，且在收到旧或未知能力声明时拒绝扩容；P4 的真链路、进程重启与回执丢失仍未验收。

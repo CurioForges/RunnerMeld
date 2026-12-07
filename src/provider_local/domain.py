@@ -19,6 +19,9 @@ from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from provider_peer_link import create_provider_peer_link
 from provider_store import ProviderStore, StorageReadError
 
+from .managed_runner import ManagedRunner, ManagedError, result as managed_result
+from .runtime import VERSION
+
 from .state import (
     ACTIVE_RESOURCE_STATES,
     PROVIDER_ID,
@@ -66,6 +69,7 @@ class LocalComputeProvider:
     def __init__(self, sdk_domain: Any) -> None:
         self.sdk = sdk_domain
         self.store = ProviderStore(sdk_domain, PROVIDER_ID)
+        self.managed = ManagedRunner(self.store)
         self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self.lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -163,6 +167,12 @@ class LocalComputeProvider:
                 next_cfg, spec_updates = validate_config_update(config, values)
             except ValueError as exc:
                 _fail("invalid_request", str(exc))
+
+            if any(config.get(k) != next_cfg.get(k) for k in ("workspace_root", "runner_binary", "runner_supervisor")):
+                if any(r.get("runner_contract") == VERSION and (
+                    r["state"] != "released" or r["runner_runtime"]["cleanup"] == "pending"
+                ) for r in resources.values()):
+                    _fail("conflict", "Cannot change Local Runner paths while managed obligations remain")
 
             removed_ids: list[str] = []
             if spec_updates is not None:
@@ -263,13 +273,26 @@ class LocalComputeProvider:
         if not op_id or not client_ref or not spec_id:
             _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
 
+        version = data.get("runner_contract")
+        if version is not None and (type(version) is not int or version != VERSION):
+            _fail("not_supported", "Unsupported Runner lifecycle contract")
+
         async with self.lock:
             cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
             if cached is not None:
                 return cached
             config, specs, resources = await self._load_state_locked()
             for existing in resources.values():
-                if existing.get("client_ref") == client_ref and existing.get("state") in ACTIVE_RESOURCE_STATES:
+                if existing.get("client_ref") != client_ref:
+                    if (existing.get("runner_contract") == VERSION
+                        and existing["runner_runtime"]["operations"]["create"]["id"] == op_id):
+                        _fail("conflict", "Allocation create operation already belongs to another resource")
+                    continue
+                if existing.get("runner_contract") == VERSION or version == VERSION:
+                    if existing.get("runner_contract") != version or existing.get("spec_id") != spec_id or existing["runner_runtime"]["operations"]["create"]["id"] != op_id:
+                        _fail("conflict", "Allocation create identity conflict")
+                    return managed_result(existing)
+                if existing.get("state") in ACTIVE_RESOURCE_STATES:
                     return {
                         "resource_id": existing["resource_id"],
                         "spec_id": existing["spec_id"],
@@ -280,6 +303,8 @@ class LocalComputeProvider:
                 _fail("not_found", f"未知算力规格 '{spec_id}'")
             meta, quota = recompute_spec_admission(config, specs, resources)
             spec = specs[spec_id]
+            if version == VERSION and spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
+                _fail("not_supported", "Managed Runner unavailable for this specification")
             if not config.get("enabled", True) or not spec.get("enabled", True):
                 _fail("disabled", f"本机算力池或规格 '{spec_id}' 已停用")
             if int(spec["active_count"]) >= int(spec["capacity"]):
@@ -300,7 +325,7 @@ class LocalComputeProvider:
                             details={"pool_id": pool.get("pool_id"), "limit": limit, "occupied": occupied},
                         )
 
-            res_id = f"loc-{uuid.uuid4().hex[:8]}"
+            res_id = f"loc-{uuid.uuid4().hex}"
             now = utc_now()
             resource = {
                 "resource_id": res_id,
@@ -314,6 +339,11 @@ class LocalComputeProvider:
                 "updated_at": now,
                 "last_error": None,
             }
+            if version == VERSION:
+                resource.update({
+                    "runner_contract": VERSION,
+                    "runner_runtime": {"phase": "reserved", "cleanup": "none", "operations": {"create": {"id": op_id}}},
+                })
             resources[res_id] = resource
             meta, quota = recompute_spec_admission(config, specs, resources)
             await self.store.publish_supply(
@@ -329,7 +359,10 @@ class LocalComputeProvider:
                 "state": "ready",
                 "provider_instance_ref": resource["provider_instance_ref"],
             }
-            await self.store.record_op_dedup(op_id, "create_resource", data, result)
+            if version == VERSION:
+                result = managed_result(resource)
+            else:
+                await self.store.record_op_dedup(op_id, "create_resource", data, result)
 
         await self._notify_changed("resource", f"res:{res_id}")
         return result
@@ -347,6 +380,8 @@ class LocalComputeProvider:
                 _fail("storage_error", str(exc), retryable=True)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
+            if res.get("runner_contract") == VERSION:
+                _fail("not_supported", "Managed Runner access stays inside the Provider")
             if res.get("state") != "ready":
                 _fail("conflict", f"计算资源 '{res_id}' 当前处于 {res.get('state')}")
             host = str(res.get("provider_instance_ref") or "localhost")
@@ -361,11 +396,58 @@ class LocalComputeProvider:
         lease_exp = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
         return {"resource_id": res_id, "state": "ready", "access": access, "lease_expires_at": lease_exp}
 
+    async def _managed_operation(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        res_id = data.get("resource_id")
+        if not isinstance(res_id, str) or not res_id:
+            _fail("invalid_request", "Missing resource identity")
+        async with self.lock:
+            cfg, specs, resources = await self._load_state_locked()
+            res = resources.get(res_id)
+            if res is None or res.get("runner_contract") != VERSION:
+                _fail("not_found", "Managed resource not found")
+            try:
+                if action == "start":
+                    spec = specs.get(res.get("spec_id"))
+                    if not spec or spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
+                        _fail("not_supported", "Managed Runner capability unavailable")
+                    output = await self.managed.start(data, res, cfg, spec)
+                elif action == "stop":
+                    output = await self.managed.stop(data, res, cfg)
+                else:
+                    output = await self.managed.release(data, res, cfg)
+                    meta, quota = recompute_spec_admission(cfg, specs, resources)
+                    await self.store.publish_supply(config=None, meta=meta, quota=quota, specs=specs)
+            except ManagedError as exc:
+                _fail(exc.code, "Managed Runner operation was not applied")
+        await self._notify_changed("resource", f"res:{res_id}")
+        return output
+
     async def start_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        _fail("invalid_request", "本机槽位直接通过 create_resource 分配，不支持 start_resource")
+        if isinstance(data, dict) and data.get("runner_contract") == VERSION:
+            return await self._managed_operation("start", data)
+        _fail("invalid_request", "Local start requires a managed Runner allocation")
 
     async def stop_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        _fail("invalid_request", "本机槽位请直接调用 release_resource 释放")
+        if isinstance(data, dict) and data.get("runner_contract") == VERSION:
+            return await self._managed_operation("stop", data)
+        _fail("invalid_request", "Local stop requires a managed Runner allocation")
+
+    async def observe_managed(self) -> None:
+        recovery = True
+        while True:
+            changed: list[str] = []
+            try:
+                async with self.lock:
+                    cfg, _, resources = await self._load_state_locked()
+                    for resource in resources.values():
+                        if await self.managed.observe(resource, cfg, recover=recovery):
+                            changed.append(resource["resource_id"])
+                recovery = False
+                for rid in changed:
+                    await self._notify_changed("resource", f"res:{rid}")
+            except (StorageReadError, DomainExecutionFailed):
+                pass
+            await asyncio.sleep(1 if changed else 3)
 
     async def release_resource(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
@@ -375,6 +457,8 @@ class LocalComputeProvider:
         if not op_id or not res_id:
             _fail("invalid_request", "release_resource 必须提供 operation_id 与 resource_id")
 
+        if data.get("runner_contract") == VERSION:
+            return await self._managed_operation("release", data)
         async with self.lock:
             cached = await self._check_op_dedup_locked(op_id, "release_resource", data)
             if cached is not None:
@@ -383,6 +467,8 @@ class LocalComputeProvider:
             res = resources.get(res_id)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
+            if res.get("runner_contract") == VERSION:
+                _fail("conflict", "Managed resource requires a matching lifecycle contract")
             res["state"] = "released"
             res["updated_at"] = utc_now()
             meta, quota = recompute_spec_admission(config, specs, resources)
@@ -440,6 +526,8 @@ async def set_enabled(msg: Any) -> dict[str, Any]:
 
 @domain.handler("create_resource")
 async def create_resource(msg: Any) -> dict[str, Any]:
+    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
+        _fail("unauthorized", "Managed control requires the Cluster domain")
     return await provider.create_resource(msg.data)
 
 
@@ -450,16 +538,22 @@ async def acquire_access(msg: Any) -> dict[str, Any]:
 
 @domain.handler("start_resource")
 async def start_resource(msg: Any) -> dict[str, Any]:
+    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
+        _fail("unauthorized", "Managed control requires the Cluster domain")
     return await provider.start_resource(msg.data)
 
 
 @domain.handler("stop_resource")
 async def stop_resource(msg: Any) -> dict[str, Any]:
+    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
+        _fail("unauthorized", "Managed control requires the Cluster domain")
     return await provider.stop_resource(msg.data)
 
 
 @domain.handler("release_resource")
 async def release_resource(msg: Any) -> dict[str, Any]:
+    if isinstance(msg.data, dict) and "runner_contract" in msg.data and msg.source_domain != "cluster":
+        _fail("unauthorized", "Managed control requires the Cluster domain")
     return await provider.release_resource(msg.data)
 
 
@@ -470,6 +564,7 @@ async def reconcile(msg: Any) -> dict[str, Any]:
 
 async def _on_start() -> None:
     await provider.bootstrap()
+    provider._spawn(provider.observe_managed())
     provider._spawn(provider.register_settings_with_ui())
 
 
