@@ -238,18 +238,13 @@ impl ClusterService {
                 != crate::daemon_manager::normalize_gitea_url(&next_cfg.gitea_url)
             {
                 let allocations = self.load_open_allocations().await?;
-                let runners = self.load_all_runners().await?;
                 let cleanup = self.sdk.storage_query(json!({
                     "category": "pending_cleanup", "limit": u32::MAX,
                 })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
                 let cleanup = extract_rows_strict(&cleanup, "gitea_url transition cleanup guard", true)
                     .map_err(|e| fail("storage_error", e, true))?;
-                if !allocations.is_empty() || !cleanup.is_empty() || runners.values().any(|r|
-                    r.provider_id == "provider_local"
-                        && (r.registration_state == "registered"
-                            || !current_cfg.gitea_url.trim().is_empty()
-                            || crate::daemon_manager::inspect_local_runner_identity(&r.runner_id).is_some()
-                        ))
+                if !allocations.is_empty() || !cleanup.is_empty()
+                    || crate::migration::legacy_runner_blocks_target_change(self, &current_cfg.gitea_url).await?
                 {
                     return Err(fail("gitea_url_change_blocked",
                         "存在开放分配、本地 Runner 身份或清理义务；必须先证明旧 Gitea 实例已安全退出", false));

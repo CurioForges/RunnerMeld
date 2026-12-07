@@ -77,7 +77,10 @@ export function projectRunners(identities, allocations, providers) {
     group.push(a);
     local.set(a.runner_id, group);
   }
-  const result = identities.filter((r) => !r.provider_id || r.provider_id === "provider_local").map((r) => {
+  const ownedOneShots = new Set(open.filter((a) => a.provider_id === "provider_local"
+    && a.runner_id === "local-" + a.allocation_id).map((a) => a.runner_id));
+  const result = identities.filter((r) => !ownedOneShots.has(r.runner_id)
+    && (!r.provider_id || r.provider_id === "provider_local")).map((r) => {
     const matches = (local.get(r.runner_id) ?? []).filter((a) => a.spec_id === r.spec_id);
     const ambiguous = (local.get(r.runner_id)?.length ?? 0) > 1 || (
       (local.get(r.runner_id)?.length ?? 0) !== matches.length);

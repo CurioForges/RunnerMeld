@@ -20,7 +20,7 @@ import time
 import urllib.parse
 
 DRIVER = r"""
-import asyncio, json, os
+import asyncio, ctypes, json, os
 from pathlib import Path
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 
@@ -64,10 +64,29 @@ async def acquire_access(msg):
 
 @domain.handler("release_resource")
 async def release_resource(msg):
+    Path("release-rpc-called").touch()
     assert msg.data["resource_id"] == slot
     allocation = next(a for a in values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
                       if a["resource_id"] == slot)
     assert allocation["session_phase"] == "releasing" and allocation["release_op_id"] == msg.data["operation_id"]
+    if Path("daemon-was-started").exists():
+        assert allocation["local_release_gate"] == "exit_observed", allocation
+        # A Provider RPC is only allowed after the real fixture process has exited.
+        pid = int(Path("daemon-was-started").read_text())
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+        child = kernel.OpenProcess(0x100000, False, pid)
+        if child:
+            try:
+                assert kernel.WaitForSingleObject(child, 0) == 0, "slot released while tracked daemon alive"
+            finally:
+                kernel.CloseHandle(child)
+        else:
+            assert ctypes.get_last_error() == 87, "could not check fixture daemon"
+    else:
+        assert allocation["local_release_gate"] == "never_spawned", allocation
     await domain.storage_insert("res:"+slot, "resource", {"resource_id":slot, "spec_id":"windows-x64",
         "client_ref":allocation["allocation_id"], "state":"released"})
     await spec("healthy" if Path("withdraw-before-spawn").exists() or Path("late-slot").exists() else "hard_limit", 0)
@@ -107,6 +126,27 @@ async def run_probe():
                 break
         else:
             raise AssertionError("Timed out before demand injection")
+        if Path("release-restart").exists():
+            alloc_id = "alloc-recovered"
+            local_id = "local-" + alloc_id
+            resource = "fixture-host-slot"
+            await domain.storage_insert("res:"+resource, "resource", {"resource_id":resource, "spec_id":"windows-x64",
+                "client_ref":alloc_id, "state":"ready"})
+            await spec("healthy", 1)
+            reply = (await call("cluster.reconcile", {}))["data"]
+            assert any(x == f"local_release_exit_unverified:{alloc_id}" for x in reply["incomplete_actions"]), reply
+            # One independent recovery heartbeat must not turn the persisted stop
+            # intent or a recovered resource identity into proof of process exit.
+            await asyncio.sleep(6)
+            found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
+            assert len(found) == 1, found
+            entry = found[0]
+            assert entry["runner_id"] == local_id and entry["session_phase"] == "releasing", entry
+            assert entry["resource_id"] == resource and entry["release_op_id"] == "fixture-release", entry
+            assert entry["local_release_gate"] == "stop_required" and not Path("release-rpc-called").exists(), entry
+            Path("result.json").write_text(json.dumps({"interrupted_intent_held":True,"late_slot_bound":True,
+                                                       "no_provider_release_rpc":True}))
+            return
         if Path("withdraw-before-spawn").exists() or Path("late-slot").exists():
             await call("cluster.reconcile", {})
             if Path("late-slot").exists():
@@ -195,7 +235,9 @@ class Gitea(http.server.BaseHTTPRequestHandler):
         name_file = cls.root / "remote-runner-name"
         if not name_file.exists():
             return None
-        return {"id": 701, "name": name_file.read_text(), "status": "online" if (cls.root/"daemon-was-started").exists() else "offline",
+        if (cls.root / "remote-runner-deleted").exists():
+            return None
+        return {"id": 701, "name": name_file.read_text(), "status": "online" if (cls.root/"daemon-was-started").exists() and not (cls.root/"slot-released").exists() else "offline",
                 "busy": False, "disabled": (cls.root/"runner-paused").exists(), "ephemeral": True}
 
     def do_PATCH(self):
@@ -208,6 +250,17 @@ class Gitea(http.server.BaseHTTPRequestHandler):
             return
         (Gitea.root/"runner-paused").touch()
         self.send_json(Gitea.runner())
+
+    def do_DELETE(self):
+        if not self.path.endswith("/actions/runners/701") or not Gitea.runner():
+            self.send_error(404)
+            return
+        if Gitea.runner()["status"] != "offline":
+            self.send_error(409)
+            return
+        (Gitea.root / "remote-runner-deleted").touch()
+        self.send_response(204)
+        self.end_headers()
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
@@ -256,6 +309,7 @@ def main():
     modes.add_argument("--unclaimed", action="store_true", help="Withdraw after daemon launch and before recorded claim")
     modes.add_argument("--before-spawn", action="store_true", help="Withdraw while waiting for Local admission")
     modes.add_argument("--late-slot", action="store_true", help="Lose create reply; grant slot after withdrawal intent")
+    modes.add_argument("--release-restart", action="store_true", help="Recover a stop intent with no process handle and a late slot")
     args = opt.parse_args()
     if os.name != "nt":
         opt.error("this fixture requires Windows")
@@ -272,6 +326,8 @@ def main():
             (root / "late-slot").touch()
         if args.unclaimed:
             (root / "allow-registration").touch()
+        if args.release_restart:
+            (root / "release-restart").touch()
         storage = root / "data"
         storage.mkdir()
         driver = root / "provider.py"
@@ -284,8 +340,13 @@ fn main() {
     let root = exe.parent().unwrap();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("daemon") {
-        std::fs::write(root.join("daemon-was-started"), b"started").unwrap();
-        if root.join("accept-slot").exists() { std::thread::sleep(std::time::Duration::from_secs(120)); }
+        std::fs::write(root.join("daemon-was-started"), std::process::id().to_string()).unwrap();
+        if root.join("accept-slot").exists() {
+            for _ in 0..1200 {
+                if root.join("exit-fixture-daemon").exists() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         std::process::exit(12);
     }
     assert_eq!(args.get(1).map(String::as_str), Some("register"));
@@ -323,7 +384,22 @@ fn main() {
             before_idle_wait = Gitea.count
             time.sleep(6)
             assert Gitea.count == before_idle_wait, "idle interval polled Gitea jobs"
-            Gitea.pending = True
+            if args.release_restart:
+                # Install only in the disposable fixture DB, just as if an old
+                # Cluster exited between persisting intent and stopping its child.
+                row = {"allocation_id":"alloc-recovered", "runner_id":"local-alloc-recovered",
+                       "provider_id":"provider_local", "spec_id":"windows-x64", "resource_id":None,
+                       "gitea_url":f"http://127.0.0.1:{gitea.server_port}", "gitea_runner_name":"rm-local-alloc-recovered",
+                       "local_spawn_granted":True, "local_release_gate":"stop_required",
+                       "create_op_id":"fixture-create", "release_op_id":"fixture-release",
+                       "session_phase":"releasing", "started_at":"2026-12-07T00:00:00Z"}
+                now = int(time.time() * 1000)
+                with closing(sqlite3.connect(storage / "test.db")) as ledger:
+                    ledger.execute("INSERT INTO store_cluster VALUES (?,?,?,?,?,?,?,?)",
+                                   ("alloc:alloc-recovered", "fixture", "allocation", "fixture", "{}", json.dumps(row), now, now))
+                    ledger.commit()
+            else:
+                Gitea.pending = True
             (root / "add-demand").touch()
             if args.unclaimed:
                 wait_for(root / "daemon-was-started", result, 155)
@@ -347,6 +423,7 @@ fn main() {
                     print(entry, file=sys.stderr)
             raise
         finally:
+            (root / "exit-fixture-daemon").touch()
             if kernel.poll() is None:
                 api = ctypes.WinDLL("kernel32",use_last_error=True)
                 api.OpenEventW.argtypes=(ctypes.c_uint,ctypes.c_int,ctypes.c_wchar_p)

@@ -4,6 +4,8 @@
 //! with zero resident business replicas. Persists remote Gitea cleanup obligations bound
 //! to the specific external `gitea_runner_id` BEFORE deleting logical runner records (R06).
 
+use crate::migration::legacy_local_capacity_unverified;
+use crate::gitea_client::find_gitea_runner;
 use crate::allocation::ReleaseCause;
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
@@ -214,7 +216,10 @@ pub(crate) async fn remove_local_runner_identity_in_dir_if_matches(
     expected_name: &str,
 ) -> Result<bool, String> {
     let Some(ident) = inspect_local_runner_identity_in_dir(dir) else {
-        return Ok(false);
+        return match tokio::fs::symlink_metadata(dir.join(".runner")).await {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err("Local .runner still exists but its identity could not be read".into()),
+        };
     };
     if !ident.matches_cleanup(expected_gid, expected_url, expected_name) {
         return Ok(false);
@@ -239,26 +244,6 @@ pub(crate) async fn remove_local_runner_identity_if_matches(
         expected_name,
     )
     .await
-}
-
-/// Enforces durable registration intent persistence BEFORE any external registration side effect.
-/// If persisting the `pending` runner record fails, external registration MUST NOT execute.
-#[cfg(test)]
-pub(crate) async fn execute_with_durable_intent<F, Fut, G, GFut, Out, E>(
-    needs_intent_persist: bool,
-    persist_intent: F,
-    run_external: G,
-) -> Result<Out, E>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), E>>,
-    G: FnOnce() -> GFut,
-    GFut: std::future::Future<Output = Result<Out, E>>,
-{
-    if needs_intent_persist {
-        persist_intent().await?;
-    }
-    run_external().await
 }
 
 /// Stable 64-bit FNV-1a hash used to namespace cleanup obligations by Gitea instance URL (R12).
@@ -464,6 +449,7 @@ impl ClusterService {
             admin_token_for_cleanup,
             now,
             incomplete_actions,
+            observed_runners,
         ) = {
             let _reconcile_guard = self.reconcile_lock.lock().await;
             self.migrate_open_local_ownership().await?;
@@ -549,7 +535,6 @@ impl ClusterService {
                 if cfg_snap != cfg_phase1 {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
-                let runners = self.load_all_runners().await?;
                 let open_allocs = self.load_open_allocations().await?;
                 let mut external_by_spec = HashMap::new();
                 for (pid, resources) in &occupied_resources {
@@ -562,7 +547,8 @@ impl ClusterService {
                 let admin_tok = cfg_snap.admin_api_token.clone();
                 for a in &open_allocs {
                     if a.session_phase == "releasing" {
-                        incomplete_actions.push(format!("allocation_release_pending:{}", a.allocation_id));
+                        let reason = if a.local_release_unverified() { "local_release_exit_unverified" } else { "allocation_release_pending" };
+                        incomplete_actions.push(format!("{reason}:{}", a.allocation_id));
                     } else if matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain") {
                         incomplete_actions.push(format!("allocation_ownership_unknown:{}", a.allocation_id));
                     }
@@ -586,9 +572,9 @@ impl ClusterService {
                         gitea_runners.iter().map(|r| (r.name.as_str(), r)).collect();
 
                     let known_names: HashSet<_> = open_allocs.iter()
-                        .filter_map(|a| a.registered_runner_name(runners.get(&a.runner_id))).collect();
+                        .filter_map(|a| a.gitea_runner_name.as_deref()).collect();
                     online = gitea_runners.iter()
-                        .filter(|r| r.status == "online" && known_names.contains(&r.name))
+                        .filter(|r| r.status == "online" && known_names.contains(r.name.as_str()))
                         .count();
 
                     let demand_jobs: Vec<QueuedJobDemand> = queued_jobs
@@ -607,10 +593,7 @@ impl ClusterService {
                         rt.spec_failure_cooldowns.retain(|_, exp| *exp > now_inst);
                         rt.spec_failure_cooldowns.keys().cloned().collect()
                     };
-                    // Do not convert already-live reusable Local instances in place.
-                    let legacy_local = open_allocs.iter().any(|a| a.provider_id == "provider_local" && !a.is_one_shot_local())
-                        || runners.values().any(|r| r.provider_id == "provider_local"
-                            && gitea_by_name.get(r.gitea_runner_name.as_str()).is_some_and(|g| g.busy || g.status == "online"));
+                    let legacy_local = legacy_local_capacity_unverified(self, &open_allocs, gitea_runners).await?;
                     if legacy_local { incomplete_actions.push("legacy_local_capacity_unverified".into()); }
 
                     // Build spec-level lifecycle counts & solver inputs
@@ -625,13 +608,13 @@ impl ClusterService {
                         let mut uncertain = 0usize;
 
                         for a in open_allocs.iter().filter(|a| a.provider_id == *pid && a.spec_id == *sid) {
-                            let name = a.registered_runner_name(runners.get(&a.runner_id));
-                            let observed = name.as_deref().and_then(|n| gitea_by_name.get(n).copied());
+                            let name = a.gitea_runner_name.as_deref();
+                            let observed = name.and_then(|n| gitea_by_name.get(n).copied());
                             let busy = observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str()));
                             match a.session_phase.as_str() {
                                 "executing" if busy || a.assigned_gitea_job_id.is_some() => executing += 1,
-                                "requesting" | "waiting_capacity" | "executing" if a.first_claim_withdrawn == Some(true) => uncertain += 1,
-                                "requesting" | "waiting_capacity" => starting += 1,
+                                "requesting" | "executing" if a.first_claim_withdrawn == Some(true) => uncertain += 1,
+                                "requesting" => starting += 1,
                                 "executing" if observed.is_some_and(|r| r.ephemeral && r.status == "online" && !r.disabled) => idle += 1,
                                 "executing" => starting += 1,
                                 "releasing" => releasing += 1,
@@ -713,8 +696,8 @@ impl ClusterService {
                             a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
                                 && a.assigned_gitea_job_id.is_none() && a.assignment_identity.is_none()
                         }) {
-                            let observed = a.registered_runner_name(runners.get(&a.runner_id))
-                                .and_then(|n| gitea_by_name.get(n.as_str()).copied());
+                            let observed = a.gitea_runner_name.as_deref()
+                                .and_then(|n| gitea_by_name.get(n).copied());
                             if observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str())) {
                                 continue;
                             }
@@ -724,7 +707,7 @@ impl ClusterService {
                             {
                                 deferred_drain.push(a.allocation_id.clone());
                             } else if desired < current
-                                && matches!(a.session_phase.as_str(), "requesting" | "waiting_capacity" | "executing")
+                                && matches!(a.session_phase.as_str(), "requesting" | "executing")
                             {
                                 excess.push((!a.definitely_before_local_spawn(), &a.allocation_id));
                             }
@@ -741,10 +724,11 @@ impl ClusterService {
                     deferred_drain, capacity_plan_json, open_allocs.len(), online, admin_tok,
                 )
             };
+            let observed_runners = gitea_authority.map(|(_, _, runners)| runners);
             (
                 hard_stop_allocations, to_start,
                 cfg_phase1, deferred_drain, capacity_plan_json, total, online, gitea_url,
-                admin_token_for_cleanup, now, incomplete_actions,
+                admin_token_for_cleanup, now, incomplete_actions, observed_runners,
             )
         };
 
@@ -778,9 +762,11 @@ impl ClusterService {
                 Ok(reason) | Err(reason) => incomplete_actions.push(format!("{reason}:{allocation_id}")),
             }
         }
-        if let Err(err) = self.cleanup_retired_runners(&planned_config).await {
-            incomplete_actions.push("cloud_retirement_unknown".into());
-            let _ = self.sdk.log("WARN", &err, json!({})).await;
+        if let Some(observed_runners) = observed_runners.as_deref() {
+            if let Err(err) = self.cleanup_retired_runners(&planned_config, observed_runners).await {
+                incomplete_actions.push("cloud_retirement_unknown".into());
+                let _ = self.sdk.log("WARN", &err, json!({})).await;
+            }
         }
         let remaining_cleanups = self.retry_pending_runner_cleanups(&gitea_url, &admin_token_for_cleanup).await;
         incomplete_actions.extend(remaining_cleanups);
@@ -793,7 +779,7 @@ impl ClusterService {
         } else if incomplete_actions.iter().any(|reason| reason.contains("unknown")
             || reason.contains("snapshot_failed") || reason.contains("unverified")) {
             "unknown"
-        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("local_start_pending:") || reason.starts_with("local_registration_pending_visibility:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:") || reason.starts_with("withdraw_release_pending:")) {
+        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("allocation_release_pending:") || reason.starts_with("withdraw_release_pending:")) {
             "progressing"
         } else {
             "blocked"
@@ -812,7 +798,7 @@ impl ClusterService {
     }
 
     pub(crate) async fn queue_runner_cleanup(
-        &self, url: &str, gid: u64, name: &str,
+        &self, url: &str, gid: u64, name: &str, local_runner_id: Option<&str>,
     ) -> Result<(), DomainExecutionFailed> {
         let url = normalize_gitea_url(url);
         if url.is_empty() || gid == 0 || name.trim().is_empty() {
@@ -830,13 +816,26 @@ impl ClusterService {
                 && row["gitea_runner_name"].as_str() == Some(name)
                 && row["gitea_url"].as_str() == Some(url.as_str())
             {
+                let previous = row["runner_id"].as_str().filter(|s| !s.is_empty());
+                match (previous, local_runner_id) {
+                    (None, Some(rid)) => {
+                        let mut update = row.clone();
+                        update["runner_id"] = json!(rid);
+                        self.sdk.storage_insert(&record_id, "pending_cleanup", update, true)
+                            .await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+                    }
+                    (Some(previous), Some(rid)) if previous != rid => {
+                        return Err(fail("cleanup_identity_conflict", "Local 清理身份冲突", false));
+                    }
+                    _ => {}
+                }
                 return Ok(());
             }
             return Err(fail("cleanup_identity_conflict", "清理键已由另一身份持有", false));
         }
         self.sdk.storage_insert(&record_id, "pending_cleanup", json!({
             "record_id":record_id, "gitea_runner_id":gid, "gitea_runner_name":name,
-            "gitea_url":url, "remote_deleted":false, "updated_at":now_iso(),
+            "gitea_url":url, "runner_id":local_runner_id, "remote_deleted":false, "updated_at":now_iso(),
         }), true).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
         Ok(())
     }
@@ -887,7 +886,7 @@ impl ClusterService {
             // Check under `state_lock` whether `runner:{rid}` still owns this exact full external
             // identity `(gid, expected_url, expected_name)` (crash between persisting cleanup and
             // deleting `runner:{rid}`; R12).
-            {
+            if !rid.is_empty() && !rid.starts_with("local-alloc-") {
                 let _guard = self.state_lock.lock().await;
                 let Ok(existing_runners) = self.load_all_runners().await else {
                     remaining.push(format!("pending_cleanup_ownership_check_failed:{rec_id}"));
@@ -934,18 +933,23 @@ impl ClusterService {
                     remaining.push(format!("pending_cleanup_identity_unknown:{rec_id}"));
                     continue;
                 }
-                let listed = match list_gitea_runners(gitea_url, admin_token).await {
-                    Ok(runners) => runners,
+                let observed = match find_gitea_runner(gitea_url, admin_token, gid).await {
+                    Ok(observed) => observed,
                     Err(_) => {
                         remaining.push(format!("pending_cleanup_snapshot_failed:{rec_id}"));
                         continue;
                     }
                 };
-                if listed.iter().any(|r| r.id == gid && (r.name != expected_name || r.busy || r.status != "offline")) {
+                if observed.as_ref().is_some_and(|r| r.id != gid || r.name != expected_name || r.busy || r.status != "offline") {
                     remaining.push(format!("pending_cleanup_identity_unverified:{rec_id}"));
                     continue;
                 }
-                if let Err(err) = delete_gitea_runner_if_exists(gitea_url, admin_token, gid).await {
+                if let Err(err) = async {
+                    if observed.is_some() {
+                        delete_gitea_runner_if_exists(gitea_url, admin_token, gid).await?;
+                    }
+                    Ok::<(), String>(())
+                }.await {
                     let _ = self
                         .sdk
                         .log(
@@ -1241,41 +1245,5 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn auto_create_durable_intent_failure_blocks_external_registration() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let external_calls = AtomicUsize::new(0);
 
-        // 1. When persisting the pending registration intent fails, external registration MUST NOT run
-        let res: Result<&str, &str> = execute_with_durable_intent(
-            true,
-            || async { Err("storage_unavailable") },
-            || async {
-                external_calls.fetch_add(1, Ordering::SeqCst);
-                Ok("registered")
-            },
-        )
-        .await;
-        assert_eq!(res, Err("storage_unavailable"));
-        assert_eq!(external_calls.load(Ordering::SeqCst), 0);
-
-        // 2. When intent persistence succeeds, external registration executes strictly afterwards
-        let order = std::sync::Mutex::new(Vec::<&str>::new());
-        let ok_res: Result<&str, &str> = execute_with_durable_intent(
-            true,
-            || async {
-                order.lock().unwrap().push("persist_intent");
-                Ok(())
-            },
-            || async {
-                order.lock().unwrap().push("external_register");
-                external_calls.fetch_add(1, Ordering::SeqCst);
-                Ok("registered")
-            },
-        )
-        .await;
-        assert_eq!(ok_res, Ok("registered"));
-        assert_eq!(external_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*order.lock().unwrap(), vec!["persist_intent", "external_register"]);
-    }
 }

@@ -327,7 +327,8 @@ impl DaemonManager {
             .current_dir(&work_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            // Cluster shutdown is not authority to cancel a job.
+            .kill_on_drop(false)
             .spawn()
             .map_err(|e| format!("拉起 act_runner daemon 失败: {e}"))?;
 
@@ -358,29 +359,24 @@ impl DaemonManager {
         Ok(())
     }
 
-    pub fn is_running(&mut self, runner_id: &str) -> bool {
-        match self.children.get_mut(runner_id).map(Child::try_wait) {
-            Some(Ok(None)) | Some(Err(_)) => true,
-            Some(Ok(Some(_))) => {
-                self.children.remove(runner_id);
-                false
-            }
-            None => false,
+    pub fn has_exited(&mut self, runner_id: &str) -> bool {
+        self.children.get_mut(runner_id)
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+    }
+
+    pub fn forget_exited(&mut self, runner_id: &str) {
+        if self.has_exited(runner_id) {
+            self.children.remove(runner_id);
         }
     }
 
-    pub async fn stop_daemon(&mut self, runner_id: &str) {
-        if let Some(mut child) = self.children.remove(runner_id) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    pub async fn stop_and_confirm_exit(&mut self, runner_id: &str) -> bool {
+        let Some(child) = self.children.get_mut(runner_id) else { return false };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
         }
-    }
-
-    pub async fn stop_all(&mut self) {
-        let ids: Vec<String> = self.children.keys().cloned().collect();
-        for id in ids {
-            self.stop_daemon(&id).await;
-        }
+        let _ = child.start_kill();
+        matches!(tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await, Ok(Ok(_)))
     }
 }
 

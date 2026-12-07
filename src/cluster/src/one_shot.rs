@@ -10,7 +10,6 @@ use crate::gitea_client::{
     get_gitea_runner, list_gitea_runners, pause_gitea_runner, recent_actions_jobs, GiteaActionJob, GiteaRunner,
 };
 use crate::daemon_manager::{inspect_local_runner_identity, normalize_gitea_url};
-use crate::reconcile_service::remove_local_runner_identity_if_matches;
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{extract_rows_strict, now_iso, ClusterService};
 use chrono::Utc;
@@ -37,14 +36,14 @@ impl ClusterService {
                 && a.session_phase == "executing"
         }).collect();
         let need_recent = candidates.iter().any(|a| a.assigned_gitea_job_id.is_none()
-            && a.gitea_runner_id.is_some()
+            && a.canonical_runner_id().ok().flatten().is_some()
             && a.gitea_runner_name.as_deref().and_then(|n| by_name.get(n))
                 .is_none_or(|r| !r.busy && r.status != "online"));
         let recent = if need_recent { recent_actions_jobs(url, token).await.unwrap_or_default() } else { Vec::new() };
         for original in candidates {
             let Some(name) = original.gitea_runner_name.as_deref() else { continue };
             let remote = by_name.get(name).copied();
-            let mut runner_id = original.gitea_runner_id.or(original.assignment_identity.as_ref().map(|i| i.runner_id));
+            let Ok(mut runner_id) = original.canonical_runner_id() else { return false };
             if let Some(r) = remote {
                 if !r.ephemeral || runner_id.is_some_and(|id| id != r.id) { return false; }
                 runner_id = Some(r.id);
@@ -66,14 +65,22 @@ impl ClusterService {
                         .await.unwrap_or(false).then_some(j)
                 } else { None }
             } else { None };
-            if original.gitea_runner_id != Some(id) || (original.assignment_identity.is_none() && live.or(terminal).is_some()) {
+            if original.gitea_runner_id != Some(id)
+                || original.assignment_identity.as_ref().is_some_and(|a| a.runner_id.is_some())
+                || (original.assignment_identity.is_none() && live.or(terminal).is_some())
+            {
                 let _guard = self.state_lock.lock().await;
                 let Ok(Some(mut a)) = self.load_allocation(&original.allocation_id).await else { return false };
-                if a.session_phase != "executing" || a.gitea_url.as_deref() != Some(url_norm.as_str()) { return false; }
+                if a.session_phase != "executing" || a.gitea_url.as_deref() != Some(url_norm.as_str())
+                    || a.canonical_runner_id().is_err()
+                    || a.canonical_runner_id().ok().flatten().is_some_and(|old_id| old_id != id) {
+                    return false;
+                }
                 a.gitea_runner_id = Some(id);
+                if let Some(identity) = a.assignment_identity.as_mut() { identity.runner_id = None; }
                 if let Some(j) = live.or(terminal) {
                     a.assigned_gitea_job_id = Some(j.id);
-                    a.assignment_identity = Some(AssignmentIdentity { repo: j.repo_full_name.clone(), runner_id: id });
+                    a.assignment_identity = Some(AssignmentIdentity { repo: j.repo_full_name.clone(), runner_id: None });
                 }
                 if !self.persist_allocation(&a).await { return false; }
             }
@@ -81,13 +88,13 @@ impl ClusterService {
         true
     }
 
-    pub async fn cleanup_retired_runners(&self, cfg: &ClusterConfig) -> Result<(), String> {
+    pub async fn cleanup_retired_runners(&self, cfg: &ClusterConfig, runners: &[GiteaRunner]) -> Result<(), String> {
         let (url, token) = (&cfg.gitea_url, &cfg.admin_api_token);
         if token.trim().is_empty() || url.trim().is_empty() {
             return Ok(());
         }
         let mut retired = Vec::new();
-        for runner in list_gitea_runners(&url, &token).await? {
+        for runner in runners {
             if !runner.ephemeral || runner.status != "offline" || runner.busy {
                 continue;
             }
@@ -141,7 +148,7 @@ impl ClusterService {
             }) {
                 continue;
             }
-            self.queue_runner_cleanup(url, runner.id, &runner.name)
+            self.queue_runner_cleanup(url, runner.id, &runner.name, allocation.is_one_shot_local().then_some(allocation.runner_id.as_str()))
                 .await.map_err(|err| err.0.to_string())?;
         }
         Ok(())
@@ -163,9 +170,6 @@ impl ClusterService {
         let runners_by_name: HashMap<&str, &GiteaRunner> =
             gitea_runners.iter().map(|r| (r.name.as_str(), r)).collect();
 
-        let Ok(all_runners) = self.load_all_runners().await else {
-            return vec!["allocation_snapshot_unknown".into()];
-        };
         let Ok(open_allocs_vec) = self.load_open_allocations().await else {
             return vec!["allocation_snapshot_unknown".into()];
         };
@@ -177,11 +181,11 @@ impl ClusterService {
             {
                 continue;
             }
-            let registered_name = alloc.registered_runner_name(all_runners.get(&alloc.runner_id));
+            let registered_name = alloc.gitea_runner_name.as_deref();
 
             // 1. Assigned job finished (no longer in in_progress) -> verify runner not busy before release
             if let Some(job_id) = alloc.finished_assignment(&running_job_ids) {
-                if runner_confirms_job_still_busy(registered_name.as_deref(), &runners_by_name) {
+                if runner_confirms_job_still_busy(registered_name, &runners_by_name) {
                     let _ = self
                         .sdk
                         .log(
@@ -197,10 +201,10 @@ impl ClusterService {
                 }
                 // Read the exact recorded assignment before using absence from the
                 // running list as permission to reclaim the one-shot resource.
-                let confirmed = if let (Some(identity), Some(name)) =
-                    (&alloc.assignment_identity, registered_name.as_deref())
+                let confirmed = if let (Some(identity), Some(name), Ok(Some(runner_id))) =
+                    (&alloc.assignment_identity, registered_name, alloc.canonical_runner_id())
                 {
-                    gitea_job_finished(gitea_url, token, &identity.repo, job_id, identity.runner_id, name)
+                    gitea_job_finished(gitea_url, token, &identity.repo, job_id, runner_id, name)
                         .await.unwrap_or(false)
                 } else { false };
                 let ended = if let Some(rid) = alloc.resource_id.as_deref() {
@@ -209,16 +213,14 @@ impl ClusterService {
                 } else {
                     false
                 };
-                if alloc.is_one_shot_local() {
-                    if !confirmed || self.runtime.lock().await.daemons.is_running(&alloc.runner_id) {
-                        incomplete.push(format!("local_exit_unverified:{}", alloc.allocation_id));
+                if alloc.provider_id == "provider_local" {
+                    if !confirmed {
+                        incomplete.push(format!("job_completion_unverified:{}", alloc.allocation_id));
                         continue;
                     }
-                    if let (Some(identity), Some(name)) = (&alloc.assignment_identity, registered_name.as_deref()) {
-                        if remove_local_runner_identity_if_matches(&alloc.runner_id, identity.runner_id, gitea_url, name).await.is_err() {
-                            incomplete.push(format!("local_identity_cleanup_unknown:{}", alloc.allocation_id));
-                            continue;
-                        }
+                    if !self.runtime.lock().await.daemons.has_exited(&alloc.runner_id) {
+                        incomplete.push(format!("local_exit_unverified:{}", alloc.allocation_id));
+                        continue;
                     }
                 }
                 if confirmed || ended {
@@ -298,11 +300,6 @@ impl ClusterService {
             (a, before_spawn)
         };
         if before_spawn {
-            if let (Some(id), Some(name)) = (row.gitea_runner_id, row.gitea_runner_name.as_deref()) {
-                if remove_local_runner_identity_if_matches(&row.runner_id, id, &url, name).await.is_err() {
-                    return Err("withdraw_local_identity_unverified");
-                }
-            }
             if self.release_owned_capacity(&row.runner_id, aid, ReleaseCause::NeverStarted).await {
                 return Ok("withdraw_release_pending");
             }
@@ -312,7 +309,7 @@ impl ClusterService {
         let id = row.gitea_runner_id.filter(|id| *id > 0).ok_or("first_claim_unverified")?;
         let name = row.gitea_runner_name.as_deref().ok_or("first_claim_unverified")?;
         let remote = get_gitea_runner(&url, &cfg.admin_api_token, id).await
-            .map_err(|_| "first_claim_unverified")?;
+            .map_err(|_| "first_claim_lookup_failed")?;
         if remote.id != id || remote.name != name || !remote.ephemeral {
             return Err("first_claim_identity_unverified");
         }
@@ -492,6 +489,7 @@ fn one_shot_intent(spec: &SpecSupply, url: &str, uuid: Uuid) -> AllocationRecord
         gitea_runner_id: None,
         local_spawn_granted: (adapter == "local").then_some(false),
         first_claim_withdrawn: None,
+        local_release_gate: None,
         create_op_id: format!("op-cr-{id}"),
         release_op_id: None,
         session_phase: "requesting".into(),
@@ -523,13 +521,13 @@ mod tests {
             assert_eq!(intent.spec_id, "linux-x64");
             assert!(intent.gitea_job_id.is_none() && intent.assigned_gitea_job_id.is_none());
             assert_eq!(intent.gitea_url.as_deref(), Some("https://example.test"));
-            assert!(names.insert(intent.registered_runner_name(None).unwrap()));
+            assert!(names.insert(intent.gitea_runner_name.clone().unwrap()));
             assert!(!intent.is_one_shot_local());
             spec.provider_id = "provider_local".into();
             let local = one_shot_intent(&spec, "https://example.test", Uuid::parse_str(uuid).unwrap());
             assert!(local.is_one_shot_local());
             assert!(local.gitea_runner_id.is_none() && local.assigned_gitea_job_id.is_none());
-            assert!(names.insert(local.registered_runner_name(None).unwrap()));
+            assert!(names.insert(local.gitea_runner_name.clone().unwrap()));
             spec.provider_id = "provider_cnb".into();
         }
     }

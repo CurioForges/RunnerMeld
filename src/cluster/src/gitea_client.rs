@@ -270,11 +270,23 @@ pub async fn list_gitea_runners(url: &str, token: &str) -> Result<Vec<GiteaRunne
     Ok(runners)
 }
 
-pub(crate) async fn get_gitea_runner(url: &str, token: &str, id: u64) -> Result<GiteaRunner, String> {
+pub(crate) async fn find_gitea_runner(url: &str, token: &str, id: u64) -> Result<Option<GiteaRunner>, String> {
     let id = id.to_string();
     let endpoint = build_gitea_api_url(url, &["api", "v1", "admin", "actions", "runners", &id], &[])?;
-    let body = gitea_request_bytes(Method::GET, endpoint, token, None).await?;
-    serde_json::from_slice(&body).map_err(|e| e.to_string())
+    let resp = send_gitea_request(Method::GET, endpoint, token, None).await?;
+    let status = resp.status();
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!("Gitea GET runner #{id}: HTTP {status}"));
+    }
+    let body = resp.bytes().await.map_err(|e| e.to_string())?;
+    serde_json::from_slice(&body).map(Some).map_err(|e| e.to_string())
+}
+
+pub(crate) async fn get_gitea_runner(url: &str, token: &str, id: u64) -> Result<GiteaRunner, String> {
+    find_gitea_runner(url, token, id).await?.ok_or_else(|| format!("Gitea runner #{id} not found"))
 }
 
 /// Stop future claims, not proof that no older request is still in flight.

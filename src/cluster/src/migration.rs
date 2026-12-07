@@ -45,6 +45,38 @@ fn local_adoption(
     Some(adopted)
 }
 
+/// Historical identities only guard adoption; they never contribute capacity.
+pub(crate) async fn legacy_local_capacity_unverified(
+    service: &ClusterService, open: &[AllocationRecord], remote: &[GiteaRunner],
+) -> Result<bool, DomainExecutionFailed> {
+    if open.iter().any(|a| a.provider_id == "provider_local" && !a.is_one_shot_local()) {
+        return Ok(true);
+    }
+    let known_allocations: std::collections::HashSet<_> = open.iter()
+        .filter_map(|a| a.gitea_runner_name.as_deref()).collect();
+    let visible_legacy: std::collections::HashSet<_> = remote.iter()
+        .filter(|r| (r.busy || r.status == "online") && !known_allocations.contains(r.name.as_str()))
+        .map(|r| r.name.as_str()).collect();
+    if visible_legacy.is_empty() {
+        return Ok(false);
+    }
+    Ok(service.load_all_runners().await?.values().any(|r|
+        r.provider_id == "provider_local" && visible_legacy.contains(r.gitea_runner_name.as_str())
+    ))
+}
+
+/// Target switching keeps the previous safety rule until historical Local
+/// registrations can be migrated or retired with exact external evidence.
+pub(crate) async fn legacy_runner_blocks_target_change(
+    service: &ClusterService, current_url: &str,
+) -> Result<bool, DomainExecutionFailed> {
+    Ok(service.load_all_runners().await?.values().any(|r|
+        r.provider_id == "provider_local"
+            && (r.registration_state == "registered" || !current_url.trim().is_empty()
+                || inspect_local_runner_identity(&r.runner_id).is_some())
+    ))
+}
+
 impl ClusterService {
     pub(crate) async fn migrate_open_local_ownership(&self) -> Result<(), DomainExecutionFailed> {
         let open = self.load_open_allocations().await?;

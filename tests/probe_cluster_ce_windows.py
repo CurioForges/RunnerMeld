@@ -173,7 +173,8 @@ async def test():
             resource = next(r for r in resources if r["resource_id"] == allocation["resource_id"])
             assert resource["state"] == "released"
             assert resource["client_ref"] == allocation["allocation_id"]
-            assert allocation["assigned_gitea_job_id"] == jid and allocation["assignment_identity"]["runner_id"] == gid
+            assert allocation["assigned_gitea_job_id"] == jid and allocation["gitea_runner_id"] == gid
+            assert "runner_id" not in allocation["assignment_identity"], allocation
             assert allocation["runner_id"] == "local-" + allocation["allocation_id"]
             assert resource["resource_id"] not in seen
             seen.add(resource["resource_id"])

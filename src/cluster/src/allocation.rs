@@ -5,7 +5,6 @@
 //! with zero resident in-memory business replicas.
 
 use crate::gitea_client::GiteaRunner;
-use crate::reconciler::RunnerRecord;
 use crate::service::{now_iso, ClusterService};
 use atelier_sdk::DomainRequestError;
 use chrono::Utc;
@@ -58,7 +57,8 @@ pub struct AllocationRecord {
     pub provider_id: String,
     pub spec_id: String,
     pub resource_id: Option<String>,
-    #[serde(default)]
+    /// Historical request hint only; it does not prove an assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitea_job_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitea_runner_name: Option<String>,
@@ -76,6 +76,10 @@ pub struct AllocationRecord {
     pub local_spawn_granted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_claim_withdrawn: Option<bool>,
+    /// Local Provider release requires a durable proof that no daemon can use
+    /// the slot. Old releasing rows without that proof remain occupied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_release_gate: Option<LocalReleaseGate>,
     pub create_op_id: String,
     pub release_op_id: Option<String>,
     pub session_phase: String,
@@ -86,10 +90,40 @@ pub struct AllocationRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AssignmentIdentity {
     pub repo: String,
-    pub runner_id: u64,
+    /// Backward compatibility for rows that stored a second copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalReleaseGate {
+    StopRequired,
+    NeverSpawned,
+    ExitObserved,
 }
 
 impl AllocationRecord {
+    pub(crate) fn local_release_unverified(&self) -> bool {
+        self.provider_id == "provider_local" && !matches!(
+            self.local_release_gate,
+            Some(LocalReleaseGate::NeverSpawned | LocalReleaseGate::ExitObserved)
+        )
+    }
+
+    fn can_recover_pre_spawn_release(&self) -> bool {
+        self.session_phase == "releasing" && self.local_release_gate.is_none()
+            && self.is_one_shot_local() && self.local_spawn_granted == Some(false)
+            && self.assigned_gitea_job_id.is_none() && self.assignment_identity.is_none()
+    }
+
+    fn can_release_resource(&self) -> bool {
+        self.session_phase == "releasing"
+            && self.resource_id.is_some()
+            && self.release_op_id.is_some()
+            && !self.local_release_unverified()
+    }
+
     fn release_intent(&self, resource_id: Option<&str>) -> Option<Self> {
         if self.session_phase == "closed" || resource_id.is_some_and(|id|
             id.trim().is_empty() || self.resource_id.as_deref().is_some_and(|old| old != id)
@@ -106,11 +140,19 @@ impl AllocationRecord {
         Some(next)
     }
 
+    pub(crate) fn canonical_runner_id(&self) -> Result<Option<u64>, &'static str> {
+        let legacy_id = self.assignment_identity.as_ref().and_then(|a| a.runner_id);
+        match (self.gitea_runner_id, legacy_id) {
+            (Some(a), Some(b)) if a != b => Err("conflicting Gitea runner identities"),
+            (id, legacy) => Ok(id.or(legacy).filter(|id| *id > 0)),
+        }
+    }
+
     pub fn owns_retired_runner(&self, runner: &GiteaRunner) -> bool {
         (self.provider_id != "provider_local" || self.is_one_shot_local())
             && self.session_phase == "closed"
             && self.gitea_runner_name.as_deref() == Some(runner.name.as_str())
-            && self.gitea_runner_id.or(self.assignment_identity.as_ref().map(|a| a.runner_id)) == Some(runner.id)
+            && self.canonical_runner_id() == Ok(Some(runner.id))
     }
 
     pub(crate) fn is_one_shot_local(&self) -> bool {
@@ -126,15 +168,6 @@ impl AllocationRecord {
             && matches!(self.session_phase.as_str(), "requesting" | "uncertain" | "unresolved_uncertain")
     }
 
-    pub fn registered_runner_name(&self, runner: Option<&RunnerRecord>) -> Option<String> {
-        if let Some(name) = &self.gitea_runner_name {
-            return Some(name.clone());
-        }
-        let job_id = self.gitea_job_id?;
-        let runner = runner?;
-        Some(format!("{}-j{job_id}", runner.gitea_runner_name))
-    }
-
     pub fn finished_assignment(&self, running_job_ids: &HashSet<u64>) -> Option<u64> {
         self.assigned_gitea_job_id
             .filter(|job_id| !running_job_ids.contains(job_id))
@@ -145,13 +178,6 @@ impl AllocationRecord {
             .map(|started| (now - started.with_timezone(&Utc)).num_seconds() >= grace_secs)
             .unwrap_or(true)
     }
-}
-
-#[cfg(test)]
-fn runner_has_blocking_open_allocation(open_allocs: &[AllocationRecord], runner_id: &str) -> bool {
-    open_allocs
-        .iter()
-        .any(|a| a.runner_id == runner_id && a.session_phase != "closed")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,11 +295,53 @@ impl ClusterService {
         Some(next)
     }
 
-    pub async fn release_allocation_resource(&self, allocation: AllocationRecord) {
-        if allocation.resource_id.is_none() || allocation.release_op_id.is_none()
-            || allocation.session_phase != "releasing"
+    async fn release_allocation_resource(&self, mut allocation: AllocationRecord) {
+        if allocation.can_recover_pre_spawn_release() {
+            let _guard = self.state_lock.lock().await;
+            let Ok(Some(mut current)) = self.load_allocation(&allocation.allocation_id).await else { return };
+            if !current.can_recover_pre_spawn_release() || current.release_op_id != allocation.release_op_id {
+                return;
+            }
+            current.local_release_gate = Some(LocalReleaseGate::NeverSpawned);
+            if !self.persist_allocation(&current).await { return; }
+            allocation = current;
+        }
+        if allocation.provider_id == "provider_local"
+            && allocation.local_release_gate == Some(LocalReleaseGate::StopRequired)
         {
+            // Only the original, tracked child can confirm exit. On restart
+            // a missing handle is unknown, never permission to return the slot.
+            if !self.runtime.lock().await.daemons.stop_and_confirm_exit(&allocation.runner_id).await {
+                return;
+            }
+            let _guard = self.state_lock.lock().await;
+            let Ok(Some(mut current)) = self.load_allocation(&allocation.allocation_id).await else { return };
+            if current.session_phase != "releasing" || current.release_op_id != allocation.release_op_id {
+                return;
+            }
+            current.local_release_gate = Some(LocalReleaseGate::ExitObserved);
+            if !self.persist_allocation(&current).await { return; }
+            allocation = current;
+        }
+        if allocation.provider_id == "provider_local"
+            && allocation.local_release_gate == Some(LocalReleaseGate::ExitObserved)
+        {
+            self.runtime.lock().await.daemons.forget_exited(&allocation.runner_id);
+        }
+        if !allocation.can_release_resource() {
             return;
+        }
+        if allocation.is_one_shot_local() {
+            if let (Some(url), Some(name)) = (allocation.gitea_url.as_deref(), allocation.gitea_runner_name.as_deref()) {
+                let local = crate::daemon_manager::inspect_local_runner_identity(&allocation.runner_id)
+                    .filter(|identity| identity.matches_target(url, name));
+                let Ok(known_gid) = allocation.canonical_runner_id() else { return };
+                if let Some(gid) = known_gid.or_else(|| local.map(|identity| identity.id)) {
+                    if self.queue_runner_cleanup(url, gid, name, Some(&allocation.runner_id)).await.is_err() {
+                        return;
+                    }
+                }
+            }
         }
         let result = self
             .sdk
@@ -296,7 +364,9 @@ impl ClusterService {
                     {
                         current.session_phase = "closed".to_string();
                         current.finished_at = Some(now_iso());
-                        let _ = self.persist_allocation(&current).await;
+                        if self.persist_allocation(&current).await {
+                            self.request_reconcile();
+                        }
                     }
                 }
             }
@@ -447,6 +517,16 @@ impl ClusterService {
                                 && current.resource_id.as_deref().is_none_or(|existing| existing == rid)
                             {
                                 current.resource_id = Some(rid.to_owned());
+                                if current.provider_id == "provider_local"
+                                    && !current.definitely_before_local_spawn()
+                                    && current.local_release_unverified()
+                                {
+                                    // The Provider's view cannot prove a Local process has stopped.
+                                    current.session_phase = "unresolved_uncertain".into();
+                                    current.finished_at = None;
+                                    let _ = self.persist_allocation(&current).await;
+                                    continue;
+                                }
                                 current.session_phase = "closed".into();
                                 current.finished_at = Some(now_iso());
                                 if self.persist_allocation(&current).await {
@@ -505,18 +585,23 @@ impl ClusterService {
             if allocation.runner_id != runner_id || !cause.may_begin(&allocation) {
                 return false;
             }
+            if allocation.provider_id == "provider_local" {
+                allocation.local_release_gate = if allocation.definitely_before_local_spawn() {
+                    Some(LocalReleaseGate::NeverSpawned)
+                } else if cause == ReleaseCause::ProviderHardLimit {
+                    Some(LocalReleaseGate::StopRequired)
+                } else if self.runtime.lock().await.daemons.has_exited(runner_id) {
+                    Some(LocalReleaseGate::ExitObserved)
+                } else {
+                    return false;
+                };
+            }
             let Some(intent) = self.prepare_allocation_release(&mut allocation, None).await else {
                 return false;
             };
             intent
         };
-        // The durable intent comes before the Provider RPC *and* any Local
-        // process stop; a failed write must not interrupt executing work.
-        if cause == ReleaseCause::ProviderHardLimit && allocation.provider_id == "provider_local" {
-            self.runtime.lock().await.daemons.stop_daemon(runner_id).await;
-        }
         self.release_allocation_resource(allocation).await;
-        self.request_reconcile();
         self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
         true
     }
@@ -526,6 +611,44 @@ impl ClusterService {
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
+
+    #[test]
+    fn assignment_reads_legacy_identity_without_blessing_conflicts() {
+        let mut a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"alloc-old","runner_id":"cloud-alloc-old","provider_id":"provider_cnb",
+            "spec_id":"linux","create_op_id":"create","session_phase":"executing",
+            "assignment_identity":{"repo":"org/repo","runner_id":701},
+            "gitea_job_id":1,"started_at":"2026-12-07T00:00:00Z"
+        })).unwrap();
+        assert_eq!(a.canonical_runner_id(), Ok(Some(701)));
+        assert!(a.finished_assignment(&HashSet::new()).is_none());
+        a.gitea_runner_id = Some(702);
+        assert!(a.canonical_runner_id().is_err());
+        a.gitea_runner_id = Some(701);
+        a.assignment_identity.as_mut().unwrap().runner_id = None;
+        let row = serde_json::to_value(a).unwrap();
+        assert_eq!(row["gitea_runner_id"], 701);
+        assert!(row["assignment_identity"].get("runner_id").is_none());
+    }
+
+    #[test]
+    fn recovered_local_intent_is_not_exit_proof() {
+        let mut a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"alloc-old","runner_id":"local-alloc-old","provider_id":"provider_local",
+            "spec_id":"win","create_op_id":"create","release_op_id":"release","resource_id":"slot",
+            "local_spawn_granted":true,"session_phase":"releasing","started_at":"2026-12-07T00:00:00Z"
+        })).unwrap();
+        assert!(!a.can_release_resource()); // pre-upgrade interrupted intent
+        a.local_release_gate = Some(LocalReleaseGate::StopRequired);
+        let recovered: AllocationRecord = serde_json::from_value(serde_json::to_value(a).unwrap()).unwrap();
+        assert!(!recovered.can_release_resource()); // post-upgrade interrupted intent
+        let mut recovered = recovered.release_intent(Some("slot")).unwrap();
+        assert!(!recovered.can_release_resource()); // late acknowledgement is not proof
+        recovered.local_release_gate = Some(LocalReleaseGate::ExitObserved);
+        assert!(recovered.can_release_resource());
+        recovered.local_release_gate = Some(LocalReleaseGate::NeverSpawned);
+        assert!(recovered.can_release_resource());
+    }
 
     #[test]
     fn release_waits_for_late_resource_without_losing_operation_identity() {
@@ -795,42 +918,5 @@ mod allocation_tests {
         assert!(ephemeral_runner_already_retired(retired_runner.name.as_str(), &map));
     }
 
-    #[test]
-    fn fi14_open_allocation_blocks_double_allocation_even_if_runner_binding_missing() {
-        let mk = |id: &str, phase: &str| AllocationRecord {
-            allocation_id: id.into(),
-            runner_id: "runner-cnb-linux-x64-01".into(),
-            provider_id: "provider_cnb".into(),
-            spec_id: "linux-x64".into(),
-            resource_id: None,
-            gitea_job_id: Some(1),
-            gitea_runner_name: None,
-                gitea_url: None,
-            assigned_gitea_job_id: None,
-            assignment_identity: None, gitea_runner_id: None,
-            local_spawn_granted: None, first_claim_withdrawn: None,
-            create_op_id: format!("op-{id}"),
-            release_op_id: None,
-            session_phase: phase.into(),
-            started_at: now_iso(),
-            finished_at: None,
-        };
-        let requesting = mk("alloc-1", "requesting");
-        let executing = mk("alloc-2", "executing");
-        let releasing = mk("alloc-3", "releasing");
-        let unresolved = mk("alloc-4", "unresolved_uncertain");
 
-        // Active requesting/executing allocation blocks a second allocation on the same runner
-        assert!(runner_has_blocking_open_allocation(&[requesting], "runner-cnb-linux-x64-01"));
-        assert!(runner_has_blocking_open_allocation(&[executing], "runner-cnb-linux-x64-01"));
-        // Releasing and unresolved allocations still own capacity until safely closed.
-        for phase in ["releasing", "uncertain", "unresolved_uncertain", "future_unknown"] {
-            assert!(runner_has_blocking_open_allocation(
-                &[mk("alloc-pending", phase)],
-                "runner-cnb-linux-x64-01"
-            ));
-        }
-        assert!(runner_has_blocking_open_allocation(&[releasing, unresolved], "runner-cnb-linux-x64-01"));
-        assert!(!runner_has_blocking_open_allocation(&[mk("alloc-closed", "closed")], "runner-cnb-linux-x64-01"));
-    }
 }

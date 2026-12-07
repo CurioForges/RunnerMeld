@@ -346,5 +346,7 @@ test("A new one-shot Local runner is shown without a RunnerRecord and disappears
   assert.equal(out[0].active_allocation_id, "alloc-1");
   assert.equal(out[0].os, "windows");
   assert.equal(out[0].matrix_state, "unknown");
+  assert.deepEqual(projectRunners([{ runner_id: a.runner_id, provider_id: "provider_local" }], [a],
+    [{ provider_id: "provider_local", specs: [{ spec_id: "windows-x64", os: "windows" }] }]), out);
   assert.deepEqual(projectRunners([], [{ ...a, session_phase: "closed" }], []), []);
 });

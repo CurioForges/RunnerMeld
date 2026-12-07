@@ -113,7 +113,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let svc_start = svc.clone();
-    let svc_close = svc.clone();
     domain
         .run_with(
             move || async move {
@@ -130,11 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 Ok(())
             },
-            move || async move {
-                let mut rt = svc_close.runtime.lock().await;
-                rt.daemons.stop_all().await;
-                Ok(())
-            },
+            || async { Ok(()) },
         )
         .await?;
 

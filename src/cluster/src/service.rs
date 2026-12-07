@@ -185,6 +185,23 @@ impl ClusterService {
         rx.await.unwrap_or_else(|_| Err(fail("worker_stopped", "协调工作线程已停止", true)))
     }
 
+    /// Event waits do not cause a fresh full-demand pass. Durable operations
+    /// are supervised separately; transient snapshot failures still back off.
+    fn waits_on_event_or_recovery(result: &Value) -> bool {
+        result["incomplete_actions"].as_array().is_some_and(|actions|
+            !actions.is_empty() && actions.iter().all(|reason|
+                reason.as_str().is_some_and(|reason| matches!(
+                    reason.split(':').next().unwrap_or(""),
+                    "runner_start_pending" | "allocation_release_pending" | "hard_limit_release_pending"
+                    | "withdraw_release_pending" | "local_release_exit_unverified" | "local_exit_unverified"
+                    | "first_claim_unverified" | "legacy_local_capacity_unverified" | "allocation_ownership_unknown"
+                    | "missing_registration_token" | "gitea_configuration_missing"
+                    | "pending_cleanup_identity_unverified"
+                ))
+            )
+        )
+    }
+
     /// Pure event-driven serial reconcile worker: sleeps on `Notify` until woken.
     /// If a reconcile pass fails transiently, retains dirty intent and applies bounded backoff
     /// so an `accepted` reconcile intent is never silently dropped (fixes R03/R04).
@@ -199,6 +216,9 @@ impl ClusterService {
                 _ = recovery_tick.tick() => {
                     // This reads only durable unfinished allocations, not Gitea demand.
                     self.retry_pending_releases_and_uncertain().await;
+                    if let Ok(cfg) = self.load_config().await {
+                        self.retry_pending_runner_cleanups(&cfg.gitea_url, &cfg.admin_api_token).await;
+                    }
                     ticks = ticks.wrapping_add(1);
                     if ticks % 6 != 0 || !self.reconcile_unconverged.load(Ordering::Acquire) {
                         continue;
@@ -217,7 +237,8 @@ impl ClusterService {
                     let _ = caller.send(reply);
                 }
                 let outcome = match result {
-                    Ok(val) if val.get("reconciled").and_then(Value::as_bool) == Some(true) => Ok(()),
+                    Ok(val) if val.get("reconciled").and_then(Value::as_bool) == Some(true)
+                        || Self::waits_on_event_or_recovery(&val) => Ok(()),
                     Ok(val) => {
                         let incomplete = val
                             .get("incomplete_actions")
