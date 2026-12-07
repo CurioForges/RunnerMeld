@@ -42,4 +42,6 @@ python -m runnermeld_provider_base.runner_environment --help
 
 - Windows x64，基线 24 个测试和 316 个子测试通过；第一批迁移后 28 个测试和 328 个子测试通过（Local、契约、环境、同伴连接及公共注册）。
 - 独立 wheel 已在隔离 venv 离线安装；SDK 固定为 0.0.4。公共存储、同伴连接和十个处理器注册入口可导入，宿主环境 CLI 可运行，`pip check` 无冲突。
-- 本轮环境缺少 CI 专用的 `atelier_provider_http` wheel，跨厂商 SSOT 测试未收集，不能计为通过。异步适配、Linux 实链与真实云验收单独记录。
+- Windows x64：使用真实 Gitea CE 1.27.3 / act_runner 0.2.13，两个任务使用不同的一次性 Runner，两个 Allocation 均收尾；第二单由真实系统 webhook 经 Web (HTTP 202) 触发，没有模拟唤醒。
+- Linux x64 (WSL)：T23 通过，四个原生 Allocation 全部关闭，被撤销的空闲 Runner 通过 SIGTERM 退出。
+- 本轮环境缺少 CI 专用的 `atelier_provider_http` wheel，跨厂商 SSOT 测试未收集，不能计为通过。以上是首批迁移的定向实链回归，不代替完整 A01–A12；异步适配及真实云仍未验证。
