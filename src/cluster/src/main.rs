@@ -12,6 +12,7 @@ mod cloud_dispatch;
 mod daemon_manager;
 mod gitea_client;
 mod management;
+mod migration;
 mod peer_watcher;
 mod reconcile_service;
 mod reconciler;

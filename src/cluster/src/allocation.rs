@@ -346,8 +346,19 @@ impl ClusterService {
             let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
                 return false;
             };
-            if matches!(allocation.session_phase.as_str(), "releasing" | "uncertain" | "unresolved_uncertain" | "closed") {
+            if allocation.resource_id.as_deref().is_some_and(|existing| existing != resource_id) {
+                return false;
+            }
+            if allocation.session_phase == "releasing" {
                 self.prepare_allocation_release(&mut allocation, Some(resource_id)).await
+            } else if matches!(allocation.session_phase.as_str(), "uncertain" | "unresolved_uncertain" | "closed") {
+                // A late success never turns a canceled/unknown operation back into capacity.
+                // Recovery checks independent Provider facts before doing anything with it.
+                allocation.resource_id = Some(resource_id.to_owned());
+                allocation.session_phase = "unresolved_uncertain".into();
+                allocation.finished_at = None;
+                let _ = self.persist_allocation(&allocation).await;
+                return false;
             } else {
                 allocation.resource_id = Some(resource_id.to_string());
                 if let Some(phase) = phase {
@@ -363,59 +374,21 @@ impl ClusterService {
     }
 
     pub async fn handle_uncertain_create_failure(&self, runner_id: &str, allocation_id: &str, reason: &str) {
-        let pending_release = {
+        {
             let _guard = self.state_lock.lock().await;
-            let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else {
-                return;
-            };
+            let Ok(Some(mut allocation)) = self.load_allocation(allocation_id).await else { return };
             if allocation.runner_id != runner_id
-                || matches!(allocation.session_phase.as_str(), "releasing" | "closed")
+                || matches!(allocation.session_phase.as_str(), "releasing" | "closed" | "unresolved_uncertain")
             {
                 return;
             }
-            match self.find_created_resource(&allocation).await {
-                Ok(Some(resource)) => {
-                    if let Some(rid) = resource.get("resource_id").and_then(Value::as_str) {
-                        self.prepare_allocation_release(&mut allocation, Some(rid)).await
-                    } else {
-                        let _ = self.mark_allocation_uncertain(&mut allocation).await;
-                        None
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    let _ = self.mark_allocation_uncertain(&mut allocation).await;
-                    None
-                }
+            if !self.mark_allocation_uncertain(&mut allocation).await {
+                return;
             }
-        };
-
-        if let Some(allocation) = pending_release {
-            let _ = self
-                .sdk
-                .log(
-                    "WARN",
-                    &format!(
-                        "[{runner_id}] {reason}; found created resource {:?}, releasing allocation {}",
-                        allocation.resource_id, allocation.allocation_id
-                    ),
-                    json!({}),
-                )
-                .await;
-            self.release_allocation_resource(allocation).await;
-        } else {
-            let _ = self
-                .sdk
-                .log(
-                    "WARN",
-                    &format!(
-                        "[{runner_id}] {reason}; marking allocation {allocation_id} as uncertain for background recovery"
-                    ),
-                    json!({}),
-                )
-                .await;
-            self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
         }
-
+        let _ = self.sdk.log("WARN", &format!("[{runner_id}] {reason}; retaining allocation {allocation_id}"),
+            json!({})).await;
+        self.notify_changed("allocation", Some(&format!("alloc:{allocation_id}"))).await;
         self.request_reconcile();
         self.notify_changed("runner", Some(&format!("runner:{runner_id}"))).await;
     }
@@ -461,36 +434,36 @@ impl ClusterService {
                     Err(_) => continue,
                 };
                 if let Some(rid) = recovered.as_ref().and_then(|r| r.get("resource_id")).and_then(Value::as_str) {
-                    let pending_release = {
+                    let Some(row) = recovered.as_ref() else { continue };
+                    let state = row["state"].as_str();
+                    if state != Some("released") {
+                        // Unknown creation is neither an entitlement to more capacity
+                        // nor permission to kill a late runner that may have taken a job.
                         let _guard = self.state_lock.lock().await;
-                        if let Ok(Some(mut runner)) = self.load_runner(&alloc.runner_id).await {
-                            let _ = self.detach_runner_allocation(&mut runner, &alloc.allocation_id).await;
-                        }
-                        match self.load_allocation(&alloc.allocation_id).await {
-                            Ok(Some(mut current))
-                                if matches!(
-                                    current.session_phase.as_str(),
-                                    "uncertain" | "unresolved_uncertain"
-                                ) =>
+                        if let Ok(Some(mut current)) = self.load_allocation(&alloc.allocation_id).await {
+                            if matches!(current.session_phase.as_str(), "uncertain" | "unresolved_uncertain")
+                                && current.resource_id.is_none()
                             {
-                                self.prepare_allocation_release(&mut current, Some(rid)).await
+                                current.resource_id = Some(rid.to_owned());
+                                current.session_phase = "unresolved_uncertain".into();
+                                let _ = self.persist_allocation(&current).await;
                             }
-                            _ => None,
                         }
-                    };
-                    if let Some(to_release) = pending_release {
-                        let _ = self
-                            .sdk
-                            .log(
-                                "WARN",
-                                &format!(
-                                    "Recovered late-created resource {rid} for uncertain allocation {}; releasing",
-                                    to_release.allocation_id
-                                ),
-                                json!({}),
-                            )
-                            .await;
-                        self.release_allocation_resource(to_release).await;
+                    } else {
+                        // A terminal Provider receipt lets us close without an extra side effect.
+                        let _guard = self.state_lock.lock().await;
+                        if let Ok(Some(mut current)) = self.load_allocation(&alloc.allocation_id).await {
+                            if matches!(current.session_phase.as_str(), "uncertain" | "unresolved_uncertain")
+                                && current.resource_id.as_deref().is_none_or(|existing| existing == rid)
+                            {
+                                current.resource_id = Some(rid.to_owned());
+                                current.session_phase = "closed".into();
+                                current.finished_at = Some(now_iso());
+                                if self.persist_allocation(&current).await {
+                                    self.request_reconcile();
+                                }
+                            }
+                        }
                     }
                 } else if alloc.session_phase == "uncertain"
                     && alloc.is_uncertain_expired(now, UNCERTAIN_CREATE_GRACE_SECS)

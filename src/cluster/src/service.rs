@@ -29,15 +29,6 @@ use tokio::sync::{
     Mutex, Notify,
 };
 
-pub const OPEN_ALLOCATION_PHASES: [&str; 6] = [
-    "requesting",
-    "waiting_capacity",
-    "executing",
-    "uncertain",
-    "unresolved_uncertain",
-    "releasing",
-];
-
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -287,8 +278,7 @@ impl ClusterService {
 
     /// Startup initialization against `store_cluster`:
     /// - Ensures initial `global` config exists only when truly absent (never overwrites saved config).
-    /// - Resets non-active-cloud runner daemon states from previous process lifetime back to `offline`
-    ///   directly in `store_cluster`.
+    /// - Leaves existing Runner and Allocation ownership untouched.
     pub async fn bootstrap(&self) -> Result<(), DomainRequestError> {
         let _guard = self.state_lock.lock().await;
         let to_err = |e: String| DomainRequestError {
@@ -309,62 +299,12 @@ impl ClusterService {
             (ClusterConfig::default(), false)
         };
 
-        let mut open_allocs: HashMap<String, AllocationRecord> = HashMap::new();
-        for phase in OPEN_ALLOCATION_PHASES {
-            let res = self
-                .sdk
-                .storage_query(json!({
-                    "category": "allocation",
-                    "filter": { "session_phase": phase },
-                    "limit": u32::MAX,
-                }))
-                .await?;
-            let parsed = parse_rows_strict::<AllocationRecord>(&res, &format!("bootstrap alloc phase={phase}"), true)
-                .map_err(to_err)?;
-            for alloc in parsed {
-                open_allocs.insert(alloc.allocation_id.clone(), alloc);
-            }
-        }
-
-        let runners_res = self
-            .sdk
-            .storage_query(json!({ "category": "runner", "limit": u32::MAX }))
-            .await?;
-        let runners = parse_rows_strict::<RunnerRecord>(&runners_res, "bootstrap runners", true)
-            .map_err(to_err)?;
-        for mut rec in runners {
-            let active_cloud_job = rec.provider_id != "provider_local"
-                && rec
-                    .active_allocation_id
-                    .as_ref()
-                    .and_then(|id| open_allocs.get(id))
-                    .is_some_and(|allocation| {
-                        allocation.gitea_job_id.is_some()
-                            && !matches!(allocation.session_phase.as_str(), "releasing" | "uncertain")
-                    });
-            if !active_cloud_job
-                && matches!(
-                    rec.daemon_state.as_str(),
-                    "online_idle" | "online_busy" | "starting" | "draining"
-                )
-            {
-                rec.daemon_state = "offline".to_string();
-                rec.active_allocation_id = None;
-                rec.updated_at = now_iso();
-                let _ = self
-                    .sdk
-                    .storage_insert(&format!("runner:{}", rec.runner_id), "runner", json!(rec), true)
-                    .await;
-            }
-        }
-
-        let _ = self.persist_meta(&cfg).await;
+        // Bootstrap must not retire or rewrite Runner/Allocation ownership.
+        // Migration runs in the worker with authority evidence before new capacity.
         if !has_saved_config {
-            let _ = self
-                .sdk
-                .storage_insert("global", "config", json!(cfg), true)
-                .await;
+            self.sdk.storage_insert("global", "config", json!(cfg), true).await?;
         }
+        self.persist_meta(&cfg).await.map_err(|e| to_err(e.0.to_string()))?;
         Ok(())
     }
 

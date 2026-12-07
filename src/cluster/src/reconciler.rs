@@ -24,8 +24,6 @@ pub struct ClusterConfig {
     #[serde(default = "default_runner_binary")]
     pub runner_binary: String,
     pub default_acquire_timeout_seconds: u64,
-    pub default_max_exec_seconds: u64,
-    pub reconcile_interval_seconds: u64,
 }
 
 fn default_runner_mode() -> String {
@@ -54,8 +52,6 @@ impl Default for ClusterConfig {
             runner_mode: default_runner_mode(),
             runner_binary: default_runner_binary(),
             default_acquire_timeout_seconds: 300,
-            default_max_exec_seconds: 7200,
-            reconcile_interval_seconds: 30,
         }
     }
 }
@@ -88,8 +84,8 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "runner_mode": cfg.runner_mode,
         "runner_binary": cfg.runner_binary,
         "default_acquire_timeout_seconds": cfg.default_acquire_timeout_seconds,
-        "default_max_exec_seconds": cfg.default_max_exec_seconds,
-        "reconcile_interval_seconds": cfg.reconcile_interval_seconds,
+
+
     })
 }
 
@@ -119,7 +115,6 @@ pub struct RunnerRecord {
     #[serde(default = "default_true")]
     pub managed: bool,
     pub acquire_timeout_seconds: u64,
-    pub max_exec_seconds: u64,
     pub active_allocation_id: Option<String>,
     pub last_error: Option<String>,
     pub updated_at: String,
@@ -296,17 +291,6 @@ pub fn build_settings_schema() -> Value {
                 "title": "协调与执行超时参数",
                 "fields": [
                     {
-                        "key": "reconcile_interval_seconds",
-                        "widget": "number",
-                        "label": "兜底状态协调周期",
-                        "unit": "s",
-                        "min": 5,
-                        "max": 600,
-                        "step": 5,
-                        "integer": true,
-                        "required": true
-                    },
-                    {
                         "key": "default_acquire_timeout_seconds",
                         "widget": "number",
                         "label": "默认算力获取超时",
@@ -314,17 +298,6 @@ pub fn build_settings_schema() -> Value {
                         "min": 30,
                         "max": 1800,
                         "step": 10,
-                        "integer": true,
-                        "required": true
-                    },
-                    {
-                        "key": "default_max_exec_seconds",
-                        "widget": "number",
-                        "label": "单次任务最长执行上限",
-                        "unit": "s",
-                        "min": 60,
-                        "max": 43200,
-                        "step": 60,
                         "integer": true,
                         "required": true
                     }
@@ -403,9 +376,7 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
         Ok(())
     };
 
-    check_u64("reconcile_interval_seconds", 5, 600, &mut next.reconcile_interval_seconds)?;
     check_u64("default_acquire_timeout_seconds", 30, 1800, &mut next.default_acquire_timeout_seconds)?;
-    check_u64("default_max_exec_seconds", 60, 43200, &mut next.default_max_exec_seconds)?;
 
     Ok(next)
 }
@@ -525,7 +496,6 @@ pub fn reconcile_runners(
                             pool_id: sup.pool_id.clone(),
                             managed: true,
                             acquire_timeout_seconds: cfg.default_acquire_timeout_seconds,
-                            max_exec_seconds: cfg.default_max_exec_seconds,
                             active_allocation_id: None,
                             last_error: None,
                             updated_at: now.to_string(),
@@ -780,7 +750,6 @@ mod tests {
             pool_id: None,
             managed: true,
             acquire_timeout_seconds: 300,
-            max_exec_seconds: 7200,
             active_allocation_id: if state == "online_busy" { Some("alloc-1".into()) } else { None },
             last_error: None,
             updated_at: "2026-12-03T00:00:00Z".into(),
@@ -1081,7 +1050,6 @@ mod tests {
                 pool_id: None,
                 managed: true,
                 acquire_timeout_seconds: 300,
-                max_exec_seconds: 7200,
                 active_allocation_id: None,
                 last_error: Some("bad binary".into()),
                 updated_at: "2026-12-06T00:00:00Z".into(),

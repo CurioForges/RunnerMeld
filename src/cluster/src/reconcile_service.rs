@@ -474,6 +474,7 @@ impl ClusterService {
             incomplete_actions,
         ) = {
             let _reconcile_guard = self.reconcile_lock.lock().await;
+            self.migrate_open_local_ownership().await?;
             let snapshot = self.read_live_supply().await?;
             let active_providers = snapshot.active_providers;
             let supply = snapshot.supply_map;
