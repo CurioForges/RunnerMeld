@@ -106,3 +106,14 @@ class LocalRunnerAdapter:
             raise IdentityConflict() from None
         except (OSError, KeyError, TypeError):
             raise AdapterUnavailable() from None
+
+
+def legacy_access_descriptor(config: dict, res: dict, res_id: str) -> dict:
+    host = str(res.get("provider_instance_ref") or "localhost")
+    root = str(config.get("workspace_root") or "").strip() or str(Path(tempfile.gettempdir()) / "runnermeld-local")
+    is_local = host in ("localhost", "127.0.0.1")
+    return {
+        "protocol": "host" if is_local else "ssh",
+        "host": host,
+        "workspace_dir": str(Path(root) / res_id),
+    }
