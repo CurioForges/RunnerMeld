@@ -14,7 +14,7 @@ from typing import Any
 
 PROVIDER_ID = "provider_cnb"
 
-ACTIVE_RESOURCE_STATES = frozenset({"creating", "starting", "ready", "stopping", "releasing"})
+ACTIVE_RESOURCE_STATES = frozenset({"creating", "starting", "ready", "stopping", "releasing", "uncertain"})
 TERMINAL_RESOURCE_STATES = frozenset({"released", "failed"})
 
 STAGE_SEVERITY = {

@@ -88,9 +88,21 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.sdk = FakeSdk()
         self.clients: list[FakeAzureClient] = []
 
+        self.build_status = "inProgress"
+        self.build_result = None
+        self.observed_build_id = 202
+        self.build_definition = 7
+
         def factory(api_base, org, api_token):
             c = FakeAzureClient(api_base, org, api_token)
             self.clients.append(c)
+
+            async def read_build(project, build_id):
+                c.calls.append(("get_build", project, build_id))
+                return {"id": self.observed_build_id, "definition": {"id": self.build_definition},
+                        "status": self.build_status, "result": self.build_result}
+
+            c.get_build = read_build
             return c
 
         self.provider = AzurePipelinesComputeProvider(self.sdk, client_factory=factory)
@@ -140,8 +152,27 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(acc["access"]["run_id"], "202")
 
         rel = await self.provider.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
-        self.assertEqual(rel["state"], "released")
-        self.assertTrue(any(c[0] == "cancel_build" for client in self.clients for c in client.calls))
+        self.assertEqual(rel["state"], "releasing")
+        self.assertEqual(self.sdk.store["spec:windows-x64"]["data"]["active_count"], 1)
+        self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"][0]["active"], 1)
+        self.assertEqual(sum(c[0] == "cancel_build" for client in self.clients for c in client.calls), 1)
+
+        # Same durable request after a restart observes Azure instead of replaying PATCH.
+        restarted = AzurePipelinesComputeProvider(self.sdk, client_factory=self.provider._client_factory)
+        self.build_status = "cancelling"
+        pending = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
+        self.assertEqual(pending["state"], "releasing")
+        self.assertEqual(sum(c[0] == "cancel_build" for client in self.clients for c in client.calls), 1)
+        self.build_status = "completed"
+        unknown = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
+        self.assertEqual(unknown["state"], "uncertain")  # no result yet
+        self.build_result = "canceled"
+        released = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
+        self.assertEqual(released["state"], "released")
+        self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"][0]["active"], 0)
+        again = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
+        self.assertEqual(again["state"], "released")
+        self.assertEqual(sum(c[0] == "cancel_build" for client in self.clients for c in client.calls), 1)
 
 
     async def test_shared_concurrency_pool_and_uncertain_release_holds_capacity(self):
@@ -193,8 +224,16 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(ctx2.exception.payload["error"]["code"], "capacity_unavailable")
 
-        # 4. Once cancel succeeds, capacity is returned and macos-arm64 allocates cleanly
+        # 4. Only terminal evidence allows the shared slot to be reused.
         self.provider._client_factory = orig_factory
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
+        self.build_status = "completed"
+        self.build_result = "canceled"
+        self.build_definition = 8
+        wrong = await self.provider.release_resource({"operation_id": "op-azp-rel-fail", "resource_id": res_id})
+        self.assertEqual(wrong["state"], "uncertain")
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
+        self.build_definition = 7
         rel_ok = await self.provider.release_resource({"operation_id": "op-azp-rel-fail", "resource_id": res_id})
         self.assertEqual(rel_ok["state"], "released")
         self.assertIsNone(self.sdk.store[f"res:{res_id}"]["data"]["last_error"])
@@ -202,6 +241,25 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             {"operation_id": "op-azp-p4", "client_ref": "alloc-p4", "spec_id": "macos-arm64"}
         )
         self.assertEqual(second["state"], "ready")
+
+    async def test_lost_create_response_reserves_capacity_and_target_cannot_move(self):
+        await self.provider.set_config({"values": {
+            "organization": "curioforge", "project": "runner", "api_token": "fake",
+        }})
+        with patch.object(FakeAzureClient, "run_pipeline", new_callable=AsyncMock) as create:
+            create.side_effect = AzurePipelinesApiError("timeout", retryable=True, outcome_unknown=True)
+            request = {"operation_id": "create-unknown", "client_ref": "alloc-unknown", "spec_id": "linux-x64"}
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.create_resource(request)
+            result = await self.provider.create_resource(request)
+            self.assertEqual(result["state"], "uncertain")
+            self.assertEqual(create.await_count, 1)
+            self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.release_resource({"operation_id": "release-unknown", "resource_id": result["resource_id"]})
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.set_config({"values": {"project": "different-azure-project"}})
+
 
 
 if __name__ == "__main__":

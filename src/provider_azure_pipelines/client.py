@@ -91,6 +91,10 @@ class AzurePipelinesClient:
         proj = urllib.parse.quote(project.strip("/"), safe="")
         return await self._request("GET", f"/{proj}/_apis/pipelines/{pipeline_id}/runs/{run_id}")
 
+    async def get_build(self, project: str, build_id: int | str) -> dict[str, Any]:
+        proj = urllib.parse.quote(project.strip("/"), safe="")
+        return await self._request("GET", f"/{proj}/_apis/build/builds/{build_id}")
+
     async def cancel_build(self, project: str, build_id: int | str) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")
         return await self._request("PATCH", f"/{proj}/_apis/build/builds/{build_id}", body={"status": "cancelling"})

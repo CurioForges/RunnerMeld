@@ -51,6 +51,25 @@ def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str
     )
 
 
+def _build_scope(config: dict[str, Any]) -> list[str]:
+    return [str(config.get(k) or "").strip().rstrip("/") for k in (
+        "api_base", "organization", "project", "pipeline_id",
+    )]
+
+
+def _matches_build(build: dict[str, Any], run_id: str, pipe_id: str) -> bool:
+    definition = build.get("definition")
+    return (run_id.isdecimal() and pipe_id.isdecimal()
+            and str(build.get("id")) == run_id and isinstance(definition, dict)
+            and str(definition.get("id")) == pipe_id)
+
+
+def _build_ended(build: dict[str, Any]) -> bool:
+    return str(build.get("status") or "").lower() == "completed" and str(
+        build.get("result") or ""
+    ).lower() in {"succeeded", "partiallysucceeded", "failed", "canceled", "cancelled"}
+
+
 def _sync_quota_thresholds(config: dict[str, Any], quota: dict[str, Any]) -> None:
     for dim in quota.get("dimensions") or []:
         if dim.get("name") == "azure_hosted_minutes":
@@ -209,6 +228,11 @@ class AzurePipelinesComputeProvider:
                 next_cfg, spec_updates = validate_config_update(config, values)
             except ValueError as exc:
                 _fail("invalid_request", str(exc))
+
+            if _build_scope(config) != _build_scope(next_cfg) and any(
+                r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()
+            ):
+                _fail("conflict", "Cannot change Azure target while resources still occupy capacity")
 
             removed_ids: list[str] = []
             if spec_updates is not None:
@@ -374,6 +398,7 @@ class AzurePipelinesComputeProvider:
                 "state": "creating",
                 "client_ref": client_ref,
                 "provider_instance_ref": None,
+                "azure_build_scope": _build_scope(config),
                 "vm_image": vm_image,
                 "created_at": now,
                 "updated_at": now,
@@ -422,7 +447,7 @@ class AzurePipelinesComputeProvider:
             async with self.lock:
                 config, specs, quota, resources = await self._load_state_locked()
                 if res_id in resources:
-                    resources[res_id]["state"] = "failed"
+                    resources[res_id]["state"] = "uncertain" if exc.outcome_unknown else "failed"
                     resources[res_id]["last_error"] = str(exc)
                     resources[res_id]["updated_at"] = utc_now()
                     await self._publish_locked(
@@ -431,14 +456,16 @@ class AzurePipelinesComputeProvider:
             await self._notify_changed("resource", f"res:{res_id}")
             _fail("provider_error", str(exc), retryable=exc.retryable)
 
-        initial_state = "ready" if run_state == "inprogress" else "creating"
+        # A successful response without an exact build ID can still have enqueued a run.
+        recognized_id = run_id.isdecimal() and int(run_id) > 0
+        initial_state = ("ready" if run_state == "inprogress" else "creating") if recognized_id else "uncertain"
         async with self.lock:
             config, specs, quota, resources = await self._load_state_locked()
             res = resources[res_id]
-            res["provider_instance_ref"] = run_id or None
+            res["provider_instance_ref"] = run_id if recognized_id else None
             res["state"] = initial_state
             res["updated_at"] = utc_now()
-            if initial_state == "ready" and run_id:
+            if initial_state == "ready" and recognized_id:
                 self._ephemeral_access[res_id] = {
                     "protocol": "pipeline",
                     "run_id": run_id,
@@ -450,7 +477,7 @@ class AzurePipelinesComputeProvider:
                 "resource_id": res_id,
                 "spec_id": spec_id,
                 "state": initial_state,
-                "provider_instance_ref": run_id or None,
+                "provider_instance_ref": run_id if recognized_id else None,
             }
             await self.store.record_op_dedup(op_id, "create_resource", data, result)
 
@@ -459,7 +486,7 @@ class AzurePipelinesComputeProvider:
             f"Azure Pipelines started run #{run_id} ({res_id}, spec={spec_id}, vmImage={vm_image})",
             component=PROVIDER_ID,
         )
-        if initial_state in ("creating", "ready") and run_id:
+        if initial_state in ("creating", "ready") and recognized_id:
             self._spawn(self._poll_run_ready(res_id, project, pipe_id, run_id, vm_image))
         return result
 
@@ -476,6 +503,8 @@ class AzurePipelinesComputeProvider:
             await asyncio.sleep(3.0 if cur_state == "creating" and step < 40 else 10.0)
             try:
                 run = await client.get_run(project, pipe_id, run_id)
+                if str(run.get("id")) != str(run_id):
+                    continue
                 st = str(run.get("state") or "").lower()
                 if st == "inprogress" and cur_state == "creating":
                     async with self.lock:
@@ -495,7 +524,9 @@ class AzurePipelinesComputeProvider:
                     await self._notify_changed("resource", f"res:{res_id}")
                 elif st == "completed":
                     bres = str(run.get("result") or "").lower()
-                    new_state = "released" if bres in ("succeeded", "partiallysucceeded") else "failed"
+                    if bres not in {"succeeded", "partiallysucceeded", "failed", "canceled", "cancelled"}:
+                        continue
+                    new_state = "failed" if bres == "failed" else "released"
                     async with self.lock:
                         config, specs, quota, resources = await self._load_state_locked()
                         res = resources.get(res_id)
@@ -560,51 +591,61 @@ class AzurePipelinesComputeProvider:
             config, specs, quota, resources = await self._load_state_locked()
             res = resources.get(res_id)
             if not res:
-                _fail("not_found", f"未找到计算资源 '{res_id}'")
+                _fail("not_found", "Unknown Azure resource")
             if res.get("state") == "released":
                 return {"resource_id": res_id, "state": "released", "idempotent_hit": True}
-            run_id = res.get("provider_instance_ref")
-            if res.get("state") == "creating" and not run_id:
-                _fail("resource_not_ready", "Azure 构建尚未返回 ID，暂无法取消", retryable=True)
-            project = config["project"]
-            configured = is_configured(config)
+            run_id = str(res.get("provider_instance_ref") or "").strip()
+            if not run_id.isdecimal() or int(run_id) <= 0:
+                _fail("resource_not_ready", "Azure build ID is unconfirmed", retryable=True)
+            scope = _build_scope(config)
+            if not is_configured(config) or res.get("azure_build_scope", scope) != scope:
+                _fail("conflict", "Azure build target is unconfirmed")
+            project, pipe_id = config["project"], scope[3]
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
             self._ephemeral_access.pop(res_id, None)
             await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             client = self._make_client(config)
 
-        release_uncertain_err: str | None = None
-        if run_id:
-            if not configured:
-                release_uncertain_err = "Azure Pipelines 配置不可用，无法取消构建"
+        state, error = "releasing", None
+        try:
+            # Read before a cancel so replay after a crash never blindly repeats a write.
+            build = await client.get_build(project, run_id)
+            if not _matches_build(build, run_id, pipe_id):
+                state, error = "uncertain", "Azure build identity did not match"
+            elif _build_ended(build):
+                state = "released"
             else:
-                try:
-                    await client.cancel_build(project, run_id)
-                except AzurePipelinesApiError as exc:
-                    self.sdk.logger.warn(f"Azure Pipelines cancel_build({run_id}) error: {exc}", component=PROVIDER_ID)
-                    release_uncertain_err = str(exc)
+                remote = str(build.get("status") or "").lower()
+                if remote in {"notstarted", "inprogress", "postponed"}:
+                    receipt = await client.cancel_build(project, run_id)
+                    if str(receipt.get("id")) != run_id:
+                        state, error = "uncertain", "Azure cancellation receipt did not match"
+                    # A successful PATCH only acknowledges the request, never frees the slot.
+                elif remote not in {"cancelling", "canceling"}:
+                    state, error = "uncertain", "Azure cancellation or terminal status is not confirmed"
+        except AzurePipelinesApiError:
+            state, error = "uncertain", "Azure build status or cancellation could not be confirmed"
 
         async with self.lock:
             config, specs, quota, resources = await self._load_state_locked()
-            res = resources[res_id]
-            if release_uncertain_err is not None:
-                res["state"] = "uncertain"
-                res["last_error"] = release_uncertain_err
-                res["updated_at"] = utc_now()
-                await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-                result = {"resource_id": res_id, "state": "uncertain"}
-            else:
-                res["state"] = "released"
-                res["last_error"] = None
-                res["updated_at"] = utc_now()
-                await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-                result = {"resource_id": res_id, "state": "released"}
+            res = resources.get(res_id)
+            if (not res or _build_scope(config) != scope
+                or str(res.get("provider_instance_ref") or "") != run_id):
+                _fail("conflict", "Azure build ownership changed during release", retryable=True)
+            # A concurrent authoritative reconcile may already have seen completion.
+            if res.get("state") in ("released", "failed"):
+                state, error = "released", None
+            res["state"] = state
+            res["last_error"] = error
+            res["updated_at"] = utc_now()
+            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
+            result = {"resource_id": res_id, "state": state}
+            if state == "released":
                 await self.store.record_op_dedup(op_id, "release_resource", data, result)
-            configured = is_configured(config)
 
         await self._notify_changed("resource", f"res:{res_id}")
-        if release_uncertain_err is None and configured:
+        if state == "released":
             self._spawn(self._post_release_quota_refresh())
         return result
 
@@ -658,6 +699,7 @@ class AzurePipelinesComputeProvider:
                 }
             project = config["project"]
             pipe_id = str(config.get("pipeline_id") or "").strip()
+            observed_scope = _build_scope(config)
             client = self._make_client(config)
 
         discovered_pipe_id = ""
@@ -677,6 +719,8 @@ class AzurePipelinesComputeProvider:
             network_error = exc.retryable and exc.status_code is None
             async with self.lock:
                 config, specs, quota, resources = await self._load_state_locked()
+                if _build_scope(config) != observed_scope:
+                    _fail("conflict", "Azure target changed during refresh", retryable=True)
                 if discovered_pipe_id:
                     config["pipeline_id"] = discovered_pipe_id
                 quota["status"] = "unknown"
@@ -694,19 +738,20 @@ class AzurePipelinesComputeProvider:
         changed_resources: list[dict[str, Any]] = []
         async with self.lock:
             config, specs, _quota, resources = await self._load_state_locked()
+            if _build_scope(config) != observed_scope:
+                _fail("conflict", "Azure target changed during refresh", retryable=True)
             if discovered_pipe_id:
                 config["pipeline_id"] = discovered_pipe_id
+            current_scope = _build_scope(config)
             for res in resources.values():
-                if res.get("state") in ACTIVE_RESOURCE_STATES:
+                if res.get("state") in ACTIVE_RESOURCE_STATES and res.get("azure_build_scope", current_scope) == current_scope:
                     ref = str(res.get("provider_instance_ref") or "").strip()
-                    if ref and ref in builds_by_id:
-                        b = builds_by_id[ref]
-                        bst = str(b.get("status") or "").lower()
-                        bres = str(b.get("result") or "").lower()
-                        if bst == "completed":
-                            res["state"] = "released" if bres in ("succeeded", "partiallysucceeded", "canceled") else "failed"
-                            res["updated_at"] = utc_now()
-                            changed_resources.append(res)
+                    b = builds_by_id.get(ref)
+                    if b and _matches_build(b, ref, current_scope[3]) and _build_ended(b):
+                        outcome = str(b.get("result")).lower()
+                        res["state"] = "failed" if outcome == "failed" and res["state"] in ("ready", "creating", "starting") else "released"
+                        res["updated_at"] = utc_now()
+                        changed_resources.append(res)
             quota = build_quota_from_builds(builds, config, specs, now=now_dt)
             meta = await self._publish_locked(
                 config,

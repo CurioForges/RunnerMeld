@@ -67,6 +67,30 @@ class FaultyFakeSdk:
 
 
 class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
+    def test_uncertain_resource_occupies_a_spec_for_all_providers(self):
+        from provider_azure_pipelines import state as azure
+        from provider_circleci import state as circle
+        from provider_cnb import state as cnb
+        from provider_local import state as local
+
+        for module in (azure, circle, cnb, local):
+            with self.subTest(provider=module.PROVIDER_ID):
+                specs = module.default_specs()
+                if module is cnb:
+                    cnb.sync_specs_from_cnb_quota(specs, {"dev_in_sec": 3600})
+                sid = next(iter(specs))
+                cfg = module.default_config()
+                resource = {"resource_id": "unconfirmed", "spec_id": sid, "state": "uncertain"}
+                if module is local:
+                    meta, _ = module.recompute_spec_admission(cfg, specs, {"unconfirmed": resource})
+                else:
+                    meta = module.recompute_spec_admission(cfg, module.default_quota(), specs, {"unconfirmed": resource})
+                self.assertEqual(specs[sid]["active_count"], 1)
+                for pool in meta.get("shared_pools", []):
+                    if sid in pool["spec_ids"]:
+                        self.assertEqual(pool["active"], 1)
+                        self.assertEqual(pool["reserved"], 0)
+
     async def test_fi13_all_four_providers_have_zero_resident_business_replicas(self):
         forbidden = ("config", "specs", "quota", "resources", "op_dedup", "meta")
         for cls in (

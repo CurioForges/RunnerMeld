@@ -16,7 +16,7 @@ from typing import Any
 
 PROVIDER_ID = "provider_local"
 
-ACTIVE_RESOURCE_STATES = frozenset({"creating", "starting", "ready", "stopping", "releasing"})
+ACTIVE_RESOURCE_STATES = frozenset({"creating", "starting", "ready", "stopping", "releasing", "uncertain"})
 TERMINAL_RESOURCE_STATES = frozenset({"released", "failed"})
 
 

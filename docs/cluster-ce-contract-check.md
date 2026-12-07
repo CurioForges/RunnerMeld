@@ -82,3 +82,19 @@ converted or restarted. Production migration, arbitrary token scope,
 full Gitea-to-Web delivery, Linux native execution, real cloud Providers and
 safe withdrawal of an already-started unclaimed Runner remain unverified.
 No production service or live cloud allocation was used.
+
+## Azure release acknowledgement versus terminal state
+
+The isolated live smoke reproduced Azure acknowledging cancellation as
+`cancelling` while the old Provider had already reported `released`. The
+Provider now retains `releasing` after the request, or `uncertain` when no
+matching status can be verified. It reads the exact Azure build and pipeline
+before advancing, and only a completed build with a recognized outcome frees
+capacity. A retry observing `cancelling` waits instead of issuing another
+cancel. An ambiguous create cannot trigger a duplicate create or give back
+capacity. All Provider spec counts and the Cluster's resource reader count
+`uncertain` as occupied, not available.
+
+Regression tests use stubbed Azure responses and also check admission
+accounting for all four Providers. No second live cloud run was launched
+for the fix. Previously recorded terminal rows are not migrated by it.

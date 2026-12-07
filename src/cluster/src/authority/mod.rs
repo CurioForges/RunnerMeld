@@ -29,7 +29,7 @@ impl OccupiedResource {
             }
             let phase = required_string(row, "state")?;
             let reserved = matches!(phase, "creating" | "starting");
-            let active = matches!(phase, "ready" | "stopping" | "releasing");
+            let active = matches!(phase, "ready" | "stopping" | "releasing" | "uncertain");
             match phase {
                 "released" | "stopped" | "failed" => continue,
                 "creating" | "starting" | "ready" | "stopping" | "releasing" | "uncertain" => {}
@@ -45,9 +45,8 @@ impl OccupiedResource {
                 .ok_or_else(|| {
                     format!("{provider} has an occupied resource with an unknown spec")
                 })?;
-            // All four Providers use creating/starting/ready/stopping/releasing
-            // in spec.active_count. The Local and Azure shared pools additionally
-            // count uncertain resources as active. We count uncertain in both limits.
+            // Specs and shared pools count the same resource identities.
+            // Uncertain resources occupy capacity but aren't available supply.
             if reserved || active {
                 *active_count.entry(spec_id).or_default() += 1;
             }
@@ -199,8 +198,10 @@ mod tests {
             active_count: 1,
             pool_id: Some("pool".into()),
         };
+        let mut a = supply("a");
+        a.active_count = 2;
         let specs = HashMap::from([
-            ((p.into(), "a".into()), supply("a")),
+            ((p.into(), "a".into()), a),
             ((p.into(), "b".into()), supply("b")),
         ]);
         let rows = vec![
