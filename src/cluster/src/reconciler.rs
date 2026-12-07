@@ -13,27 +13,15 @@ pub struct ClusterConfig {
     pub admin_api_token: String,
     #[serde(default)]
     pub webhook_secret: String,
-    #[serde(default = "default_runner_mode")]
-    pub runner_mode: String,
+    #[serde(default)]
+    pub allow_instance_token_lookup: bool,
     #[serde(default = "default_runner_binary")]
     pub runner_binary: String,
     pub default_acquire_timeout_seconds: u64,
 }
 
-fn default_runner_mode() -> String {
-    "mock".to_string()
-}
-
 fn default_runner_binary() -> String {
-    "../../.runtime/runner/act_runner.exe".to_string()
-}
-
-fn default_matrix_state() -> String {
-    "offline".to_string()
-}
-
-fn default_true() -> bool {
-    true
+    "../../.runtime/runner/act_runner.exe".to_owned()
 }
 
 impl Default for ClusterConfig {
@@ -43,7 +31,7 @@ impl Default for ClusterConfig {
             default_registration_token: String::new(),
             admin_api_token: String::new(),
             webhook_secret: String::new(),
-            runner_mode: default_runner_mode(),
+            allow_instance_token_lookup: false,
             runner_binary: default_runner_binary(),
             default_acquire_timeout_seconds: 300,
         }
@@ -75,42 +63,12 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "webhook_secret": "",
         "webhook_secret_configured": !cfg.webhook_secret.is_empty(),
         "webhook_secret_hint": mask_secret_hint(&cfg.webhook_secret),
-        "runner_mode": cfg.runner_mode,
+        "allow_instance_token_lookup": cfg.allow_instance_token_lookup,
         "runner_binary": cfg.runner_binary,
         "default_acquire_timeout_seconds": cfg.default_acquire_timeout_seconds,
 
 
     })
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RunnerRecord {
-    pub runner_id: String,
-    pub provider_id: String,
-    pub spec_id: String,
-    pub display_name: String,
-    pub gitea_runner_name: String,
-    pub labels: Vec<String>,
-    pub admin_enabled: bool,
-    pub registration_state: String,
-    pub daemon_state: String,
-    #[serde(default = "default_matrix_state")]
-    pub matrix_state: String,
-    #[serde(default)]
-    pub constrained_reason: Option<String>,
-    #[serde(default)]
-    pub os: String,
-    #[serde(default)]
-    pub arch: String,
-    #[serde(default)]
-    pub index: u32,
-    #[serde(default)]
-    pub pool_id: Option<String>,
-    #[serde(default = "default_true")]
-    pub managed: bool,
-    pub acquire_timeout_seconds: u64,
-    pub last_error: Option<String>,
-    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -227,15 +185,10 @@ pub fn build_settings_schema() -> Value {
                         "required": false
                     },
                     {
-                        "key": "runner_mode",
-                        "widget": "select",
-                        "label": "守护进程托管模式",
-                        "description": "mock 仅模拟状态协调；native 调用本机 act_runner 执行真实注册与守护进程托管。",
-                        "options": [
-                            { "value": "mock", "label": "模拟模式（开发联调）" },
-                            { "value": "native", "label": "原生模式（真实 act_runner 进程）" }
-                        ],
-                        "required": true
+                        "key": "allow_instance_token_lookup",
+                        "widget": "toggle",
+                        "label": "授权检查 Gitea 实例级注册令牌",
+                        "description": "通过 Gitea 官方实例级接口核对当前令牌。此接口在没有有效实例令牌时会创建令牌；默认关闭。不开启时不会启动新 Runner。"
                     },
                     {
                         "key": "runner_binary",
@@ -311,12 +264,13 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
         }
     }
 
-    if let Some(v) = obj.get("runner_mode") {
-        let s = v.as_str().unwrap_or("");
-        if s != "mock" && s != "native" {
-            return Err("runner_mode 仅支持 mock 或 native".to_string());
-        }
-        next.runner_mode = s.to_string();
+    if crate::daemon_manager::normalize_gitea_url(&current.gitea_url)
+        != crate::daemon_manager::normalize_gitea_url(&next.gitea_url)
+    {
+        next.allow_instance_token_lookup = false;
+    }
+    if let Some(v) = obj.get("allow_instance_token_lookup") {
+        next.allow_instance_token_lookup = v.as_bool().ok_or("allow_instance_token_lookup must be boolean")?;
     }
 
     if let Some(v) = obj.get("runner_binary") {
@@ -362,6 +316,31 @@ mod tests {
         let kept = validate_config_update(&saved, &json!({ "default_registration_token": "" }))
             .expect("empty update should keep existing token");
         assert_eq!(kept.default_registration_token, "tok_abcd1234");
+    }
+
+    #[test]
+    fn saved_credentials_survive_schema_cutover_and_empty_edits() {
+        let legacy: ClusterConfig = serde_json::from_value(json!({
+            "gitea_url":"https://test.example",
+            "default_registration_token":"old-registration",
+            "admin_api_token":"old-admin",
+            "webhook_secret":"old-hook",
+            "runner_mode":"mock",
+            "default_acquire_timeout_seconds":60
+        })).unwrap();
+        assert!(!legacy.allow_instance_token_lookup);
+        let new = validate_config_update(&legacy, &json!({
+            "default_registration_token":"",
+            "admin_api_token":"",
+            "webhook_secret":"",
+            "allow_instance_token_lookup":true
+        })).unwrap();
+        assert_eq!(new.default_registration_token, legacy.default_registration_token);
+        assert_eq!(new.admin_api_token, legacy.admin_api_token);
+        assert_eq!(new.webhook_secret, legacy.webhook_secret);
+        let view = redacted_config_json(&new).to_string();
+        assert!(!view.contains("old-registration") && !view.contains("old-admin") && !view.contains("old-hook"));
+        assert!(new.allow_instance_token_lookup);
     }
 
 }

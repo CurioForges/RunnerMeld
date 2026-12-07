@@ -66,30 +66,10 @@ function extractDomains(runtimePayload) {
   return result;
 }
 
-// The allocation is the binding. One-shot rows are a view, not registration or
-// availability claims. A Local identity with conflicting allocations is unknown.
-export function projectRunners(identities, allocations, providers) {
+// Runner rows are a view of the only runtime ledger, not availability claims.
+export function projectRunners(allocations, providers) {
   const open = allocations.filter((a) => a.session_phase !== "closed");
-  const local = new Map();
-  for (const a of open) {
-    if (a.provider_id !== "provider_local") continue;
-    const group = local.get(a.runner_id) ?? [];
-    group.push(a);
-    local.set(a.runner_id, group);
-  }
-  const ownedOneShots = new Set(open.filter((a) => a.provider_id === "provider_local"
-    && a.runner_id === "local-" + a.allocation_id).map((a) => a.runner_id));
-  const result = identities.filter((r) => !ownedOneShots.has(r.runner_id)
-    && (!r.provider_id || r.provider_id === "provider_local")).map((r) => {
-    const matches = (local.get(r.runner_id) ?? []).filter((a) => a.spec_id === r.spec_id);
-    const ambiguous = (local.get(r.runner_id)?.length ?? 0) > 1 || (
-      (local.get(r.runner_id)?.length ?? 0) !== matches.length);
-    return {
-      ...r,
-      active_allocation_id: !ambiguous && matches.length === 1 ? matches[0].allocation_id : null,
-      ...(ambiguous ? { matrix_state: "unknown", constrained_reason: "本地身份与分配归属冲突" } : {}),
-    };
-  });
+  const result = [];
   for (const a of open) {
     if (!a.provider_id || !a.allocation_id) continue;
     if (a.provider_id === "provider_local" && a.runner_id !== `local-${a.allocation_id}`) continue;
@@ -232,14 +212,13 @@ export class KernelBridge {
     let runners = [];
     let allocations = [];
     if (clusterRt.active) {
-      const [clusterMetaRows, rawRunners, rawAllocations] = await Promise.all([
+      const [clusterMetaRows, rawAllocations] = await Promise.all([
         this.safeQuery({ domain: "cluster", record_id: "state" }),
-        this.safeQuery({ domain: "cluster", category: "runner" }),
         this.safeQuery({ domain: "cluster", category: "allocation" }),
       ]);
       clusterMeta = clusterMetaRows[0] || {};
       allocations = rawAllocations;
-      runners = projectRunners(rawRunners, allocations, providers);
+      runners = projectRunners(allocations, providers);
     }
 
     runners.sort((a, b) => {

@@ -126,7 +126,7 @@ async def test():
     result = Path("test-result")
     try:
         cfg = {"gitea_url": os.environ["RM_URL"], "admin_api_token": os.environ["RM_ADMIN"],
-               "default_registration_token": os.environ["RM_REG"], "runner_mode": "native",
+               "default_registration_token": os.environ["RM_SCOPED_REG"], "allow_instance_token_lookup": True,
                "runner_binary": os.environ["RM_RUNNER"], "webhook_secret": os.environ["RM_HOOK"]}
         for _ in range(20):
             try:
@@ -147,6 +147,10 @@ async def test():
         # envelope to the normal Kernel-side ingress instead of standing up Web.
         assert not await rows("cluster", "allocation")
         assert not await rows("provider_local", "resource")
+        rejected = await call("cluster.reconcile", {})
+        assert "instance_token_mismatch" in rejected["incomplete_actions"], rejected
+        assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
+        await call("cluster.set_config", {"values":{"default_registration_token":os.environ["RM_REG"]}})
         seen = set()
         for ordinal, marker in enumerate(("job-finished", "second-job-finished"), 1):
             if ordinal == 2:
@@ -226,6 +230,9 @@ try:
                       "--token-name","disposable","--scopes","all","--raw"]).splitlines()[-1]
     registration = run(gitea+["actions","generate-runner-token"]).splitlines()[-1]
     assert request("/api/v1/user/repos","POST",{"name":"rmprobe","private":True,"default_branch":"master"})[0]==201
+    status, row = request("/api/v1/repos/rmprobe/rmprobe/actions/runners/registration-token", "POST")
+    assert status == 200 and row["token"] != registration
+    scoped_registration = row["token"]
     storage = root/"cluster-data"
     storage.mkdir()
     provider = root/"provider.py"
@@ -234,7 +241,7 @@ try:
     def d(name, executable, args, env):
         return dict(domain_id=name,command=str(executable),args=args,working_dir=str(root),auto_restart=False,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
-    driver_env = dict(PYTHONPATH=sdk_path, RM_URL=url, RM_ADMIN=token, RM_REG=registration,
+    driver_env = dict(PYTHONPATH=sdk_path, RM_URL=url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_HOOK=secrets.token_hex(32))
     domains = [
         d("cluster", args.cluster.resolve(strict=True), [], {"RUNNERMELD_CLUSTER_RUNTIME_DIR": str(root/"runtime")}),

@@ -13,6 +13,7 @@ fn gitea_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .build()
             .expect("failed to build reqwest HTTP client")
@@ -93,6 +94,30 @@ async fn gitea_request_bytes(
     Ok(bytes.to_vec())
 }
 
+/// Compare against the Gitea-issued instance credential. This POST can
+/// generate a token when none is active; callers require explicit opt-in.
+pub(crate) async fn verify_instance_registration_token(
+    url: &str, admin_token: &str, candidate: &str,
+) -> Result<(), &'static str> {
+    if candidate.trim().is_empty() {
+        return Err("missing_registration_token");
+    }
+    #[derive(Deserialize)]
+    struct Registration { token: String }
+    let endpoint = build_gitea_api_url(url, &["api", "v1", "admin", "actions", "runners", "registration-token"], &[])
+        .map_err(|_| "instance_token_lookup_failed")?;
+    let response = send_gitea_request(Method::POST, endpoint, admin_token, None).await
+        .map_err(|_| "instance_token_lookup_failed")?;
+    if !response.status().is_success() {
+        return Err("instance_token_lookup_failed");
+    }
+    let actual = response.json::<Registration>().await.map_err(|_| "instance_token_lookup_failed")?;
+    if actual.token.is_empty() || actual.token.as_bytes() != candidate.trim().as_bytes() {
+        return Err("instance_token_mismatch");
+    }
+    Ok(())
+}
+
 /// Minimal Gitea Actions job summary from `GET /api/v1/admin/actions/jobs`.
 #[derive(Clone, Debug)]
 pub struct GiteaActionJob {
@@ -104,7 +129,6 @@ pub struct GiteaActionJob {
     pub status: String,
     pub runner_name: Option<String>,
     pub runner_id: Option<u64>,
-    pub owner: String,
     pub repo_full_name: String,
 }
 
@@ -384,7 +408,7 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             .and_then(|v| v.as_str())
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        let (owner, repo_full_name) = extract_job_repo_scope(item);
+        let (_owner, repo_full_name) = extract_job_repo_scope(item);
         jobs.push(GiteaActionJob {
             id,
             name,
@@ -392,7 +416,6 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             status,
             runner_name,
             runner_id: item.get("runner_id").and_then(serde_json::Value::as_u64).filter(|id| *id > 0),
-            owner,
             repo_full_name,
         });
     }

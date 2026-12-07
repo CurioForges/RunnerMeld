@@ -4,7 +4,6 @@
 //! with zero resident business replicas. Persists remote Gitea cleanup obligations bound
 //! to the specific external `gitea_runner_id` BEFORE deleting logical runner records (R06).
 
-use crate::migration::legacy_local_capacity_unverified;
 use crate::gitea_client::find_gitea_runner;
 use crate::allocation::ReleaseCause;
 use crate::authority::{external_occupancy, OccupiedResource};
@@ -12,7 +11,7 @@ use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
 };
 use crate::daemon_manager::{
-    inspect_local_runner_identity, inspect_local_runner_identity_in_dir, normalize_gitea_url,
+    inspect_local_runner_identity_in_dir, normalize_gitea_url,
     runner_work_dir,
 };
 use crate::gitea_client::{
@@ -262,20 +261,6 @@ pub(crate) fn cleanup_record_id(gitea_url: &str, gid: u64) -> String {
     format!("cleanup:{}:{gid}", url_namespace_hash(gitea_url))
 }
 
-/// Resolves the storage record key for a `pending_cleanup` row, preserving compatibility with
-/// legacy `cleanup:{gid}` records created before URL namespacing (R12).
-pub(crate) fn resolve_cleanup_record_id(row: &Value, gid: u64) -> String {
-    if let Some(rec_id) = row
-        .get("record_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return rec_id.to_string();
-    }
-    format!("cleanup:{gid}")
-}
-
 /// Evaluates whether a `pending_cleanup` obligation must be retained before attempting
 /// remote Gitea deletion (R12/FI-16). Once `remote_deleted == true`, remote credentials
 /// are no longer required to finish local `.runner` cleanup.
@@ -452,19 +437,16 @@ impl ClusterService {
             observed_runners,
         ) = {
             let _reconcile_guard = self.reconcile_lock.lock().await;
-            self.migrate_open_local_ownership().await?;
             let now = now_iso();
 
             let cfg_phase1 = self.load_config().await?;
-            let native_mode = cfg_phase1.runner_mode == "native";
             let gitea_url = cfg_phase1.gitea_url.clone();
             let mut incomplete_actions = Vec::new();
 
             // Phase 3a (A01): Read authoritative Gitea snapshot & reconcile existing cloud allocations
             // BEFORE mutating capacity targets. Any Gitea API failure fails closed (no destructive
             // scale-down and no blind scale-up) and keeps `reconciled: false`.
-            let gitea_authority = if native_mode
-                && !cfg_phase1.admin_api_token.trim().is_empty()
+            let gitea_authority = if !cfg_phase1.admin_api_token.trim().is_empty()
                 && !gitea_url.trim().is_empty()
             {
                 let admin_tok = &cfg_phase1.admin_api_token;
@@ -507,9 +489,7 @@ impl ClusterService {
                     }
                 }
             } else {
-                if native_mode {
-                    incomplete_actions.push("gitea_configuration_missing".to_string());
-                }
+                incomplete_actions.push("gitea_configuration_missing".to_string());
                 None
             };
 
@@ -582,8 +562,6 @@ impl ClusterService {
                         .map(|j| QueuedJobDemand {
                             job_id: j.id,
                             labels: j.labels.clone(),
-                            owner: j.owner.clone(),
-                            repo_full_name: j.repo_full_name.clone(),
                         })
                         .collect();
 
@@ -593,9 +571,6 @@ impl ClusterService {
                         rt.spec_failure_cooldowns.retain(|_, exp| *exp > now_inst);
                         rt.spec_failure_cooldowns.keys().cloned().collect()
                     };
-                    let legacy_local = legacy_local_capacity_unverified(self, &open_allocs, gitea_runners).await?;
-                    if legacy_local { incomplete_actions.push("legacy_local_capacity_unverified".into()); }
-
                     // Build spec-level lifecycle counts & solver inputs
                     let mut spec_inputs: Vec<SpecCapacityInput> = Vec::with_capacity(supply.len());
                     for ((pid, sid), sup) in &supply {
@@ -629,14 +604,12 @@ impl ClusterService {
                             && sup.spec_enabled
                             && sup.allocatable
                             && !in_cooldown
-                            && active_providers.contains(pid)
-                            && !(pid == "provider_local" && legacy_local);
+                            && active_providers.contains(pid);
 
                         spec_inputs.push(SpecCapacityInput {
                             provider_id: pid.clone(),
                             spec_id: sid.clone(),
                             labels,
-                            scope: "global".to_string(),
                             enabled: sup.provider_enabled && sup.spec_enabled,
                             allocatable: can_alloc,
                             capacity: sup.capacity.saturating_sub(
@@ -743,6 +716,25 @@ impl ClusterService {
         }
 
         let mut deferred_specs = HashSet::new();
+        let to_start = if to_start.is_empty() {
+            to_start
+        } else if !planned_config.allow_instance_token_lookup {
+            incomplete_actions.push("instance_token_lookup_not_authorized".into());
+            Vec::new()
+        } else {
+            let _guard = self.state_lock.lock().await;
+            if self.load_config().await? != planned_config {
+                incomplete_actions.push("instance_token_config_changed".into());
+                Vec::new()
+            } else if let Err(reason) = crate::gitea_client::verify_instance_registration_token(
+                &planned_config.gitea_url, &planned_config.admin_api_token, &planned_config.default_registration_token,
+            ).await {
+                incomplete_actions.push(reason.into());
+                Vec::new()
+            } else {
+                to_start
+            }
+        };
         for spec in to_start {
             let key = (spec.provider_id.clone(), spec.spec_id.clone());
             if deferred_specs.contains(&key) {
@@ -795,6 +787,18 @@ impl ClusterService {
             "changed_runners": Vec::<String>::new(),
             "observed_at": now,
         }))
+    }
+
+    pub(crate) async fn queue_unconfirmed_local_cleanup(
+        &self, allocation: &crate::allocation::AllocationRecord,
+    ) -> Result<(), DomainExecutionFailed> {
+        let record_id = format!("cleanup-local:{}", allocation.allocation_id);
+        self.sdk.storage_insert(&record_id, "pending_cleanup", json!({
+            "record_id":record_id, "runner_id":allocation.runner_id,
+            "gitea_url":allocation.gitea_url, "gitea_runner_name":allocation.gitea_runner_name,
+            "awaiting_registration_identity": true,
+        }), true).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+        Ok(())
     }
 
     pub(crate) async fn queue_runner_cleanup(
@@ -863,10 +867,34 @@ impl ClusterService {
         let current_url = normalize_gitea_url(gitea_url);
         let mut remaining = Vec::new();
         for mut row in rows {
+            if row["awaiting_registration_identity"].as_bool() == Some(true) {
+                let rid = row["runner_id"].as_str().unwrap_or("");
+                let rec_id = row["record_id"].as_str().unwrap_or("");
+                let url = row["gitea_url"].as_str().unwrap_or("");
+                let name = row["gitea_runner_name"].as_str().unwrap_or("");
+                let expected_id = rid.strip_prefix("local-alloc-")
+                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                    .map(|id| format!("cleanup-local:alloc-{id}"));
+                if expected_id.as_deref() != Some(rec_id) || url != current_url || name != format!("rm-{rid}") {
+                    remaining.push("pending_cleanup_identity_unknown".into());
+                    continue;
+                }
+                let observed = crate::daemon_manager::inspect_local_runner_identity(rid)
+                    .filter(|identity| identity.matches_target(url, name));
+                if let Some(local) = observed {
+                    if self.queue_runner_cleanup(url, local.id, name, Some(rid)).await.is_ok()
+                        && self.sdk.storage_delete(json!({"record_id":rec_id})).await.is_ok()
+                    {
+                        continue;
+                    }
+                }
+                remaining.push(format!("pending_cleanup_registration_unverified:{rec_id}"));
+                continue;
+            }
             let Some(gid) = row.get("gitea_runner_id").and_then(Value::as_u64) else {
+                remaining.push("pending_cleanup_identity_unknown".into());
                 continue;
             };
-            let rec_id = resolve_cleanup_record_id(&row, gid);
             let rid = row.get("runner_id").and_then(Value::as_str).unwrap_or("").to_string();
             let expected_name = row
                 .get("gitea_runner_name")
@@ -879,35 +907,14 @@ impl ClusterService {
                 .and_then(Value::as_str)
                 .map(normalize_gitea_url)
                 .unwrap_or_default();
+            let rec_id = cleanup_record_id(&expected_url, gid);
+            if row["record_id"].as_str() != Some(rec_id.as_str()) {
+                remaining.push("pending_cleanup_identity_unknown".to_string());
+                continue;
+            }
             let mut remote_deleted = row.get("remote_deleted").and_then(Value::as_bool).unwrap_or(false);
             let belongs_to_other_instance =
                 !expected_url.is_empty() && !current_url.is_empty() && expected_url != current_url;
-
-            // Check under `state_lock` whether `runner:{rid}` still owns this exact full external
-            // identity `(gid, expected_url, expected_name)` (crash between persisting cleanup and
-            // deleting `runner:{rid}`; R12).
-            if !rid.is_empty() && !rid.starts_with("local-alloc-") {
-                let _guard = self.state_lock.lock().await;
-                let Ok(existing_runners) = self.load_all_runners().await else {
-                    remaining.push(format!("pending_cleanup_ownership_check_failed:{rec_id}"));
-                    continue;
-                };
-                let effective_url_for_check = if expected_url.is_empty() {
-                    current_url.as_str()
-                } else {
-                    expected_url.as_str()
-                };
-                if !rid.is_empty()
-                    && existing_runners.contains_key(&rid)
-                    && inspect_local_runner_identity(&rid)
-                        .is_some_and(|local| local.matches_cleanup(gid, effective_url_for_check, &expected_name))
-                {
-                    if !belongs_to_other_instance {
-                        remaining.push(format!("pending_cleanup_owned:{rec_id}"));
-                    }
-                    continue;
-                }
-            }
 
             if let Some(reason) =
                 cleanup_remote_precondition_block(&expected_url, &current_url, admin_token, remote_deleted)
@@ -1088,7 +1095,7 @@ mod tests {
     fn inconsistent_gitea_views_do_not_feed_the_capacity_solver() {
         let queued = GiteaActionJob {
             id: 1, status: "queued".into(), runner_name: None, runner_id: None, name: String::new(),
-            labels: vec!["linux".into()], owner: String::new(), repo_full_name: String::new(),
+            labels: vec!["linux".into()], repo_full_name: String::new(),
         };
         let mut running = GiteaActionJob {
             id: 2, status: "in_progress".into(),
@@ -1235,14 +1242,6 @@ mod tests {
         assert!(key_a1.starts_with("cleanup:") && key_a1.ends_with(":42"));
 
         // New records use their stored namespaced record_id; legacy rows fall back to cleanup:{gid}
-        assert_eq!(
-            resolve_cleanup_record_id(&json!({"record_id": key_a1, "gitea_runner_id": 42}), 42),
-            key_a1
-        );
-        assert_eq!(
-            resolve_cleanup_record_id(&json!({"gitea_runner_id": 42}), 42),
-            "cleanup:42"
-        );
     }
 
 

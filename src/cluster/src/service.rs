@@ -11,7 +11,7 @@ use crate::daemon_manager::{DaemonEvent, DaemonManager};
 use crate::peer_watcher::{
     extract_observation_envelope, extract_observed_domain_states, PeerRegistrationTracker, PeerTransition,
 };
-use crate::reconciler::{build_settings_schema, ClusterConfig, RunnerRecord};
+use crate::reconciler::{build_settings_schema, ClusterConfig};
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -194,9 +194,10 @@ impl ClusterService {
                     reason.split(':').next().unwrap_or(""),
                     "runner_start_pending" | "allocation_release_pending" | "hard_limit_release_pending"
                     | "withdraw_release_pending" | "local_release_exit_unverified" | "local_exit_unverified"
-                    | "first_claim_unverified" | "legacy_local_capacity_unverified" | "allocation_ownership_unknown"
+                    | "first_claim_unverified" | "allocation_ownership_unknown"
                     | "missing_registration_token" | "gitea_configuration_missing"
-                    | "pending_cleanup_identity_unverified"
+                    | "instance_token_lookup_not_authorized" | "instance_token_mismatch"
+                    | "pending_cleanup_identity_unverified" | "pending_cleanup_registration_unverified"
                 ))
             )
         )
@@ -210,12 +211,20 @@ impl ClusterService {
         let mut recovery_tick = tokio::time::interval(Duration::from_secs(5));
         recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks = 0u64;
+        // Do not plan new capacity until crash-interrupted intents have
+        // entered the same recovery machinery as the steady-state worker.
+        while !self.recover_interrupted_starts().await {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         loop {
+            let mut recovery_ran = false;
             tokio::select! {
                 _ = self.reconcile_wakeup.notified() => {},
                 _ = recovery_tick.tick() => {
                     // This reads only durable unfinished allocations, not Gitea demand.
+                    self.retry_supervised_local_allocations().await;
                     self.retry_pending_releases_and_uncertain().await;
+                    recovery_ran = true;
                     if let Ok(cfg) = self.load_config().await {
                         self.retry_pending_runner_cleanups(&cfg.gitea_url, &cfg.admin_api_token).await;
                     }
@@ -230,7 +239,10 @@ impl ClusterService {
                 let callers = self.reconcile_waiters.begin_pass();
                 // Make progress on persisted withdrawals even when the bounded
                 // reconcile loop repeatedly wakes ahead of the supervision tick.
-                self.retry_pending_releases_and_uncertain().await;
+                if !recovery_ran {
+                    self.retry_pending_releases_and_uncertain().await;
+                }
+                recovery_ran = false;
                 let result = self.run_reconcile().await;
                 for caller in callers {
                     let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));
@@ -323,8 +335,22 @@ impl ClusterService {
             (ClusterConfig::default(), false)
         };
 
-        // Bootstrap must not retire or rewrite Runner/Allocation ownership.
-        // Migration runs in the worker with authority evidence before new capacity.
+        // The cutover is offline and explicit. Never consume a pre-cutover
+        // runtime schema, even if it consists only of historical closed rows.
+        let schema = self.sdk.storage_query(json!({ "record_id": "runtime_schema", "category": "cluster_runtime", "limit": 1 })).await?;
+        let versions = extract_rows_strict(&schema, "Cluster runtime schema", false).map_err(to_err)?;
+        if versions.is_empty() {
+            for category in ["runner", "allocation", "pending_cleanup"] {
+                let old = self.sdk.storage_query(json!({ "category": category, "limit": 1 })).await?;
+                if !extract_rows_strict(&old, "pre-cutover runtime presence", false).map_err(to_err)?.is_empty() {
+                    return Err(to_err("Cluster runtime cutover required: verify no active work/resources or cleanup obligations, back up, and use a fresh runtime store; preserve saved credentials".into()));
+                }
+            }
+            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 2}), true).await?;
+        } else if versions[0]["version"].as_u64() != Some(2) {
+            return Err(to_err("Unsupported Cluster runtime schema".into()));
+        }
+        // Bootstrap preserves saved credentials and does not rewrite runtime rows.
         if !has_saved_config {
             self.sdk.storage_insert("global", "config", json!(cfg), true).await?;
         }
@@ -345,21 +371,6 @@ impl ClusterService {
         let mut rows = parse_rows_strict::<ClusterConfig>(&res, "load_config", false)
             .map_err(|e| fail("storage_error", e, false))?;
         Ok(rows.pop().unwrap_or_default())
-    }
-
-    pub async fn load_all_runners(&self) -> Result<HashMap<String, RunnerRecord>, DomainExecutionFailed> {
-        let res = self
-            .sdk
-            .storage_query(json!({ "category": "runner", "limit": u32::MAX }))
-            .await
-            .map_err(|e| fail("storage_error", format!("读取运行器列表失败: {e}"), true))?;
-        let records = parse_rows_strict::<RunnerRecord>(&res, "load_all_runners", true)
-            .map_err(|e| fail("storage_error", e, false))?;
-        let mut map = HashMap::with_capacity(records.len());
-        for rec in records {
-            map.insert(rec.runner_id.clone(), rec);
-        }
-        Ok(map)
     }
 
     pub async fn load_allocation(&self, allocation_id: &str) -> Result<Option<AllocationRecord>, DomainExecutionFailed> {
@@ -807,9 +818,6 @@ mod tests {
         // Single-record lookup (require_complete = false) allows total > 1
         assert_eq!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "one", false).unwrap().len(), 1);
 
-        // 5. Corrupt RunnerRecord / ClusterConfig deserialization fails instead of skipping or defaulting
-        let bad_runner = json!({"records": [{"data": {"runner_id": "r1"}}]});
-        assert!(parse_rows_strict::<RunnerRecord>(&bad_runner, "runners", true).is_err());
         let bad_cfg = json!({"records": [{"data": {"reconcile_interval_seconds": "not_a_number"}}]});
         assert!(parse_rows_strict::<ClusterConfig>(&bad_cfg, "config", false).is_err());
     }

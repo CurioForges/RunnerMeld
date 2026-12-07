@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 
 DRIVER = r"""
 import asyncio, ctypes, json, os
@@ -43,7 +44,10 @@ async def create_resource(msg):
         raise DomainExecutionFailed({"error":{"code":"capacity_unavailable","message":"fixture intentionally denies slots","retryable":True}})
     allocation = next(a for a in values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
                       if a["allocation_id"] == msg.data["client_ref"])
-    assert allocation["session_phase"] == "requesting"
+    if Path("startup-intent-recovery").exists():
+        assert allocation["session_phase"] == "releasing" and msg.data["operation_id"] == "fixture-create-authorized"
+    else:
+        assert allocation["session_phase"] == "requesting"
     async def grant():
         while (Path("withdraw-before-spawn").exists() or Path("late-slot").exists()) and not Path("grant-now").exists():
             await asyncio.sleep(.10)
@@ -91,17 +95,28 @@ async def release_resource(msg):
         "client_ref":allocation["allocation_id"], "state":"released"})
     await spec("healthy" if Path("withdraw-before-spawn").exists() or Path("late-slot").exists() else "hard_limit", 0)
     Path("slot-released").touch()
+    if Path("supervised-restart").exists():
+        op = Path("release-op-proof")
+        if not op.exists():
+            op.write_text(msg.data["operation_id"])
+            raise DomainExecutionFailed({"error":{"code":"provider_outcome_unknown",
+                "message":"fixture loses the release receipt after applying it","retryable":True}})
+        assert op.read_text() == msg.data["operation_id"], "release retried under a different operation ID"
+        Path("release-replayed").touch()
     return {"resource_id":slot,"state":"released"}
 
 async def call(target, data):
     return await domain.request(target, "SmokeProbe", data=data, timeout=125 if Path("accept-slot").exists() else 7)
+
+async def rows_cluster():
+    return values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
 
 async def run_probe():
     try:
         token = {"gitea_url": os.environ["RM_TEST_GITEA"],
                  "admin_api_token":"synthetic-read-token",
                  "default_registration_token":"synthetic-registration-token",
-                 "runner_mode":"native", "runner_binary": str(Path("register-stub.exe").resolve())}
+                 "allow_instance_token_lookup":True, "runner_binary": str(Path("register-stub.exe").resolve())}
         config_error = None
         for _ in range(5):
             try:
@@ -126,6 +141,30 @@ async def run_probe():
                 break
         else:
             raise AssertionError("Timed out before demand injection")
+        if Path("startup-intent-recovery").exists():
+            Path("ready-to-cut-cluster").touch()
+            for _ in range(260):
+                current = await rows_cluster()
+                if len(current) == 2 and all(a["session_phase"] == "closed" for a in current):
+                    break
+                await asyncio.sleep(.10)
+            else:
+                raise AssertionError(current)
+            untouched = next(a for a in current if not a["create_authorized"])
+            replayed = next(a for a in current if a["create_authorized"])
+            assert untouched["resource_id"] is None and untouched["release_op_id"] is None, untouched
+            assert replayed["resource_id"] == slot and replayed["create_op_id"] == "fixture-create-authorized", replayed
+            assert Path("cluster-restarted").exists() and Path("slot-released").exists(), current
+            Path("result.json").write_text(json.dumps({"unauthorized_intent_closed_without_resource":True,
+                                                       "authorized_intent_replayed_and_released":True}))
+            return
+        if Path("scope-rejected").exists():
+            # Config authorization alone is not a scope proof.
+            reply = (await call("cluster.reconcile", {}))["data"]
+            assert "instance_token_mismatch" in reply["incomplete_actions"], reply
+            assert not await rows_cluster() and not Path("slot-was-requested").exists(), reply
+            Path("result.json").write_text(json.dumps({"mismatched_token_blocked_before_allocation":True}))
+            return
         if Path("release-restart").exists():
             alloc_id = "alloc-recovered"
             local_id = "local-" + alloc_id
@@ -186,11 +225,31 @@ async def run_probe():
             assert not Path("slot-released").exists()
             found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
             assert len(found) == 1 and found[0]["session_phase"] == "executing" and found[0].get("assigned_gitea_job_id") is None
+            if Path("supervised-restart").exists():
+                Path("ready-to-cut-cluster").touch()
+                for _ in range(230):
+                    if Path("cluster-restarted").exists():
+                        break
+                    await asyncio.sleep(.1)
+                assert Path("cluster-restarted").exists(), "fixture did not restart Cluster"
+                assert not Path("slot-released").exists()
             await spec("hard_limit", 1)
-            await call("cluster.reconcile", {})
-            found = values(await domain.storage_query(domain="cluster", category="allocation", limit=20))
-            assert len(found) == 1 and found[0]["session_phase"] == "closed" and Path("slot-released").exists()
-            Path("result.json").write_text(json.dumps({"paused_first_claim_unverified":True,"explicit_hard_limit_released":True}))
+            for _ in range(80):
+                try:
+                    await call("cluster.reconcile", {})
+                    found = await rows_cluster()
+                    if len(found) == 1 and found[0]["session_phase"] == "closed":
+                        break
+                except Exception:
+                    if not Path("supervised-restart").exists():
+                        raise
+                await asyncio.sleep(.1)
+            assert len(found) == 1 and found[0]["session_phase"] == "closed" and Path("slot-released").exists(), found
+            if Path("supervised-restart").exists():
+                assert Path("release-replayed").exists(), "release receipt was not recovered"
+            Path("result.json").write_text(json.dumps({"paused_first_claim_unverified":True,"explicit_hard_limit_released":True,
+                "cluster_process_restarted":Path("cluster-restarted").exists(),
+                "lost_release_ack_replayed":Path("release-replayed").exists()}))
             return
         denied = (await call("cluster.reconcile", {}))["data"]
         assert denied["capacity_plan"]["matched_jobs"] == 1, denied
@@ -251,6 +310,16 @@ class Gitea(http.server.BaseHTTPRequestHandler):
         (Gitea.root/"runner-paused").touch()
         self.send_json(Gitea.runner())
 
+    def do_POST(self):
+        if self.path != "/api/v1/admin/actions/runners/registration-token":
+            self.send_error(404)
+            return
+        if self.headers.get("Authorization") != "token synthetic-read-token":
+            self.send_error(403)
+            return
+        expected = "different-instance-credential" if (Gitea.root / "scope-rejected").exists() else "synthetic-registration-token"
+        self.send_json({"token":expected})
+
     def do_DELETE(self):
         if not self.path.endswith("/actions/runners/701") or not Gitea.runner():
             self.send_error(404)
@@ -310,6 +379,9 @@ def main():
     modes.add_argument("--before-spawn", action="store_true", help="Withdraw while waiting for Local admission")
     modes.add_argument("--late-slot", action="store_true", help="Lose create reply; grant slot after withdrawal intent")
     modes.add_argument("--release-restart", action="store_true", help="Recover a stop intent with no process handle and a late slot")
+    modes.add_argument("--scope-rejected", action="store_true", help="Reject a configured token that differs from the instance token")
+    modes.add_argument("--supervised-restart", action="store_true", help="Kill fixture Cluster, then reclaim the same native runner through its surviving supervisor")
+    modes.add_argument("--startup-intent-recovery", action="store_true", help="Recover pre-RPC and authorized Local creates after actual Cluster restart")
     args = opt.parse_args()
     if os.name != "nt":
         opt.error("this fixture requires Windows")
@@ -318,16 +390,22 @@ def main():
         threading.Thread(target=gitea.serve_forever, daemon=True).start()
         root = pathlib.Path(name)
         Gitea.root = root
-        if args.unclaimed or args.before_spawn or args.late_slot:
+        if args.unclaimed or args.supervised_restart or args.before_spawn or args.late_slot or args.startup_intent_recovery:
             (root / "accept-slot").touch()
         if args.before_spawn:
             (root / "withdraw-before-spawn").touch()
         if args.late_slot:
             (root / "late-slot").touch()
-        if args.unclaimed:
+        if args.unclaimed or args.supervised_restart:
             (root / "allow-registration").touch()
+        if args.supervised_restart:
+            (root / "supervised-restart").touch()
         if args.release_restart:
             (root / "release-restart").touch()
+        if args.startup_intent_recovery:
+            (root / "startup-intent-recovery").touch()
+        if args.scope_rejected:
+            (root / "scope-rejected").touch()
         storage = root / "data"
         storage.mkdir()
         driver = root / "provider.py"
@@ -360,11 +438,21 @@ fn main() {
 }
 """, encoding="utf-8")
         subprocess.run(["rustc", str(stub_src), "-o", str(stub)], check=True)
+        cluster_bin = str(args.cluster.resolve(strict=True))
+        launcher = root / "cluster_launcher.py"
+        launcher.write_text(
+            "import pathlib, subprocess, sys\n"
+            "child = subprocess.Popen([sys.argv[1]], creationflags=subprocess.CREATE_NO_WINDOW)\n"
+            "p = pathlib.Path('cluster-pid'); tmp = p.with_suffix('.tmp')\n"
+            "tmp.write_text(str(child.pid)); tmp.replace(p)\n"
+            "raise SystemExit(child.wait())\n", encoding="utf-8")
+        restart = args.supervised_restart or args.startup_intent_recovery
         manifest = {
             "db_path": str(storage / "test.db"), "project_root": str(storage),
             "domains": [
-                {"domain_id": "cluster", "command": str(args.cluster.resolve(strict=True)), "args": [],
-                 "working_dir": str(root), "auto_restart": False,
+                {"domain_id": "cluster", "command": sys.executable if restart else cluster_bin,
+                 "args": [str(launcher), cluster_bin] if restart else [],
+                 "working_dir": str(root), "auto_restart": restart,
                  "env": {"RUNNERMELD_CLUSTER_RUNTIME_DIR": str(root / "runtime")}},
                 {"domain_id": "provider_local", "command": sys.executable, "args": [str(driver)],
                  "working_dir": str(root), "auto_restart": False,
@@ -398,10 +486,23 @@ fn main() {
                     ledger.execute("INSERT INTO store_cluster VALUES (?,?,?,?,?,?,?,?)",
                                    ("alloc:alloc-recovered", "fixture", "allocation", "fixture", "{}", json.dumps(row), now, now))
                     ledger.commit()
+            elif args.startup_intent_recovery:
+                now = int(time.time() * 1000)
+                with closing(sqlite3.connect(storage / "test.db")) as ledger:
+                    for authorized in (False, True):
+                        aid = f"alloc-{uuid.uuid4()}"
+                        row = {"allocation_id":aid, "runner_id":f"local-{aid}", "provider_id":"provider_local",
+                               "spec_id":"windows-x64", "resource_id":None, "local_spawn_granted":False,
+                               "gitea_url":f"http://127.0.0.1:{gitea.server_port}", "gitea_runner_name":f"rm-local-{aid}",
+                               "create_authorized":authorized, "create_op_id":"fixture-create-authorized" if authorized else "fixture-no-create",
+                               "session_phase":"requesting", "started_at":"2026-12-07T00:00:00Z"}
+                        ledger.execute("INSERT INTO store_cluster VALUES (?,?,?,?,?,?,?,?)",
+                                       (f"alloc:{aid}", "fixture", "allocation", "fixture", "{}", json.dumps(row), now, now))
+                    ledger.commit()
             else:
                 Gitea.pending = True
             (root / "add-demand").touch()
-            if args.unclaimed:
+            if args.unclaimed or args.supervised_restart:
                 wait_for(root / "daemon-was-started", result, 155)
                 Gitea.pending = False
                 (root / "demand-withdrawn").touch()
@@ -411,6 +512,31 @@ fn main() {
                 (root / "demand-withdrawn").touch()
                 if args.before_spawn:
                     (root / "grant-now").touch()
+            if restart:
+                wait_for(root / "ready-to-cut-cluster", result, 22)
+                # Only the isolated Cluster process from our launcher, never
+                # Kernel, supervisor, Provider, or a production process.
+                pid_file = root / "cluster-pid"
+                old_pid = int(pid_file.read_text())
+                os.kill(old_pid, 15)
+                deadline = time.monotonic() + 18
+                while int(pid_file.read_text()) == old_pid and time.monotonic() < deadline:
+                    time.sleep(.2)
+                assert int(pid_file.read_text()) != old_pid, "Cluster PID did not change"
+                if args.supervised_restart:
+                    assert not (root / "release-rpc-called").exists(), "slot released during Cluster crash"
+                    native = int((root / "daemon-was-started").read_text())
+                    k = ctypes.WinDLL("kernel32", use_last_error=True)
+                    k.OpenProcess.restype = ctypes.c_void_p
+                    k.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+                    k.CloseHandle.argtypes = (ctypes.c_void_p,)
+                    handle = k.OpenProcess(0x100000, False, native)
+                    assert handle, "native child did not survive Cluster crash"
+                    try:
+                        assert k.WaitForSingleObject(handle, 0) == 0x102, "native child unexpectedly exited"
+                    finally:
+                        k.CloseHandle(handle)
+                (root / "cluster-restarted").touch()
             wait_for(result, result, 35)
             report = json.loads(result.read_text())
             assert "error" not in report, report

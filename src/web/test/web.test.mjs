@@ -319,34 +319,21 @@ test("WebHttpServer serves sidebar-free CurioForge UI, stateless overview, setti
 });
 
 
-test("Cloud Runner view comes from allocations; stale or conflicting Local binding cannot win", () => {
-  const r = [
-    { runner_id: "stale-cloud", provider_id: "provider_cnb", matrix_state: "idle" },
-    { runner_id: "local", provider_id: "provider_local", spec_id: "win", active_allocation_id: "stale" },
-  ];
-  const local = { runner_id: "local", provider_id: "provider_local", spec_id: "win", allocation_id: "current" };
+test("Cloud Runner view includes only open one-shot allocations", () => {
   const c = { runner_id: "cloud-alloc-1", provider_id: "provider_cnb", spec_id: "linux", allocation_id: "alloc-1", session_phase: "executing" };
-  let out = projectRunners(r, [local, c, { ...c, allocation_id: "retired", session_phase: "closed" }], []);
-  assert.deepEqual(out.map((x) => x.runner_id), ["local", "cloud-alloc-1"]);
-  assert.equal(out[0].active_allocation_id, "current");
-  assert.equal(out[1].active_allocation_id, "alloc-1");
-  assert.equal(out[1].matrix_state, "unknown");
-  out = projectRunners(r, [local, { ...local, allocation_id: "conflict" }], []);
-  assert.equal(out[0].active_allocation_id, null);
+  const out = projectRunners([c, { ...c, allocation_id: "retired", session_phase: "closed" }], []);
+  assert.deepEqual(out.map((x) => x.runner_id), ["cloud-alloc-1"]);
   assert.equal(out[0].matrix_state, "unknown");
 });
-
 
 test("A new one-shot Local runner is shown without a RunnerRecord and disappears when closed", () => {
   const a = { runner_id: "local-alloc-1", provider_id: "provider_local", spec_id: "windows-x64",
     allocation_id: "alloc-1", session_phase: "executing", gitea_runner_name: "rm-local-alloc-1" };
-  const out = projectRunners([], [a], [{ provider_id: "provider_local", specs: [{ spec_id: "windows-x64", os: "windows" }] }]);
+  const out = projectRunners([a], [{ provider_id: "provider_local", specs: [{ spec_id: "windows-x64", os: "windows" }] }]);
   assert.equal(out.length, 1);
   assert.equal(out[0].runner_id, "local-alloc-1");
   assert.equal(out[0].active_allocation_id, "alloc-1");
   assert.equal(out[0].os, "windows");
   assert.equal(out[0].matrix_state, "unknown");
-  assert.deepEqual(projectRunners([{ runner_id: a.runner_id, provider_id: "provider_local" }], [a],
-    [{ provider_id: "provider_local", specs: [{ spec_id: "windows-x64", os: "windows" }] }]), out);
-  assert.deepEqual(projectRunners([], [{ ...a, session_phase: "closed" }], []), []);
+  assert.deepEqual(projectRunners([{ ...a, session_phase: "closed" }], []), []);
 });

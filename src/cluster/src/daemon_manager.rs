@@ -210,6 +210,87 @@ async fn local_runner_environment(work: &Path, os: &str, arch: &str) -> Result<R
     serde_json::from_slice(&output.stdout).map_err(|e| format!("无法读取运行器环境检查结果: {e}"))
 }
 
+/// A per-allocation host-side launch witness. The supervisor (not Cluster)
+/// owns the lock while it owns the native child. Runner work files are not
+/// used as exit proof; only this witness, written after observing child exit.
+fn launch_dir(runner_id: &str) -> PathBuf {
+    runner_work_dir(runner_id).with_extension("launch")
+}
+
+fn write_marker(dir: &Path, name: &str) -> std::io::Result<()> {
+    let path = dir.join(name);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file.sync_all(),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn prepare_spawn_witness(runner_id: &str) -> std::io::Result<()> {
+    let dir = launch_dir(runner_id);
+    std::fs::create_dir_all(&dir)?;
+    write_marker(&dir, "lock")
+}
+
+fn witness_exists(dir: &Path, name: &str) -> bool {
+    dir.join(name).metadata().is_ok_and(|meta| meta.is_file())
+}
+
+pub(crate) fn spawn_was_fenced(runner_id: &str) -> bool {
+    witness_exists(&launch_dir(runner_id), "never_started")
+}
+
+/// Recovery may fence only a launch that has not reached the native spawn
+/// boundary. The original supervisor can no longer spawn after this.
+pub(crate) fn fence_unstarted_launch(runner_id: &str) -> bool {
+    let dir = launch_dir(runner_id);
+    let Ok(lock) = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("lock")) else { return false };
+    if lock.try_lock().is_err() { return false; }
+    match dir.join("entered").try_exists() {
+        Ok(false) => write_marker(&dir, "never_started").is_ok(),
+        Ok(true) => spawn_was_fenced(runner_id),
+        Err(_) => false,
+    }
+}
+
+pub(crate) async fn supervise_local_runner(
+    runner_id: &str, executable: std::ffi::OsString, config: std::ffi::OsString,
+) -> std::io::Result<()> {
+    let dir = launch_dir(runner_id);
+    let lock = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("lock"))?;
+    lock.lock()?;
+    if dir.join("entered").try_exists()? || dir.join("never_started").try_exists()? {
+        return Ok(());
+    }
+    if witness_exists(&dir, "stop_requested") {
+        return write_marker(&dir, "never_started");
+    }
+    write_marker(&dir, "entered")?;
+    let mut child = match Command::new(executable).args(["daemon", "-c"]).arg(config)
+        .kill_on_drop(false).spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            write_marker(&dir, "never_started")?;
+            return Err(err);
+        }
+    };
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                status?;
+                // Keep this proof across supervisor exit and Cluster restart.
+                return write_marker(&dir, "exited");
+            }
+            _ = tick.tick() => {
+                if witness_exists(&dir, "stop_requested") {
+                    let _ = child.start_kill();
+                }
+            }
+        }
+    }
+}
+
 pub struct DaemonManager {
     children: HashMap<String, Child>,
 }
@@ -305,10 +386,7 @@ impl DaemonManager {
         if self.children.contains_key(runner_id) {
             return Ok(());
         }
-        let bin = Path::new(runner_binary);
-        if !bin.exists() {
-            return Err(format!("未找到原生运行器可执行文件: {runner_binary}"));
-        }
+        let bin = std::fs::canonicalize(runner_binary).map_err(|e| e.to_string())?;
         let work_dir = runner_work_dir(runner_id);
         if !work_dir.join(".runner").exists() {
             return Err("本地 Runner 身份文件缺失".into());
@@ -316,12 +394,13 @@ impl DaemonManager {
         let config_path = ensure_runner_config_vfs(sdk, runner_id, labels).await?;
         let environment = local_runner_environment(&work_dir, platform.0, platform.1).await?;
 
-        let mut command = Command::new(bin);
+        let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         if let Some(pythonpath) = environment.pythonpath {
             command.env("PYTHONPATH", pythonpath);
         }
         let mut child = command
-            .args(["daemon", "-c", &config_path])
+            .args(["--supervise-local", runner_id]).arg(bin).arg(config_path)
+            .env("RUNNERMELD_CLUSTER_RUNTIME_DIR", std::fs::canonicalize(work_dir.parent().and_then(Path::parent).ok_or("missing runtime root")?).map_err(|e| e.to_string())?)
             .env("PATH", environment.path)
             .env("RUNNERMELD_ENVIRONMENT", environment.profile)
             .current_dir(&work_dir)
@@ -360,23 +439,30 @@ impl DaemonManager {
     }
 
     pub fn has_exited(&mut self, runner_id: &str) -> bool {
-        self.children.get_mut(runner_id)
-            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        witness_exists(&launch_dir(runner_id), "exited")
     }
 
     pub fn forget_exited(&mut self, runner_id: &str) {
-        if self.has_exited(runner_id) {
+        if self.has_exited(runner_id) || spawn_was_fenced(runner_id) {
             self.children.remove(runner_id);
         }
     }
 
     pub async fn stop_and_confirm_exit(&mut self, runner_id: &str) -> bool {
-        let Some(child) = self.children.get_mut(runner_id) else { return false };
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        let dir = launch_dir(runner_id);
+        if !witness_exists(&dir, "lock") || write_marker(&dir, "stop_requested").is_err() {
+            return false;
+        }
+        if fence_unstarted_launch(runner_id) {
             return true;
         }
-        let _ = child.start_kill();
-        matches!(tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await, Ok(Ok(_)))
+        for _ in 0..20 {
+            if self.has_exited(runner_id) || spawn_was_fenced(runner_id) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
     }
 }
 

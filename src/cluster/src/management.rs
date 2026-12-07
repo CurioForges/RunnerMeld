@@ -244,7 +244,6 @@ impl ClusterService {
                 let cleanup = extract_rows_strict(&cleanup, "gitea_url transition cleanup guard", true)
                     .map_err(|e| fail("storage_error", e, true))?;
                 if !allocations.is_empty() || !cleanup.is_empty()
-                    || crate::migration::legacy_runner_blocks_target_change(self, &current_cfg.gitea_url).await?
                 {
                     return Err(fail("gitea_url_change_blocked",
                         "存在开放分配、本地 Runner 身份或清理义务；必须先证明旧 Gitea 实例已安全退出", false));

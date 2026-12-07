@@ -12,7 +12,6 @@ mod one_shot;
 mod daemon_manager;
 mod gitea_client;
 mod management;
-mod migration;
 mod peer_watcher;
 mod reconcile_service;
 mod reconciler;
@@ -27,6 +26,18 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--supervise-local")) {
+        let id = args.next().and_then(|a| a.into_string().ok()).ok_or("missing allocation identity")?;
+        // The internal mode never accepts arbitrary working-directory names.
+        if !id.strip_prefix("local-alloc-").is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()) {
+            return Err("invalid Local allocation identity".into());
+        }
+        let bin = args.next().ok_or("missing runner binary")?;
+        let config = args.next().ok_or("missing runner config")?;
+        daemon_manager::supervise_local_runner(&id, bin, config).await?;
+        return Ok(());
+    }
     let domain = AtelierDomain::new("cluster");
     let (svc_raw, mut daemon_rx) = ClusterService::new(domain.clone());
     let svc = Arc::new(svc_raw);

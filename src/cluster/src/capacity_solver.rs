@@ -17,8 +17,6 @@ use std::collections::{BTreeMap, HashMap};
 pub struct QueuedJobDemand {
     pub job_id: u64,
     pub labels: Vec<String>,
-    pub owner: String,
-    pub repo_full_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,8 +34,6 @@ pub struct SpecCapacityInput {
     pub provider_id: String,
     pub spec_id: String,
     pub labels: Vec<String>,
-    /// `"global"`, `"org:<owner>"`, or `"repo:<owner>/<repo>"`.
-    pub scope: String,
     pub enabled: bool,
     pub allocatable: bool,
     /// Total spec concurrency ceiling (NOT pre-deducted).
@@ -80,21 +76,6 @@ pub struct CapacitySolveResult {
     pub target_map: BTreeMap<(String, String), usize>,
     pub unfulfilled_demand: usize,
     pub matched_jobs: usize,
-}
-
-pub fn matches_scope(spec_scope: &str, job: &QueuedJobDemand) -> bool {
-    let sc = spec_scope.trim();
-    if sc.eq_ignore_ascii_case("global") {
-        return true;
-    }
-    if let Some(org) = sc.strip_prefix("org:") {
-        return !job.owner.is_empty() && org.trim().eq_ignore_ascii_case(job.owner.trim());
-    }
-    if let Some(repo) = sc.strip_prefix("repo:") {
-        return !job.repo_full_name.is_empty()
-            && repo.trim().eq_ignore_ascii_case(job.repo_full_name.trim());
-    }
-    false
 }
 
 pub fn matches_labels(spec_labels: &[String], job_labels: &[String]) -> bool {
@@ -245,7 +226,7 @@ pub fn solve_capacity(
     for (ji, job) in sorted_jobs.iter().enumerate() {
         mcmf.add_edge(src, job_base + ji, 1, 0);
         for (si, sp) in sorted_specs.iter().enumerate() {
-            if matches_scope(&sp.scope, job) && matches_labels(&sp.labels, &job.labels) {
+            if matches_labels(&sp.labels, &job.labels) {
                 mcmf.add_edge(job_base + ji, spec_base + si, 1, 0);
             }
         }
@@ -343,7 +324,6 @@ mod tests {
             provider_id: pid.into(),
             spec_id: sid.into(),
             labels: labels.iter().map(|s| (*s).into()).collect(),
-            scope: "global".into(),
             enabled: true,
             allocatable: true,
             capacity: cap,
@@ -357,17 +337,15 @@ mod tests {
         }
     }
 
-    fn mk_job(id: u64, labels: &[&str], owner: &str, repo: &str) -> QueuedJobDemand {
+    fn mk_job(id: u64, labels: &[&str]) -> QueuedJobDemand {
         QueuedJobDemand {
             job_id: id,
             labels: labels.iter().map(|s| (*s).into()).collect(),
-            owner: owner.into(),
-            repo_full_name: format!("{owner}/{repo}"),
         }
     }
 
     #[test]
-    fn a01_solver_handles_heterogeneous_labels_quota_priority_shared_pools_and_scopes() {
+    fn a01_solver_handles_heterogeneous_labels_quota_priority_and_shared_pools() {
         let q_high = Some(QuotaSupplyInfo {
             authoritative: true,
             limit: 1600.0,
@@ -395,8 +373,8 @@ mod tests {
             mk_spec("provider_cnb", "linux-x64", &["linux"], 1, q_low.clone()),
         ];
         let jobs = vec![
-            mk_job(1, &["linux"], "Atelier", "RunnerMeld"),
-            mk_job(2, &["linux", "gpu"], "Atelier", "RunnerMeld"),
+            mk_job(1, &["linux"]),
+            mk_job(2, &["linux", "gpu"]),
         ];
         let res = solve_capacity(&jobs, &specs, &[]).unwrap();
         assert_eq!(res.matched_jobs, 2);
@@ -420,7 +398,7 @@ mod tests {
             ),
             mk_spec("provider_local", "linux-x64", &["linux-x64"], 2, None),
         ];
-        let jobs2 = vec![mk_job(1, &["linux-x64"], "Atelier", "RunnerMeld")];
+        let jobs2 = vec![mk_job(1, &["linux-x64"])];
         let res2 = solve_capacity(&jobs2, &specs2, &[]).unwrap();
         assert_eq!(
             res2.target_map[&("provider_cnb".into(), "linux-x64".into())],
@@ -453,8 +431,8 @@ mod tests {
             external_occupied: 0,
         }];
         let jobs3 = vec![
-            mk_job(1, &["linux"], "Atelier", "RunnerMeld"),
-            mk_job(2, &["windows"], "Atelier", "RunnerMeld"),
+            mk_job(1, &["linux"]),
+            mk_job(2, &["windows"]),
         ];
         let res3 = solve_capacity(&jobs3, &[az_lin, az_win], &pools).unwrap();
         assert_eq!(res3.matched_jobs, 1);
@@ -479,20 +457,6 @@ mod tests {
             1
         );
 
-        // 5. Repo & Org scope enforcement
-        let mut s_repo = mk_spec("provider_cnb", "repo-a", &["linux"], 1, q_high);
-        s_repo.scope = "repo:Atelier/RepoA".into();
-        let res_scope = solve_capacity(
-            &[
-                mk_job(1, &["linux"], "Atelier", "RepoA"),
-                mk_job(2, &["linux"], "Atelier", "RepoB"),
-            ],
-            &[s_repo],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(res_scope.matched_jobs, 1);
-        assert_eq!(res_scope.unfulfilled_demand, 1);
     }
 
     #[test]
@@ -529,7 +493,7 @@ mod tests {
             let jobs: Vec<_> = (0..4)
                 .map(|i| {
                     let tags = ["linux", "gpu"];
-                    mk_job(i, &tags[..1 + next(2)], "A", "B")
+                    mk_job(i, &tags[..1 + next(2)])
                 })
                 .collect();
             let pool = SharedPoolCapacityInput {
@@ -599,18 +563,13 @@ mod tests {
 
     #[test]
     fn capacity_larger_than_signed_flow_is_clipped_before_cast() {
-        let mut spec = mk_spec("provider_local", "local", &["linux"], usize::MAX, None);
-        let job = mk_job(1, &["linux"], "A", "B");
+        let spec = mk_spec("provider_local", "local", &["linux"], usize::MAX, None);
+        let job = mk_job(1, &["linux"]);
         assert_eq!(
             solve_capacity(&[job.clone()], &[spec.clone()], &[])
                 .unwrap()
                 .matched_jobs,
             1
-        );
-        spec.scope.clear();
-        assert_eq!(
-            solve_capacity(&[job], &[spec], &[]).unwrap().matched_jobs,
-            0
         );
     }
 }

@@ -36,14 +36,14 @@ impl ClusterService {
                 && a.session_phase == "executing"
         }).collect();
         let need_recent = candidates.iter().any(|a| a.assigned_gitea_job_id.is_none()
-            && a.canonical_runner_id().ok().flatten().is_some()
+            && a.gitea_runner_id.is_some()
             && a.gitea_runner_name.as_deref().and_then(|n| by_name.get(n))
                 .is_none_or(|r| !r.busy && r.status != "online"));
         let recent = if need_recent { recent_actions_jobs(url, token).await.unwrap_or_default() } else { Vec::new() };
         for original in candidates {
             let Some(name) = original.gitea_runner_name.as_deref() else { continue };
             let remote = by_name.get(name).copied();
-            let Ok(mut runner_id) = original.canonical_runner_id() else { return false };
+            let mut runner_id = original.gitea_runner_id;
             if let Some(r) = remote {
                 if !r.ephemeral || runner_id.is_some_and(|id| id != r.id) { return false; }
                 runner_id = Some(r.id);
@@ -66,21 +66,18 @@ impl ClusterService {
                 } else { None }
             } else { None };
             if original.gitea_runner_id != Some(id)
-                || original.assignment_identity.as_ref().is_some_and(|a| a.runner_id.is_some())
                 || (original.assignment_identity.is_none() && live.or(terminal).is_some())
             {
                 let _guard = self.state_lock.lock().await;
                 let Ok(Some(mut a)) = self.load_allocation(&original.allocation_id).await else { return false };
                 if a.session_phase != "executing" || a.gitea_url.as_deref() != Some(url_norm.as_str())
-                    || a.canonical_runner_id().is_err()
-                    || a.canonical_runner_id().ok().flatten().is_some_and(|old_id| old_id != id) {
+                    || a.gitea_runner_id.is_some_and(|old_id| old_id != id) {
                     return false;
                 }
                 a.gitea_runner_id = Some(id);
-                if let Some(identity) = a.assignment_identity.as_mut() { identity.runner_id = None; }
                 if let Some(j) = live.or(terminal) {
                     a.assigned_gitea_job_id = Some(j.id);
-                    a.assignment_identity = Some(AssignmentIdentity { repo: j.repo_full_name.clone(), runner_id: None });
+                    a.assignment_identity = Some(AssignmentIdentity { repo: j.repo_full_name.clone() });
                 }
                 if !self.persist_allocation(&a).await { return false; }
             }
@@ -143,7 +140,6 @@ impl ClusterService {
         for (runner, allocation) in retired {
             if jobs.iter().any(|job| {
                 job.runner_name.as_deref() == Some(runner.name.as_str())
-                    || Some(job.id) == allocation.gitea_job_id
                     || Some(job.id) == allocation.assigned_gitea_job_id
             }) {
                 continue;
@@ -201,8 +197,8 @@ impl ClusterService {
                 }
                 // Read the exact recorded assignment before using absence from the
                 // running list as permission to reclaim the one-shot resource.
-                let confirmed = if let (Some(identity), Some(name), Ok(Some(runner_id))) =
-                    (&alloc.assignment_identity, registered_name, alloc.canonical_runner_id())
+                let confirmed = if let (Some(identity), Some(name), Some(runner_id)) =
+                    (&alloc.assignment_identity, registered_name, alloc.gitea_runner_id)
                 {
                     gitea_job_finished(gitea_url, token, &identity.repo, job_id, runner_id, name)
                         .await.unwrap_or(false)
@@ -350,7 +346,7 @@ impl ClusterService {
         {
             let _guard = self.state_lock.lock().await;
             let cfg = self.load_config().await.map_err(|_| "cloud_config_unavailable")?;
-            if &cfg != expected || cfg.runner_mode != "native" {
+            if &cfg != expected {
                 return Err("cloud_config_changed");
             }
             if !self.persist_allocation(&alloc).await {
@@ -418,6 +414,8 @@ impl ClusterService {
             {
                 return Err("local_spawn_precondition_unknown");
             }
+            crate::daemon_manager::prepare_spawn_witness(&current.runner_id)
+                .map_err(|_| "local_spawn_witness_unavailable")?;
             current.local_spawn_granted = Some(true);
             current.session_phase = "executing".into();
             if !self.persist_allocation(&current).await { return Err("local_spawn_intent_unknown"); }
@@ -425,7 +423,10 @@ impl ClusterService {
         let result = self.runtime.lock().await.daemons.start_daemon(
             &self.sdk, &cfg.runner_binary, &alloc.runner_id, &labels, (&spec.os, &spec.arch), &self.daemon_tx,
         ).await;
-        if result.is_err() { return Err("local_spawn_unknown"); }
+        if result.is_err() {
+            crate::daemon_manager::fence_unstarted_launch(&alloc.runner_id);
+            return Err("local_spawn_unknown");
+        }
         Ok(())
     }
 
@@ -455,6 +456,18 @@ impl ClusterService {
         }
         let name = alloc.gitea_runner_name.as_deref().ok_or("local_identity_unknown")?;
         let labels = derive_runner_labels(&spec.os, &spec.arch, spec.gpu.as_deref());
+        {
+            let _guard = self.state_lock.lock().await;
+            let mut current = self.load_allocation(&alloc.allocation_id).await
+                .ok().flatten().ok_or("local_registration_intent_unknown")?;
+            if !current.definitely_before_local_spawn() || current.resource_id.as_deref() != Some(slot) {
+                return Err("local_registration_intent_unknown");
+            }
+            current.local_registration_attempted = true;
+            if !self.persist_allocation(&current).await {
+                return Err("local_registration_intent_unknown");
+            }
+        }
         self.runtime.lock().await.daemons.register_native(
             &self.sdk, &cfg.runner_binary, &cfg.gitea_url, &alloc.runner_id,
             name, &labels, &cfg.default_registration_token,
@@ -481,15 +494,16 @@ fn one_shot_intent(spec: &SpecSupply, url: &str, uuid: Uuid) -> AllocationRecord
         provider_id: spec.provider_id.clone(),
         spec_id: spec.spec_id.clone(),
         resource_id: None,
-        gitea_job_id: None,
         gitea_runner_name: Some(format!("rm-{adapter}-{id}")),
         gitea_url: Some(url.to_owned()),
         assigned_gitea_job_id: None,
         assignment_identity: None,
         gitea_runner_id: None,
         local_spawn_granted: (adapter == "local").then_some(false),
+        local_registration_attempted: false,
         first_claim_withdrawn: None,
         local_release_gate: None,
+        create_authorized: false,
         create_op_id: format!("op-cr-{id}"),
         release_op_id: None,
         session_phase: "requesting".into(),
@@ -519,7 +533,7 @@ mod tests {
             assert_eq!(intent.create_op_id, format!("op-cr-alloc-{uuid}"));
             assert_eq!(intent.provider_id, "provider_cnb");
             assert_eq!(intent.spec_id, "linux-x64");
-            assert!(intent.gitea_job_id.is_none() && intent.assigned_gitea_job_id.is_none());
+            assert!(intent.assigned_gitea_job_id.is_none());
             assert_eq!(intent.gitea_url.as_deref(), Some("https://example.test"));
             assert!(names.insert(intent.gitea_runner_name.clone().unwrap()));
             assert!(!intent.is_one_shot_local());
