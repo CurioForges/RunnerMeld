@@ -57,7 +57,7 @@
 
 本轮只把 Azure 厂商域的重复平台无关代码替换为公共 ProviderDomain、handler、存储和供给投影；不改现有 Azure 流水线，不新增另一套 Run 回执账本、宿主探针或远控机制。验证复用现有开发实例。现有 Azure client 的 Run/Build 排队、查询和取消调用保持原协议，已绑定 Build 的旧资源仍走同一取消和终态读取路径。
 
-已核对基线：旧实现由 create 提交流水线，由 bootstrap 注册并执行原生 Runner；独立 start/stop handler 明确不支持，release 使用 Azure Build 取消。旧模板的注册令牌是普通模板参数，不能用它接通新受管入口。现有 API 的 Build 完成也不是原生 Runner 已优雅退出的证据。受管能力暂不对外宣称；没有把本轮的公共装配或开发机上的只读检查当成真实原生生命周期验收。
+已核对基线：旧实现由 create 提交流水线，由 bootstrap 注册并执行原生 Runner；独立 start/stop handler 明确不支持，release 使用 Azure Build 取消。旧模板的注册令牌是普通模板参数，不能用它接通新受管入口。现有 API 的 Build 完成也不是原生 Runner 已优雅退出的证据。基线只用于对照，不把公共装配或开发机上的只读检查当成真实原生生命周期验收。
 
 
 ### Linux x64 接入进度
@@ -65,7 +65,7 @@
 - 保留 Azure Run/Build API 和现有流水线定义。Provider 的公共 `start_resource` 提交固定的 YAML 版本，Azure 作业通过自身 Build 的两个固定属性接收签名指令并报告公共宿主的原生证据。控制侧在现有资源记录保留 Azure Run 回执，不新增生命周期或任务调度。
 - 作业身份、控制密钥和注册凭证不进入 Runner 环境；一次性 Runner 使用无特权独立账号，不能访问 Azure 凭证、原生监督证据目录或 Docker socket。注册凭证只经 Azure secret variable 传入，不用普通模板参数；固定摘要校验宿主与原生 Runner 二进制。
 - 只有带已确认原生退出或未启动事实的资源才走公共释放；Azure 取消接收不等于释放，需查到绑定 Build 的终态。提交拒绝、提交结果不明分开保存；结果不明不重发。未启动终态若成功读到无 Job 的 Timeline，可结束无 Runner 身份的清理。
-- 到目前为止：已通过公共处理器调用链的本地回归、Linux 原生监督的停止凭据验证，以及原 Azure 流水线的固定提交预览。实际 Job 身份权限、计算额度、原生 Runner 接单和释放尚未做线上验收。Azure 不发布可分配供应，避免仓促触发。
+- 本地公共处理器、原生监督和固定提交预览仅是前置检查。实际 Job 身份、Runner 接单和释放的证据见下文「备用 Gitea 真机验收」。仅对已验证的 Linux x64、固定宿主和权威免费单槽发布可分配供应。
 
 ### Azure DevOps 组织免费额度与 PAT
 
