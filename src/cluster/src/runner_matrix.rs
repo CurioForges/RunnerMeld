@@ -11,6 +11,32 @@ fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value
     let row = resource.unwrap_or(&Value::Null);
     let lifecycle = row["state"].as_str();
     let daemon = row["runner_runtime"]["phase"].as_str();
+    let observed = &evidence["runners"][&a.allocation_id];
+    let gitea_state = if a.gitea_runner_id.is_some_and(|id| id > 0)
+        && evidence["gitea_url"].as_str().is_some()
+        && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
+        && observed["runner_id"].as_u64() == a.gitea_runner_id
+        && observed["runner_name"].as_str().is_some()
+        && observed["runner_name"].as_str() == a.gitea_runner_name.as_deref()
+    {
+        match observed["state"].as_str() {
+            Some("busy") => "busy",
+            Some("idle") => "idle",
+            Some("offline") => "offline",
+            _ => "unknown",
+        }
+    } else {
+        "unknown"
+    };
+
+    // Runner exit and cloud release are separate facts. Keep this allocation
+    // visible as recycling while its resource is still being returned.
+    if matches!(lifecycle, Some("stopping" | "releasing" | "stopped"))
+        || matches!(daemon, Some("exited" | "never_started"))
+        || (a.session_phase == "releasing" && gitea_state != "busy")
+    {
+        return "releasing";
+    }
     if matches!(lifecycle, Some("creating" | "starting"))
         || matches!(daemon, Some("reserved" | "registering"))
             && !matches!(lifecycle, Some("released" | "stopped" | "failed"))
@@ -21,28 +47,10 @@ fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value
     {
         return "creating";
     }
-    if matches!(lifecycle, Some("released" | "stopped" | "failed"))
-        || matches!(daemon, Some("exited" | "never_started"))
-    {
+    if lifecycle == Some("failed") {
         return "offline";
     }
-
-    let observed = &evidence["runners"][&a.allocation_id];
-    if a.gitea_runner_id.is_some_and(|id| id > 0)
-        && evidence["gitea_url"].as_str().is_some()
-        && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
-        && observed["runner_id"].as_u64() == a.gitea_runner_id
-        && observed["runner_name"].as_str().is_some()
-        && observed["runner_name"].as_str() == a.gitea_runner_name.as_deref()
-    {
-        return match observed["state"].as_str() {
-            Some("busy") => "busy",
-            Some("idle") => "idle",
-            Some("offline") => "offline",
-            _ => "unknown",
-        };
-    }
-    "unknown"
+    gitea_state
 }
 
 fn project(
@@ -57,6 +65,11 @@ fn project(
         let key = (a.provider_id.clone(), a.spec_id.clone());
         let spec = supply.supply_map.get(&key);
         let resource = resources.get(&a.allocation_id).filter(|row| a.owns(row));
+        if resource.is_some_and(|row| {
+            row["state"] == "released" && row["runner_runtime"]["cleanup"] == "complete"
+        }) {
+            continue;
+        }
         let state = runner_state(a, resource, evidence);
         represented.insert(key);
         runners.push(json!({
@@ -240,6 +253,27 @@ mod tests {
                 ["matrix_state"],
             "busy"
         );
+        let mut returning = resources.clone();
+        let returned = returning.get_mut("a").unwrap();
+        returned["runner_runtime"]["operations"]["create"]["id"] = json!("create-a");
+        returned["state"] = json!("ready");
+        returned["runner_runtime"]["phase"] = json!("exited");
+        returned["runner_runtime"]["cleanup"] = json!("pending");
+        assert_eq!(
+            project(std::slice::from_ref(&a), &supply, &returning, &evidence)["runners"][0]
+                ["matrix_state"],
+            "releasing"
+        );
+        let returned = returning.get_mut("a").unwrap();
+        returned["state"] = json!("released");
+        returned["runner_runtime"]["cleanup"] = json!("complete");
+        let returned_view = project(std::slice::from_ref(&a), &supply, &returning, &evidence);
+        assert!(returned_view["runners"].as_array().unwrap().is_empty());
+        assert!(returned_view["matrix_slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["slot_only"] == true));
         evidence["runners"]["a"]["runner_name"] = json!("another");
         assert_eq!(
             project(std::slice::from_ref(&a), &supply, &resources, &evidence)["runners"][0]

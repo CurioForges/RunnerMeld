@@ -485,4 +485,10 @@ test("original matrix displays slots without adding them to Runner counts", asyn
   assert.match(content.innerHTML,/runner-tile st-creating/);
   assert.doesNotMatch(content.innerHTML,/matrix-specs/);
   assert.match(content.innerHTML, /创建中/);
+  runners[0].matrix_state = "releasing";
+  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {
+    document, fixture:{providers:[provider],cluster:{online:true,runners,matrix_slots}},
+  });
+  assert.match(content.innerHTML, /runner-tile st-releasing/);
+  assert.match(content.innerHTML, /回收中/);
 });
