@@ -65,3 +65,11 @@ ARM64 测试分支没有现成工作区；确认开发 CPU 总额度等于免费
 - SDK 的 Git 分支详情实际返回 refs/heads/main，校验接受同一分支的短名或完整引用，不接受其它分支。另记录：部分构建状态响应的 labels 包含数字，SDK 1.29.15 DTO 将其声明为字符串；本次用 OpenAPI 响应核实终态与计量，不把 SDK 解析失败当作资源仍在运行。
 
 更换含 repo-npc-start:r 的测试令牌后，原生 api@npc 以 CodeBuddy、workMode=false 真机执行成功。CNB 记录运行 5.323 秒，调用方约 10.7 秒观测到成功，npc go 阶段日志出现预期测试标记。本次完整样本的组织用量变化：开发 CPU +24 核秒、构建 CPU +0，观察窗口内未见 AI Credits 变化。另一次提前停止的原生样本也只观察到开发 CPU +8 核秒。两次已确认终态；没有部署、没有启用 8796 CNB 调度，也没有将 NPC 当作原生 Runner 入口。
+
+### 自定义 NPC 承载一次性 Gitea Runner
+
+- 在独立私有测试仓定义原生 api@npc 固定流水线，不调用模型。调用方不传流水线定义，CNB 从 NPC 所属仓库默认分支读取。只使用测试仓库级 Gitea 注册令牌，不传管理员令牌；未改 8796 的配置或调度。
+- 默认 NPC 镜像内原生 act_runner 0.2.13 已完成 Gitea run #302 / job #518 / runner #387。公共 supervisor 在默认镜像加载时缺少 GLIBC_2.39，裸 Runner 的成功不是公共运行时验收。
+- 换用 python:3.12-trixie 后，固定校验和的 Linux x64 公共 host ZIP 和 Runner 二进制通过校验；公共 host_runtime 注册、supervisor prepare、spawn、inspect 均执行，最终见证为 exited。Gitea run #304 / job #520 由唯一标签的一次性 runner #388 领单并成功；作业验证了统一环境标识和 Node、npm、jq、pip 继承，日志包含预期合成标记。NPC 成功终止；删除测试仓之前，Gitea runner #388 已返回 404，无需人工删 Runner。
+- 成功样本从提交到观察到 NPC 成功约 34.4 秒，CNB 记录流水线 33.387 秒；Prepare 14.664 秒，执行阶段 18.204 秒。与 Workspace 29.1 秒到环境就绪不是同口径。计量开发池 +248 核秒，构建池 +0，AI Credits +0，未见冻结残留；本轮诊断合计 +752 开发核秒。
+- Linux x64 已证实 NPC 能替代 Workspace 承载一单实际 Gitea 作业。未验 RunnerMeld/Cluster 自动调度、启动后优雅撤销、故障恢复、其他规格和长任务，未切换默认通路。Gitea 临时仓均已删除，CNB 临时仓的流水线全部终止；根组织规则拒绝通过 OpenAPI 删除该私有测试仓（HTTP 412）。
