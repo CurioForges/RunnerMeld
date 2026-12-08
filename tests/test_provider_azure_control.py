@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from provider_azure_pipelines.client import AzurePipelinesClient, AzurePipelinesApiError
 from provider_azure_pipelines.control import sign, verify
 from provider_azure_pipelines.host_commands import apply_host_command
+from runnermeld_provider_base.host_bundle import host_target
 
 
 class ControlWireTest(TestCase):
@@ -133,7 +134,7 @@ class AzureHostedJobTest(IsolatedAsyncioTestCase):
         self.assertEqual(observed, [("registered", 93), ("prepared", None),
                                     ("running", None), ("exited", None)])
         host.register.assert_called_once_with({"name": "runner"}, "registration-secret")
-        host.spawn.assert_called_once_with("linux", "x64")
+        host.spawn.assert_called_once_with(*host_target())
 
     async def test_job_client_reads_command_and_writes_fact_using_bearer(self):
         from provider_azure_pipelines.client import AzureJobClient
