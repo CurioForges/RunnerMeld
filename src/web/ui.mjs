@@ -197,16 +197,18 @@ tbody tr:hover{background:#F6F3EB}
 .resource-card-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .resource-card-title{font-size:13px;font-weight:650;line-height:18px;overflow-wrap:anywhere;min-width:0}
 .resource-card-title a{color:inherit;text-decoration:underline;text-underline-offset:3px}
-.resource-card-facts{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr) max-content;gap:4px 8px;margin:4px 0 0;font-size:12px;line-height:16px}
+.resource-card-facts{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,.95fr) minmax(0,1.2fr);gap:4px 8px;margin:4px 0 0;font-size:12px;line-height:16px}
 .resource-card-facts>div{display:flex;min-width:0;align-items:baseline;gap:5px}
 .resource-card-facts dt{white-space:nowrap}
+.resource-card-facts .resource-card-times{display:grid;justify-items:end;gap:1px;text-align:right}
+.resource-card-times>div{display:flex;gap:5px;align-items:baseline}
 .resource-card-facts dt,.resource-card-id{font-size:11px;color:var(--muted)}
 .resource-card-facts dd{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .resource-card-id{display:block;margin-top:3px;line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 @media (max-width:420px){
   .resource-card-facts{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
-  .resource-card-facts>div:last-child{grid-column:1/-1}
+  .resource-card-facts>div:last-child{grid-column:1/-1;display:flex;justify-content:space-between;gap:8px}
 }
 .lower-grid>.panel{display:flex;flex-direction:column;height:380px}
 .lower-grid .table-scroll{flex:1;min-height:0;overflow-y:auto}
@@ -604,7 +606,10 @@ function resourceCards(resources, overview, providerMap, incomplete) {
       <dl class="resource-card-facts">
         <div><dt>运行器</dt><dd title="\${esc(runner)}">\${esc(runner)}</dd></div>
         <div><dt>架构</dt><dd title="\${esc(platform || resource.spec_id || "—")}">\${esc(platform || resource.spec_id || "—")}</dd></div>
-        <div><dt>执行耗时</dt><dd\${live ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
+        <div class="resource-card-times">
+          <div><dt title="Azure 宿主作业占用时间，不含排队；不是账单扣费金额">云占用</dt><dd>\${esc(resourceDuration(resource.compute_usage?.duration_ms))}</dd></div>
+          <div><dt>任务执行</dt><dd\${live ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
+        </div>
       </dl>
       <code class="resource-card-id">\${esc(provider?.display_name || resource.provider_id)} · \${esc(resource.resource_id)}</code>
     </article>\`;

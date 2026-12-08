@@ -502,7 +502,7 @@ test("resource cards show the confirmed task, link, runner, architecture and act
   const content = {innerHTML:""};
   const document = {querySelector:()=>content, addEventListener(){}};
   const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const resource = {provider_id:"provider_cnb",resource_id:"res-01",spec_id:"linux-x64",state:"released"};
+  const resource = {provider_id:"provider_cnb",resource_id:"res-01",spec_id:"linux-x64",state:"released",compute_usage:{duration_ms:109460}};
   const provider = {provider_id:"provider_cnb",display_name:"CNB",online:true,specs:[{spec_id:"linux-x64",os:"linux",arch:"x64"}]};
   const job = {provider_id:"provider_cnb",resource_id:"res-01",job_id:509,name:"<smoke>",runner_name:"Runner 380",
     status:"completed",duration_ms:11000,url:"https://forge.example/org/repo/actions/runs/295/jobs/509"};
@@ -513,6 +513,7 @@ test("resource cards show the confirmed task, link, runner, architecture and act
   assert.match(content.innerHTML, /Runner 380/);
   assert.match(content.innerHTML, /linux \/ X64/);
   assert.match(content.innerHTML, /11 秒/);
+  assert.match(content.innerHTML, /1 分 49 秒/);
   assert.doesNotMatch(content.innerHTML, /data-resource-started=/);
   job.url = "javascript:alert(1)";
   vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {document,fixture,URL});
