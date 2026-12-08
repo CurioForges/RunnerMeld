@@ -57,3 +57,9 @@ ARM64 测试分支没有现成工作区；确认开发 CPU 总额度等于免费
 - Linux x86_64 工作区提供 cnb.space SSH 入口。校验 CNB 官方 SSH 指纹后，非交互 SSH 成功。通过同一连接上传并校验公共 Linux 宿主 ZIP，实际调用公共 host_runtime prepare 成功；这不是 Gitea 原生 Runner 的端到端验收。
 - 回收必须在停止受理后等待工作区列表报告 closed，才用同一条记录的 pipeline_id 删除。删除后全页核对工作区已不存在，再删除本次创建且未变更的临时分支。
 - SSH 代理在验证中接受 CNB 下发的临时登录名，不要求额外 SSH 私钥；登录名按凭据处理，不进日志。宿主到 Gitea 的 DNS/TLS/HTTP 通路可达，匿名版本接口与 HUR 一样返回 403，而 HUR 带现有管理员权限的 API 为 200。仍需实际注册 Runner 并跑一单确认应用层链路。
+
+### NPC 对照试验
+
+- 现有令牌调用原生 NpcStart，CNB 明确返回 HTTP 403 / 10023，缺 repo-npc-start:r；未产生构建 SN。只读冒烟不需要提升到工作模式；按官方文档，原生 NPC 的 CPU 计入开发池，模型调用另计 AI Credits。
+- 对照使用 BuildStart，传入 CodeBuddy 身份和 workMode=false，给 main 提交一条不调用模型的沙箱脚本。该次流水线真实成功（约 12.1 秒），构建状态未返回 NPC 身份，组织计量只观察到普通构建增加 80 核秒，开发与 AI 用量均未变化。这只能证明本次参数未获得 NPC 计费，不能推断原生 NpcStart 的实测计量。
+- SDK 的 Git 分支详情实际返回 refs/heads/main，校验接受同一分支的短名或完整引用，不接受其它分支。另记录：部分构建状态响应的 labels 包含数字，SDK 1.29.15 DTO 将其声明为字符串；本次用 OpenAPI 响应核实终态与计量，不把 SDK 解析失败当作资源仍在运行。

@@ -92,7 +92,7 @@ class FakeCnbClient:
 
     async def get_branch(self, repo_slug: str, branch: str):
         self.calls.append(("get_branch", repo_slug, branch))
-        return {"name": branch}
+        return {"name": f"refs/heads/{branch}"}
 
     async def start_workspace(self, repo_slug: str, branch: str = "main"):
         self.calls.append(("start_workspace", repo_slug, branch))

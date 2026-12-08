@@ -393,7 +393,7 @@ class CnbComputeProvider:
         # resource, and must not cause a fallback to another architecture.
         try:
             branch_info = await client.get_branch(repo, branch)
-            if branch_info.get("name") != branch:
+            if branch_info.get("name") not in {branch, f"refs/heads/{branch}"}:
                 raise CnbApiError("CNB did not confirm the exact requested branch")
             if is_build_mode:
                 # This legacy submission is a CI pipeline, not a dev workspace.
