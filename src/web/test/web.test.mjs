@@ -471,3 +471,30 @@ test("long ledgers cannot hide active allocations; incomplete views render as un
   assert.equal(view.active_resource_count, 0);
   assert.equal(view.cluster.runners.length, 0);
 });
+
+
+test("the matrix keeps all eligible specs without inventing runners from shared concurrency", async () => {
+  const {INDEX_HTML, projectMatrixSpecs} = await import("../ui.mjs");
+  const specs = ["linux", "windows", "macos"].map(os => ({
+    spec_id: os + "-x64", os, arch: "x64", enabled: true, allocatable: true,
+  }));
+  const provider = { online: true, enabled: true, provider_id: "azure", specs,
+    shared_pools: [{ limit: 1, used: 1, spec_ids: specs.map(s => s.spec_id) }] };
+  const all = projectMatrixSpecs([provider]);
+  assert.deepEqual(all.map(s => [s.spec_id, s.allocatable]), specs.map(s => [s.spec_id, true]));
+  assert.equal(all.some(s => "runner_id" in s), false);
+  assert.equal(projectMatrixSpecs([{ ...provider, enabled: false }]).some(s => s.allocatable), false);
+  assert.equal(projectMatrixSpecs([{ ...provider, online: false }]).length, 0);
+  const script = INDEX_HTML.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const {Script} = await import("node:vm");
+  new Script(script);
+  const content = { innerHTML: "" };
+  const document = { querySelector: () => content, addEventListener() {} };
+  const runners = [{ runner_id: "linux-1", spec_id: "linux-x64", provider_id: "azure",
+    os: "linux", arch: "x64", matrix_state: "busy" }];
+  new Script(script.split("// Connect SSE")[0] + "; overview = fixture; renderObserve();")
+    .runInNewContext({ document, fixture: { providers: [provider], cluster: { online: true, runners } } });
+  const matrix = content.innerHTML.split('class="matrix-groups"')[1].split("</section>")[0];
+  for (const spec of specs) assert.ok(matrix.includes(spec.spec_id + '</code><span class="badge good">'));
+  assert.equal((matrix.match(/data-runner-detail=/g) || []).length, 1);
+});

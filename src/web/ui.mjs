@@ -5,6 +5,19 @@
  * filesystem reads and complies cleanly with Atelier Kernel's C4 static gate.
  */
 
+// Specs describe eligibility; runner rows describe real allocations.
+export function projectMatrixSpecs(providers) {
+  return providers.filter(p => p.online).flatMap(p => (p.specs || []).map(s => ({
+    spec_id: s.spec_id,
+    provider_id: p.provider_id,
+    provider_name: p.display_name,
+    os: String(s.os || "").toLowerCase(),
+    enabled: Boolean(p.enabled && s.enabled),
+    allocatable: Boolean(p.enabled && s.enabled && s.allocatable),
+    reason: s.allocatable_reason ?? p.status_reason ?? null,
+  })));
+}
+
 export const INDEX_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -148,6 +161,7 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .os-title{font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px}
 .os-stats{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font:10px var(--mono);color:var(--muted)}
 .os-stats b{color:var(--ink);font-weight:600}
+.matrix-specs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}.matrix-spec{display:inline-flex;align-items:center;gap:7px;padding:4px 8px;border:1px solid var(--border);border-radius:6px}.matrix-spec code{font-size:12px}
 .runner-matrix{display:grid;grid-template-columns:repeat(auto-fill,minmax(94px,1fr));gap:7px;align-content:start}
 .runner-tile{
   height:58px;padding:6px 8px;border-radius:5px;border:1px solid transparent;
@@ -319,6 +333,7 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
+const projectMatrixSpecs = ${projectMatrixSpecs.toString()};
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? "—").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -546,6 +561,7 @@ function renderObserve() {
   const kpiNumber = (n) => incomplete ? "?" : n;
   const providers = (o.providers || []).filter((p) => p.online);
   const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
+  const matrixSpecs = projectMatrixSpecs(providers);
   const clusterOnline = Boolean(o.cluster?.online);
   const runners = clusterOnline ? (o.cluster?.runners || []) : [];
   const allocations = clusterOnline ? (o.cluster?.allocations || []) : [];
@@ -569,7 +585,7 @@ function renderObserve() {
     { key: "macos", label: "macOS" },
   ];
   const knownOs = new Set(osSections.map((s) => s.key));
-  if (runners.some((r) => !knownOs.has(String(r.os || "").toLowerCase())))
+  if ([...runners, ...matrixSpecs].some((r) => !knownOs.has(String(r.os || "").toLowerCase())))
     osSections.push({ key: "unknown", label: "平台未知" });
 
   const archRank = (a) => (String(a || "").toLowerCase() === "x64" ? 0 : 1);
@@ -646,6 +662,7 @@ function renderObserve() {
     </div>
     <section class="matrix-groups">
       \${osSections.map((sec) => {
+        const specs = matrixSpecs.filter(s => knownOs.has(s.os) ? s.os === sec.key : sec.key === "unknown");
         const list = runners
           .filter((r) => {
             const os = String(r.os || "").toLowerCase();
@@ -672,6 +689,12 @@ function renderObserve() {
               <span>离线 <b>\${cOff}</b></span>
             </div>
           </div>
+
+          \${specs.length ? \`<div class="matrix-specs" aria-label="厂商规格">\${specs.map(s => {
+            const vendor = vendorShortLabel(s.provider_id, s.provider_name);
+            const state = !s.enabled ? "已停用" : s.allocatable ? "可分配" : "暂不可分配";
+            return \`<span class="matrix-spec" title="\${esc(s.reason || state)}"><code>\${esc(vendor)} · \${esc(s.spec_id)}</code>\${badge(state, !s.enabled ? "muted" : s.allocatable ? "good" : "warn")}</span>\`;
+          }).join("")}</div>\` : ""}
           \${list.length ? \`<div class="runner-matrix">\${list.map((r) => {
             const st = normalizeMatrixState(r);
             const p = providerMap.get(r.provider_id);
@@ -690,7 +713,7 @@ function renderObserve() {
               <div class="tile-top"><span class="tile-vendor">\${esc(vendor)}</span><span class="tile-idx">\${esc(idxText)}</span></div>
               <div class="tile-arch">\${esc(archText)}</div>
             </button>\`;
-          }).join("")}</div>\` : incomplete ? '<div class="empty">运行器未核实</div>' : '<div class="empty" style="padding:14px">该平台当前无逻辑 Runner</div>'}
+          }).join("")}</div>\` : incomplete ? '<div class="empty">运行器未核实</div>' : '<div class="empty" style="padding:14px">当前未分配 Runner</div>'}
         </div>\`;
       }).join("")}
     </section>
