@@ -192,16 +192,22 @@ tbody tr:hover{background:#F6F3EB}
 
 .lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:12px;margin-top:24px;align-items:stretch}
 
-.resource-card-list{flex:1;min-height:0;overflow-y:auto;display:grid;align-content:start;gap:9px;padding:10px}
-.resource-card{border:1px solid var(--border);border-radius:10px;padding:11px 13px;background:var(--paper);min-width:0}
-.resource-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
-.resource-card-title{font-weight:650;overflow-wrap:anywhere;min-width:0}
+.resource-card-list{flex:1;min-height:0;overflow-y:auto;display:grid;align-content:start;gap:6px;padding:8px}
+.resource-card{display:grid;align-content:space-between;min-height:94px;border:1px solid var(--border);border-radius:8px;padding:6px 10px;background:var(--paper);min-width:0}
+.resource-card-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.resource-card-title{font-size:13px;font-weight:650;line-height:18px;overflow-wrap:anywhere;min-width:0}
 .resource-card-title a{color:inherit;text-decoration:underline;text-underline-offset:3px}
-.resource-card-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:8px;margin:9px 0 0}
+.resource-card-facts{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr) max-content;gap:4px 8px;margin:4px 0 0;font-size:12px;line-height:16px}
+.resource-card-facts>div{display:flex;min-width:0;align-items:baseline;gap:5px}
+.resource-card-facts dt{white-space:nowrap}
 .resource-card-facts dt,.resource-card-id{font-size:11px;color:var(--muted)}
-.resource-card-facts dd{margin:2px 0 0;overflow-wrap:anywhere}
-.resource-card-id{display:block;margin-top:7px;overflow-wrap:anywhere}
+.resource-card-facts dd{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.resource-card-id{display:block;margin-top:3px;line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
+@media (max-width:420px){
+  .resource-card-facts{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
+  .resource-card-facts>div:last-child{grid-column:1/-1}
+}
 .lower-grid>.panel{display:flex;flex-direction:column;height:380px}
 .lower-grid .table-scroll{flex:1;min-height:0;overflow-y:auto}
 .lower-grid thead th{position:sticky;top:0;z-index:1}
@@ -596,8 +602,8 @@ function resourceCards(resources, overview, providerMap, incomplete) {
     return \`<article class="resource-card">
       <div class="resource-card-head"><div class="resource-card-title">\${titleHtml}</div>\${badge(label, cls)}</div>
       <dl class="resource-card-facts">
-        <div><dt>运行器</dt><dd>\${esc(runner)}</dd></div>
-        <div><dt>系统 / 架构</dt><dd>\${esc(platform || resource.spec_id || "—")}</dd></div>
+        <div><dt>运行器</dt><dd title="\${esc(runner)}">\${esc(runner)}</dd></div>
+        <div><dt>架构</dt><dd title="\${esc(platform || resource.spec_id || "—")}">\${esc(platform || resource.spec_id || "—")}</dd></div>
         <div><dt>执行耗时</dt><dd\${live ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
       </dl>
       <code class="resource-card-id">\${esc(provider?.display_name || resource.provider_id)} · \${esc(resource.resource_id)}</code>
