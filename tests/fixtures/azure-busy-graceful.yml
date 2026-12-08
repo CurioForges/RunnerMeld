@@ -1,0 +1,17 @@
+# Copy into .gitea/workflows/ of the isolated AZ07 test repository only.
+name: PR7 graceful stop while running
+on:
+  workflow_dispatch:
+jobs:
+  grace:
+    runs-on: rm-azure-pr7-graceful
+    timeout-minutes: 3
+    steps:
+      - name: Prove the job body survived a native stop
+        shell: bash
+        run: |
+          set -eu
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          printf 'AZ07_TASK_STARTED\n'
+          sleep 110
+          printf 'AZ07_TASK_SURVIVED\n'

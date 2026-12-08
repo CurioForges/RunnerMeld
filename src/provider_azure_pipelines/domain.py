@@ -1,854 +1,301 @@
-"""Azure Pipelines Multi-OS Compute Provider Domain (`provider_azure_pipelines`).
-
-Exposes Microsoft-hosted Windows (`windows-latest`), Linux (`ubuntu-latest`), and
-macOS (`macOS-latest`) agents via Azure DevOps REST API 7.1, implementing the
-aligned 10-handler compute contract backed directly by `store_provider_azure_pipelines`
-as sole SSOT (zero resident mutable business replicas).
-"""
+"""Azure Pipelines assembly for the shared Provider contract."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
-from copy import deepcopy
-from datetime import datetime, timedelta, timezone
-from typing import Any
-import uuid
+import os
+import re
+from uuid import uuid4
 
-from atelier_sdk import AtelierDomain, DomainExecutionFailed
-from runnermeld_provider_base.peer_link import create_provider_peer_link
-from runnermeld_provider_base.store import ProviderStore, StorageReadError
+from atelier_sdk import AtelierDomain
+from runnermeld_provider_base.domain import ProviderDomain, fail
+from runnermeld_provider_base.handlers import register_handlers
+from runnermeld_provider_base.lifecycle import VERSION, AdapterUnavailable, IdentityConflict
+from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts, utc_now
+from runnermeld_provider_base.reservation import ReservationIdentity
+from runnermeld_provider_base.runner import gitea_runner as instance_runner
+from runnermeld_provider_base.store import StorageReadError
 
-from .client import AzurePipelinesApiError, AzurePipelinesClient
+from .client import AzurePipelinesApiError, AzurePipelinesClient, read_organization_hosted_license
+from .hosted_resource import AzureHostedResource, ended, matches_build, scope
 from .state import (
-    ACTIVE_RESOURCE_STATES,
-    PROVIDER_ID,
-    build_quota_from_builds,
-    build_settings_schema,
-    default_config,
-    default_quota,
-    default_specs,
-    is_configured,
-    mask_secret_hint,
-    recompute_spec_admission,
-    utc_now,
-    validate_config_update,
+    PROVIDER_ID, build_organization_quota,
+    build_settings_schema, default_config, default_quota, default_specs,
+    is_configured, mask_secret_hint, validate_config_update,
 )
 
-domain = AtelierDomain("provider_azure_pipelines")
+
+def occupied(row):
+    return (row.get("state") in ACTIVE_RESOURCE_STATES
+            or row.get("runner_runtime", {}).get("cleanup") == "pending")
 
 
-def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
-    raise DomainExecutionFailed(
-        {
-            "error": {
-                "code": code,
-                "message": message,
-                "retryable": retryable,
-                "details": details or {},
-            }
-        }
-    )
-
-
-def _build_scope(config: dict[str, Any]) -> list[str]:
-    return [str(config.get(k) or "").strip().rstrip("/") for k in (
-        "api_base", "organization", "project", "pipeline_id",
-    )]
-
-
-def _matches_build(build: dict[str, Any], run_id: str, pipe_id: str) -> bool:
-    definition = build.get("definition")
-    return (run_id.isdecimal() and pipe_id.isdecimal()
-            and str(build.get("id")) == run_id and isinstance(definition, dict)
-            and str(definition.get("id")) == pipe_id)
-
-
-def _build_ended(build: dict[str, Any]) -> bool:
-    return str(build.get("status") or "").lower() == "completed" and str(
-        build.get("result") or ""
-    ).lower() in {"succeeded", "partiallysucceeded", "failed", "canceled", "cancelled"}
-
-
-def _sync_quota_thresholds(config: dict[str, Any], quota: dict[str, Any]) -> None:
-    for dim in quota.get("dimensions") or []:
-        if dim.get("name") == "azure_hosted_minutes":
-            dim["soft_limit_remaining"] = int(config["minutes_soft_remaining"])
-            dim["hard_limit_remaining"] = int(config["minutes_hard_remaining"])
-
-
-def _format_redacted_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    values = deepcopy(config)
-    raw_token = str(values.get("api_token") or "")
-    values["api_token"] = ""
-    values["api_token_configured"] = bool(raw_token)
-    values["api_token_hint"] = mask_secret_hint(raw_token)
-    values["spec_capacities"] = [
-        {
-            "spec_id": spec["spec_id"],
-            "vm_image": spec.get("vm_image", "windows-latest"),
-            "capacity": int(spec["capacity"]),
-            "enabled": bool(spec["enabled"]),
-        }
-        for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
-    ]
+def format_config(config, specs):
+    values = dict(config)
+    token = str(values.pop("api_token", "") or "")
+    values.update(api_token="", api_token_configured=bool(token), api_token_hint=mask_secret_hint(token),
+                  spec_capacities=[{
+                      "spec_id": sid, "vm_image": spec["vm_image"], "capacity": spec["capacity"],
+                      "enabled": spec["enabled"],
+                  } for sid, spec in sorted(specs.items())])
     return {"values": values}
 
 
-class AzurePipelinesComputeProvider:
-    """Azure Pipelines multi-OS compute provider backed directly by `store_provider_azure_pipelines`."""
+def apply_spec_updates(config, next_cfg, specs, resources, updates):
+    active = [row for row in resources.values() if occupied(row)]
+    if (scope(config) != scope(next_cfg) or config.get("default_branch") != next_cfg.get("default_branch")) and active:
+        fail("conflict", "Cannot change Azure target while resources still occupy capacity")
+    if updates is None:
+        return []
+    incoming = {item["spec_id"]: item for item in updates}
+    if not incoming or len(incoming) != len(updates):
+        fail("invalid_request", "Use unique Azure specifications; disable the last one instead of deleting it")
+    for row in active:
+        sid = row.get("spec_id")
+        if sid not in incoming or incoming[sid]["vm_image"] != specs.get(sid, {}).get("vm_image"):
+            fail("conflict", "Cannot remove or repoint an occupied Azure specification")
+    defaults = default_specs()
+    removed = sorted(set(specs) - set(incoming))
+    for sid in removed:
+        specs.pop(sid)
+    for sid, item in incoming.items():
+        spec = specs.setdefault(sid, {
+            **defaults.get(sid, defaults["linux-x64"]),
+            "display_name": f"Azure Hosted {sid}", "os": "unknown", "arch": "unknown",
+        })
+        spec.update(item)
+    return removed
 
-    def __init__(self, sdk_domain: Any, client_factory=AzurePipelinesClient) -> None:
-        self.sdk = sdk_domain
-        self.store = ProviderStore(sdk_domain, PROVIDER_ID)
-        self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
+
+def reservation_identity(_spec):
+    rid = f"azp-{uuid4().hex}"
+    return ReservationIdentity(rid, rid, "creating")
+
+
+class AzureRuntimeAdapter:
+    def __init__(self, client, revision=None):
+        self.client = client
+        self.revision = revision
+        self.store = None
+
+    def open_resource(self, config, resource):
+        current = resource.get("azure_run")
+        if (not self.revision and not current) or not is_configured(config):
+            raise AdapterUnavailable()
+        if (resource.get("spec_id") != "linux-x64" or scope(config)[0] != "https://dev.azure.com"
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3])):
+            raise AdapterUnavailable()
+        return AzureHostedResource(self.client(config), self.store, config, resource, self.revision)
+
+    async def release_compute(self, config, resource, _operation_id):
+        if resource.get("azure_build_scope"):
+            return False
+        if resource.get("azure_run") is None:
+            # Submission always saves its intent before contacting Azure.
+            if resource["runner_runtime"]["phase"] != "never_started":
+                return False
+            resource["runner_runtime"]["cleanup"] = "none"
+            return True
+        try:
+            return await self.open_resource(config, resource).release()
+        except IdentityConflict:
+            raise AdapterUnavailable() from None
+
+    async def lookup_runner(self, target, admin, identity):
+        return await self._instance_call(target, admin, identity, "GET")
+
+    async def delete_runner(self, target, admin, identity):
+        await self._instance_call(target, admin, identity, "DELETE")
+
+    @staticmethod
+    async def _instance_call(target, admin, identity, method):
+        if type(identity) is not int or identity <= 0:
+            raise IdentityConflict()
+        try:
+            return await asyncio.to_thread(instance_runner, target, admin, identity, method)
+        except ValueError:
+            raise IdentityConflict() from None
+        except (OSError, KeyError, TypeError):
+            raise AdapterUnavailable() from None
+
+
+class AzurePipelinesComputeProvider(ProviderDomain):
+    def __init__(self, sdk_domain, client_factory=AzurePipelinesClient):
         self._client_factory = client_factory
-        self.lock = asyncio.Lock()
-        self._ephemeral_access: dict[str, dict[str, Any]] = {}
-        self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._quota_recovery: asyncio.Task[Any] | None = None
-
-    def _make_client(self, config: dict[str, Any]) -> AzurePipelinesClient:
-        return self._client_factory(
-            config["api_base"],
-            config["organization"],
-            config["api_token"],
+        revision = os.environ.get("RUNNERMELD_AZURE_HOST_COMMIT", "")
+        adapter = AzureRuntimeAdapter(self._client, revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None)
+        super().__init__(
+            sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
+            settings_schema=build_settings_schema, validate_config=validate_config_update,
+            apply_spec_updates=apply_spec_updates, format_config=format_config,
+            runtime_adapter=adapter,
+            allocate_identity=reservation_identity,
+            fetch_supply=self.fetch_azure_supply,
         )
+        adapter.store = self.store
+        self._azure_adapter = adapter
 
-    def _spawn(self, coro) -> asyncio.Task[Any]:
-        task = asyncio.create_task(coro)
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
-        return task
+    def _client(self, config):
+        return self._client_factory(config["api_base"], config["organization"], config["api_token"])
 
-    async def _load_state_locked(
-        self,
-    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
-        try:
-            config, _ = await self.store.load_config(default_config)
-            specs, _ = await self.store.load_specs(default_specs)
-            quota, _ = await self.store.load_quota(default_quota)
-            resources = await self.store.load_resources()
-            return config, specs, quota, resources
-        except StorageReadError as exc:
-            _fail("storage_error", str(exc), retryable=True)
-            raise  # unreachable
-
-    async def _check_op_dedup_locked(
-        self,
-        op_id: str,
-        action: str,
-        payload: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        try:
-            status, cached = await self.store.lookup_op_dedup(op_id, action, payload)
-        except StorageReadError as exc:
-            _fail("storage_error", str(exc), retryable=True)
-            return None
-        if status == "hit" and cached is not None:
-            return deepcopy(cached)
-        if status == "conflict":
-            _fail("conflict", f"operation_id '{op_id}' 已被用于不同的操作或参数载荷")
-        return None
-
-    async def _publish_locked(
-        self,
-        config: dict[str, Any],
-        quota: dict[str, Any],
-        specs: dict[str, dict[str, Any]],
-        resources: dict[str, dict[str, Any]],
-        *,
-        write_config: bool = False,
-        changed_resources: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        _sync_quota_thresholds(config, quota)
-        meta = recompute_spec_admission(config, quota, specs, resources)
-        await self.store.publish_supply(
-            config=config if write_config else None,
-            meta=meta,
-            quota=quota,
-            specs=specs,
-            changed_resources=changed_resources,
-        )
-        return meta
-
-    async def bootstrap(self) -> None:
-        async with self.lock:
-            config, has_cfg = await self.store.load_config(default_config)
-            specs, _ = await self.store.load_specs(default_specs)
-            quota, _ = await self.store.load_quota(default_quota)
-            resources = await self.store.load_resources()
-            await self._publish_locked(config, quota, specs, resources, write_config=not has_cfg)
-
-    async def _notify_changed(self, category: str, record_id: str | None = None) -> None:
-        try:
-            await self.sdk.notify(
-                "info",
-                f"{PROVIDER_ID} {category} updated",
-                title="StateChanged",
-                details={"category": category, "record_id": record_id},
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        await self.peer_link.notify_peer(
-            "cluster",
-            "cluster.notify_provider_changed",
-            "NotifyProviderChanged",
-            {"provider_id": PROVIDER_ID, "category": category, "record_id": record_id},
-        )
-
-    async def register_settings_with_ui(self) -> None:
-        await self.peer_link.start()
-
-    def get_config_schema(self) -> dict[str, Any]:
-        return build_settings_schema()
-
-    async def get_redacted_config(self) -> dict[str, Any]:
-        async with self.lock:
+    async def fetch_azure_supply(self, config, specs):
+        if not is_configured(config):
+            return SupplyFacts(default_quota())
+        organization = config["organization"]
+        pat = config["api_token"]
+        quota = default_quota()
+        reason = "Azure organization quota requires a valid dev.azure.com organization"
+        if (config["api_base"].rstrip("/") == "https://dev.azure.com"
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,49}", organization)):
             try:
-                config, _ = await self.store.load_config(default_config)
-                specs, _ = await self.store.load_specs(default_specs)
-            except StorageReadError as exc:
-                _fail("storage_error", str(exc), retryable=True)
-            return _format_redacted_config(config, specs)
-
-    async def set_config(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict):
-            _fail("invalid_request", "请求载荷必须为对象")
-        values = data.get("values") if isinstance(data.get("values"), dict) else data
-        op_id = str(data.get("operation_id") or "")
-
-        should_reconcile = False
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "set_config", data)
-            if cached is not None:
-                return cached
-            config, specs, quota, resources = await self._load_state_locked()
-            try:
-                next_cfg, spec_updates = validate_config_update(config, values)
-            except ValueError as exc:
-                _fail("invalid_request", str(exc))
-
-            if _build_scope(config) != _build_scope(next_cfg) and any(
-                r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()
-            ):
-                _fail("conflict", "Cannot change Azure target while resources still occupy capacity")
-
-            removed_ids: list[str] = []
-            if spec_updates is not None:
-                incoming_ids = {item["spec_id"] for item in spec_updates}
-                removed_ids = [sid for sid in list(specs.keys()) if sid not in incoming_ids]
-                for sid in removed_ids:
-                    if int(specs[sid].get("active_count", 0)) > 0:
-                        _fail("conflict", f"规格 '{sid}' 仍有活跃资源，无法删除")
-                for sid in removed_ids:
-                    specs.pop(sid, None)
-                now = utc_now()
-                for item in spec_updates:
-                    sid = item["spec_id"]
-                    if sid in specs:
-                        specs[sid]["vm_image"] = item["vm_image"]
-                        specs[sid]["capacity"] = item["capacity"]
-                        specs[sid]["enabled"] = item["enabled"]
-                    else:
-                        sl = sid.lower()
-                        os_name = "macos" if "mac" in sl else "windows" if "win" in sl else "linux"
-                        arch = "arm64" if "arm" in sl or os_name == "macos" else "x64"
-                        specs[sid] = {
-                            "spec_id": sid,
-                            "display_name": f"Azure Hosted {sid} ({item['vm_image']})",
-                            "vm_image": item["vm_image"],
-                            "enabled": item["enabled"],
-                            "allocatable": False,
-                            "supply_stage": "blocked",
-                            "allocatable_reason": None,
-                            "capacity": item["capacity"],
-                            "active_count": 0,
-                            "os": os_name,
-                            "arch": arch,
-                            "lifecycle_mode": "ephemeral",
-                            "execution_protocols": ["pipeline"],
-                            "hardware": {"cpu_cores": 2, "memory_mb": 7168, "disk_gb": 14, "gpu": None},
-                            "boot_timeout_seconds": 240,
-                            "capabilities": {"stoppable": False, "persistent_workspace": False},
-                            "updated_at": now,
-                        }
-
-            should_reconcile = is_configured(next_cfg) and bool(next_cfg.get("enabled", True))
-            for sid in removed_ids:
-                await self.sdk.storage_delete(record_id=f"spec:{sid}")
-            meta = await self._publish_locked(next_cfg, quota, specs, resources, write_config=True)
-            result = {
-                "updated": True,
-                "provider_status": meta["status"],
-                "values": _format_redacted_config(next_cfg, specs)["values"],
-            }
-            await self.store.record_op_dedup(op_id, "set_config", data, result)
-
-        if should_reconcile:
-            try:
-                await self.reconcile({"quota_only": False})
-            except DomainExecutionFailed as exc:
-                self.sdk.logger.warn(
-                    f"Azure Pipelines post-save reconcile failed: {exc.payload.get('error', {}).get('message', '')}",
-                    component=PROVIDER_ID,
-                )
-
-        await self._notify_changed("spec", "state")
-        return result
-
-    async def set_enabled(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
-            _fail("invalid_request", "enabled 必须为布尔值")
-        enabled = data["enabled"]
-        spec_id = data.get("spec_id")
-        op_id = str(data.get("operation_id") or "")
-
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "set_enabled", data)
-            if cached is not None:
-                return cached
-            config, specs, quota, resources = await self._load_state_locked()
-            if spec_id is not None:
-                sid = str(spec_id)
-                if sid not in specs:
-                    _fail("not_found", f"未知算力规格 '{sid}'")
-                specs[sid]["enabled"] = enabled
-                write_cfg = False
-            else:
-                config["enabled"] = enabled
-                write_cfg = True
-            meta = await self._publish_locked(config, quota, specs, resources, write_config=write_cfg)
-            result = {
-                "provider_id": PROVIDER_ID,
-                "spec_id": spec_id,
-                "enabled": enabled,
-                "provider_status": meta["status"],
-            }
-            await self.store.record_op_dedup(op_id, "set_enabled", data, result)
-
-        await self._notify_changed("spec", f"spec:{spec_id}" if spec_id else "state")
-        return result
-
-    async def create_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict):
-            _fail("invalid_request", "请求载荷必须为对象")
-        op_id = str(data.get("operation_id") or "").strip()
-        client_ref = str(data.get("client_ref") or "").strip()
-        spec_id = str(data.get("spec_id") or "").strip()
-        if not op_id or not client_ref or not spec_id:
-            _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
-
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
-            if cached is not None:
-                return cached
-            config, specs, quota, resources = await self._load_state_locked()
-            for existing in resources.values():
-                if existing.get("client_ref") == client_ref and existing.get("state") in ACTIVE_RESOURCE_STATES:
-                    return {
-                        "resource_id": existing["resource_id"],
-                        "spec_id": existing["spec_id"],
-                        "state": existing["state"],
-                        "idempotent_hit": True,
-                    }
-            if spec_id not in specs:
-                _fail("not_found", f"未知算力规格 '{spec_id}'")
-            meta = recompute_spec_admission(config, quota, specs, resources)
-            spec = specs[spec_id]
-            if not config.get("enabled", True) or not spec.get("enabled", True):
-                _fail("disabled", f"厂商或规格 '{spec_id}' 已停用")
-            if not is_configured(config) or not str(config.get("pipeline_id") or "").strip():
-                _fail("disabled", "Azure Pipelines 尚未配置 pipeline_id 或 PAT")
-            if not spec.get("allocatable", False):
-                reason = spec.get("allocatable_reason") or spec.get("supply_stage")
-                code = "quota_unavailable" if reason == "quota_unavailable" else "quota_exhausted"
-                _fail(code, f"规格 '{spec_id}' 当前不可分配: {reason}")
-            if int(spec["active_count"]) >= int(spec["capacity"]):
-                _fail("capacity_unavailable", f"规格 '{spec_id}' 并发容量已达上限", retryable=True)
-            for pool in meta.get("shared_pools") or []:
-                if spec_id in (pool.get("spec_ids") or []):
-                    occupied = int(pool.get("active", 0)) + int(pool.get("reserved", 0))
-                    limit = int(pool.get("limit", 1))
-                    if occupied >= limit:
-                        _fail(
-                            "capacity_unavailable",
-                            f"共享并发池 '{pool.get('pool_id')}' 已满 ({occupied}/{limit})",
-                            retryable=True,
-                            details={
-                                "pool_id": pool.get("pool_id"),
-                                "limit": limit,
-                                "occupied": occupied,
-                            },
-                        )
-
-            project = config["project"]
-            pipe_id = config["pipeline_id"]
-            branch = str(config.get("default_branch") or "main")
-            vm_image = str(spec.get("vm_image") or "windows-latest")
-            client = self._make_client(config)
-
-            res_id = f"azp-{uuid.uuid4().hex[:8]}"
-            now = utc_now()
-            resource = {
-                "resource_id": res_id,
-                "provider_id": PROVIDER_ID,
-                "spec_id": spec_id,
-                "lifecycle_mode": "ephemeral",
-                "state": "creating",
-                "client_ref": client_ref,
-                "provider_instance_ref": None,
-                "azure_build_scope": _build_scope(config),
-                "vm_image": vm_image,
-                "created_at": now,
-                "updated_at": now,
-                "last_error": None,
-            }
-            resources[res_id] = resource
-            await self._publish_locked(config, quota, specs, resources, changed_resources=[resource])
-
-        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
-        startup_script = str(data.get("startup_script") or "").strip()
-        tpl_params: dict[str, Any] = {"vmImage": vm_image}
-        if raw_env:
-            if raw_env.get("RM_ENDPOINT"):
-                tpl_params["rmEndpoint"] = str(raw_env["RM_ENDPOINT"])
-            if raw_env.get("RM_TOKEN"):
-                tpl_params["rmToken"] = str(raw_env["RM_TOKEN"])
-            if raw_env.get("RM_LABELS"):
-                tpl_params["rmLabels"] = str(raw_env["RM_LABELS"])
-            if raw_env.get("RM_INSTANCE_NAME"):
-                tpl_params["rmInstanceName"] = str(raw_env["RM_INSTANCE_NAME"])
-        if startup_script:
-            tpl_params["rmBootstrapB64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
-
-        try:
-            try:
-                run = await client.run_pipeline(
-                    project,
-                    pipe_id,
-                    branch=branch,
-                    template_parameters=tpl_params,
-                )
+                details = await read_organization_hosted_license(organization, pat)
+                quota = build_organization_quota(details, config, specs)
+                reason = "Azure hosted runtime not verified"
             except AzurePipelinesApiError as exc:
-                if not startup_script and exc.status_code == 400 and "Unexpected parameter" in str(exc):
-                    run = await client.run_pipeline(
-                        project,
-                        pipe_id,
-                        branch=branch,
-                        template_parameters=None,
-                    )
-                else:
-                    raise
-            run_id = str(run.get("id") or "").strip()
-            run_state = str(run.get("state") or "").lower()
-            web_url = str((run.get("_links") or {}).get("web", {}).get("href") or "")
-        except AzurePipelinesApiError as exc:
-            async with self.lock:
-                config, specs, quota, resources = await self._load_state_locked()
-                if res_id in resources:
-                    resources[res_id]["state"] = "uncertain" if exc.outcome_unknown else "failed"
-                    resources[res_id]["last_error"] = str(exc)
-                    resources[res_id]["updated_at"] = utc_now()
-                    await self._publish_locked(
-                        config, quota, specs, resources, changed_resources=[resources[res_id]]
-                    )
-            await self._notify_changed("resource", f"res:{res_id}")
-            _fail("provider_error", str(exc), retryable=exc.retryable)
-
-        # A successful response without an exact build ID can still have enqueued a run.
-        recognized_id = run_id.isdecimal() and int(run_id) > 0
-        initial_state = ("ready" if run_state == "inprogress" else "creating") if recognized_id else "uncertain"
-        async with self.lock:
-            config, specs, quota, resources = await self._load_state_locked()
-            res = resources[res_id]
-            res["provider_instance_ref"] = run_id if recognized_id else None
-            res["state"] = initial_state
-            res["updated_at"] = utc_now()
-            if initial_state == "ready" and recognized_id:
-                self._ephemeral_access[res_id] = {
-                    "protocol": "pipeline",
-                    "run_id": run_id,
-                    "vm_image": vm_image,
-                    "web_url": web_url,
-                }
-            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-            result = {
-                "resource_id": res_id,
-                "spec_id": spec_id,
-                "state": initial_state,
-                "provider_instance_ref": run_id if recognized_id else None,
-            }
-            await self.store.record_op_dedup(op_id, "create_resource", data, result)
-
-        await self._notify_changed("resource", f"res:{res_id}")
-        self.sdk.logger.info(
-            f"Azure Pipelines started run #{run_id} ({res_id}, spec={spec_id}, vmImage={vm_image})",
-            component=PROVIDER_ID,
-        )
-        if initial_state in ("creating", "ready") and recognized_id:
-            self._spawn(self._poll_run_ready(res_id, project, pipe_id, run_id, vm_image))
-        return result
-
-    async def _poll_run_ready(self, res_id: str, project: str, pipe_id: str, run_id: str, vm_image: str) -> None:
-        async with self.lock:
-            config, _ = await self.store.load_config(default_config)
-            client = self._make_client(config)
-        for step in range(360):
-            async with self.lock:
-                res = await self.store.load_resource(res_id)
-                if not res or res.get("state") not in ("creating", "ready"):
-                    return
-                cur_state = res.get("state")
-            await asyncio.sleep(3.0 if cur_state == "creating" and step < 40 else 10.0)
-            try:
-                run = await client.get_run(project, pipe_id, run_id)
-                if str(run.get("id")) != str(run_id):
-                    continue
-                st = str(run.get("state") or "").lower()
-                if st == "inprogress" and cur_state == "creating":
-                    async with self.lock:
-                        config, specs, quota, resources = await self._load_state_locked()
-                        res = resources.get(res_id)
-                        if not res or res.get("state") != "creating":
-                            return
-                        res["state"] = "ready"
-                        res["updated_at"] = utc_now()
-                        self._ephemeral_access[res_id] = {
-                            "protocol": "pipeline",
-                            "run_id": run_id,
-                            "vm_image": vm_image,
-                            "web_url": str((run.get("_links") or {}).get("web", {}).get("href") or ""),
-                        }
-                        await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-                    await self._notify_changed("resource", f"res:{res_id}")
-                elif st == "completed":
-                    bres = str(run.get("result") or "").lower()
-                    if bres not in {"succeeded", "partiallysucceeded", "failed", "canceled", "cancelled"}:
-                        continue
-                    new_state = "failed" if bres == "failed" else "released"
-                    async with self.lock:
-                        config, specs, quota, resources = await self._load_state_locked()
-                        res = resources.get(res_id)
-                        if not res or res.get("state") not in ("creating", "ready"):
-                            return
-                        res["state"] = new_state
-                        if new_state == "failed":
-                            res["last_error"] = f"Azure Pipelines run #{run_id} ended with '{bres or 'failed'}'"
-                        res["updated_at"] = utc_now()
-                        await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-                    await self._notify_changed("resource", f"res:{res_id}")
-                    if new_state == "failed":
-                        self.sdk.logger.warn(f"Azure Pipelines run #{run_id} ({res_id}) failed: {bres}", component=PROVIDER_ID)
-                    else:
-                        self.sdk.logger.info(f"Azure Pipelines run #{run_id} ({res_id}) completed", component=PROVIDER_ID)
-                    self._spawn(self._post_release_quota_refresh())
-                    return
-            except AzurePipelinesApiError:
-                pass
-
-    async def acquire_access(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict) or not str(data.get("resource_id") or "").strip():
-            _fail("invalid_request", "acquire_access 必须提供 resource_id")
-        res_id = str(data["resource_id"]).strip()
-
-        async with self.lock:
-            try:
-                res = await self.store.load_resource(res_id)
-            except StorageReadError as exc:
-                _fail("storage_error", str(exc), retryable=True)
-            if not res:
-                _fail("not_found", f"未找到计算资源 '{res_id}'")
-            if res.get("state") != "ready":
-                _fail("conflict", f"计算资源 '{res_id}' 当前处于 {res.get('state')}，仅 ready 状态可签发接入凭据")
-            access = deepcopy(self._ephemeral_access.get(res_id)) or {
-                "protocol": "pipeline",
-                "run_id": str(res.get("provider_instance_ref") or ""),
-                "vm_image": str(res.get("vm_image") or ""),
-            }
-
-        lease_exp = (datetime.now(timezone.utc) + timedelta(minutes=60)).isoformat().replace("+00:00", "Z")
-        return {"resource_id": res_id, "state": "ready", "access": access, "lease_expires_at": lease_exp}
-
-    async def start_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        _fail("invalid_request", "Azure Pipelines 仅支持 ephemeral 临时运行，不支持 start_resource")
-
-    async def stop_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        _fail("invalid_request", "Azure Pipelines 仅支持 ephemeral 临时运行，请直接调用 release_resource")
-
-    async def release_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict):
-            _fail("invalid_request", "请求载荷必须为对象")
-        op_id = str(data.get("operation_id") or "").strip()
-        res_id = str(data.get("resource_id") or "").strip()
-        if not op_id or not res_id:
-            _fail("invalid_request", "release_resource 必须提供 operation_id 与 resource_id")
-
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "release_resource", data)
-            if cached is not None:
-                return cached
-            config, specs, quota, resources = await self._load_state_locked()
-            res = resources.get(res_id)
-            if not res:
-                _fail("not_found", "Unknown Azure resource")
-            if res.get("state") == "released":
-                return {"resource_id": res_id, "state": "released", "idempotent_hit": True}
-            run_id = str(res.get("provider_instance_ref") or "").strip()
-            if not run_id.isdecimal() or int(run_id) <= 0:
-                _fail("resource_not_ready", "Azure build ID is unconfirmed", retryable=True)
-            scope = _build_scope(config)
-            if not is_configured(config) or res.get("azure_build_scope", scope) != scope:
-                _fail("conflict", "Azure build target is unconfirmed")
-            project, pipe_id = config["project"], scope[3]
-            res["state"] = "releasing"
-            res["updated_at"] = utc_now()
-            self._ephemeral_access.pop(res_id, None)
-            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-            client = self._make_client(config)
-
-        state, error = "releasing", None
-        try:
-            # Read before a cancel so replay after a crash never blindly repeats a write.
-            build = await client.get_build(project, run_id)
-            if not _matches_build(build, run_id, pipe_id):
-                state, error = "uncertain", "Azure build identity did not match"
-            elif _build_ended(build):
-                state = "released"
-            else:
-                remote = str(build.get("status") or "").lower()
-                if remote in {"notstarted", "inprogress", "postponed"}:
-                    receipt = await client.cancel_build(project, run_id)
-                    if str(receipt.get("id")) != run_id:
-                        state, error = "uncertain", "Azure cancellation receipt did not match"
-                    # A successful PATCH only acknowledges the request, never frees the slot.
-                elif remote not in {"cancelling", "canceling"}:
-                    state, error = "uncertain", "Azure cancellation or terminal status is not confirmed"
-        except AzurePipelinesApiError:
-            state, error = "uncertain", "Azure build status or cancellation could not be confirmed"
-
-        async with self.lock:
-            config, specs, quota, resources = await self._load_state_locked()
-            res = resources.get(res_id)
-            if (not res or _build_scope(config) != scope
-                or str(res.get("provider_instance_ref") or "") != run_id):
-                _fail("conflict", "Azure build ownership changed during release", retryable=True)
-            # A concurrent authoritative reconcile may already have seen completion.
-            if res.get("state") in ("released", "failed"):
-                state, error = "released", None
-            res["state"] = state
-            res["last_error"] = error
-            res["updated_at"] = utc_now()
-            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-            result = {"resource_id": res_id, "state": state}
-            if state == "released":
-                await self.store.record_op_dedup(op_id, "release_resource", data, result)
-
-        await self._notify_changed("resource", f"res:{res_id}")
-        if state == "released":
-            self._spawn(self._post_release_quota_refresh())
-        return result
-
-    async def _post_release_quota_refresh(self) -> None:
-        await asyncio.sleep(2.0)
-        try:
-            await self.reconcile({"quota_only": True})
-        except Exception:  # noqa: BLE001
-            pass
-
-    async def _recover_quota_after_network_failure(self) -> None:
-        delay = 5
-        while True:
-            await asyncio.sleep(delay)
-            async with self.lock:
+                reason = ("Azure organization quota credential was rejected"
+                          if exc.status_code in (401, 403) else "Azure organization quota unavailable")
+            except ValueError:
+                reason = "Azure organization quota response was incomplete"
+        stages = {sid: ("blocked", "azure_platform_unverified") for sid in specs}
+        if quota["status"] != "authoritative":
+            return SupplyFacts(quota, status_reasons={"degraded": reason})
+        pools = ()
+        linux = specs.get("linux-x64")
+        if linux:
+            gates = (
+                (quota["purchased_hosted_license_count"] != 0 or quota["hosted_licenses_are_premium"]
+                 or quota["free_hosted_license_count"] < 1, "azure_free_only_unconfirmed"),
+                (quota["dimensions"][0]["remaining"] <= max(11, config["minutes_soft_remaining"],
+                                                           config["minutes_hard_remaining"]),
+                 "azure_free_minutes_below_threshold"),
+            )
+            block = next((label for blocked, label in gates if blocked), None)
+            if not block:
                 try:
-                    config, _ = await self.store.load_config(default_config)
-                    quota, _ = await self.store.load_quota(default_quota)
-                except StorageReadError:
-                    return
-                if (
-                    quota.get("status") != "unknown"
-                    or not config.get("enabled", True)
-                    or not is_configured(config)
-                ):
-                    return
-            try:
-                await self.reconcile({"quota_only": True})
-            except DomainExecutionFailed as exc:
-                error = exc.payload["error"]
-                if not error.get("retryable") or not error.get("details", {}).get("network_error"):
-                    return
-                delay = min(delay * 2, 60)
-            else:
-                self.sdk.logger.info("Azure Pipelines quota recovered after a network failure", component=PROVIDER_ID)
-                return
+                    observation = await self._client(config).hosted_pool_occupancy(config["project"])
+                    project_id = observation["projectId"].casefold()
+                    if not project_id or not isinstance(observation["requests"], list):
+                        raise ValueError("invalid hosted job observation")
+                    rows = await self.store.load_resources()
+                    managed = {
+                        str(row["azure_run"]["id"]) for row in rows.values()
+                        if row.get("state") in ACTIVE_RESOURCE_STATES and row.get("spec_id") == "linux-x64"
+                        and row.get("azure_run", {}).get("scope") == scope(config)
+                        and row["azure_run"].get("submit") == "accepted" and type(row["azure_run"].get("id")) is int
+                    }
+                    outside = {
+                        (job["poolId"], job["id"]) for job in observation["requests"]
+                        if not (str(job.get("projectId") or "").casefold() == project_id
+                                and str(job.get("planType") or "").casefold() == "build"
+                                and str(job.get("pipelineId")) == str(config["pipeline_id"])
+                                and str(job.get("buildId")) in managed)
+                    }
+                    pools = ({"pool_id": "azure-hosted-free", "name": "Azure hosted free",
+                              "limit": 1, "externally_active": len(outside), "spec_ids": ["linux-x64"]},)
+                except (AzurePipelinesApiError, StorageReadError, AttributeError, TypeError, KeyError, ValueError):
+                    block = "azure_hosted_occupancy_unknown"
+            if not block and not self._host_target_enabled(config, linux):
+                block = "azure_runtime_unverified"
+            if not block and pools[0]["externally_active"]:
+                block = "azure_hosted_pool_busy"
+            stages["linux-x64"] = ("blocked", block) if block else ("healthy", None)
+            reason = block
+        return SupplyFacts(quota, pools=pools, stages=stages, status_reasons={"degraded": reason})
 
-    async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
-        quota_only = bool(isinstance(data, dict) and data.get("quota_only"))
-        async with self.lock:
-            config, specs, quota, resources = await self._load_state_locked()
-            if not is_configured(config):
-                quota = default_quota()
-                meta = await self._publish_locked(config, quota, specs, resources)
-                return {
-                    "provider_id": PROVIDER_ID,
-                    "reconciled": False,
-                    "provider_status": meta["status"],
-                    "reason": "unconfigured",
-                    "observed_at": utc_now(),
-                }
-            project = config["project"]
-            pipe_id = str(config.get("pipeline_id") or "").strip()
-            observed_scope = _build_scope(config)
-            client = self._make_client(config)
+    def _host_target_enabled(self, config, spec):
+        return (self._azure_adapter.revision is not None and spec.get("spec_id") == "linux-x64"
+                and spec.get("vm_image") == "ubuntu-24.04"
+                and config.get("default_branch") in {"dot/azure-host-probe", "refs/heads/dot/azure-host-probe"}
+                and scope(config)[0] == "https://dev.azure.com"
+                and bool(re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3])))
 
-        discovered_pipe_id = ""
-        if not pipe_id:
-            try:
-                pipes = await client.list_pipelines(project)
-                if pipes:
-                    discovered_pipe_id = str(pipes[0].get("id") or "").strip()
-            except AzurePipelinesApiError as exc:
-                _fail("provider_error", f"连接 Azure DevOps 获取流水线列表失败: {exc}", retryable=exc.retryable)
+    def project(self, config, specs, resources):
+        for spec in specs.values():
+            caps = dict(spec.get("capabilities") or {})
+            caps.pop("runner_lifecycle_version", None)
+            if self._host_target_enabled(config, spec):
+                caps.update(runner_lifecycle_version=VERSION, stoppable=True)
+            spec["capabilities"] = caps
+        return super().project(config, specs, resources)
 
-        now_dt = datetime.now(timezone.utc)
-        month_start_iso = datetime(now_dt.year, now_dt.month, 1, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+    async def release_resource(self, data):
+        if not isinstance(data, dict) or "runner_contract" in data:
+            return await super().release_resource(data)
+        rid = str(data.get("resource_id") or "").strip()
+        op = str(data.get("operation_id") or "").strip()
+        if not rid or not op:
+            fail("invalid_request", "Missing Azure resource or release operation")
         try:
-            builds = await client.list_builds(project, min_time=month_start_iso)
-        except AzurePipelinesApiError as exc:
-            network_error = exc.retryable and exc.status_code is None
-            async with self.lock:
-                config, specs, quota, resources = await self._load_state_locked()
-                if _build_scope(config) != observed_scope:
-                    _fail("conflict", "Azure target changed during refresh", retryable=True)
-                if discovered_pipe_id:
-                    config["pipeline_id"] = discovered_pipe_id
-                quota["status"] = "unknown"
-                quota["observed_at"] = utc_now()
-                await self._publish_locked(config, quota, specs, resources, write_config=bool(discovered_pipe_id))
-                if network_error and (self._quota_recovery is None or self._quota_recovery.done()):
-                    self._quota_recovery = self._spawn(self._recover_quota_after_network_failure())
-            await self._notify_changed("quota", "current")
-            _fail(
-                "provider_error", f"拉取 Azure Pipelines 月度构建用量失败: {exc}",
-                retryable=exc.retryable, details={"network_error": network_error},
-            )
+            async with self._runtime_lock(rid):
+                return await self._release_legacy(rid, op, data)
+        except StorageReadError as exc:
+            fail("storage_error", str(exc), retryable=True)
 
-        builds_by_id = {str(b.get("id")): b for b in builds if b.get("id") is not None}
-        changed_resources: list[dict[str, Any]] = []
+    async def _release_legacy(self, rid, op, data):
+        """Drain an existing Azure build; never open a new legacy allocation."""
         async with self.lock:
-            config, specs, _quota, resources = await self._load_state_locked()
-            if _build_scope(config) != observed_scope:
-                _fail("conflict", "Azure target changed during refresh", retryable=True)
-            if discovered_pipe_id:
-                config["pipeline_id"] = discovered_pipe_id
-            current_scope = _build_scope(config)
-            for res in resources.values():
-                if res.get("state") in ACTIVE_RESOURCE_STATES and res.get("azure_build_scope", current_scope) == current_scope:
-                    ref = str(res.get("provider_instance_ref") or "").strip()
-                    b = builds_by_id.get(ref)
-                    if b and _matches_build(b, ref, current_scope[3]) and _build_ended(b):
-                        outcome = str(b.get("result")).lower()
-                        res["state"] = "failed" if outcome == "failed" and res["state"] in ("ready", "creating", "starting") else "released"
-                        res["updated_at"] = utc_now()
-                        changed_resources.append(res)
-            quota = build_quota_from_builds(builds, config, specs, now=now_dt)
-            meta = await self._publish_locked(
-                config,
-                quota,
-                specs,
-                resources,
-                write_config=bool(discovered_pipe_id),
-                changed_resources=changed_resources,
-            )
-            out = {
-                "provider_id": PROVIDER_ID,
-                "reconciled": True,
-                "quota_only": quota_only,
-                "provider_status": meta["status"],
-                "quota_status": quota["status"],
-                "observed_at": quota["observed_at"],
-            }
+            cached = await self._check_op_dedup_locked(op, "release_resource", data)
+            if cached is not None:
+                return cached
+            cfg, _ = await self.store.load_config(default_config)
+            row = await self.store.load_resource(rid)
+            if not row:
+                fail("not_found", "Unknown Azure resource")
+            if row.get("runner_contract") == VERSION:
+                fail("conflict", "Managed resource requires its lifecycle contract")
+            if row.get("state") == "released":
+                return {"resource_id": rid, "state": "released", "idempotent_hit": True}
+            run = str(row.get("provider_instance_ref") or "")
+            expected = scope(cfg)
+            if not run.isdecimal() or not int(run):
+                fail("resource_not_ready", "Azure build identity is unconfirmed", retryable=True)
+            if not is_configured(cfg) or row.get("azure_build_scope") != expected or not expected[3].isdecimal():
+                fail("conflict", "Azure build target is unconfirmed")
+            row.update(state="releasing", updated_at=utc_now())
+            await self.store.save_resource(row)
+            await self._publish_runtime_supply_locked()
 
-        await self._notify_changed("quota", "current")
-        return out
+        client = self._client(cfg)
+        state, detail = "uncertain", "Azure build identity or terminal status is unconfirmed"
+        try:
+            build = await client.get_build(cfg["project"], run)
+            if matches_build(build, run, expected[3]):
+                remote = str(build.get("status") or "").lower()
+                if ended(build):
+                    state, detail = "released", None
+                elif remote in {"cancelling", "canceling"}:
+                    state, detail = "releasing", None
+                elif remote in {"notstarted", "inprogress", "postponed"} and not row.get("legacy_cancel_requested"):
+                    # Persist intent before PATCH. A retry only reads Azure;
+                    # cancellation acceptance is not compute release.
+                    row["legacy_cancel_requested"] = True
+                    async with self.lock:
+                        await self.store.save_resource(row)
+                    receipt = await client.cancel_build(cfg["project"], run)
+                    if str(receipt.get("id")) == run:
+                        state, detail = "releasing", None
+        except AzurePipelinesApiError:
+            pass
+
+        async with self.lock:
+            current_cfg, _ = await self.store.load_config(default_config)
+            current = await self.store.load_resource(rid)
+            if not current or scope(current_cfg) != expected or str(current.get("provider_instance_ref")) != run:
+                fail("conflict", "Azure build ownership changed during release", retryable=True)
+            current.update(state=state, last_error=detail, updated_at=utc_now())
+            await self.store.save_resource(current)
+            await self._publish_runtime_supply_locked()
+            result = {"resource_id": rid, "state": state}
+            if state == "released":
+                await self.store.record_op_dedup(op, "release_resource", data, result)
+        await self._notify_changed("resource", f"res:{rid}")
+        return result
 
 
+domain = AtelierDomain("provider_azure_pipelines")
 provider = AzurePipelinesComputeProvider(domain)
-
-
-@domain.handler("get_config_schema")
-async def get_config_schema(_msg: Any) -> dict[str, Any]:
-    return provider.get_config_schema()
-
-
-@domain.handler("get_config")
-async def get_config(_msg: Any) -> dict[str, Any]:
-    return await provider.get_redacted_config()
-
-
-@domain.handler("set_config")
-async def set_config(msg: Any) -> dict[str, Any]:
-    return await provider.set_config(msg.data)
-
-
-@domain.handler("set_enabled")
-async def set_enabled(msg: Any) -> dict[str, Any]:
-    return await provider.set_enabled(msg.data)
-
-
-@domain.handler("create_resource")
-async def create_resource(msg: Any) -> dict[str, Any]:
-    return await provider.create_resource(msg.data)
-
-
-@domain.handler("acquire_access")
-async def acquire_access(msg: Any) -> dict[str, Any]:
-    return await provider.acquire_access(msg.data)
-
-
-@domain.handler("start_resource")
-async def start_resource(msg: Any) -> dict[str, Any]:
-    return await provider.start_resource(msg.data)
-
-
-@domain.handler("stop_resource")
-async def stop_resource(msg: Any) -> dict[str, Any]:
-    return await provider.stop_resource(msg.data)
-
-
-@domain.handler("release_resource")
-async def release_resource(msg: Any) -> dict[str, Any]:
-    return await provider.release_resource(msg.data)
-
-
-@domain.handler("reconcile")
-async def reconcile(msg: Any) -> dict[str, Any]:
-    return await provider.reconcile(msg.data)
-
-
-async def _on_start() -> None:
-    await provider.bootstrap()
-
-    async def _post_start() -> None:
-        await provider.register_settings_with_ui()
-        try:
-            config, _ = await provider.store.load_config(default_config)
-        except StorageReadError:
-            return
-        if is_configured(config) and config.get("enabled", True):
-            try:
-                await provider.reconcile({"quota_only": False})
-            except DomainExecutionFailed:
-                pass
-
-    provider._spawn(_post_start())
-
-
-async def _on_close() -> None:
-    for task in list(provider._bg_tasks):
-        task.cancel()
+register_handlers(domain, provider)
 
 
 if __name__ == "__main__":
-    asyncio.run(domain.run_async(on_start=_on_start, on_close=_on_close))
+    asyncio.run(domain.run_async(on_start=provider.start_domain, on_close=provider.close_domain))

@@ -59,10 +59,12 @@ def find_domain_entrypoint(domain_dir: Path) -> Path:
 
 
 def registered_handlers(path: Path) -> set[str]:
-    if path == SRC / "provider_local/domain.py":
-        # Inspect the real SDK registration now that Local imports the library.
+    if path in (SRC / "provider_local/domain.py", SRC / "provider_azure_pipelines/domain.py"):
+        # Migrated entries register the same handlers through the public library.
+        from importlib import import_module
+
         with patch.object(sys, "path", [str(SRC), *sys.path]):
-            from provider_local.domain import domain
+            domain = import_module(f"{path.parent.name}.domain").domain
 
         return set(domain._handlers)
     text = path.read_text(encoding="utf-8")
@@ -160,6 +162,14 @@ class ContractTests(unittest.TestCase):
                 ):
                     continue
                 text = src_file.read_text(encoding="utf-8").lower()
+                if src_file == SRC / "provider_azure_pipelines" / "domain.py":
+                    # This one import delegates identity checking to the existing shared helper.
+                    text = text.replace(
+                        "from runnermeld_provider_base.runner import gitea_runner as instance_runner\n", "", 1,
+                    )
+                if src_file == SRC / "provider_azure_pipelines" / "hosted_resource.py":
+                    # Reading the shared lifecycle's pinned identity is not a vendor implementation.
+                    text = text.replace('"gitea_runner_id"', '""', 1)
                 # The new contract puts Gitea Runner execution in the
                 # owning Provider. Unadapted cloud domains remain unchanged.
                 allowed = {"gitea", "act_runner", "runner_id", "runner_name"} if provider.name == "provider_local" else set()

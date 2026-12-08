@@ -175,6 +175,8 @@ release_fetch = threading.Event()
 class Gate(http.server.BaseHTTPRequestHandler):
     queue_reads = 0
     runner_reads = 0
+    fetch_allowed = 0
+    fetch_held_empty = 0
     """Stage native FetchTask before it reaches only the disposable loopback CE."""
     def log_message(self, *_):
         pass
@@ -191,8 +193,22 @@ class Gate(http.server.BaseHTTPRequestHandler):
         }}
         if self.path.endswith("/FetchTask"):
             if not allow_fetch.is_set() or self.headers.get("x-runner-uuid") not in normal_runner_uuids:
-                self.send_error(503)
+                # Connect unary FetchTask with no eligible task is a successful
+                # empty response, not an infrastructure failure. A 503 can age
+                # an ephemeral Runner out before the fixture opens its gate.
+                self.__class__.fetch_held_empty += 1
+                request_type = self.headers.get_content_type()
+                if request_type not in {"application/proto", "application/json"}:
+                    self.send_error(415)
+                    return
+                empty = b"{}" if request_type == "application/json" else b""
+                self.send_response(200)
+                self.send_header("Content-Type", request_type)
+                self.send_header("Content-Length", str(len(empty)))
+                self.end_headers()
+                self.wfile.write(empty)
                 return
+            self.__class__.fetch_allowed += 1
         target = urllib.request.Request(url+self.path, data=body, headers=headers, method=self.command)
         try:
             with urllib.request.urlopen(target, timeout=8) as response:
@@ -320,8 +336,21 @@ async def test():
                     raise AssertionError("Slow start did not converge to four allocations")
                 await latency
             else:
-                plan = await call("cluster.reconcile", {})
-                assert len(await rows("cluster", "allocation")) == 4, plan
+                deadline = time.monotonic() + 150
+                last_rpc = None
+                while time.monotonic() < deadline:
+                    found = await rows("cluster", "allocation")
+                    if len(found) == 4:
+                        break
+                    try:
+                        last_rpc = await call("cluster.reconcile", {})
+                    except TimeoutError:
+                        # A waiter can expire while the committed reconcile
+                        # still advances; check its persisted allocations.
+                        last_rpc = "reconcile receipt timeout"
+                    await asyncio.sleep(.35)
+                else:
+                    raise AssertionError(f"T23 allocation gate: {len(found)}/4; last reconcile={last_rpc}")
             Path("four-allocated").touch()
             while not Path("work-cancelled").exists():
                 await asyncio.sleep(.1)
@@ -622,6 +651,13 @@ jobs:
 """,encoding="ascii")
     if args.t23:
         (workflow/"acceptance.yml").unlink()
+        finish_marker = root / "t23-finish-body"
+        if is_windows:
+            wait_body = (f"$d = (Get-Date).AddMinutes(5); while (!(Test-Path -LiteralPath '{finish_marker}')) {{ "
+                         "if ((Get-Date) -ge $d) { throw 'T23 fixture gate timed out' }; Start-Sleep -Milliseconds 500 }")
+        else:
+            wait_body = (f"deadline=$((SECONDS+300)); while [ ! -f '{finish_marker}' ]; do "
+                         "[ $SECONDS -lt $deadline ] || exit 1; sleep 0.5; done")
         for n in range(4):
             (workflow/f"t23-{n}.yml").write_text(f"""name: T23 {n}
 on: [push]
@@ -630,7 +666,7 @@ jobs:
     runs-on: {native_label}
     steps:
       - shell: {step_shell}
-        run: {sleep_step(60)}
+        run: {wait_body}
 """, encoding="ascii")
     git=["git","-C",str(source)]
     run(git+["init","-b","master"])
@@ -709,14 +745,28 @@ jobs:
         def registrations():
             with closing(sqlite3.connect(root/"lab.sqlite")) as db:
                 return db.execute("select id,uuid from action_runner order by id").fetchall()
-        runners = wait_for(lambda: registrations() if len(registrations()) == 4 else None)
+        def online_registrations():
+            expected = registrations()
+            actual = request("/api/v1/admin/actions/runners")[1].get("runners", [])
+            ready = {r["id"] for r in actual if r.get("status") == "online"}
+            if len(expected) == 4 and {ident for ident, _ in expected} <= ready:
+                return expected
+        runners = wait_for(online_registrations)
+        print(f"T23: four allocated and online; opening FetchTask gate for three", flush=True)
         idle_id = runners[-1][0]
         normal_runner_uuids.update(uid for _,uid in runners[:3])
         allow_fetch.set()
         def three_started():
             live = request(jobs+"?status=in_progress")[1].get("jobs",[])
             return len(live)==3 and idle_id not in [j["runner_id"] for j in live]
-        wait_for(three_started)
+        try:
+            wait_for(three_started)
+        except RuntimeError as error:
+            live = request(jobs+"?status=in_progress")[1].get("jobs", [])
+            linked = [(j.get("id"), j.get("runner_id")) for j in live]
+            raise RuntimeError(f"T23 claim gate: {linked}; allowed fetches={Gate.fetch_allowed};"
+                               f" empty fetches={Gate.fetch_held_empty}") from error
+        print("T23: three authorized runners claimed jobs; cancelling the fourth queued job", flush=True)
         pending = request(jobs+"?status=queued")[1].get("jobs",[])
         assert len(pending) == 1, pending
         queued_id = pending[0]["id"]
@@ -730,6 +780,7 @@ jobs:
         wait_for(cancelled)
         (root/"idle-gitea-id").write_text(str(idle_id), encoding="ascii")
         (root/"work-cancelled").touch()
+        finish_marker.touch()
         if args.claim_during_stop:
             wait_for(lambda: marker("idle-selected"))
             for original in workflow.glob("t23-*.yml"):

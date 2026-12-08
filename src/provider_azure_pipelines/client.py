@@ -1,71 +1,100 @@
-"""Async HTTP client for Azure DevOps Pipelines REST API 7.1 (`https://dev.azure.com`).
-
-Uses the shared Atelier HTTP package with Basic PAT
-authentication (`Authorization: Basic base64(":<PAT>")`).
-"""
+"""Python adapter for the official Microsoft Azure DevOps Node SDK."""
 
 from __future__ import annotations
 
-import base64
-import urllib.parse
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
 from typing import Any
 
-from atelier_provider_http import HttpRequestError, request_json
+from atelier_provider_http import HttpRequestError
 
 
 class AzurePipelinesApiError(HttpRequestError):
-    """Error raised when Azure DevOps REST API returns a non-2xx status or network error."""
+    """A sanitized SDK failure with the original write-outcome semantics."""
+
+
+_WRITE_OPERATIONS = {"runPipeline", "cancelBuild", "writeProperty"}
+_BRIDGE = Path(__file__).with_name("sdk_bridge.cjs")
+
+
+def _positive_id(value: int | str) -> int:
+    if type(value) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", str(value)):
+        raise ValueError("invalid Azure identifier")
+    number = int(value)
+    if number >= 2**31:
+        raise ValueError("invalid Azure identifier")
+    return number
 
 
 class AzurePipelinesClient:
-    """Thin async wrapper around Azure DevOps Pipelines & Build REST API 7.1."""
+    """Keeps the provider's async API while all Azure I/O runs in the official SDK."""
 
     def __init__(self, api_base: str, organization: str, api_token: str, timeout: float = 20.0) -> None:
         self.api_base = api_base.rstrip("/")
         self.organization = organization.strip("/")
         self.api_token = api_token
         self.timeout = timeout
+        self._mode = "pat"
 
-    def _auth_header(self) -> str:
-        raw = f":{self.api_token}".encode("utf-8")
-        return "Basic " + base64.b64encode(raw).decode("ascii")
+    async def _call(self, operation: str, **args):
+        if (self.api_base != "https://dev.azure.com"
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,49}", self.organization)
+                or not self.api_token or any(c.isspace() for c in self.api_token)):
+            raise AzurePipelinesApiError("invalid Azure DevOps SDK connection configuration")
+        request = json.dumps({"organization": self.organization, "auth": self._mode, "token": self.api_token,
+                              "timeoutMs": round(self.timeout * 1000), "operation": operation, "args": args})
+        write = operation in _WRITE_OPERATIONS
+        try:
+            process = await asyncio.create_subprocess_exec(
+                os.environ.get("RUNNERMELD_AZURE_NODE", "node"), str(_BRIDGE),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            raise AzurePipelinesApiError("Azure DevOps SDK runtime is unavailable") from None
+        try:
+            response, _ = await asyncio.wait_for(process.communicate(request.encode()), self.timeout + 5)
+        except (TimeoutError, asyncio.CancelledError) as error:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise AzurePipelinesApiError("Azure DevOps SDK timed out", outcome_unknown=write) from None
+        try:
+            result = json.loads(response)
+            if process.returncode or not isinstance(result, dict) or type(result.get("ok")) is not bool:
+                raise ValueError
+        except (UnicodeError, ValueError):
+            raise AzurePipelinesApiError("Azure DevOps SDK did not return a response", outcome_unknown=write) from None
+        if not result["ok"]:
+            status = result.get("status")
+            status = status if type(status) is int else None
+            name = "Azure DevOps SDK runtime is unavailable" if result.get("unavailable") else (
+                f"Azure DevOps SDK returned HTTP {status}" if status else "Azure DevOps SDK call failed")
+            raise AzurePipelinesApiError(
+                name, status_code=status,
+                outcome_unknown=write and not result.get("unavailable") and
+                (status is None or status >= 500 or status in (408, 409)),
+            )
+        return result.get("value")
 
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: dict[str, Any] | None = None,
-        body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        url = f"{self.api_base}/{urllib.parse.quote(self.organization, safe='')}{path}"
-        merged_params = {"api-version": "7.1"}
-        if params:
-            merged_params.update({k: v for k, v in params.items() if v is not None and v != ""})
-        url = f"{url}?{urllib.parse.urlencode(merged_params)}"
+    async def organization_hosted_license(self) -> dict[str, Any]:
+        return await self._call("organizationHostedLicense")
 
-        headers = {
-            "Authorization": self._auth_header(),
-            "Accept": "application/json",
-            "User-Agent": "RunnerMeld-ProviderAzurePipelines/0.1",
-        }
-        result = await request_json(
-            method, url, headers=headers, body=body, timeout=self.timeout,
-            operation=f"Azure DevOps API {method} {path}", error_type=AzurePipelinesApiError,
-        )
-        return result if isinstance(result, dict) else {"value": result}
+    async def hosted_pool_occupancy(self, project: str) -> dict[str, Any]:
+        return await self._call("hostedPoolOccupancy", project=project)
 
     async def list_pipelines(self, project: str) -> list[dict[str, Any]]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
-        resp = await self._request("GET", f"/{proj}/_apis/pipelines")
-        vals = resp.get("value")
-        return vals if isinstance(vals, list) else []
-
-    async def list_builds(self, project: str, *, min_time: str | None = None) -> list[dict[str, Any]]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
-        resp = await self._request("GET", f"/{proj}/_apis/build/builds", params={"minTime": min_time})
-        vals = resp.get("value")
-        return vals if isinstance(vals, list) else []
+        return await self._call("listPipelines", project=project)
 
     async def run_pipeline(
         self,
@@ -75,26 +104,95 @@ class AzurePipelinesClient:
         branch: str = "main",
         template_parameters: dict[str, Any] | None = None,
         variables: dict[str, dict[str, Any]] | None = None,
+        revision: str | None = None,
     ) -> dict[str, Any]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
         ref_name = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
         body: dict[str, Any] = {
             "resources": {"repositories": {"self": {"refName": ref_name}}},
         }
+        if revision is not None:
+            if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                raise ValueError("expected a pinned Azure pipeline commit")
+            body["resources"]["repositories"]["self"]["version"] = revision
         if template_parameters:
             body["templateParameters"] = template_parameters
         if variables:
             body["variables"] = variables
-        return await self._request("POST", f"/{proj}/_apis/pipelines/{pipeline_id}/runs", body=body)
+        return await self._call("runPipeline", project=project, pipelineId=_positive_id(pipeline_id), body=body)
 
     async def get_run(self, project: str, pipeline_id: int | str, run_id: int | str) -> dict[str, Any]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
-        return await self._request("GET", f"/{proj}/_apis/pipelines/{pipeline_id}/runs/{run_id}")
+        return await self._call("getRun", project=project, pipelineId=_positive_id(pipeline_id),
+                                runId=_positive_id(run_id))
+
+    async def find_accepted_build(self, project: str, pipeline_id: int | str, *, branch: str,
+                                  revision: str, resource_id: str, operation_id: str,
+                                  target_digest: str, from_time: str, until: str) -> int | None:
+        value = await self._call("findAcceptedBuild", project=project, pipelineId=_positive_id(pipeline_id),
+                                 branch=branch, revision=revision, resourceId=resource_id, operationId=operation_id,
+                                 targetDigest=target_digest, **{"from": from_time, "until": until})
+        if value is None:
+            return None
+        if type(value) is not int or not 0 < value < 2**31:
+            raise AzurePipelinesApiError("invalid recovered Azure Build identity")
+        return value
+
 
     async def get_build(self, project: str, build_id: int | str) -> dict[str, Any]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
-        return await self._request("GET", f"/{proj}/_apis/build/builds/{build_id}")
+        return await self._call("getBuild", project=project, buildId=_positive_id(build_id))
+
+    async def build_has_jobs(self, project: str, build_id: int) -> bool:
+        records = await self._call("getTimeline", project=project, buildId=_positive_id(build_id))
+        if not isinstance(records, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("type"), str) for row in records):
+            raise AzurePipelinesApiError("invalid Azure Build timeline")
+        return any(row["type"].lower() == "job" for row in records)
 
     async def cancel_build(self, project: str, build_id: int | str) -> dict[str, Any]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
-        return await self._request("PATCH", f"/{proj}/_apis/build/builds/{build_id}", body={"status": "cancelling"})
+        return await self._call("cancelBuild", project=project, buildId=_positive_id(build_id))
+
+    @staticmethod
+    def _control_property(lane: str) -> str:
+        if lane not in {"command", "fact"}:
+            raise ValueError("unknown hosted control lane")
+        return f"runnermeld-host-v1-{lane}"
+
+    async def get_control_property(self, project: str, build_id: int, lane: str) -> str | None:
+        value = await self._call("readProperty", project=project, buildId=_positive_id(build_id),
+                                 key=self._control_property(lane))
+        if value is not None and (type(value) is not str or len(value) > 1024):
+            raise AzurePipelinesApiError("invalid Azure hosted control property")
+        return value
+
+    async def put_host_command(self, project: str, build_id: int, signed_command: str) -> None:
+        await self._put_control_property(project, build_id, "command", signed_command)
+
+    async def _put_control_property(self, project: str, build_id: int, lane: str, wire: str) -> None:
+        if type(wire) is not str or not wire or len(wire) > 1024:
+            raise ValueError("invalid Azure hosted control message size")
+        await self._call("writeProperty", project=project, buildId=_positive_id(build_id),
+                         key=self._control_property(lane), wire=wire)
+
+
+async def read_organization_hosted_license(organization: str, pat: str) -> dict[str, Any]:
+    return await AzurePipelinesClient("https://dev.azure.com", organization, pat).organization_hosted_license()
+
+
+class AzureJobClient(AzurePipelinesClient):
+    """Job bearer access to the current Build; only the fact lane can be written."""
+
+    def __init__(self, collection: str, project: str, build_id: int, job_token: str):
+        match = re.fullmatch(r"https://dev\.azure\.com/([a-zA-Z0-9-]+)/?", collection)
+        if (match is None or not re.fullmatch(
+                r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", project)
+                or not job_token or job_token.startswith("$(")
+                or any(ch.isspace() for ch in job_token)):
+            raise ValueError("invalid Azure job scope")
+        super().__init__("https://dev.azure.com", match[1], job_token, timeout=10)
+        self._mode = "bearer"
+        self.project, self.build_id = project, _positive_id(build_id)
+
+    async def read_command(self) -> str | None:
+        return await self.get_control_property(self.project, self.build_id, "command")
+
+    async def write_fact(self, wire: str) -> None:
+        await self._put_control_property(self.project, self.build_id, "fact", wire)

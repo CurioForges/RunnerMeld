@@ -1,0 +1,60 @@
+# Install only in the private acceptance repository.
+name: Verify Azure RunnerMeld v2 environment
+on:
+  workflow_dispatch:
+jobs:
+  environment:
+    runs-on: rm-azure-pr7-env-final
+    timeout-minutes: 2
+    steps:
+      - name: Exercise inherited tools without modifying PATH or PYTHONPATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          test "${RUNNERMELD_ENVIRONMENT:-}" = runnermeld-base-v2
+          for tool in bash git curl tar node npm python3 jq; do
+            command -v "$tool" >/dev/null
+          done
+          bash -c 'test "$BASH_VERSINFO" -gt 0'
+          git --version
+          curl --version
+          tar --version
+          test "$(node -p 'process.arch')" = x64
+          test "$(node -p 'process.versions.node.split(".")[0]')" = 22
+          node --version
+          npm --version
+          test "$(jq -n '2 + 3')" = 5
+          jq --version
+          python3 -m pip --version
+          python3 - <<'PY'
+          import json, os, shutil, sys
+          from pathlib import Path
+          import pip
+          assert sys.version_info >= (3, 9)
+          assert pip.__version__
+          raw = os.environ.get("PYTHONPATH", "")
+          supplied = [Path(x).resolve() for x in raw.split(os.pathsep) if x]
+          resolved = Path(pip.__file__).resolve()
+          if supplied:
+              try:
+                  import runnermeld_env_probe as marker
+              except ModuleNotFoundError:
+                  assert any(resolved.is_relative_to(x) for x in supplied), (pip.__version__, len(supplied))
+                  mode = "inherited_pip_wheel"
+              else:
+                  assert marker.STAMP == "runnermeld-pinned-host-marker-v1"
+                  assert Path(marker.__file__).resolve().parent in supplied
+                  mode = "inherited_host_marker"
+          else:
+              mode = "unset_system_pip"
+
+          print("AZENV_VERIFIED", json.dumps({
+              "profile": os.environ["RUNNERMELD_ENVIRONMENT"],
+              "path": [x for x in ("bash","git","curl","tar","node","npm","python3","jq") if shutil.which(x)],
+              "python": sys.version.split()[0], "pip": pip.__version__,
+              "pythonpath": mode,
+          }, sort_keys=True))
+          PY
+          # Give the controller time to observe the job assignment before it exits.
+          sleep 15

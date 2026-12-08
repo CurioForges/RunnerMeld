@@ -1,0 +1,10 @@
+{
+  "name": "runnermeld-azure-devops-sdk",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "azure-devops-node-api": "17.0.2"
+  }
+}

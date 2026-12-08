@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -13,7 +12,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from provider_azure_pipelines.domain import AzurePipelinesComputeProvider  # noqa: E402
 from provider_azure_pipelines.client import AzurePipelinesApiError  # noqa: E402
+from provider_azure_pipelines.state import build_organization_quota, default_config  # noqa: E402
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
+from runnermeld_provider_base.domain import ProviderDomain  # noqa: E402
+from runnermeld_provider_base.publication import SupplyFacts  # noqa: E402
 
 
 class FakeLogger:
@@ -65,12 +67,6 @@ class FakeAzureClient:
     async def list_pipelines(self, project: str):
         return [{"id": 7, "name": "runner-bridge"}]
 
-    async def list_builds(self, project: str, *, min_time=None):
-        now = datetime.now(timezone.utc)
-        start = datetime(now.year, now.month, 1, 2, 0, 0, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-        end = datetime(now.year, now.month, 1, 2, 30, 0, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-        return [{"id": 101, "startTime": start, "finishTime": end}]
-
     async def run_pipeline(self, project, pipeline_id, *, branch="main", template_parameters=None, variables=None):
         self.calls.append(("run_pipeline", project, pipeline_id, template_parameters, variables))
         return {"id": 202, "state": "inProgress", "_links": {"web": {"href": "https://dev.azure.com/curio/runner/_build/results?buildId=202"}}}
@@ -108,158 +104,333 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.provider = AzurePipelinesComputeProvider(self.sdk, client_factory=factory)
         await self.provider.bootstrap()
 
-    async def test_quota_recovers_without_external_refresh_after_network_failure(self):
-        await self.provider.set_config({
-            "values": {"organization": "curioforge", "project": "runner", "api_token": "test-token"},
-        })
-        network_error = AzurePipelinesApiError("TLS EOF", retryable=True)
-        reads = AsyncMock(side_effect=[network_error, network_error, []])
-        with patch.object(FakeAzureClient, "list_builds", reads), patch(
-            "provider_azure_pipelines.domain.asyncio.sleep", new_callable=AsyncMock
-        ) as sleep:
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.reconcile({"quota_only": True})
-            recovery = self.provider._quota_recovery
-            self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
-            self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
-            await recovery
-        self.assertEqual(reads.await_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10])
-        self.assertEqual(self.sdk.store["current"]["data"]["status"], "authoritative")
-        self.assertTrue(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
 
-    async def test_multi_os_quota_and_run_lifecycle(self):
-        await self.provider.set_config(
-            {
-                "operation_id": "op-azp-1",
-                "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788"},
-            }
-        )
-        self.assertEqual(self.sdk.store["global"]["data"]["pipeline_id"], "7")
-        dim = self.sdk.store["current"]["data"]["dimensions"][0]
-        self.assertEqual(dim["name"], "azure_hosted_minutes")
-        self.assertEqual(dim["used"], 30.0)
-        self.assertEqual(dim["remaining"], 1770.0)
-        self.assertTrue(self.sdk.store["spec:windows-x64"]["data"]["allocatable"])
-        self.assertTrue(self.sdk.store["spec:macos-arm64"]["data"]["allocatable"])
-
-        created = await self.provider.create_resource(
-            {"operation_id": "op-azp-cr1", "client_ref": "alloc-azp-1", "spec_id": "windows-x64"}
-        )
-        res_id = created["resource_id"]
-        self.assertEqual(created["state"], "ready")
-        acc = await self.provider.acquire_access({"resource_id": res_id})
-        self.assertEqual(acc["access"]["run_id"], "202")
-
-        rel = await self.provider.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
-        self.assertEqual(rel["state"], "releasing")
-        self.assertEqual(self.sdk.store["spec:windows-x64"]["data"]["active_count"], 1)
-        self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"][0]["active"], 1)
-        self.assertEqual(sum(c[0] == "cancel_build" for client in self.clients for c in client.calls), 1)
-
-        # Same durable request after a restart observes Azure instead of replaying PATCH.
-        restarted = AzurePipelinesComputeProvider(self.sdk, client_factory=self.provider._client_factory)
-        self.build_status = "cancelling"
-        pending = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
-        self.assertEqual(pending["state"], "releasing")
-        self.assertEqual(sum(c[0] == "cancel_build" for client in self.clients for c in client.calls), 1)
-        self.build_status = "completed"
-        unknown = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
-        self.assertEqual(unknown["state"], "uncertain")  # no result yet
-        self.build_result = "canceled"
-        released = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
-        self.assertEqual(released["state"], "released")
-        self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"][0]["active"], 0)
-        again = await restarted.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
-        self.assertEqual(again["state"], "released")
-        self.assertEqual(sum(c[0] == "cancel_build" for client in self.clients for c in client.calls), 1)
-
-
-    async def test_shared_concurrency_pool_and_uncertain_release_holds_capacity(self):
-        from provider_azure_pipelines.client import AzurePipelinesApiError
-        from provider_azure_pipelines.domain import DomainExecutionFailed
-
-        await self.provider.set_config(
-            {
-                "operation_id": "op-azp-pool-cfg",
-                "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788"},
-            }
-        )
-        # 1. Allocate linux-x64 -> occupies shared pool 1/1
-        first = await self.provider.create_resource(
-            {"operation_id": "op-azp-p1", "client_ref": "alloc-p1", "spec_id": "linux-x64"}
-        )
-        res_id = first["resource_id"]
-        pools = self.sdk.store["state"]["data"].get("shared_pools") or []
-        self.assertEqual(len(pools), 1)
-        self.assertEqual(pools[0]["limit"], 1)
-        self.assertEqual(pools[0]["active"], 1)
-
-        # 2. Concurrent windows-x64 must be rejected by shared pool atomically
-        with self.assertRaises(DomainExecutionFailed) as ctx:
-            await self.provider.create_resource(
-                {"operation_id": "op-azp-p2", "client_ref": "alloc-p2", "spec_id": "windows-x64"}
-            )
-        self.assertEqual(ctx.exception.payload["error"]["code"], "capacity_unavailable")
-        self.assertEqual(ctx.exception.payload["error"]["details"]["pool_id"], "azure-hosted-free")
-
-        # 3. Retryable release failure -> resource becomes `uncertain` and STILL holds shared capacity
-        orig_factory = self.provider._client_factory
-
-        def failing_factory(api_base, org, api_token):
-            c = orig_factory(api_base, org, api_token)
-
-            async def fail_cancel(project, build_id):
-                raise AzurePipelinesApiError("503 service unavailable", status_code=503, retryable=True)
-
-            c.cancel_build = fail_cancel
-            return c
-
-        self.provider._client_factory = failing_factory
-        rel_unc = await self.provider.release_resource({"operation_id": "op-azp-rel-fail", "resource_id": res_id})
-        self.assertEqual(rel_unc["state"], "uncertain")
-        with self.assertRaises(DomainExecutionFailed) as ctx2:
-            await self.provider.create_resource(
-                {"operation_id": "op-azp-p3", "client_ref": "alloc-p3", "spec_id": "macos-arm64"}
-            )
-        self.assertEqual(ctx2.exception.payload["error"]["code"], "capacity_unavailable")
-
-        # 4. Only terminal evidence allows the shared slot to be reused.
-        self.provider._client_factory = orig_factory
-        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
-        self.build_status = "completed"
-        self.build_result = "canceled"
-        self.build_definition = 8
-        wrong = await self.provider.release_resource({"operation_id": "op-azp-rel-fail", "resource_id": res_id})
-        self.assertEqual(wrong["state"], "uncertain")
-        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
-        self.build_definition = 7
-        rel_ok = await self.provider.release_resource({"operation_id": "op-azp-rel-fail", "resource_id": res_id})
-        self.assertEqual(rel_ok["state"], "released")
-        self.assertIsNone(self.sdk.store[f"res:{res_id}"]["data"]["last_error"])
-        second = await self.provider.create_resource(
-            {"operation_id": "op-azp-p4", "client_ref": "alloc-p4", "spec_id": "macos-arm64"}
-        )
-        self.assertEqual(second["state"], "ready")
-
-    async def test_lost_create_response_reserves_capacity_and_target_cannot_move(self):
+    async def configure(self):
         await self.provider.set_config({"values": {
-            "organization": "curioforge", "project": "runner", "api_token": "fake",
+            "organization": "curioforge", "project": "runner", "pipeline_id": "7", "api_token": "test-token",
         }})
-        with patch.object(FakeAzureClient, "run_pipeline", new_callable=AsyncMock) as create:
-            create.side_effect = AzurePipelinesApiError("timeout", retryable=True, outcome_unknown=True)
-            request = {"operation_id": "create-unknown", "client_ref": "alloc-unknown", "spec_id": "linux-x64"}
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.create_resource(request)
-            result = await self.provider.create_resource(request)
-            self.assertEqual(result["state"], "uncertain")
-            self.assertEqual(create.await_count, 1)
-            self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.release_resource({"operation_id": "release-unknown", "resource_id": result["resource_id"]})
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.set_config({"values": {"project": "different-azure-project"}})
 
+    def seed_legacy(self):
+        self.sdk.store["res:legacy"] = {"record_id": "res:legacy", "category": "resource", "data": {
+            "provider_id": "provider_azure_pipelines", "resource_id": "legacy", "spec_id": "linux-x64",
+            "provider_instance_ref": "202", "state": "ready", "client_ref": "prior",
+            "azure_build_scope": ["https://dev.azure.com", "curioforge", "runner", "7"],
+        }}
+
+    async def test_shared_domain_replaces_legacy_create_and_blocks_managed(self):
+        self.assertIsInstance(self.provider, ProviderDomain)
+        self.assertIs(type(self.provider).create_resource, ProviderDomain.create_resource)
+        cfg = {"operation_id": "create", "client_ref": "lab", "spec_id": "linux-x64"}
+        await self.configure()
+        for version in ({}, {"runner_contract": 1}):
+            with self.assertRaises(DomainExecutionFailed) as err:
+                await self.provider.create_resource({**cfg, **version})
+            self.assertEqual(err.exception.payload["error"]["code"], "not_supported")
+        await self.provider.set_config({"values": {"quota_policy": "estimated_allowed"}})
+        spec = self.sdk.store["spec:linux-x64"]["data"]
+        self.assertFalse(spec["allocatable"])
+        self.assertNotIn("runner_lifecycle_version", spec["capabilities"])
+        self.assertFalse(any(k.startswith("res:") for k in self.sdk.store))
+        self.assertFalse(any(call[0] == "run_pipeline" for c in self.clients for call in c.calls))
+
+    async def test_shared_reservation_and_release_do_not_provision_when_not_started(self):
+        await self.configure()
+        base_request = {"client_ref": "lab", "spec_id": "linux-x64", "runner_contract": 1}
+        # Inject hypothetical verified supply only into this test. The actual
+        # Azure adapter keeps it disabled until its host control has evidence.
+        def fixture_projection(config, specs, resources):
+            specs["linux-x64"]["capabilities"]["runner_lifecycle_version"] = 1
+            return SupplyFacts({"status": "authoritative", "dimensions": [], "observed_at": "fixture"},
+                               stages={"linux-x64": ("healthy", None)}).project(
+                config, specs, resources, "provider_azure_pipelines")
+        with patch.object(self.provider, "project", side_effect=fixture_projection):
+            req = {**base_request, "operation_id": "create"}
+            created = await self.provider.create_resource(req)
+            retry = await self.provider.create_resource(req)
+            self.assertEqual(retry["resource_id"], created["resource_id"])
+            self.assertEqual(created["runner_runtime"]["phase"], "reserved")
+            result = await self.provider.release_resource({
+                **base_request, "operation_id": "release", "resource_id": created["resource_id"],
+            })
+        self.assertEqual(result["state"], "released")
+        self.assertEqual(result["runner_runtime"]["phase"], "never_started")
+        self.assertFalse(any(call[0] in {"run_pipeline", "cancel_build"}
+                             for c in self.clients for call in c.calls))
+
+    async def test_managed_handlers_drive_one_azure_host_and_confirm_release(self):
+        from provider_azure_pipelines.control import read, sign
+
+        await self.configure()
+        revision = "a" * 40
+        adapter = self.provider.managed.adapter
+        adapter.revision = revision
+        client = self.provider._client_factory("https://dev.azure.com", "curioforge", "test-token")
+        self.provider._client_factory = lambda *_: client
+        build_state = {"status": "notStarted", "result": None}
+        fields = {}
+
+        async def queue(project, pipeline, *, branch, revision, template_parameters, variables):
+            fields.update(run_id=202, resource_id=template_parameters["rmResourceId"],
+                          operation_id=template_parameters["rmOperationId"])
+            self.assertEqual(set(template_parameters), {"rmResourceId", "rmOperationId", "rmTarget"})
+            self.assertTrue(all(row["isSecret"] is True for row in variables.values()))
+            self.assertEqual(variables["RM_REGISTER_TOKEN"]["value"], "fixture-registration")
+            self.assertEqual(branch, "refs/heads/main")
+            self.assertEqual(revision, "a" * 40)
+            fields["key"] = bytes.fromhex(variables["RM_CONTROL_KEY"]["value"])
+            return {"id": 202}
+
+        async def write(project, run, wire):
+            self.assertEqual((project, run), ("runner", 202))
+            bound = {k: fields[k] for k in ("run_id", "resource_id", "operation_id")}
+            key = fields["key"]
+            sequence, action, _ = read(wire, key, **bound, lane="command")
+            fields["command"] = wire
+            state, identity = {"register": ("registered", 17), "prepare": ("prepared", None),
+                               "launch": ("running", None), "graceful": ("exited", None)}[action]
+            fields["fact"] = sign(key, **bound, lane="fact", sequence=sequence,
+                                  action=state, registration_id=identity)
+
+        client.run_pipeline = AsyncMock(side_effect=queue)
+        client.put_host_command = AsyncMock(side_effect=write)
+        client.get_control_property = AsyncMock(side_effect=lambda _p, _r, lane: fields.get(lane))
+        client.get_build = AsyncMock(side_effect=lambda _p, _r: {
+            "id": 202, "definition": {"id": 7}, "sourceBranch": "refs/heads/main",
+            "sourceVersion": revision, **build_state,
+        })
+        adapter.lookup_runner = AsyncMock(return_value={"busy": False, "status": "offline"})
+        adapter.delete_runner = AsyncMock()
+
+        def fixture_projection(config, specs, resources):
+            specs["linux-x64"]["capabilities"]["runner_lifecycle_version"] = 1
+            return SupplyFacts({"status": "authoritative", "dimensions": [], "observed_at": "fixture"},
+                               stages={"linux-x64": ("healthy", None)}).project(
+                config, specs, resources, "provider_azure_pipelines")
+        request = {"client_ref": "lab", "spec_id": "linux-x64", "runner_contract": 1}
+        with patch.object(self.provider, "project", side_effect=fixture_projection):
+            reservation = await self.provider.create_resource({**request, "operation_id": "reserve"})
+            client.run_pipeline.assert_not_called()
+            request.update(resource_id=reservation["resource_id"])
+            start = {**request, "operation_id": "start-1",
+                     "runner": {"url": "https://git.example.test", "labels": ["linux-x64"],
+                                "name": "fixture", "mode": "ephemeral"},
+                     "registration_token": "fixture-registration", "admin_api_token": "fixture-admin"}
+            await self.provider.start_resource(start)
+            # Reconcile advances the original start, not a new Azure Run.
+            build_state["status"] = "inProgress"
+            await self.provider.reconcile({})
+            await self.provider.reconcile({})
+            ready = await self.provider.start_resource(start)
+            self.assertEqual(ready["runner_runtime"]["phase"], "running")
+            await self.provider.stop_resource({**request, "operation_id": "stop-1", "mode": "graceful"})
+            release = {**request, "operation_id": "release-1", "admin_api_token": "fixture-admin"}
+            first = await self.provider.release_resource(release)
+            self.assertEqual(first["runner_runtime"]["phase"], "exited")
+            self.assertNotEqual(first["state"], "released")
+            adapter.delete_runner.assert_not_called()
+            build_state.update(status="completed", result="canceled")
+            final = await self.provider.release_resource(release)
+            self.assertEqual(final["state"], "released")
+            self.assertEqual(final["runner_runtime"]["cleanup"], "complete")
+        client.run_pipeline.assert_awaited_once()
+        adapter.delete_runner.assert_awaited_once()
+        self.assertNotIn("fixture-registration", repr(self.sdk.store))
+        self.assertNotIn("fixture-admin", repr(self.sdk.store))
+        self.assertIn(("cancel_build", "runner", 202), client.calls)
+
+    async def test_lost_azure_acceptance_receipt_survives_restart_without_resubmission(self):
+        await self.configure()
+        client = self.provider._client_factory("https://dev.azure.com", "curioforge", "test-token")
+        client.run_pipeline = AsyncMock(side_effect=AzurePipelinesApiError(
+            "submission response lost", outcome_unknown=True))
+        client.cancel_build = AsyncMock()
+        client.get_build = AsyncMock()
+        client.find_accepted_build = AsyncMock(return_value=None)
+        self.provider._client_factory = lambda *_: client
+        self.provider._azure_adapter.revision = "a" * 40
+
+        def healthy(config, specs, resources):
+            specs["linux-x64"]["capabilities"]["runner_lifecycle_version"] = 1
+            return SupplyFacts({"status": "authoritative", "dimensions": [], "observed_at": "fixture"},
+                               stages={"linux-x64": ("healthy", None)}).project(
+                config, specs, resources, "provider_azure_pipelines")
+
+        base = {"client_ref": "lost-acceptance", "spec_id": "linux-x64", "runner_contract": 1}
+        with patch.object(self.provider, "project", side_effect=healthy):
+            reservation = await self.provider.create_resource({**base, "operation_id": "reserve"})
+            base["resource_id"] = reservation["resource_id"]
+            start = {**base, "operation_id": "same-original-start",
+                     "runner": {"url": "https://git.example.test", "labels": ["linux-x64"],
+                                "name": "fixture", "mode": "ephemeral"},
+                     "registration_token": "fixture-registration", "admin_api_token": "fixture-admin"}
+            first = await self.provider.start_resource(start)
+            first_phase = first["runner_runtime"]["phase"]
+
+        restarted = AzurePipelinesComputeProvider(self.sdk, client_factory=lambda *_: client)
+        restarted._azure_adapter.revision = "a" * 40
+        with patch.object(restarted, "project", side_effect=healthy):
+            await restarted.bootstrap()
+            retried = await restarted.start_resource(start)
+            retried_phase = retried["runner_runtime"]["phase"]
+            stop = {**base, "operation_id": "withdraw", "mode": "graceful"}
+            await restarted.stop_resource(stop)
+            release = {**base, "operation_id": "release", "admin_api_token": "fixture-admin"}
+            held = await restarted.release_resource(release)
+
+        self.assertEqual(first_phase, "registration_unknown")
+        self.assertEqual(retried_phase, "registration_unknown")
+        self.assertNotEqual(held["state"], "released")
+        persisted = self.sdk.store["res:" + base["resource_id"]]["data"]
+        self.assertEqual(persisted["azure_run"]["start"], start["operation_id"])
+        self.assertEqual(persisted["azure_run"]["submit"], "pending")
+        self.assertNotIn("id", persisted["azure_run"])
+        client.run_pipeline.assert_awaited_once()
+        client.cancel_build.assert_not_called()
+        client.get_build.assert_not_called()
+
+
+        # A later complete observation can bind the real Build without a new
+        # start. The binding is durable before the first write (cancel).
+        client.find_accepted_build.return_value = 202
+        status = {"status": "InProgress", "result": None}
+        client.get_build.side_effect = lambda *_: {
+            "id": 202, "definition": {"id": 7}, "sourceBranch": "refs/heads/main",
+            "sourceVersion": "a" * 40, **status,
+        }
+        client.get_control_property = AsyncMock(return_value=None)
+        client.put_host_command = AsyncMock()
+
+        async def cancel(_project, build):
+            self.assertEqual(build, 202)
+            self.assertEqual(self.sdk.store["res:" + base["resource_id"]]["data"]["azure_run"]["id"], 202)
+
+        client.cancel_build.side_effect = cancel
+        with patch.object(restarted, "project", side_effect=healthy):
+            waiting = await restarted.release_resource(release)
+            self.assertNotEqual(waiting["state"], "released")
+            status.update(status="Completed", result="Canceled")
+            done = await restarted.release_resource(release)
+        self.assertEqual(done["state"], "released")
+        self.assertEqual(done["runner_runtime"]["cleanup"], "none")
+        self.assertEqual(client.find_accepted_build.await_count, 2)
+        self.assertEqual(client.find_accepted_build.await_args.kwargs["operation_id"], start["operation_id"])
+        self.assertEqual(client.find_accepted_build.await_args.kwargs["resource_id"], base["resource_id"])
+        client.run_pipeline.assert_awaited_once()
+        client.cancel_build.assert_awaited_once()
+        client.put_host_command.assert_not_called()
+
+
+    async def test_common_refresh_replaces_old_quota_and_recovers_read_errors(self):
+        await self.configure()
+        self.sdk.store["current"]["data"]["status"] = "authoritative"
+        error = AzurePipelinesApiError("transport error", retryable=True)
+        details = {
+            "hostedAgentMinutesFreeCount": 1800, "hostedAgentMinutesUsedCount": 225,
+            "freeHostedLicenseCount": 1, "purchasedHostedLicenseCount": 0,
+            "hostedLicensesArePremium": False, "failedToReachAllProviders": False,
+        }
+        with patch("provider_azure_pipelines.domain.read_organization_hosted_license",
+                   AsyncMock(side_effect=[error, details])) as read:
+            await self.provider.reconcile({})
+            self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
+            await self.provider.reconcile({})
+            read.assert_awaited_with("curioforge", "test-token")
+        quota = self.sdk.store["current"]["data"]
+        self.assertEqual(quota["status"], "authoritative")
+        self.assertEqual(quota["dimensions"][0]["remaining"], 1575)
+        self.assertEqual(quota["free_hosted_license_count"], 1)
+        self.assertEqual(quota["purchased_hosted_license_count"], 0)
+        self.assertNotIn("test-token", repr(quota))
+        self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
+        self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"], [])
+
+    async def test_legacy_release_holds_capacity_until_exact_terminal_observation(self):
+        await self.configure()
+        self.seed_legacy()
+        request = {"operation_id": "release-old", "resource_id": "legacy"}
+        first = await self.provider.release_resource(request)
+        self.assertEqual(first["state"], "releasing")
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
+        restarted = AzurePipelinesComputeProvider(self.sdk, client_factory=self.provider._client_factory)
+        # A still-running read after lost response does not duplicate PATCH.
+        self.assertEqual((await restarted.release_resource(request))["state"], "uncertain")
+        self.assertEqual(sum(call[0] == "cancel_build" for c in self.clients for call in c.calls), 1)
+        self.build_status, self.build_result, self.build_definition = "completed", "canceled", 8
+        self.assertEqual((await restarted.release_resource(request))["state"], "uncertain")
+        self.build_definition = 7
+        self.assertEqual((await restarted.release_resource(request))["state"], "released")
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 0)
+        self.assertEqual(sum(call[0] == "cancel_build" for c in self.clients for call in c.calls), 1)
+
+    async def test_legacy_row_without_original_scope_does_not_cancel(self):
+        await self.configure()
+        self.seed_legacy()
+        self.sdk.store["res:legacy"]["data"].pop("azure_build_scope")
+        with self.assertRaises(DomainExecutionFailed) as err:
+            await self.provider.release_resource({"operation_id": "legacy", "resource_id": "legacy"})
+        self.assertEqual(err.exception.payload["error"]["code"], "conflict")
+        self.assertEqual(self.sdk.store["res:legacy"]["data"]["state"], "ready")
+        self.assertFalse(any(call[0] in {"get_build", "cancel_build"} for c in self.clients for call in c.calls))
+
+    async def test_occupied_legacy_row_prevents_repointing(self):
+        await self.configure()
+        self.seed_legacy()
+        with self.assertRaises(DomainExecutionFailed):
+            await self.provider.set_config({"values": {"project": "different"}})
+        self.assertEqual(self.sdk.store["global"]["data"]["project"], "runner")
+        self.assertEqual(self.sdk.store["res:legacy"]["data"]["state"], "ready")
+
+    async def test_azure_single_free_slot_counts_only_external_unfinished_jobs(self):
+        from provider_azure_pipelines.state import default_specs
+        await self.configure()
+        self.provider._azure_adapter.revision = "a" * 40
+        cfg = dict(default_config(), organization="curioforge", project="runner", pipeline_id="7",
+                   api_token="test-token", default_branch="dot/azure-host-probe")
+        specs = default_specs()
+        specs["linux-x64"]["vm_image"] = "ubuntu-24.04"
+        quota = {"hostedAgentMinutesFreeCount": 1800, "hostedAgentMinutesUsedCount": 225,
+                 "freeHostedLicenseCount": 1, "purchasedHostedLicenseCount": 0,
+                 "hostedLicensesArePremium": False, "failedToReachAllProviders": False}
+        owned = {"id": 101, "poolId": 9, "projectId": "project-id",
+                 "planType": "Build", "pipelineId": 7, "buildId": 81}
+        foreign = {**owned, "id": 102, "projectId": "other-project"}
+        self.sdk.store["res:managed"] = {"record_id": "res:managed", "category": "resource", "data": {
+            "resource_id": "managed", "spec_id": "linux-x64", "state": "starting",
+            "azure_run": {"id": 81, "scope": ["https://dev.azure.com", "curioforge", "runner", "7"],
+                          "submit": "accepted"},
+        }}
+        class Occupancy:
+            jobs = [owned, foreign]
+            async def hosted_pool_occupancy(self, project):
+                return {"projectId": "project-id", "requests": self.jobs}
+        adapter = Occupancy()
+        with patch.object(self.provider, "_client_factory", return_value=adapter), patch(
+                "provider_azure_pipelines.domain.read_organization_hosted_license",
+                new_callable=AsyncMock, return_value=quota):
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["externally_active"], 1)
+            self.assertEqual(facts.stages["linux-x64"], ("blocked", "azure_hosted_pool_busy"))
+            adapter.jobs = [owned]
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["externally_active"], 0)
+            self.assertEqual(facts.stages["linux-x64"], ("healthy", None))
+            self.assertEqual(facts.stages["windows-x64"][0], "blocked")
+            quota["purchasedHostedLicenseCount"] = 1
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.stages["linux-x64"], ("blocked", "azure_free_only_unconfirmed"))
+
+    async def test_quota_read_rejects_non_microsoft_origin(self):
+        config = dict(default_config(), api_base="https://example.com", organization="curioforge",
+                      project="runner", api_token="test-token")
+        with patch("provider_azure_pipelines.domain.read_organization_hosted_license",
+                   new_callable=AsyncMock) as read:
+            supply = await self.provider.fetch_azure_supply(config, {})
+        self.assertEqual(supply.quota["status"], "unknown")
+        read.assert_not_awaited()
+
+    def test_incomplete_hosted_license_is_not_authoritative(self):
+        with self.assertRaises(ValueError):
+            build_organization_quota({"hostedAgentMinutesUsedCount": 225}, default_config(), {})
 
 
 if __name__ == "__main__":
