@@ -73,3 +73,17 @@ ARM64 测试分支没有现成工作区；确认开发 CPU 总额度等于免费
 - 换用 python:3.12-trixie 后，固定校验和的 Linux x64 公共 host ZIP 和 Runner 二进制通过校验；公共 host_runtime 注册、supervisor prepare、spawn、inspect 均执行，最终见证为 exited。Gitea run #304 / job #520 由唯一标签的一次性 runner #388 领单并成功；作业验证了统一环境标识和 Node、npm、jq、pip 继承，日志包含预期合成标记。NPC 成功终止；删除测试仓之前，Gitea runner #388 已返回 404，无需人工删 Runner。
 - 成功样本从提交到观察到 NPC 成功约 34.4 秒，CNB 记录流水线 33.387 秒；Prepare 14.664 秒，执行阶段 18.204 秒。与 Workspace 29.1 秒到环境就绪不是同口径。计量开发池 +248 核秒，构建池 +0，AI Credits +0，未见冻结残留；本轮诊断合计 +752 开发核秒。
 - Linux x64 已证实 NPC 能替代 Workspace 承载一单实际 Gitea 作业。未验 RunnerMeld/Cluster 自动调度、启动后优雅撤销、故障恢复、其他规格和长任务，未切换默认通路。Gitea 临时仓均已删除，CNB 临时仓的流水线全部终止；根组织规则拒绝通过 OpenAPI 删除该私有测试仓（HTTP 412）。
+
+### 普通 BuildStart 承载 Linux x64 Runner 的启动实测
+
+使用同一 CNB 私有测试仓、python:3.12-trixie 镜像、已校验的公共 host ZIP 和原生 act_runner 0.2.13。通过普通 BuildStart 的内联配置触发 api_trigger_runnermeld，不走 NPC、Workspace 或集群自动调度。先在隔离 Gitea 测试仓排好相同的轻量任务，任务验证统一环境和 Node、npm、jq、pip。
+
+| CNB 节点 | API 接收 | 构建脚本开始 | Runner 注册与 supervisor 准备完成 | Gitea 开始执行 | 确认构建终止 | 免费构建用量 |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 核 / 16 GiB | 0.17 s | 15.89 s | 21.52 s | 约 33.85 s | 37.31 s | 192 核秒 |
+| 2 核 / 4 GiB，样本 1 | 0.19 s | 4.12 s | 9.80 s | 约 22.17 s | 24.91 s | 44 核秒 |
+| 2 核 / 4 GiB，样本 2 | 0.17 s | 4.86 s | 10.78 s | 约 23.69 s | 28.03 s | 48 核秒 |
+
+计时均自 API 提交起；开始执行来自 Gitea 秒级时间戳，终止为客户端首次观察到成功。三次分别完成 Gitea run #305/#306/#307（job #521/#522/#523），公共 supervisor 确认进程退出，且 Runner #389/#390/#391 在删除测试仓前都已返回 404。Gitea 临时仓全部删除，CNB 三个流水线均终止，无冻结残留；合计构建 +284 核秒，开发与 AI +0。未改 8796 或默认调度。
+
+8 核普通构建本次不比之前的 8 核 NPC 样本（34.4 s 确认终止）快。2 核两次复现约 22–24 s 领单；从脚本开始到 supervisor 准备完成三次都是约 6 s，8 核与 2 核样本的差距主要发生在构建脚本开始前，未测镜像缓存与节点分配，不能断言核数决定启动速度。轻量 Linux x64 适合用普通构建作为独立免费池；未验证重载编译、ARM64 或 Cluster 自动调度。
