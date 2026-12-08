@@ -11,9 +11,9 @@
 | AZ05 签名事件闭环 | [Gitea #1093](https://atelier.hurcaguari.top/CurioForge/runnermeld-pr7-azure-acceptance/actions/runs/1093) → Cluster → Build 75 → Runner 7 / Job 1938，原生退出并释放 | 已通过本次 Linux x64 范围 |
 | AZ06 一次性身份 | #1093 / Runner 7 / Build 75 与 [#1094](https://atelier.hurcaguari.top/CurioForge/runnermeld-pr7-azure-acceptance/actions/runs/1094) / Runner 8 / Build 76 依次执行，各自只领一单、各自释放与清理；没有复用 | 已通过本次 Linux x64 范围 |
 | AZ07 优雅停止 | Build 78 / Runner 9 在线且空闲，公共 stop 写入第 4 条 HMAC graceful，宿主签名回报同序号 exited；随后 Azure 终态、Provider 释放、Runner 9 返回 404 | 忙碌试验未通过：Build 79/Gitea 1095 试验提前撤销；Build 80 宿主已运行，但测试端超时，未取得签名 graceful 指令。不能用兜底平台取消或 75/76 的自然退出充当忙碌停机证据 |
-| AZ08 首单撤销 | 真实公共 Handler：授权前没有 Azure 提交；Azure Build 77 已受理且未获准注册时撤销，真实 Azure 终态，未发布 launch | 迟到注册身份已被创建的竞争窗口仍需另验 |
-| AZ09 回执丢失、重启 | 对 Build 77 执行真实取消，测试端丢弃 Azure 已返回的 `Cancelling`，同一个 release ID 在终态前一直占用，直到官方 SDK 查询 Build 77 为 `Completed/Canceled` 才释放，未重提 Build | start/受理回执丢失、原 ID 恢复和重启场景不宣称通过 |
-| AZ10 权威释放、身份清理 | 75/76 有原生退出、平台完成回收、Provider `released`、Gitea 原身份 404。77 属于真实取消分支，Azure 终态后 Provider 释放，且签名指令和事实两端都为空，`cleanup=none` | 74 的 Azure 计算已终态，但残留 `cleanup=pending`；不能混报为已清理。其他超时场景未验 |
+| AZ08 首单撤销 | 真实公共 Handler：授权前没有 Azure 提交；Azure Build 77 已受理且未获准注册时撤销，真实 Azure 终态，未发布 launch | Build 81 真实注册 Runner 12 后，在 prepare 前撤销；最后指令仍为 register，无 launch，计算释放、身份 404 |
+| AZ09 回执丢失、重启 | 对 Build 77 执行真实取消，测试端丢弃 Azure 已返回的 `Cancelling`，同一个 release ID 在终态前一直占用，直到官方 SDK 查询 Build 77 为 `Completed/Canceled` 才释放，未重提 Build | Build 81 还丢弃实际 register 属性写入回执，原绑定 Build 的签名注册事实仍可确认；不是 Run 提交成功回执。Run 受理回执丢失、原 ID 自动恢复和真机重启未通过 |
+| AZ10 权威释放、身份清理 | 75/76 有原生退出、平台完成回收、Provider `released`、Gitea 原身份 404。77 属于真实取消分支，Azure 终态后 Provider 释放，且签名指令和事实两端都为空，`cleanup=none` | 81 的已注册未启动身份由公共流程清理。79/80 是试验兜底取消且 Azure 已终态，Runner 10/11 已确认 404（11 在精确核对归属与离线后由测试人工清理）。74 的计算已终态，但旧账本为 `cleanup=pending`，不算自动清理通过 |
 | AZ11 不回归 | Python 74 通过、1 项既有跳过；Node Bridge 解析测试通过；Cluster Rust 20 通过；真实 Kernel 长账本完整读取 520 条并拒绝错标身份。相对改造基线未改 Cluster、Local、公共生命周期、Kernel 或其他厂商 | 标准 Windows T23 在本机两次超时；放宽测试等待后能分配四个 Local 资源，但未观察到三个任务同时开始，仍未通过 |
 | AZ12 支持边界 | 固定宿主提交及公共制品，当前只记录 Azure Linux x64 | 不宣称其他规格已验证 |
 
