@@ -88,6 +88,9 @@ class AzurePipelinesClient:
     async def organization_hosted_license(self) -> dict[str, Any]:
         return await self._call("organizationHostedLicense")
 
+    async def hosted_pool_occupancy(self, project: str) -> dict[str, Any]:
+        return await self._call("hostedPoolOccupancy", project=project)
+
     async def list_pipelines(self, project: str) -> list[dict[str, Any]]:
         return await self._call("listPipelines", project=project)
 

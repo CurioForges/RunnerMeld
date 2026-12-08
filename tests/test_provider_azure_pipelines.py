@@ -298,6 +298,45 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sdk.store["global"]["data"]["project"], "runner")
         self.assertEqual(self.sdk.store["res:legacy"]["data"]["state"], "ready")
 
+    async def test_azure_single_free_slot_counts_only_external_unfinished_jobs(self):
+        from provider_azure_pipelines.state import default_specs
+        await self.configure()
+        self.provider._azure_adapter.revision = "a" * 40
+        cfg = dict(default_config(), organization="curioforge", project="runner", pipeline_id="7",
+                   api_token="test-token", default_branch="dot/azure-host-probe")
+        specs = default_specs()
+        specs["linux-x64"]["vm_image"] = "ubuntu-24.04"
+        quota = {"hostedAgentMinutesFreeCount": 1800, "hostedAgentMinutesUsedCount": 225,
+                 "freeHostedLicenseCount": 1, "purchasedHostedLicenseCount": 0,
+                 "hostedLicensesArePremium": False, "failedToReachAllProviders": False}
+        owned = {"id": 101, "poolId": 9, "projectId": "project-id",
+                 "planType": "Build", "pipelineId": 7, "buildId": 81}
+        foreign = {**owned, "id": 102, "projectId": "other-project"}
+        self.sdk.store["res:managed"] = {"record_id": "res:managed", "category": "resource", "data": {
+            "resource_id": "managed", "spec_id": "linux-x64", "state": "starting",
+            "azure_run": {"id": 81, "scope": ["https://dev.azure.com", "curioforge", "runner", "7"],
+                          "submit": "accepted"},
+        }}
+        class Occupancy:
+            jobs = [owned, foreign]
+            async def hosted_pool_occupancy(self, project):
+                return {"projectId": "project-id", "requests": self.jobs}
+        adapter = Occupancy()
+        with patch.object(self.provider, "_client_factory", return_value=adapter), patch(
+                "provider_azure_pipelines.domain.read_organization_hosted_license",
+                new_callable=AsyncMock, return_value=quota):
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["externally_active"], 1)
+            self.assertEqual(facts.stages["linux-x64"], ("blocked", "azure_hosted_pool_busy"))
+            adapter.jobs = [owned]
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["externally_active"], 0)
+            self.assertEqual(facts.stages["linux-x64"], ("healthy", None))
+            self.assertEqual(facts.stages["windows-x64"][0], "blocked")
+            quota["purchasedHostedLicenseCount"] = 1
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.stages["linux-x64"], ("blocked", "azure_free_only_unconfirmed"))
+
     async def test_quota_read_rejects_non_microsoft_origin(self):
         config = dict(default_config(), api_base="https://example.com", organization="curioforge",
                       project="runner", api_token="test-token")

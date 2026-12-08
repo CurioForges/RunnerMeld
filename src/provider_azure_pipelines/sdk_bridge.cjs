@@ -70,6 +70,61 @@ async function dispatch(req) {
             value = await task.getTaskHubLicenseDetails("build", false, true);
             break;
         }
+        case "hostedPoolOccupancy": {
+            const core = await connection.getCoreApi(orgUrl);
+            const project = await core.getProject(args.project);
+            if (typeof project?.id !== "string" || project.visibility !== 0) {
+                // The hosted test uses a private project; public slots have different limits.
+                throw new Error("Azure private project was not confirmed");
+            }
+            const task = await connection.getTaskAgentApi(orgUrl);
+            const pools = await task.getAgentPools();
+            const hosted = pools?.filter((pool) => pool.isHosted === true);
+            if (!hosted?.length || hosted.length > 30
+                    || hosted.some((pool) => !Number.isSafeInteger(pool.id))) {
+                throw new Error("Azure hosted pool list is unavailable");
+            }
+            const continuations = new Map();
+            const get = task.rest.get.bind(task.rest);
+            task.rest.get = async (url, ...input) => {
+                const response = await get(url, ...input);
+                const id = /[\/]pools[\/](\d+)[\/]jobrequests$/i.exec(new URL(url).pathname)?.[1];
+                if (!id) throw new Error("Unexpected Azure job request route");
+                continuations.set(Number(id), response?.headers?.["x-ms-continuationtoken"] ?? null);
+                return response;
+            };
+            async function readPool(pool) {
+                const rows = [], seen = new Set();
+                let continuation;
+                for (let pageCount = 0; pageCount < 20; pageCount++) {
+                    continuations.delete(pool.id);
+                    const page = await task.getAgentRequests(pool.id, 100, continuation);
+                    if (!Array.isArray(page) || !continuations.has(pool.id))
+                        throw new Error("Invalid Azure hosted pool page");
+                    if (!page.length) return rows; // Azure still supplies a marker on an empty page.
+                    rows.push(...page);
+                    const next = continuations.get(pool.id);
+                    if (!next) {
+                        if (page.length >= 100) throw new Error("Azure hosted pool truncated");
+                        return rows;
+                    }
+                    if (typeof next !== "string" || seen.has(next))
+                        throw new Error("Azure hosted pool continuation repeated");
+                    seen.add(next);
+                    continuation = next;
+                }
+                throw new Error("Azure hosted pool observation is incomplete");
+            }
+            const pages = await Promise.all(hosted.map(readPool));
+            const requests = pages.flat().filter((row) => !row?.finishTime).map((row) => {
+                if (!Number.isSafeInteger(row?.requestId) || !Number.isSafeInteger(row?.poolId))
+                    throw new Error("Azure hosted pool request identity is unavailable");
+                return {id: row.requestId, poolId: row.poolId, projectId: row.scopeId,
+                        buildId: row.owner?.id, pipelineId: row.definition?.id, planType: row.planType};
+            });
+            value = {projectId: project.id, requests};
+            break;
+        }
         case "listPipelines":
         case "runPipeline":
         case "getRun": {

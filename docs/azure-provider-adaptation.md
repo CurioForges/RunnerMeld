@@ -77,3 +77,9 @@
 
 - Azure DevOps 的额度、流水线、Build、Timeline、控制属性都经 `azure-devops-node-api@17.0.2`；Python 进程仅经本地 stdin/stdout 传参，不自行构造 HTTP 请求。PAT 与 Azure Job Bearer 不进入进程参数、日志或流水线打包。Gitea 注册及原生运行器仍由公共生命周期处理，不是 Azure DevOps API。
 - 控制端需要 Node.js 20+，部署时从仓库根执行 `npm ci --prefix src/provider_azure_pipelines --omit=dev --ignore-scripts`。安装为 Python wheel 时，对已安装的 `provider_azure_pipelines` 目录执行同样的 `npm ci`。Linux 宿主的配套探针提交 [e7c8565](https://github.com/CurioForges/runner/commit/e7c856556f0979ac0c7ca80e65979c17feb0b7a9) 在启动 `host_job` 前安装同一锁定依赖。两端必须随这次变更一起切换。
+
+### Linux x64 首次验收门槛
+
+- 仅对已装配并锁定宿主提交、使用探针分支及 `ubuntu-24.04` 的 Linux x64 发布能力。组织需有免费托管槽、无购买槽/高级许可，剩余分钟高于保护水位且足够覆盖短任务。其他规格仍封闭。
+- 官方 TaskAgent SDK 枚举组织的托管池及其分页作业请求，公开未结束请求对单槽的占用：非本域请求计为外部占用；仅按项目、流水线和已持久化的 Build ID 对本域进行去重。观察失败、不完整或遇外部占用时拒绝新分配；并发由公共共享池约束。
+- 实例级 Gitea Runner 会从所有匹配标签的任务中接单，不保证取某个 Job ID。不得在同标签存在未经许可的发布任务时启动测验 Runner；应使用无其他匹配任务的可达验收 Gitea，或等业务队列腾空后使用现有短任务。Azure 额度可用不改变这条验收前提。
