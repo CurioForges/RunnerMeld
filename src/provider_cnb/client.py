@@ -1,20 +1,32 @@
-"""Async HTTP client for CNB Open API (https://api.cnb.cool).
-
-Implements the exact Swagger endpoints for Cloud-Native Dev workspaces and
-organization monthly quota/usage queries with the shared Atelier provider HTTP package.
-"""
+"""Async boundary around the official Python CNB SDK."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import urllib.parse
 from typing import Any
 
-from atelier_provider_http import HttpRequestError, request_json
+from cnb import CNBClient
+from cnb.exceptions import CNBAPIError
+from cnb.models import dto
 
 
-class CnbApiError(HttpRequestError):
-    """Error raised when CNB Open API returns a non-2xx status or network error."""
+class CnbApiError(Exception):
+    """Sanitized status and retry semantics; never expose provider response bodies."""
+
+    def __init__(self, message, *, status_code=None, retryable=False, outcome_unknown=False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+        self.outcome_unknown = outcome_unknown
+
+
+def _reject_redirect(response, *args, **kwargs):
+    # Do not follow a provider redirect: a 307/308 could replay a mutating call.
+    if 300 <= response.status_code < 400:
+        raise CNBAPIError(status_code=response.status_code)
+    return response
 
 
 def parse_ssh_command(ssh_cmd: str, remote_ssh: str = "", workspace_dir: str = "/workspace") -> dict[str, Any]:
@@ -54,108 +66,77 @@ def parse_ssh_command(ssh_cmd: str, remote_ssh: str = "", workspace_dir: str = "
     }
 
 
-class CnbClient:
-    """Thin async wrapper around CNB Open API endpoints."""
 
-    def __init__(self, api_base: str, api_token: str, timeout: float = 15.0) -> None:
+class CnbClient:
+    """Keep the existing domain-facing interface; SDK services own the wire format."""
+
+    def __init__(self, api_base: str, api_token: str, timeout: int = 15) -> None:
         self.api_base = api_base.rstrip("/")
         self.api_token = api_token
         self.timeout = timeout
 
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: dict[str, Any] | None = None,
-        body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        url = f"{self.api_base}{path}"
-        if params:
-            qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None and v != ""})
-            if qs:
-                url = f"{url}?{qs}"
+    def _invoke(self, service, method, args, kwargs):
+        sdk = CNBClient(base_url=self.api_base, api_key=self.api_token, timeout=self.timeout, max_retries=0)
+        with sdk.session:
+            sdk.session.hooks["response"].append(_reject_redirect)
+            model = getattr(getattr(sdk.cnb, service), method)(*args, **kwargs)
+            if model is None:
+                raise CNBAPIError()
+            return model.model_dump(by_alias=True, exclude_none=True)
 
-        headers = {
-            "Authorization": f"Bearer {self.api_token}",
-            "Accept": "application/vnd.cnb.api+json, application/json",
-            "User-Agent": "RunnerMeld-ProviderCNB/0.1",
-        }
-        result = await request_json(
-            method, url, headers=headers, body=body, timeout=self.timeout,
-            operation=f"CNB API {method} {path}", error_type=CnbApiError,
-        )
-        return result if isinstance(result, dict) else {"items": result}
+    async def _call(self, service, method, *args, write=False, **kwargs):
+        # Retry reads once on transport/server failure; never replay a cloud mutation.
+        for attempt in range(1 if write else 2):
+            try:
+                return await asyncio.to_thread(self._invoke, service, method, args, kwargs)
+            except CNBAPIError as exc:
+                code = exc.status_code
+                retryable = code is None or code in (408, 429) or code >= 500
+                unknown = write and (code is None or code == 408 or 300 <= code < 400 or code >= 500)
+                message = f"CNB {service}.{method}: HTTP {code}" if code else f"CNB {service}.{method}: no valid response"
+                if code == 422 and method == "stop_build" and "STOP_FAIL_WRONG_STATUS" in (exc.errmsg or ""):
+                    message += " (STOP_FAIL_WRONG_STATUS)"
+                if write or attempt or not retryable:
+                    raise CnbApiError(message, status_code=code, retryable=retryable, outcome_unknown=unknown) from None
+                await asyncio.sleep(0.5)
+
+    @staticmethod
+    def _slug(value):
+        return "/".join(urllib.parse.quote(part, safe="") for part in value.strip("/").split("/"))
 
     async def get_charge_quota(self, org_slug: str) -> dict[str, Any]:
-        slug = org_slug.strip("/")
-        return await self._request("GET", f"/{slug}/-/charge/quota")
+        return await self._call("charge", "get_quota", self._slug(org_slug))
 
     async def get_charge_volume(self, org_slug: str, month: str | None = None) -> dict[str, Any]:
-        slug = org_slug.strip("/")
-        return await self._request("GET", f"/{slug}/-/charge/volume", params={"month": month})
+        return await self._call("charge", "get_volume", self._slug(org_slug), month=month)
 
-    async def list_workspaces(
-        self,
-        *,
-        slug: str | None = None,
-        status: str | None = None,
-        page_size: int = 100,
-    ) -> list[dict[str, Any]]:
-        resp = await self._request(
-            "GET",
-            "/workspace/list",
-            params={"slug": slug, "status": status, "page": 1, "page_size": page_size},
-        )
-        items = resp.get("list")
-        return items if isinstance(items, list) else []
+    async def list_workspaces(self, *, slug=None, status=None, page_size=100) -> list[dict[str, Any]]:
+        resp = await self._call("workspace", "list_workspaces", slug=slug, status=status, page=1, page_size=page_size)
+        return resp.get("list") or []
 
     async def start_workspace(self, repo_slug: str, branch: str = "main") -> dict[str, Any]:
-        repo = repo_slug.strip("/")
-        return await self._request(
-            "POST",
-            f"/{repo}/-/workspace/start",
-            body={"branch": branch, "ref": f"refs/heads/{branch}"},
-        )
+        return await self._call("workspace", "start_workspace", self._slug(repo_slug),
+                                dto.StartWorkspaceReq(branch=branch, ref=f"refs/heads/{branch}"), write=True)
 
     async def get_workspace_detail(self, repo_slug: str, sn: str) -> dict[str, Any]:
-        repo = repo_slug.strip("/")
-        return await self._request("GET", f"/{repo}/-/workspace/detail/{urllib.parse.quote(sn, safe='')}")
+        return await self._call("workspace", "get_workspace_detail", self._slug(repo_slug),
+                                urllib.parse.quote(sn, safe=""))
 
     async def stop_workspace(self, sn: str) -> dict[str, Any]:
-        return await self._request("POST", "/workspace/stop", body={"sn": sn})
+        return await self._call("workspace", "workspace_stop", dto.WorkspaceStopReq(sn=sn), write=True)
 
     async def delete_workspace(self, sn: str) -> dict[str, Any]:
-        return await self._request("POST", "/workspace/delete", body={"sn": sn})
+        return await self._call("workspace", "delete_workspace", dto.WorkspaceDeleteReq(sn=sn), write=True)
 
-    async def start_build(
-        self,
-        repo_slug: str,
-        *,
-        branch: str = "main",
-        event: str = "api_trigger_runnermeld",
-        title: str = "Ephemeral compute",
-        config_yaml: str = "",
-        env: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        repo = repo_slug.strip("/")
-        body: dict[str, Any] = {
-            "branch": branch,
-            "event": event,
-            "title": title,
-            "sync": "false",
-        }
-        if config_yaml:
-            body["config"] = config_yaml
-        if env:
-            body["env"] = {str(k): str(v) for k, v in env.items()}
-        return await self._request("POST", f"/{repo}/-/build/start", body=body)
+    async def start_build(self, repo_slug: str, *, branch="main", event="api_trigger_runnermeld",
+                          title="Ephemeral compute", config_yaml="", env=None) -> dict[str, Any]:
+        body = dto.StartBuildReq(branch=branch, event=event, title=title, sync="false",
+                                 config=config_yaml or None,
+                                 env={str(k): str(v) for k, v in env.items()} if env else None)
+        return await self._call("build", "start_build", self._slug(repo_slug), body, write=True)
 
     async def get_build_status(self, repo_slug: str, sn: str) -> dict[str, Any]:
-        """Query CNB cloud-native build status (`GET /{repo}/-/build/status/{sn}`)."""
-        repo = repo_slug.strip("/")
-        return await self._request("GET", f"/{repo}/-/build/status/{sn}")
+        return await self._call("build", "get_build_status", self._slug(repo_slug), urllib.parse.quote(sn, safe=""))
 
     async def stop_build(self, repo_slug: str, sn: str) -> dict[str, Any]:
-        repo = repo_slug.strip("/")
-        return await self._request("POST", f"/{repo}/-/build/stop/{urllib.parse.quote(sn, safe='')}")
+        return await self._call("build", "stop_build", self._slug(repo_slug), urllib.parse.quote(sn, safe=""), write=True)

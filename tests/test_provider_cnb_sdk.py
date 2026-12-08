@@ -1,0 +1,68 @@
+"""Exercise official CNB SDK DTOs and HTTP behavior without a live cloud mutation."""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from provider_cnb.client import CnbApiError, CnbClient
+
+
+def response(payload, status=200, **headers):
+    result = requests.Response()
+    result.status_code = status
+    result.headers.update(headers)
+    result.encoding = "utf-8"
+    result._content = json.dumps(payload).encode()
+    return result
+
+
+class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = CnbClient("https://cnb.example.invalid", "fixture-token")
+
+    async def test_read_retries_without_replaying_an_uncertain_write(self):
+        fault = requests.exceptions.ConnectionError("fixture-token")
+        quota = response({"dev_in_sec": {"free": 100, "total": 200}})
+        with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=[fault, quota, fault]) as send:
+            with patch("provider_cnb.client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                self.assertEqual(await self.client.get_charge_quota("org"), {"dev_in_sec": {"free": 100, "total": 200}})
+                with self.assertRaises(CnbApiError) as context:
+                    await self.client.start_workspace("org/project/runner", "test")
+        self.assertTrue(context.exception.outcome_unknown)
+        self.assertNotIn("fixture-token", str(context.exception))
+        sleep.assert_awaited_once_with(0.5)
+        first, _, write = [c.args[0] for c in send.call_args_list]
+        self.assertEqual((first.method, first.path_url), ("GET", "/org/-/charge/quota"))
+        self.assertEqual((write.method, write.path_url), ("POST", "/org/project/runner/-/workspace/start"))
+        self.assertEqual(json.loads(write.body), {"branch": "test", "ref": "refs/heads/test"})
+        self.assertEqual(first.headers["Authorization"], "Bearer fixture-token")
+
+    async def test_workspace_aliases_and_build_payload_use_sdk_model(self):
+        workspace = response({"list": [{"sn": "test-sn", "status": "closed"}]})
+        built = response({"sn": "run-sn", "success": True})
+        with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=[workspace, built]) as send:
+            self.assertEqual(await self.client.list_workspaces(slug="org/repo"), [{"sn": "test-sn", "status": "closed"}])
+            self.assertEqual(await self.client.start_build("org/repo", config_yaml="test-yaml"), {"sn": "run-sn", "success": True})
+        body = json.loads(send.call_args.args[0].body)
+        self.assertEqual(body["config"], "test-yaml")
+        self.assertEqual(body["sync"], "false")
+
+    async def test_redirect_does_not_replay_write_and_rejection_omits_body(self):
+        redirect = response({}, 307, Location="https://different.example.invalid/")
+        rejected = response({"errmsg": "bad key fixture-token"}, 403)
+        with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=[redirect, rejected]) as send:
+            with self.assertRaises(CnbApiError) as ambiguous:
+                await self.client.delete_workspace("test-sn")
+            with self.assertRaises(CnbApiError) as denied:
+                await self.client.delete_workspace("test-sn")
+        self.assertTrue(ambiguous.exception.outcome_unknown)
+        self.assertFalse(denied.exception.outcome_unknown)
+        self.assertEqual(denied.exception.status_code, 403)
+        self.assertNotIn("fixture-token", str(denied.exception))
+        self.assertEqual(send.call_count, 2)

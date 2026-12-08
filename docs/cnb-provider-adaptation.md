@@ -27,3 +27,21 @@
 - [ ] 记录一条真实 Gitea Job、Runner ID 和 CNB 资源 ID 的闭环证据，确认资源已实际释放。
 - [ ] 关键失败用例可复现且不会重复申请、误停任务或遗留资源。
 - [ ] 现有 CNB 配置与旧资源收尾兼容；凭证不进入日志或制品。
+
+## 审查结论与复用边界
+
+| 从哪里取 | 怎么处理 |
+| --- | --- |
+| [CNB 官方 Python SDK](https://cnb.cool/cnb/sdk/python-cnb) | 固定 `python-cnb==1.29.15`，直接用 `charge`、`workspace`、`build` 三组服务。工作区的启动、详情、列表、停止、删除，以及构建的启动、状态、取消都有方法；不需要保留第二套手写 HTTP 路由或为 SDK 新增服务进程。SDK 同步调用放到线程，保持现有异步接口；读可重试，写不自动重放。 |
+| 原有 `client.py`、`state.py` | 保留对上层的调用签名、SSH 地址转换、配置字段与校验、真实组织额度字段映射。规格由实际仓库和厂商能力确定：配额字段能证明某一类资源的额度，不能证明分支、架构或并发。 |
+| Local / Provider base | 直接复用 `ProviderDomain`、`register_handlers`、`SupplyFacts`、`ManagedRunner`、`ProviderStore`、`host_runtime` 及统一 Runner 环境。CNB 装配只提供供应事实、精确资源定位、宿主命令和释放证据，不复制公共状态机。 |
+| 原有 `domain.py` | 保留 CNB 特有的工作区与构建 SN、事实读取/释放语义。旧 create 内直接申请资源、两套后台轮询、停止请求后直接宣告 stopped，不是公共生命周期应继承的实现。Azure 只参考其验收方式，不搬 Azure SDK 或邮箱协议。 |
+
+旧库的现有凭证已通过 SDK 真实读取：工作区和构建的 CPU 额度是两个独立桶，组织用量返回已使用与可选的冻结字段。实测的单条工作区记录为 closed，详情返回 404；这不证明 SSH 能登录。Git 分支列表使用当前 token 返回 403，但组织额度和工作区列表可读，不能把这几个权限混为一谈。
+
+三个实施重点：
+
+- 严格免费只认 `QuotaItem.free`，不能回退到包括付费额度的 `total`。工作区按 `dev_*`，普通构建按 `ci_*`；不能用工作区的余量替构建放行。
+- 旧构建提交把分支固定为 main。历史记录确有 `MIDDLEWARE_SHA … GetCommit: not found`，而失败记录未持久化 mode，不能把这些历史错误归给 Workspace。工作区 Start 的 SN 只在新建时返回；没有新 SN 的响应不证明资源归 RunnerMeld，不能接管或删除既有用户工作区。
+- 计算真实可用、原生 Runner 退出、CNB 计算资源已释放是三条不同事实。先核实专用工作区的身份和 [CNB 官方 SSH 指纹](https://docs.cnb.cool/zh/workspaces/fingerprint.html)，再复用公共宿主制品；不靠工作区启动 HTTP 200 或停止请求成功来代替端到端验收。
+
