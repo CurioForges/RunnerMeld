@@ -90,3 +90,17 @@
 ### P0/P1 进展：项目构建用量不是组织免费额度
 
 在现有流水线执行了 Azure Preview（未排队）；授权只读构建列表用于调查。实测列表有续页，且该凭证无法核实组织层可用的 Microsoft-hosted 并发与免费分钟。因此本阶段 Azure 域把旧 Build List 路径标为项目构建耗时样本（不等于计费作业分钟；是否完整未知），另报组织额度未知。旧固定 1,800 分钟仅保留为显式 estimated_allowed 策略的估算基准，在默认 strict_free 下不能放行。启动时丢弃无来源或过期的旧额度快照；更换目标或凭证也使旧样本失效；已有资源仍能查询和释放。没有新增组织额度数据源，没有修改基础包或其他域，也尚未完成 P0/P1 或真机验收。
+
+
+### P0 本地宿主探针
+
+新增 `tests/probe_azure_linux_host.py`。在 Linux x64 上用仓库现有构建入口生成格式 2 宿主 ZIP，将从可信制品发布信息独立取得的摘要作为参数。以下构建机命令中的校验值必须替换为该可信摘要，不能把云宿主从下载内容自行计算的值当校验依据：
+
+```bash
+python3 packages/provider-base/build_host.py /tmp/azure-host-artifacts --offline
+PYTHONPATH=src python3 tests/probe_azure_linux_host.py \
+  --archive /tmp/azure-host-artifacts/runnermeld-host-0.1.0-linux-x64.zip \
+  --sha256 '<可信制品 SHA-256>'
+```
+
+探针调用既有公共制品校验和 Linux 原生 supervisor，验证未启动的进程可被阻止；对自己启动的合成子进程，验证收到优雅停止后仍能做完短任务，并最终读到退出证据。探针不联网、不注册 Gitea Runner、不接管任何已有进程。Azure run/job ID（如有）仅用于报告关联，不是鉴权或证据来源。**本地通过只验证宿主侧机制**：仍需在 Azure 真机实测远端控制、真实 Runner 退出与计算槽归还；不能据此勾选 P0/P3 或打开云端可分配能力。
