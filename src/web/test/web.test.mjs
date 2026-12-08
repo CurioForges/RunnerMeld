@@ -519,3 +519,67 @@ test("resource cards show the confirmed task, link, runner, architecture and act
   vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {document,fixture,URL});
   assert.doesNotMatch(content.innerHTML, /javascript:alert/);
 });
+
+test("resource lifecycle uses the matching matrix allocation, and clocks yield to authoritative durations", () => {
+  const content = {innerHTML:""};
+  const liveNodes = [];
+  const document = {querySelector:()=>content, querySelectorAll:()=>liveNodes, addEventListener(){}};
+  const provider = {provider_id:"azure",online:true,specs:[{spec_id:"windows-x64",os:"windows",arch:"x64"}]};
+  const resource = {provider_id:"azure",resource_id:"r1",client_ref:"a1",spec_id:"windows-x64",
+    state:"creating",created_at:"2026-12-08T21:00:00Z"};
+  const current = {provider_id:"azure",runner_id:"managed",active_allocation_id:"a1",spec_id:"windows-x64",
+    os:"windows",arch:"x64",matrix_state:"creating"};
+  const misleading = {...current, runner_id:"other", active_allocation_id:"a2", matrix_state:"busy"};
+  const placeholder = {...current, runner_id:"slot", slot_only:true, matrix_state:"offline"};
+  const fixture = {providers:[provider],cluster:{online:true,runners:[current,misleading],
+    matrix_slots:[current,misleading,placeholder]},resources:[resource],resource_jobs:[]};
+  const now = Date.parse(resource.created_at) + 8000;
+  class BrowserDate extends Date { static now() { return now; } }
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const ctx = vm.createContext({document,fixture,URL,Date:BrowserDate});
+  vm.runInContext(script + "\n;overview = fixture;", ctx);
+  const render = () => {
+    vm.runInContext("renderObserve();", ctx);
+    return content.innerHTML.match(/<article class="resource-card">[\s\S]*?<\/article>/)[0];
+  };
+  let card = render();
+  assert.match(card, /st-creating" aria-current="step">创建中/);
+  assert.match(card, /st-busy[^>]*>执行中/);
+  assert.match(card, /已用时<\/dt><dd data-resource-started="\d+">8 秒/);
+  assert.match(card, /任务执行<\/dt><dd>—/);
+  const clock = {dataset:{resourceStarted:String(now - 8000)},textContent:""};
+  liveNodes.push(clock);
+  vm.runInContext("updateResourceClocks(Date.now() + 2000)", ctx);
+  assert.equal(clock.textContent, "10 秒");
+
+  current.matrix_state = "busy";
+  resource.state = "ready";
+  const job = {provider_id:"azure",resource_id:"r1",job_id:510,name:"smoke",status:"in_progress",started_at_ms:now - 3000};
+  fixture.resource_jobs.push(job);
+  card = render();
+  assert.match(card, /st-busy" aria-current="step">执行中/);
+  assert.match(card, /任务执行<\/dt><dd data-resource-started="\d+">3 秒/);
+  current.matrix_state = "releasing";
+  job.status = "completed";
+  job.duration_ms = 4000;
+  card = render();
+  assert.match(card, /st-releasing" aria-current="step">回收中/);
+  assert.match(card, /任务执行<\/dt><dd>4 秒/);
+  assert.equal((card.match(/data-resource-started/g) || []).length, 1);
+
+  resource.state = "released";
+  card = render();
+  assert.match(card, /st-released" aria-current="step">已释放/);
+  assert.doesNotMatch(card, /data-resource-started/);
+  assert.match(card, /云占用<\/dt><dd>待确认/);
+  resource.compute_usage = {duration_ms:102644};
+  card = render();
+  assert.match(card, /云占用<\/dt><dd>1 分 42 秒/);
+  assert.match(card, /任务执行<\/dt><dd>4 秒/);
+  assert.doesNotMatch(card, /data-resource-started/);
+
+  resource.state = "ready";
+  resource.client_ref = "not-owned";
+  delete resource.compute_usage;
+  assert.match(render(), /st-unknown" aria-current="step">未知/);
+});

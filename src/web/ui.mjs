@@ -197,6 +197,15 @@ tbody tr:hover{background:#F6F3EB}
 .resource-card-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .resource-card-title{font-size:13px;font-weight:650;line-height:18px;overflow-wrap:anywhere;min-width:0}
 .resource-card-title a{color:inherit;text-decoration:underline;text-underline-offset:3px}
+.resource-lifecycle{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);flex:0 0 clamp(164px,46%,202px);overflow:hidden;min-width:0;border-radius:999px;border:1px solid var(--border);background:var(--warm)}
+.resource-phase{display:flex;align-items:center;justify-content:center;padding:1px 2px;font-size:10px;line-height:15px;white-space:nowrap;font-weight:650}
+.resource-phase+.resource-phase{border-left:1px solid var(--paper)}
+.resource-phase:not([aria-current]){opacity:.58}
+.resource-phase[aria-current]{box-shadow:inset 0 -2px currentColor}
+.resource-phase.st-released{background:#E9ECE9;color:#414F48}
+.resource-phase.st-unknown{background:#F1EBDF;color:#5B6068}
+.resource-phase.st-failed{background:#F7E3DE;color:#7D2F1E}
+.resource-card-times dd{font-variant-numeric:tabular-nums}
 .resource-card-facts{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,.95fr) minmax(0,1.2fr);gap:4px 8px;margin:4px 0 0;font-size:12px;line-height:16px}
 .resource-card-facts>div{display:flex;min-width:0;align-items:baseline;gap:5px}
 .resource-card-facts dt{white-space:nowrap}
@@ -654,11 +663,44 @@ function resourceJobUrl(value) {
   } catch { return null; }
 }
 
+// Placeholder slots describe capacity, not a particular resource.
+function resourcePhase(resource, runner) {
+  if (resource.state === "released") return "released";
+  if (runner && runner.spec_id === resource.spec_id) return normalizeMatrixState(runner);
+  if (["creating", "starting"].includes(resource.state)) return "creating";
+  if (["stopping", "stopped", "releasing"].includes(resource.state)) return "releasing";
+  return resource.state === "failed" ? "failed" : "unknown";
+}
+
+function resourceLifecycle(phase) {
+  const labels = { ...MATRIX_LABELS, released: "已释放", failed: "失败" };
+  const phases = ["creating", phase === "idle" ? "idle" : "busy", "releasing", "released"];
+  const segments = (phases.includes(phase) ? phases : [phase]).map((step) =>
+    \`<span class="resource-phase st-\${step}"\${step === phase ? ' aria-current="step"' : ''}>\${esc(labels[step])}</span>\`);
+  return \`<div class="resource-lifecycle" role="group" aria-label="当前状态：\${esc(labels[phase])}">\${segments.join("")}</div>\`;
+}
+
+function tickingDuration(start, now) {
+  return Number.isFinite(start) && start > 0 ? Math.max(0, now - start) : null;
+}
+
+function updateResourceClocks(now = Date.now()) {
+  document.querySelectorAll("[data-resource-started]").forEach((node) => {
+    node.textContent = resourceDuration(tickingDuration(Number(node.dataset.resourceStarted), now));
+  });
+}
+
 function resourceCards(resources, overview, providerMap, incomplete) {
   if (!resources.length) return '<div class="empty">' +
     (incomplete ? '暂时无法获取计算资源' : '暂无计算资源记录') + '</div>';
   const key = (row) => JSON.stringify([row.provider_id, row.resource_id]);
   const jobs = new Map((overview.resource_jobs || []).map((row) => [key(row), row]));
+  const allocationKey = (provider, allocation) => JSON.stringify([provider, allocation]);
+  const runners = new Map((overview.cluster?.online ?
+    (overview.cluster.matrix_slots ?? overview.cluster.runners ?? []) : [])
+    .filter((row) => !row.slot_only && row.active_allocation_id)
+    .map((row) => [allocationKey(row.provider_id, row.active_allocation_id), row]));
+  const now = Date.now();
   return resources.slice(0, 30).map((resource) => {
     const job = jobs.get(key(resource));
     const provider = providerMap.get(resource.provider_id);
@@ -669,19 +711,28 @@ function resourceCards(resources, overview, providerMap, incomplete) {
       overview.resource_jobs_status === "unavailable" ? "任务信息暂不可用" : "暂无已确认的任务");
     const href = resourceJobUrl(job?.url);
     const titleHtml = href ? \`<a href="\${esc(href)}" target="_blank" rel="noopener noreferrer">\${esc(title)}</a>\` : esc(title);
-    const [label, cls] = RES_LABELS[resource.state] || [resource.state || "unknown", "muted"];
-    const began = Number.isFinite(job?.started_at_ms) && job.started_at_ms > 0 ? job.started_at_ms : null;
-    const live = job?.status === "in_progress" && began !== null && ["ready", "starting"].includes(resource.state);
-    const time = resourceDuration(live ? Math.max(0, Date.now() - began) : job?.duration_ms);
+    const phase = resourcePhase(resource, runners.get(allocationKey(resource.provider_id, resource.client_ref)));
+    const terminal = ["released", "failed"].includes(resource.state);
+    const began = job?.started_at_ms;
+    const taskElapsed = tickingDuration(began, now);
+    const jobLive = job?.status === "in_progress" && !terminal && taskElapsed !== null;
+    const time = resourceDuration(jobLive ? taskElapsed : job?.duration_ms);
+    const providerDuration = resource.compute_usage?.duration_ms;
+    const hasProviderDuration = Number.isFinite(providerDuration) && providerDuration >= 0;
+    const createdAt = Date.parse(resource.created_at);
+    const creationElapsed = tickingDuration(createdAt, now);
+    const cardLive = !terminal && !hasProviderDuration && creationElapsed !== null;
+    const cloudTime = resource.state === "released" && !hasProviderDuration ? "待确认" :
+      resourceDuration(hasProviderDuration ? providerDuration : cardLive ? creationElapsed : null);
     const runner = job?.runner_id ? "#" + job.runner_id : job?.runner_name || "—";
     return \`<article class="resource-card">
-      <div class="resource-card-head"><div class="resource-card-title">\${titleHtml}</div>\${badge(label, cls)}</div>
+      <div class="resource-card-head"><div class="resource-card-title">\${titleHtml}</div>\${resourceLifecycle(phase)}</div>
       <dl class="resource-card-facts">
         <div><dt>运行器</dt><dd title="\${esc(job?.runner_name || runner)}">\${esc(runner)}</dd></div>
         <div><dt>架构</dt><dd title="\${esc(platform || resource.spec_id || "—")}">\${esc(platform || resource.spec_id || "—")}</dd></div>
         <div class="resource-card-times">
-          <div><dt title="云端资源占用时间，不含排队，也不代表费用">云占用</dt><dd>\${esc(resourceDuration(resource.compute_usage?.duration_ms))}</dd></div>
-          <div><dt>任务执行</dt><dd\${live ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
+          <div><dt title="\${cardLive ? '从资源创建开始计时，包含创建及回收等待，不等于云占用时间' : '云厂商记录的资源占用时间，不含排队，也不代表费用'}">\${cardLive ? "已用时" : "云占用"}</dt><dd\${cardLive ? ' data-resource-started="' + createdAt + '"' : ''}>\${esc(cloudTime)}</dd></div>
+          <div><dt>任务执行</dt><dd\${jobLive ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
         </div>
       </dl>
       <code class="resource-card-id">\${esc(provider?.display_name || "云厂商")} · \${esc(resource.spec_id || "规格待确认")}</code>
@@ -1287,11 +1338,7 @@ updateTopbar();
 loadOverview().catch((err) => {
   $("#content").innerHTML = \`<div class="card empty">暂时无法加载：\${esc(err.message)}</div>\`;
 });
-setInterval(() => {
-  document.querySelectorAll("[data-resource-started]").forEach((node) => {
-    node.textContent = resourceDuration(Math.max(0, Date.now() - Number(node.dataset.resourceStarted)));
-  });
-}, 1000);
+setInterval(updateResourceClocks, 1000);
 </script>
 </body>
 </html>
