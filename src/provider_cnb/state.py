@@ -113,8 +113,8 @@ def sync_specs_from_cnb_quota(
 
     Returns a list of spec_ids removed because their free quota is unavailable (0).
     """
-    cpu_free = _sec_to_hours(quota_resp.get("dev_in_sec"))
-    gpu_free = _sec_to_hours(quota_resp.get("dev_gpu_in_sec"))
+    cpu_free = _sec_to_hours(free_core_seconds(quota_resp.get("dev_in_sec")))
+    gpu_free = _sec_to_hours(free_core_seconds(quota_resp.get("dev_gpu_in_sec")))
     removed: list[str] = []
 
     if cpu_free > 0:
@@ -200,10 +200,24 @@ def is_configured(cfg: dict[str, Any]) -> bool:
     )
 
 
+def free_core_seconds(item: Any) -> int | None:
+    """Swagger QuotaItem.total includes paid and preferential allowance."""
+    value = item.get("free") if isinstance(item, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def remaining_free_core_seconds(quota: dict, volume: dict, metric: str) -> int | None:
+    free = free_core_seconds(quota.get(metric))
+    used = volume.get(metric)
+    frozen = volume.get("freeze_" + metric)
+    if frozen is None:
+        frozen = 0  # CNB omits the optional field when no volume is frozen.
+    if free is None or type(used) is not int or used < 0 or type(frozen) is not int or frozen < 0:
+        return None
+    return max(0, free - used - frozen)
+
+
 def _sec_to_hours(val: Any) -> float:
-    if isinstance(val, dict):
-        # CNB dto.QuotaItem returns {"free": <sec>, "total": <sec>}
-        val = val.get("free") if val.get("free") is not None else val.get("total", 0)
     try:
         return round(max(0.0, float(val or 0)) / 3600.0, 2)
     except (TypeError, ValueError):
@@ -234,12 +248,13 @@ def build_quota_from_cnb(
         == "dev_gpu_core_hours"
     )
 
-    cpu_limit = _sec_to_hours(quota_resp.get("dev_in_sec"))
+    cpu_limit = _sec_to_hours(free_core_seconds(quota_resp.get("dev_in_sec")))
+    cpu_remaining = remaining_free_core_seconds(quota_resp, volume_resp, "dev_in_sec")
     cpu_used = round(
         _sec_to_hours(volume_resp.get("dev_in_sec")) + _sec_to_hours(volume_resp.get("freeze_dev_in_sec")),
         2,
     )
-    if cpu_limit > 0 or cpu_used > 0:
+    if cpu_remaining is not None:
         dimensions.append(
             {
                 "name": "dev_cpu_core_hours",
@@ -249,19 +264,20 @@ def build_quota_from_cnb(
                 "unit": "core_hour",
                 "limit": cpu_limit,
                 "used": cpu_used,
-                "remaining": round(max(0.0, cpu_limit - cpu_used), 2),
+                "remaining": _sec_to_hours(cpu_remaining),
                 "soft_limit_remaining": int(cfg.get("cpu_soft_remaining_hours", 40)),
                 "hard_limit_remaining": int(cfg.get("cpu_hard_remaining_hours", 10)),
                 "reset_at": reset_at,
             }
         )
 
-    gpu_limit = _sec_to_hours(quota_resp.get("dev_gpu_in_sec"))
+    gpu_limit = _sec_to_hours(free_core_seconds(quota_resp.get("dev_gpu_in_sec")))
+    gpu_remaining = remaining_free_core_seconds(quota_resp, volume_resp, "dev_gpu_in_sec")
     gpu_used = round(
         _sec_to_hours(volume_resp.get("dev_gpu_in_sec")) + _sec_to_hours(volume_resp.get("freeze_dev_gpu_in_sec")),
         2,
     )
-    if gpu_limit > 0 or gpu_used > 0:
+    if gpu_remaining is not None and (gpu_limit > 0 or gpu_used > 0):
         dimensions.append(
             {
                 "name": "dev_gpu_core_hours",
@@ -271,7 +287,7 @@ def build_quota_from_cnb(
                 "unit": "core_hour",
                 "limit": gpu_limit,
                 "used": gpu_used,
-                "remaining": round(max(0.0, gpu_limit - gpu_used), 2),
+                "remaining": _sec_to_hours(gpu_remaining),
                 "soft_limit_remaining": int(cfg.get("gpu_soft_remaining_hours", 40)),
                 "hard_limit_remaining": int(cfg.get("gpu_hard_remaining_hours", 10)),
                 "reset_at": reset_at,

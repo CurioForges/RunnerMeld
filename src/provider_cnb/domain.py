@@ -30,6 +30,7 @@ from .state import (
     is_configured,
     mask_secret_hint,
     recompute_spec_admission,
+    remaining_free_core_seconds,
     sync_specs_from_cnb_quota,
     utc_now,
     validate_config_update,
@@ -322,6 +323,11 @@ class CnbComputeProvider:
         if not op_id or not client_ref or not spec_id:
             _fail("invalid_request", "create_resource 必须提供 operation_id、client_ref 与 spec_id")
 
+        startup_script = str(data.get("startup_script") or "").strip()
+        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
+        is_build_mode = bool(startup_script)
+        mode = "build" if is_build_mode else "workspace"
+
         async with self.lock:
             cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
             if cached is not None:
@@ -346,7 +352,7 @@ class CnbComputeProvider:
                 _fail("disabled", f"厂商或规格 '{spec_id}' 已停用")
             if not is_configured(config):
                 _fail("disabled", "CNB 厂商尚未配置组织路径、宿主仓库或访问令牌")
-            if not spec.get("allocatable", False):
+            if not is_build_mode and not spec.get("allocatable", False):
                 reason = spec.get("allocatable_reason") or spec.get("supply_stage")
                 code = "quota_unavailable" if reason in ("quota_unavailable", "quota_dimension_missing") else "quota_exhausted"
                 _fail(code, f"规格 '{spec_id}' 当前不可分配: {reason}")
@@ -375,6 +381,7 @@ class CnbComputeProvider:
                 "client_ref": client_ref,
                 "provider_instance_ref": None,
                 "branch": branch,
+                "mode": mode,
                 "created_at": now,
                 "updated_at": now,
                 "last_error": None,
@@ -382,18 +389,31 @@ class CnbComputeProvider:
             resources[res_id] = resource
             await self._publish_locked(config, quota, specs, resources, changed_resources=[resource])
 
-        startup_script = str(data.get("startup_script") or "").strip()
-        raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
-        is_build_mode = bool(startup_script)
-
-        # Call CNB Open API outside lock
+        # Call the CNB SDK outside the lock.
         try:
             if is_build_mode:
+                # This legacy submission is a CI pipeline, not a dev workspace.
+                # Refuse any unrecognized/non-CPU specification instead of
+                # starting a different class of compute than the request.
+                if (spec.get("hardware") or {}).get("gpu") or spec_arch not in {"x64", "arm64"}:
+                    raise CnbApiError("CNB build does not match the requested compute spec")
+                try:
+                    quota_doc, usage_doc = await asyncio.gather(
+                        client.get_charge_quota(config["org_slug"]),
+                        client.get_charge_volume(config["org_slug"]),
+                    )
+                except CnbApiError as exc:
+                    # No mutation has been attempted yet; the outcome is known.
+                    raise CnbApiError("CNB build free quota unavailable", retryable=exc.retryable) from None
+                remaining = remaining_free_core_seconds(quota_doc, usage_doc, "ci_in_sec")
+                floor = max(300 * spec_cpus, 3600 * int(config["cpu_hard_remaining_hours"]))
+                if remaining is None or remaining <= floor:
+                    raise CnbApiError("CNB build free quota unavailable or insufficient")
                 cnb_tag = "cnb:arch:arm64:v8" if spec_arch == "arm64" else "cnb:arch:amd64"
                 event_name = "api_trigger_compute"
-                build_branch = "main"
+                build_branch = branch
                 inline_yaml = (
-                    f"{build_branch}:\n"
+                    "$:\n"
                     f"  {event_name}:\n"
                     f"    - runner:\n"
                     f"        tags: {cnb_tag}\n"
@@ -421,18 +441,25 @@ class CnbComputeProvider:
             else:
                 start_resp = await client.start_workspace(repo, branch=branch)
             sn = str(start_resp.get("sn") or "").strip()
+            if is_build_mode and start_resp.get("success") is False and not sn:
+                raise CnbApiError("CNB build submission rejected")
+            if not sn:
+                # A response without a newly issued SN cannot be used to take
+                # ownership of an existing workspace or assume nothing started.
+                raise CnbApiError("CNB returned no new resource SN", outcome_unknown=True)
         except CnbApiError as exc:
             async with self.lock:
                 config, specs, quota, resources = await self._load_state_locked()
                 if res_id in resources:
-                    resources[res_id]["state"] = "failed"
+                    resources[res_id]["state"] = "uncertain" if exc.outcome_unknown else "failed"
                     resources[res_id]["last_error"] = str(exc)
                     resources[res_id]["updated_at"] = utc_now()
                     await self._publish_locked(
                         config, quota, specs, resources, changed_resources=[resources[res_id]]
                     )
             await self._notify_changed("resource", f"res:{res_id}")
-            _fail("provider_error", str(exc), retryable=exc.retryable)
+            _fail("provider_error", str(exc), retryable=exc.retryable,
+                  details={"resource_id": res_id, "outcome_unknown": exc.outcome_unknown})
 
         initial_state = "ready" if is_build_mode else "creating"
         async with self.lock:
@@ -667,7 +694,7 @@ class CnbComputeProvider:
             if res.get("state") == "released":
                 return {"resource_id": res_id, "state": "released", "idempotent_hit": True}
             sn = res.get("provider_instance_ref")
-            if res.get("state") == "creating" and not sn:
+            if res.get("state") in {"creating", "uncertain"} and not sn:
                 _fail("resource_not_ready", "CNB 尚未返回资源 ID，暂无法释放", retryable=True)
             mode = res.get("mode", "workspace")
             repo = config["workspace_repo"]

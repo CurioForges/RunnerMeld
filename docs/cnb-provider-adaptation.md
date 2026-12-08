@@ -44,4 +44,3 @@
 - 严格免费只认 `QuotaItem.free`，不能回退到包括付费额度的 `total`。工作区按 `dev_*`，普通构建按 `ci_*`；不能用工作区的余量替构建放行。
 - 旧构建提交把分支固定为 main。历史记录确有 `MIDDLEWARE_SHA … GetCommit: not found`，而失败记录未持久化 mode，不能把这些历史错误归给 Workspace。工作区 Start 的 SN 只在新建时返回；没有新 SN 的响应不证明资源归 RunnerMeld，不能接管或删除既有用户工作区。
 - 计算真实可用、原生 Runner 退出、CNB 计算资源已释放是三条不同事实。先核实专用工作区的身份和 [CNB 官方 SSH 指纹](https://docs.cnb.cool/zh/workspaces/fingerprint.html)，再复用公共宿主制品；不靠工作区启动 HTTP 200 或停止请求成功来代替端到端验收。
-

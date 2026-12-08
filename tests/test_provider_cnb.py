@@ -209,6 +209,48 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.payload["error"]["code"], "invalid_request")
 
 
+    async def test_build_requires_its_own_free_allowance_and_keeps_its_branch(self):
+        await self.provider.set_config({
+            "operation_id": "op-config-buckets",
+            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+        })
+        req = {"operation_id": "op-build-bucket", "client_ref": "alloc-build-bucket",
+               "spec_id": "linux-arm64", "startup_script": "true"}
+
+        with patch.object(FakeCnbClient, "start_build", new=AsyncMock(), create=True) as start:
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.create_resource(req)
+            start.assert_not_awaited()
+
+        quota = {**self.clients[-1].quota_resp, "ci_in_sec": {"free": 576000, "total": 576000}}
+        usage = {**self.clients[-1].volume_resp, "ci_in_sec": 0}
+        req = {**req, "operation_id": "op-build-valid", "client_ref": "alloc-build-valid"}
+        with patch.object(FakeCnbClient, "get_charge_quota", new=AsyncMock(return_value=quota)), \
+             patch.object(FakeCnbClient, "get_charge_volume", new=AsyncMock(return_value=usage)), \
+             patch.object(FakeCnbClient, "start_build", new=AsyncMock(return_value={"sn": "build-1"}), create=True) as start:
+            created = await self.provider.create_resource(req)
+            self.assertEqual(start.await_args.kwargs["branch"], "arm64")
+            self.assertIn("cnb:arch:arm64:v8", start.await_args.kwargs["config_yaml"])
+        self.assertEqual(self.sdk.store[f"res:{created['resource_id']}"]["data"]["mode"], "build")
+
+    async def test_workspace_without_new_sn_is_not_adopted_or_confirmed_released(self):
+        await self.provider.set_config({
+            "operation_id": "op-config-workspace",
+            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+        })
+        req = {"operation_id": "op-no-sn", "client_ref": "alloc-no-sn", "spec_id": "linux-x64"}
+        with patch.object(FakeCnbClient, "start_workspace", new=AsyncMock(return_value={"url": "https://example.invalid"})) as start:
+            with self.assertRaises(DomainExecutionFailed) as err:
+                await self.provider.create_resource(req)
+            self.assertTrue(err.exception.payload["error"]["details"]["outcome_unknown"])
+            result = await self.provider.create_resource(req)
+            self.assertEqual(result["state"], "uncertain")
+            start.assert_awaited_once()
+        with patch.object(FakeCnbClient, "delete_workspace", new=AsyncMock()) as delete:
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.release_resource({"operation_id": "op-no-sn-release", "resource_id": result["resource_id"]})
+            delete.assert_not_awaited()
+
     async def test_release_build_already_ended_checks_authoritative_status(self):
         await self.provider.set_config({
             "operation_id": "op-cnb-build-config",

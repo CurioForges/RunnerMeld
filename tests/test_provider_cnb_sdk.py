@@ -66,3 +66,14 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied.exception.status_code, 403)
         self.assertNotIn("fixture-token", str(denied.exception))
         self.assertEqual(send.call_count, 2)
+
+
+class CnbQuotaTests(unittest.TestCase):
+    def test_paid_total_and_missing_usage_do_not_count_as_free(self):
+        from provider_cnb.state import remaining_free_core_seconds
+
+        usage = {"ci_in_sec": 100, "freeze_ci_in_sec": 20}
+        self.assertIsNone(remaining_free_core_seconds({"ci_in_sec": {"total": 10000}}, usage, "ci_in_sec"))
+        allowance = {"ci_in_sec": {"free": 250, "total": 10000}}
+        self.assertIsNone(remaining_free_core_seconds(allowance, {}, "ci_in_sec"))
+        self.assertEqual(remaining_free_core_seconds(allowance, usage, "ci_in_sec"), 130)
