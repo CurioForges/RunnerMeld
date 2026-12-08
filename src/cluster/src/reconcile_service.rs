@@ -108,30 +108,76 @@ fn pool_solver_input(
     }
 }
 
-/// Status-filtered lists are read separately. Reject visible pagination drift rather
-/// than mistaking the same job for both pending demand and an active assignment.
+/// Reject malformed lists separately from incomplete assignment evidence.
 fn validate_gitea_capacity_snapshot(
     queued: &[GiteaActionJob],
     running: &[GiteaActionJob],
     runners: &[GiteaRunner],
 ) -> Result<(), String> {
     let mut ids = HashSet::new();
-    let mut names = HashSet::new();
-    if runners.iter().any(|r| r.id == 0 || r.name.trim().is_empty() || !names.insert((r.name.as_str(), r.id)))
-        || names.iter().map(|(n, _)| *n).collect::<HashSet<_>>().len() != runners.len() {
-        return Err("empty or ambiguous runner identity".into());
+    if runners.iter().any(|r| r.id == 0 || !ids.insert(r.id)) {
+        return Err("empty or duplicate runner ID".into());
     }
+    ids.clear();
     if queued.iter().any(|j| j.id == 0 || j.status != "queued" || !ids.insert(j.id)) {
         return Err("queued jobs snapshot is inconsistent".into());
     }
-    if running.iter().any(|j| {
-        j.id == 0 || j.status != "in_progress" || !ids.insert(j.id)
-            || !j.runner_name.as_deref().is_some_and(|name| names.iter().any(|(n, rid)|
-                *n == name && j.runner_id.is_none_or(|id| id == *rid)))
-    }) {
-        return Err("in_progress jobs snapshot is inconsistent or missing a runner identity".into());
+    if running.iter().any(|j| j.id == 0 || j.status != "in_progress" || !ids.insert(j.id)) {
+        return Err("in_progress jobs snapshot is inconsistent".into());
     }
     Ok(())
+}
+
+/// Names are hints for protecting possible assignments, never proof of ownership or
+/// execution. A valid explicit ID does not depend on a globally unique name.
+struct GiteaAssignments<'a> {
+    by_id: HashMap<u64, &'a GiteaRunner>,
+    busy_ids: HashSet<u64>,
+    unresolved: Vec<(&'a GiteaActionJob, HashSet<u64>)>,
+}
+
+impl<'a> GiteaAssignments<'a> {
+    fn new(running: &'a [GiteaActionJob], runners: &'a [GiteaRunner]) -> Self {
+        let by_id: HashMap<_, _> = runners.iter().map(|r| (r.id, r)).collect();
+        let mut busy_ids = HashSet::new();
+        let mut unresolved = Vec::new();
+        for job in running {
+            let name = job.runner_name.as_deref().filter(|name| !name.trim().is_empty());
+            if let Some(id) = job.runner_id.filter(|id|
+                by_id.get(id).is_some_and(|r| name.is_none_or(|name| r.name == name)))
+            {
+                busy_ids.insert(id);
+                continue;
+            }
+            let candidates = runners.iter()
+                .filter(|r| Some(r.id) == job.runner_id || name == Some(r.name.as_str()))
+                .map(|r| r.id).collect();
+            unresolved.push((job, candidates));
+        }
+        Self { by_id, busy_ids, unresolved }
+    }
+
+    fn observed(&self, a: &crate::allocation::AllocationRecord, instance: &str) -> Option<&'a GiteaRunner> {
+        if a.gitea_url.as_deref() != Some(instance) {
+            return None;
+        }
+        self.by_id.get(&a.gitea_runner_id?).copied()
+            .filter(|r| a.gitea_runner_name.as_deref() == Some(r.name.as_str()))
+    }
+
+    fn busy(&self, runner: &GiteaRunner) -> bool {
+        runner.busy || self.busy_ids.contains(&runner.id)
+    }
+
+    fn protects(&self, runner_id: Option<u64>, labels: &[String]) -> bool {
+        self.unresolved.iter().any(|(job, candidates)| {
+            if candidates.is_empty() {
+                job.labels.is_empty() || crate::capacity_solver::matches_labels(labels, &job.labels)
+            } else {
+                runner_id.is_some_and(|id| candidates.contains(&id))
+            }
+        })
+    }
 }
 
 /// Strictly parses a provider's spec query response; rejects malformed/truncated payloads
@@ -370,7 +416,7 @@ impl ClusterService {
             let now = now_iso();
 
             let cfg_phase1 = self.load_config().await?;
-            let gitea_url = cfg_phase1.gitea_url.clone();
+            let gitea_url = crate::gitea_client::normalize_gitea_url(&cfg_phase1.gitea_url);
             let mut incomplete_actions = Vec::new();
 
             // Phase 3a (A01): Read authoritative Gitea snapshot & reconcile existing cloud allocations
@@ -469,15 +515,14 @@ impl ClusterService {
 
                 // A01: Solve global capacity targets when authoritative Gitea snapshot is available.
                 if let Some((queued_jobs, in_progress_jobs, gitea_runners)) = &gitea_authority {
-                    let assigned_names: HashSet<&str> = in_progress_jobs.iter().filter_map(|job| job.runner_name.as_deref()).collect();
-                    let gitea_by_name: HashMap<&str, &GiteaRunner> =
-                        gitea_runners.iter().map(|r| (r.name.as_str(), r)).collect();
-
-                    let known_identities: HashSet<_> = open_allocs.iter()
-                        .filter_map(|a| Some((a.gitea_runner_name.as_deref()?, a.gitea_runner_id?))).collect();
-                    online = gitea_runners.iter()
-                        .filter(|r| r.status == "online" && known_identities.contains(&(r.name.as_str(), r.id)))
-                        .count();
+                    let assignments = GiteaAssignments::new(in_progress_jobs, gitea_runners);
+                    if !assignments.unresolved.is_empty() {
+                        incomplete_actions.push("gitea_job_assignment_unknown".into());
+                    }
+                    online = open_allocs.iter()
+                        .filter_map(|a| assignments.observed(a, &gitea_url))
+                        .filter(|r| r.status == "online")
+                        .map(|r| r.id).collect::<HashSet<_>>().len();
 
                     let demand_jobs: Vec<QueuedJobDemand> = queued_jobs
                         .iter()
@@ -505,11 +550,10 @@ impl ClusterService {
                         let mut uncertain = 0usize;
 
                         for a in open_allocs.iter().filter(|a| a.provider_id == *pid && a.spec_id == *sid) {
-                            let name = a.gitea_runner_name.as_deref();
-                            let observed = name.and_then(|n| gitea_by_name.get(n).copied()).filter(|r| Some(r.id) == a.gitea_runner_id);
-                            let busy = observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str()));
+                            let observed = assignments.observed(a, &gitea_url);
                             match a.session_phase.as_str() {
-                                "executing" if busy => executing += 1,
+                                "executing" if observed.is_some_and(|r| assignments.busy(r)) => executing += 1,
+                                "executing" if assignments.protects(a.gitea_runner_id, &labels) => uncertain += 1,
                                 "requesting" => starting += 1,
                                 "executing" if observed.is_some_and(|r| r.ephemeral && r.status == "online" && !r.disabled) => idle += 1,
                                 "executing" => starting += 1,
@@ -590,9 +634,9 @@ impl ClusterService {
                         for a in open_allocs.iter().filter(|a| {
                             a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
                         }) {
-                            let observed = a.gitea_runner_name.as_deref()
-                                .and_then(|n| gitea_by_name.get(n).copied());
-                            if observed.is_some_and(|r| r.busy || assigned_names.contains(r.name.as_str())) {
+                            let observed = assignments.observed(a, &gitea_url);
+                            if observed.is_some_and(|r| assignments.busy(r))
+                                || (!a.before_start() && assignments.protects(a.gitea_runner_id, &a.labels)) {
                                 continue;
                             }
                             if queued_jobs.is_empty() && a.before_start()
@@ -786,13 +830,43 @@ mod tests {
         let q = std::slice::from_ref(&queued);
         let r = std::slice::from_ref(&runner);
         assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), r).is_ok());
-        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), &[]).is_err());
+        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), &[]).is_ok());
         assert!(validate_gitea_capacity_snapshot(q, &[], &[runner.clone(), runner.clone()]).is_err());
         running.id = queued.id;
         assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), r).is_err());
         running.id = 2;
         running.runner_name = None;
-        assert!(validate_gitea_capacity_snapshot(q, &[running], r).is_err());
+        assert!(validate_gitea_capacity_snapshot(q, &[running], r).is_ok());
+    }
+
+    #[test]
+    fn duplicate_names_do_not_override_explicit_ids_or_own_unrelated_runners() {
+        let runners = [3, 4, 5].map(|id| GiteaRunner {
+            id, busy: false, name: if id == 5 { "other" } else { "debian" }.into(),
+            status: "offline".into(), disabled: false, ephemeral: false,
+        });
+        let job = GiteaActionJob {
+            id: 1, status: "in_progress".into(), runner_name: Some("debian".into()),
+            runner_id: Some(4), name: String::new(), labels: vec!["linux".into()],
+        };
+        assert!(validate_gitea_capacity_snapshot(&[], &[], &runners).is_ok());
+        assert!(validate_gitea_capacity_snapshot(&[], std::slice::from_ref(&job), &runners).is_ok());
+        let observed = GiteaAssignments::new(std::slice::from_ref(&job), &runners);
+        assert!(observed.busy(&runners[1]));
+        assert!(!observed.busy(&runners[0]));
+        assert!(observed.unresolved.is_empty());
+
+        let unknown = [GiteaActionJob { runner_id: None, ..job.clone() }];
+        let observed = GiteaAssignments::new(&unknown, &runners);
+        assert_ne!(observed.unresolved.len(), 0);
+        assert!(observed.protects(Some(3), &[]));
+        assert!(observed.protects(Some(4), &[]));
+        assert!(!observed.protects(Some(5), &[]));
+
+        let conflict = [GiteaActionJob { runner_id: Some(5), ..job }];
+        let observed = GiteaAssignments::new(&conflict, &runners);
+        assert!(observed.busy_ids.is_empty());
+        assert!(observed.protects(Some(5), &[]));
     }
 
 }
