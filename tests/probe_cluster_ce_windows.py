@@ -40,6 +40,8 @@ options.add_argument("--work-root", type=pathlib.Path, required=True)
 options.add_argument("--real-local-provider-src", required=True, type=pathlib.Path,
                      help="Repository src directory; exercises unmodified Local Provider and signed ingress")
 options.add_argument("--supervisor", type=pathlib.Path, required=True)
+options.add_argument("--automatic-gitea-setup", action="store_true",
+                     help="Real System Webhook with one lost create receipt and two unrelated same-name Runners")
 options.add_argument("--t23", action="store_true", help="Four native Local runners, three succeeded jobs and one idle withdrawal")
 options.add_argument("--restart-domains", action="store_true",
                      help="Cut Cluster and Local Provider while a real T23 withdrawal is completing")
@@ -70,6 +72,8 @@ if args.observe_pending and not args.hold_racing_claim:
     options.error("--observe-pending requires --hold-racing-claim")
 if args.sdk_node and (args.t23 or args.withdraw_before_start):
     options.error("--sdk-node runs in the two-successive-jobs scenario")
+if args.automatic_gitea_setup and (not args.sdk_node or args.t23 or args.registration_contract):
+    options.error("--automatic-gitea-setup requires the normal --sdk-node two-job scenario")
 is_windows = os.name == "nt"
 if not is_windows and not sys.platform.startswith("linux"):
     options.error("this fixture supports Windows and Linux")
@@ -177,6 +181,7 @@ class Gate(http.server.BaseHTTPRequestHandler):
     runner_reads = 0
     fetch_allowed = 0
     fetch_held_empty = 0
+    lost_hook_receipts = 0
     """Stage native FetchTask before it reaches only the disposable loopback CE."""
     def log_message(self, *_):
         pass
@@ -191,7 +196,7 @@ class Gate(http.server.BaseHTTPRequestHandler):
             "authorization", "content-type", "accept", "connect-protocol-version",
             "connect-timeout-ms", "x-runner-uuid", "x-runner-token", "x-runner-version",
         }}
-        if self.path.endswith("/FetchTask"):
+        if args.t23 and self.path.endswith("/FetchTask"):
             if not allow_fetch.is_set() or self.headers.get("x-runner-uuid") not in normal_runner_uuids:
                 # Connect unary FetchTask with no eligible task is a successful
                 # empty response, not an infrastructure failure. A 503 can age
@@ -220,6 +225,12 @@ class Gate(http.server.BaseHTTPRequestHandler):
             fetch_held.set()
             if not release_fetch.wait(55):
                 return
+        if (args.automatic_gitea_setup and self.command == "POST"
+                and self.path == "/api/v1/admin/hooks" and status == 201
+                and not self.__class__.lost_hook_receipts):
+            self.__class__.lost_hook_receipts += 1
+            self.send_error(502)
+            return
         try:
             self.send_response(status)
             if ctype:
@@ -268,15 +279,25 @@ async def rows(owner, category):
 async def test():
     result = Path("test-result")
     try:
-        cfg = {"gitea_url": os.environ["RM_URL"], "admin_api_token": os.environ["RM_ADMIN"],
-               "default_registration_token": os.environ["RM_SCOPED_REG"], "allow_instance_token_lookup": True,
-               "webhook_secret": os.environ["RM_HOOK"]}
+        automatic = bool(os.environ.get("RM_AUTO_CALLBACK"))
+        cfg = {"gitea_url": os.environ["RM_URL"], "admin_api_token": os.environ["RM_ADMIN"]}
+        if automatic:
+            cfg["webhook_callback_url"] = os.environ["RM_AUTO_CALLBACK"]
+        else:
+            cfg.update(default_registration_token=os.environ["RM_SCOPED_REG"],
+                       allow_instance_token_lookup=True, webhook_secret=os.environ["RM_HOOK"])
         for _ in range(20):
             try:
                 await call("provider_local.get_config", {})
                 await call("provider_local.set_config", {"values":{"runner_binary": os.environ["RM_RUNNER"],
                     "runner_supervisor": os.environ["RM_SUPERVISOR"], "workspace_root": str(Path("provider-runtime").resolve())}})
-                await call("cluster.set_config", {"values": cfg})
+                view = (await call("cluster.set_config", {"values": cfg}))["values"]
+                if automatic:
+                    assert view["gitea_hook_status"] == "creation_unconfirmed", view["gitea_hook_status"]
+                    view = (await call("cluster.set_config", {"values": cfg}))["values"]
+                    assert view["gitea_hook_status"] == "awaiting_signed_event", view["gitea_hook_status"]
+                    assert view["gitea_token_status"] == "configured"
+                    assert not any(view[k] for k in ("admin_api_token","default_registration_token","webhook_secret"))
                 if Path("t23").exists() or Path("registration-contract").exists():
                     capacity = 4 if Path("t23").exists() else 1
                     await call("provider_local.set_config", {"values":{"spec_capacities":[
@@ -293,14 +314,11 @@ async def test():
         Path("cluster-ready").touch()
         while not Path("trigger").exists():
             await asyncio.sleep(.15)
-        # The fixture supplies the already authorized, synthetic webhook
-        # envelope to the normal Kernel-side ingress instead of standing up Web.
-        assert not await rows("cluster", "allocation")
-        assert not await rows("provider_local", "resource")
-        rejected = await call("cluster.reconcile", {})
-        assert "instance_token_mismatch" in rejected["incomplete_actions"], rejected
-        assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
-        await call("cluster.set_config", {"values":{"default_registration_token":os.environ["RM_REG"]}})
+        if not automatic:
+            rejected = await call("cluster.reconcile", {})
+            assert "instance_token_mismatch" in rejected["incomplete_actions"], rejected
+            assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
+            await call("cluster.set_config", {"values":{"default_registration_token":os.environ["RM_REG"]}})
         if Path("registration-contract").exists():
             from probe_registration_contract import verify_cluster
             await verify_cluster(call, rows, result)
@@ -391,7 +409,7 @@ async def test():
             if ordinal == 2:
                 while not Path("trigger-second").exists():
                     await asyncio.sleep(.1)
-            if ordinal == 1 or not int(os.environ["RM_REAL_WEBHOOK"]):
+            if not automatic and (ordinal == 1 or not int(os.environ["RM_REAL_WEBHOOK"])):
                 body = json.dumps({"action": "queued"})
                 signature = hmac.digest(cfg["webhook_secret"].encode(), body.encode(), "sha256").hex()
                 reply = await call("cluster.handle_gitea_webhook", {"event":"workflow_job",
@@ -453,6 +471,17 @@ try:
     status, row = request("/api/v1/repos/rmprobe/rmprobe/actions/runners/registration-token", "POST")
     assert status == 200 and row["token"] != registration
     scoped_registration = row["token"]
+    external_runners = []
+    if args.automatic_gitea_setup:
+        for i in range(2):
+            instance = root / f"external-{i}"
+            instance.mkdir()
+            run([str(runner_bin), "register", "--no-interactive", "--instance", url,
+                 "--token", registration, "--name", "debian", "--labels", "fixture-unrelated:host"], cwd=instance)
+        code, listing = request("/api/v1/admin/actions/runners")
+        assert code == 200
+        external_runners = sorted((row["id"], row["name"]) for row in listing["runners"])
+        assert len(external_runners) == 2 and {name for _, name in external_runners} == {"debian"}
     storage = root/"cluster-data"
     storage.mkdir()
     provider = root/"provider.py"
@@ -487,6 +516,10 @@ try:
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
+    if args.automatic_gitea_setup:
+        gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        runner_url = f"http://127.0.0.1:{gateway.server_port}"
     hook_secret = secrets.token_hex(32)
     driver_env = dict(RM_LABEL=native_label, RM_REAL_WEBHOOK=str(int(bool(args.sdk_node))), RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=hook_secret)
@@ -517,6 +550,9 @@ try:
             sock.bind(("127.0.0.1", 0))
             web_port = sock.getsockname()[1]
         web_url = f"http://127.0.0.1:{web_port}/api/webhooks/gitea"
+        if args.automatic_gitea_setup:
+            # d() stores this dictionary by reference until the boot JSON is written.
+            driver_env["RM_AUTO_CALLBACK"] = web_url
         web_domain = d("web", shutil.which("node"), [str(web_src / "domain.mjs")], {})
         web_domain["ports"] = [{"name":"http", "listen":f"127.0.0.1:{web_port}"}]
         domains.append(web_domain)
@@ -677,7 +713,8 @@ jobs:
          "GIT_CONFIG_KEY_1":"credential.helper","GIT_CONFIG_VALUE_1":"","GIT_TERMINAL_PROMPT":"0"}
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
     jobs="/api/v1/admin/actions/jobs"
-    wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
+    if not args.automatic_gitea_setup:
+        wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
     (root/"trigger").touch()
     if args.registration_contract:
         wait_for(lambda: marker("waiting-registration"))
@@ -897,7 +934,13 @@ jobs:
     (root/"job-finished").write_text(f"{detail['runner_id']},{detail['id']}", encoding="ascii")
     wait_for(lambda: marker("ledger-1-closed"))
     print("First native job finished; exact one-shot allocation and real Local slot released", flush=True)
-    if args.sdk_node:
+    if args.automatic_gitea_setup:
+        status, hooks = request("/api/v1/admin/hooks")
+        assert status == 200 and len(hooks) == 1 and Gate.lost_hook_receipts == 1
+        assert hooks[0]["config"]["url"].startswith(web_url+"?rm_hook=")
+        hook_id = hooks[0]["id"]
+        assert request("/api/v1/admin/actions/runners/registration-token", "POST")[1]["token"] == registration
+    elif args.sdk_node:
         status, hook = request("/api/v1/admin/hooks", "POST", {
             "type": "gitea", "active": True, "events": ["workflow_job", "workflow_run"],
             "config": {"url":web_url, "content_type":"json", "secret":hook_secret, "is_system_webhook":"true"},
@@ -931,6 +974,15 @@ jobs:
         assert any(event in ("workflow_job", "workflow_run") and
                    json.loads(response).get("status") == 202 for event, response in delivered), delivered
         print("Real Gitea system hook delivered a signed event to Web (HTTP 202); no synthetic second-job wake", flush=True)
+    if args.automatic_gitea_setup:
+        for rid, name in external_runners:
+            status, observed = request(f"/api/v1/admin/actions/runners/{rid}")
+            assert status == 200 and observed["name"] == name and not observed["busy"]
+        with closing(sqlite3.connect(root/"cluster-data"/"test.db")) as db:
+            cfg = json.loads(db.execute("select data from store_cluster where record_id='global'").fetchone()[0])
+            assert cfg["managed_hook"]["id"] == hook_id and cfg["managed_hook"]["verified"]
+            assert cfg["default_registration_token"] == registration
+        print("Automatic setup: recovered one webhook after lost create receipt; two unrelated Runners unchanged", flush=True)
     print("Second job used a distinct one-shot Runner, Allocation and real Local slot; both closed", flush=True)
 
 except Exception:

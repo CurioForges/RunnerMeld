@@ -4,15 +4,19 @@
 //! with zero resident in-memory business replicas (eliminates R07 memory/storage drift)
 //! and supports `in_progress` idempotency reconciliation for external side effects (R08).
 
-use crate::reconciler::{redacted_config_json, validate_config_update};
+use crate::gitea_client::{
+    create_system_hook, instance_registration_token, list_system_hooks,
+    normalize_gitea_url, supports_automatic_setup, SystemHook, HOOK_EVENTS,
+};
+use crate::reconciler::{redacted_config_json, validate_config_update, ClusterConfig, ManagedHook};
 use crate::service::{extract_rows_strict, fail, ClusterService, OpDedupLookup};
 use atelier_sdk::DomainExecutionFailed;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 fn canonical_fingerprint(val: &Value) -> String {
-    serde_json::to_string(val).unwrap_or_default()
+    hex::encode(Sha256::digest(val.to_string().as_bytes()))
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -41,7 +45,135 @@ pub(crate) fn verify_gitea_webhook_signature(secret: &str, raw_body: &[u8], sign
     mac.verify_slice(&provided_bytes).is_ok()
 }
 
+fn hook_callback(base: &str, owner: &str) -> Result<String, &'static str> {
+    let mut url = url::Url::parse(base).map_err(|_| "gitea_hook_callback_invalid")?;
+    url.query_pairs_mut().append_pair("rm_hook", owner);
+    Ok(url.to_string())
+}
+
+fn matching_hook(hook: &SystemHook, callback: &str) -> bool {
+    hook.id > 0 && hook.kind == "gitea" && hook.active
+        && hook.events.len() == HOOK_EVENTS.len()
+        && HOOK_EVENTS.iter().all(|e| hook.events.iter().any(|got| got == e))
+        && hook.config.get("content_type").is_some_and(|content| content == "json")
+        && hook.config.get("url").is_some_and(|url| url == callback)
+}
+
+fn select_managed_hook(hooks: &[SystemHook], callback: &str, id: Option<u64>) -> Result<u64, &'static str> {
+    let matching: Vec<_> = hooks.iter().filter(|hook| matching_hook(hook, callback)).collect();
+    match matching.as_slice() {
+        [one] if id.is_none_or(|expected| expected == one.id) => Ok(one.id),
+        _ if id.is_some() => Err("gitea_managed_hook_missing_or_changed"),
+        _ => Err("gitea_hook_creation_unconfirmed"),
+    }
+}
+
+fn callback_already_used(hooks: &[SystemHook], base: &str) -> bool {
+    hooks.iter().filter_map(|hook| hook.config.get("url"))
+        .filter_map(|raw| url::Url::parse(raw).ok()).any(|mut url| {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.as_str() == base
+        })
+}
+
 impl ClusterService {
+    /// Caller serializes configuration writes with state_lock. The exact
+    /// marked callback and HMAC key are durable before the sole create attempt.
+    async fn provision_gitea_setup(
+        &self, cfg: &mut ClusterConfig,
+    ) -> Result<Result<(), &'static str>, DomainExecutionFailed> {
+        if cfg.webhook_callback_url.is_empty() { return Ok(Ok(())); }
+        if cfg.admin_api_token.trim().is_empty() { return Ok(Err("gitea_setup_admin_token_missing")); }
+
+        let base = normalize_gitea_url(&cfg.gitea_url);
+        if let Err(e) = supports_automatic_setup(&base, &cfg.admin_api_token).await {
+            return Ok(Err(e));
+        }
+        if cfg.default_registration_token.is_empty() {
+            match instance_registration_token(&base, &cfg.admin_api_token).await {
+                Ok(token) => {
+                    cfg.default_registration_token = token;
+                    cfg.allow_instance_token_lookup = true;
+                    self.persist_config(cfg).await?;
+                }
+                Err(e) => return Ok(Err(e)),
+            }
+        } else {
+            // Initial setup is explicit (callback entered); verify the existing
+            // credential before enabling the existing instance-token gate.
+            if !cfg.allow_instance_token_lookup {
+                if let Err(e) = crate::gitea_client::verify_instance_registration_token(
+                    &base, &cfg.admin_api_token, &cfg.default_registration_token).await {
+                    return Ok(Err(e));
+                }
+                cfg.allow_instance_token_lookup = true;
+                self.persist_config(cfg).await?;
+            }
+        }
+
+        // An existing manual key is not evidence that a system hook is ours.
+        if cfg.managed_hook.is_none() && !cfg.webhook_secret.is_empty() {
+            return Ok(Err("gitea_manual_webhook_preserved"));
+        }
+        let hooks = match list_system_hooks(&base, &cfg.admin_api_token).await {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err(e)),
+        };
+        let result = if let Some(owned) = &cfg.managed_hook {
+            let callback = match hook_callback(&cfg.webhook_callback_url, &owned.owner) {
+                Ok(url) => url,
+                Err(e) => return Ok(Err(e)),
+            };
+            // Finding none is not proof a previous create failed; retry reads
+            // on save/restart, never reissue POST after an unknown outcome.
+            select_managed_hook(&hooks, &callback, owned.id)
+        } else {
+            if callback_already_used(&hooks, &cfg.webhook_callback_url) {
+                return Ok(Err("gitea_callback_already_in_use"));
+            }
+            let mut secret = [0u8; 32];
+            if getrandom::fill(&mut secret).is_err() { return Ok(Err("gitea_hook_key_generation_failed")); }
+            let owner = uuid::Uuid::new_v4().to_string();
+            let callback = match hook_callback(&cfg.webhook_callback_url, &owner) {
+                Ok(url) => url,
+                Err(e) => return Ok(Err(e)),
+            };
+            cfg.webhook_secret = hex::encode(secret);
+            cfg.managed_hook = Some(ManagedHook { owner, id: None, verified: false });
+            self.persist_config(cfg).await?;
+            match create_system_hook(&base, &cfg.admin_api_token, &callback, &cfg.webhook_secret).await {
+                Ok(hook) if matching_hook(&hook, &callback) => Ok(hook.id),
+                Ok(_) => Err("gitea_hook_creation_unconfirmed"),
+                Err(e @ ("gitea_setup_admin_permission" | "gitea_setup_api_unavailable")) => {
+                    // An explicit rejection is not an unknown receipt. Allow a
+                    // later save with corrected permissions or endpoint scope.
+                    cfg.managed_hook = None;
+                    cfg.webhook_secret.clear();
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        if let Ok(id) = result {
+            if let Some(hook) = &mut cfg.managed_hook {
+                hook.id = Some(id);
+            }
+        } else if let Some(hook) = &mut cfg.managed_hook {
+            hook.verified = false;
+        }
+        Ok(result.map(|_| ()))
+    }
+
+    pub(crate) async fn resume_gitea_setup(&self) -> Result<(), DomainExecutionFailed> {
+        let _guard = self.state_lock.lock().await;
+        let mut cfg = self.load_config().await?;
+        if cfg.webhook_callback_url.is_empty() { return Ok(()); }
+        cfg.gitea_setup_error = self.provision_gitea_setup(&mut cfg).await?.err().map(str::to_owned);
+        self.persist_config(&cfg).await?;
+        Ok(())
+    }
+
     /// Event-driven Gitea System Webhook ingress (A01).
     ///
     /// Strictly acts ONLY as a convergence wake-up trigger: verifies HMAC-SHA256 signature
@@ -84,6 +216,11 @@ impl ClusterService {
                 false,
             ));
         }
+        if let Some(hook) = &cfg.managed_hook {
+            if data.get("hook_owner").and_then(Value::as_str) != Some(hook.owner.as_str()) {
+                return Err(fail("unauthorized", "Managed Gitea webhook marker mismatch", false));
+            }
+        }
         if !matches!(event.as_str(), "workflow_job" | "workflow_run") {
             return Ok(json!({
                 "accepted": false,
@@ -93,6 +230,18 @@ impl ClusterService {
             }));
         }
 
+        if let Some(original) = cfg.managed_hook.as_ref().filter(|hook| hook.id.is_some() && !hook.verified) {
+            let _guard = self.state_lock.lock().await;
+            let mut latest = self.load_config().await?;
+            let same_secret = latest.webhook_secret == cfg.webhook_secret;
+            let hook = latest.managed_hook.as_mut()
+                .filter(|hook| same_secret && hook.owner == original.owner && hook.id == original.id)
+                .ok_or_else(|| fail("conflict", "Gitea configuration changed during webhook verification", true))?;
+            if !hook.verified {
+                hook.verified = true;
+                self.persist_config(&latest).await?;
+            }
+        }
         self.request_reconcile();
         let _ = self
             .sdk
@@ -136,7 +285,7 @@ impl ClusterService {
             }
 
             let current_cfg = self.load_config().await?;
-            let next_cfg = validate_config_update(&current_cfg, values)
+            let mut next_cfg = validate_config_update(&current_cfg, values)
                 .map_err(|e| fail("invalid_request", e, false))?;
             if crate::gitea_client::normalize_gitea_url(&current_cfg.gitea_url)
                 != crate::gitea_client::normalize_gitea_url(&next_cfg.gitea_url)
@@ -153,9 +302,11 @@ impl ClusterService {
                         "存在开放分配、本地 Runner 身份或清理义务；必须先证明旧 Gitea 实例已安全退出", false));
                 }
             }
-            let runtime_changed = current_cfg != next_cfg;
-
             self.persist_config(&next_cfg).await?;
+            next_cfg.gitea_setup_error = self.provision_gitea_setup(&mut next_cfg).await?
+                .err().map(str::to_owned);
+            self.persist_config(&next_cfg).await?;
+            let runtime_changed = current_cfg != next_cfg;
 
             // R13/FI-24: Trigger convergence immediately once config is durably committed,
             // BEFORE writing op_dedup completion, so an op_dedup write failure never drops
@@ -188,6 +339,27 @@ impl ClusterService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_hook(id: u64, callback: &str) -> SystemHook {
+        SystemHook {
+            id, kind: "gitea".into(), active: true,
+            events: HOOK_EVENTS.iter().map(|e| e.to_string()).collect(),
+            config: [("url".into(), callback.into()), ("content_type".into(), "json".into())].into(),
+        }
+    }
+
+    #[test]
+    fn recover_only_exact_and_unique_marked_callback() {
+        let base = "https://hook.example.test/api/webhooks/gitea";
+        let marked = hook_callback(base, "a").unwrap();
+        let unrelated = hook_callback(base, "b").unwrap();
+        assert!(callback_already_used(&[test_hook(2, &unrelated)], base));
+        assert_eq!(select_managed_hook(&[test_hook(2, &unrelated)], &marked, None),
+                   Err("gitea_hook_creation_unconfirmed"));
+        assert_eq!(select_managed_hook(&[test_hook(2, &unrelated), test_hook(3, &marked)], &marked, None), Ok(3));
+        assert!(select_managed_hook(&[test_hook(3, &marked), test_hook(4, &marked)], &marked, None).is_err());
+        assert!(select_managed_hook(&[test_hook(3, &marked)], &marked, Some(4)).is_err());
+    }
 
     #[test]
     fn a01_gitea_webhook_hmac_sha256_verification() {

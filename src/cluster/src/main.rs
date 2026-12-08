@@ -100,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::spawn(async move {
                     let _ = s_bg.ensure_observer_subscribed().await;
                     let _ = s_bg.register_settings_with_ui(None).await;
+                    let _ = s_bg.resume_gitea_setup().await;
                     // Route initial startup convergence through `reconcile_worker` so transient
                     // startup failures are retried and never silently dropped (R13/A01).
                     s_bg.request_reconcile();

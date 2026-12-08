@@ -147,6 +147,7 @@ export class WebHttpServer {
         "HandleGiteaWebhook",
         {
           event,
+          ...(url.searchParams.get("rm_hook") ? { hook_owner: url.searchParams.get("rm_hook") } : {}),
           delivery_id: deliveryId,
           signature,
           raw_body: rawBody,

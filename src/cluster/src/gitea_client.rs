@@ -94,28 +94,92 @@ async fn gitea_request_bytes(
     Ok(bytes.to_vec())
 }
 
-/// Compare against the Gitea-issued instance credential. This POST can
-/// generate a token when none is active; callers require explicit opt-in.
+/// Verified on CE 1.27.3: POST returns the active instance token, initializing
+/// it only if absent. Automatic setup must not assume other versions do this.
+pub(crate) async fn instance_registration_token(url: &str, admin: &str) -> Result<String, &'static str> {
+    #[derive(Deserialize)]
+    struct Registration { token: String }
+    let response = setup_request(url, admin, Method::POST,
+        &["api", "v1", "admin", "actions", "runners", "registration-token"], &[], None).await?;
+    let actual = response.json::<Registration>().await.map_err(|_| "instance_token_lookup_failed")?;
+    if actual.token.trim().is_empty() || actual.token.len() > 512 { return Err("instance_token_invalid"); }
+    Ok(actual.token)
+}
+
 pub(crate) async fn verify_instance_registration_token(
     url: &str, admin_token: &str, candidate: &str,
 ) -> Result<(), &'static str> {
-    if candidate.trim().is_empty() {
-        return Err("missing_registration_token");
-    }
-    #[derive(Deserialize)]
-    struct Registration { token: String }
-    let endpoint = build_gitea_api_url(url, &["api", "v1", "admin", "actions", "runners", "registration-token"], &[])
+    if candidate.trim().is_empty() { return Err("missing_registration_token"); }
+    let actual = instance_registration_token(url, admin_token).await
         .map_err(|_| "instance_token_lookup_failed")?;
-    let response = send_gitea_request(Method::POST, endpoint, admin_token, None).await
-        .map_err(|_| "instance_token_lookup_failed")?;
-    if !response.status().is_success() {
-        return Err("instance_token_lookup_failed");
-    }
-    let actual = response.json::<Registration>().await.map_err(|_| "instance_token_lookup_failed")?;
-    if actual.token.is_empty() || actual.token.as_bytes() != candidate.trim().as_bytes() {
-        return Err("instance_token_mismatch");
-    }
+    if actual.as_bytes() != candidate.trim().as_bytes() { return Err("instance_token_mismatch"); }
     Ok(())
+}
+
+async fn setup_request(
+    url: &str, admin: &str, method: Method, route: &[&str], query: &[(&str, String)],
+    body: Option<&serde_json::Value>,
+) -> Result<reqwest::Response, &'static str> {
+    let endpoint = build_gitea_api_url(url, route, query).map_err(|_| "gitea_url_invalid")?;
+    let response = send_gitea_request(method, endpoint, admin, body).await
+        .map_err(|_| "gitea_setup_unreachable")?;
+    match response.status().as_u16() {
+        200..=299 => Ok(response),
+        401 | 403 => Err("gitea_setup_admin_permission"),
+        404 | 405 => Err("gitea_setup_api_unavailable"),
+        _ => Err("gitea_setup_request_failed"),
+    }
+}
+
+pub(crate) async fn supports_automatic_setup(url: &str, admin: &str) -> Result<(), &'static str> {
+    #[derive(Deserialize)]
+    struct Version { version: String }
+    let result = setup_request(url, admin, Method::GET, &["api", "v1", "version"], &[], None)
+        .await?.json::<Version>().await.map_err(|_| "gitea_version_unknown")?;
+    if result.version != "1.27.3" { return Err("gitea_setup_version_unverified"); }
+    Ok(())
+}
+
+pub(crate) const HOOK_EVENTS: [&str; 2] = ["workflow_job", "workflow_run"];
+const HOOK_ROUTE: &[&str] = &["api", "v1", "admin", "hooks"];
+
+#[derive(Deserialize)]
+pub(crate) struct SystemHook {
+    pub id: u64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub active: bool,
+    pub events: Vec<String>,
+    pub config: std::collections::HashMap<String, String>,
+}
+
+pub(crate) async fn list_system_hooks(url: &str, admin: &str) -> Result<Vec<SystemHook>, &'static str> {
+    const LIMIT: usize = 50;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for page in 1..=100 {
+        let q = [("page", page.to_string()), ("limit", LIMIT.to_string())];
+        let rows = setup_request(url, admin, Method::GET, HOOK_ROUTE, &q, None).await?
+            .json::<Vec<SystemHook>>().await.map_err(|_| "gitea_hook_list_invalid")?;
+        if rows.iter().any(|row| row.id == 0 || !seen.insert(row.id)) {
+            return Err("gitea_hook_list_invalid");
+        }
+        let complete = rows.len() < LIMIT;
+        out.extend(rows);
+        if complete { return Ok(out); }
+    }
+    Err("gitea_hook_list_incomplete")
+}
+
+pub(crate) async fn create_system_hook(
+    url: &str, admin: &str, callback: &str, secret: &str,
+) -> Result<SystemHook, &'static str> {
+    let body = serde_json::json!({
+        "type": "gitea", "active": true, "events": HOOK_EVENTS,
+        "config": {"url": callback, "content_type": "json", "secret": secret, "is_system_webhook": "true"}
+    });
+    setup_request(url, admin, Method::POST, HOOK_ROUTE, &[], Some(&body)).await?
+        .json::<SystemHook>().await.map_err(|_| "gitea_hook_receipt_unknown")
 }
 
 /// Minimal Gitea Actions job summary from `GET /api/v1/admin/actions/jobs`.

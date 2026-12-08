@@ -743,6 +743,7 @@ dependencies = [
  "atelier-sdk",
  "chrono",
  "fnv",
+ "getrandom",
  "hex",
  "hmac",
  "reqwest",
