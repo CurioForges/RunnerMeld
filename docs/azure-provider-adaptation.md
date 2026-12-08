@@ -62,7 +62,7 @@
 
 ### Linux x64 接入进度
 
-- 保留 Azure Run/Build API 和现有流水线定义。Provider 的公共 \`start_resource\` 提交固定的 YAML 版本，Azure 作业通过自身 Build 的两个固定属性接收签名指令并报告公共宿主的原生证据。控制侧在现有资源记录保留 Azure Run 回执，不新增生命周期或任务调度。
+- 保留 Azure Run/Build API 和现有流水线定义。Provider 的公共 `start_resource` 提交固定的 YAML 版本，Azure 作业通过自身 Build 的两个固定属性接收签名指令并报告公共宿主的原生证据。控制侧在现有资源记录保留 Azure Run 回执，不新增生命周期或任务调度。
 - 作业身份、控制密钥和注册凭证不进入 Runner 环境；一次性 Runner 使用无特权独立账号，不能访问 Azure 凭证、原生监督证据目录或 Docker socket。注册凭证只经 Azure secret variable 传入，不用普通模板参数；固定摘要校验宿主与原生 Runner 二进制。
 - 只有带已确认原生退出或未启动事实的资源才走公共释放；Azure 取消接收不等于释放，需查到绑定 Build 的终态。提交拒绝、提交结果不明分开保存；结果不明不重发。未启动终态若成功读到无 Job 的 Timeline，可结束无 Runner 身份的清理。
 - 到目前为止：已通过公共处理器调用链的本地回归、Linux 原生监督的停止凭据验证，以及原 Azure 流水线的固定提交预览。实际 Job 身份权限、计算额度、原生 Runner 接单和释放尚未做线上验收。Azure 不发布可分配供应，避免仓促触发。
