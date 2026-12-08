@@ -53,8 +53,8 @@ P0 锁定基线、定位真实问题和实际 CE API 语义；P1 完成 Cluster 
 
 ## P0–P3 阶段记录
 
-- 隔离 Gitea CE 1.27.3：实例级 registration-token POST 在无令牌时初始化，重复 POST 及已有令牌时返回同一值；同路径 GET 返回 404。自动接入只启用已验证的版本语义，不猜其他版本。既有手动令牌及 Webhook 密钥保留。
-- Gitea CE 1.27.3 的 hook 创建、列表及单项查询可回读完整回调 URL，但不回读签名密钥和 is_system_webhook。先在 Cluster 私有配置持久化随机回调标识及独立 HMAC 密钥；只有精确且唯一的匹配才补记 hook ID。没有确定匹配就不重复 POST。受管状态只有收到通过现有验签入口的真实事件后才显示 verified。
-- 隔离验收新增 `probe_cluster_ce_windows.py --automatic-gitea-setup` 模式：Gitea 实际处理创建，再由测试网关丢弃回执；重新提交同一设置后恢复唯一 hook。真实 workflow_run/job 经 Web 返回 202；两个不同的原生 Local 一次性 Runner 接单、退出并回收，两条无关同名 Runner 未被更改。该验收不代替 Azure 真机验收。
+- 隔离 Gitea CE 1.27.3 / 28.3.0、EE 28.4.2（无现网配置或许可证）：实例级 registration-token POST 在无令牌时初始化，重复 POST 及已有令牌时返回同一值；同路径 GET 返回 404。自动接入只启用已验证的版本语义，不猜其他版本。既有手动令牌及 Webhook 密钥保留。
+- 上述三个测试版本的 hook 创建、列表及单项查询可回读完整回调 URL，但不回读签名密钥和 is_system_webhook。先在 Cluster 私有配置持久化随机回调标识及独立 HMAC 密钥；只有精确且唯一的匹配才补记 hook ID。没有确定匹配就不重复 POST。受管状态只有收到通过现有验签入口的真实事件后才显示 verified。
+- 隔离验收新增 `probe_cluster_ce_windows.py --automatic-gitea-setup` 模式：Gitea 实际处理创建，再由测试网关丢弃回执；在 Cluster 重启时恢复唯一 hook，重复保存仍只有一条。CE 28.3.0 和 EE 28.4.2 的真实 workflow_run/job 经 Web 返回 202，错误签名返回 401；每个版本有两个不同的原生 Local 一次性 Runner 接单、退出并回收，两条无关同名 Runner 未被更改。两次均在独立 SQLite 与回调地址运行，没有改现网实例。该验收不代替 Azure 真机验收。
 - Azure 规格准入从规格 ID 改为已验证模板、镜像与 OS/架构匹配，共用一个免费槽。已有资源即使规格后来不可申请，仍计入占用并保留原释放路径。Windows x64 的公共 Azure 宿主引导仍须完成和实测。
 - 标准池 `macOS-latest` 指向 Intel，不符合 ARM64。微软公布的新 `macos-26-arm64` 属于[按量付费池](https://learn.microsoft.com/en-us/azure/devops/release-notes/2026/sprint-275-update#apple-silicon-for-macos-pipeline-agents-pay-as-you-go-preview)，旧 ARM64 免费预览[暂停开放](https://learn.microsoft.com/en-us/azure/devops/pipelines/agents/hosted#macos-15-arm64-image-limited-public-preview-paused)。未证明本组织已获旧预览资格，不提交 ARM64 作业。

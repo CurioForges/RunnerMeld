@@ -45,6 +45,16 @@ pub(crate) fn verify_gitea_webhook_signature(secret: &str, raw_body: &[u8], sign
     mac.verify_slice(&provided_bytes).is_ok()
 }
 
+fn loopback_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else { return false; };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 fn hook_callback(base: &str, owner: &str) -> Result<String, &'static str> {
     let mut url = url::Url::parse(base).map_err(|_| "gitea_hook_callback_invalid")?;
     url.query_pairs_mut().append_pair("rm_hook", owner);
@@ -87,6 +97,9 @@ impl ClusterService {
         if cfg.admin_api_token.trim().is_empty() { return Ok(Err("gitea_setup_admin_token_missing")); }
 
         let base = normalize_gitea_url(&cfg.gitea_url);
+        if loopback_url(&cfg.webhook_callback_url) && !loopback_url(&base) {
+            return Ok(Err("gitea_callback_loopback_not_reachable"));
+        }
         if let Err(e) = supports_automatic_setup(&base, &cfg.admin_api_token).await {
             return Ok(Err(e));
         }
@@ -346,6 +359,14 @@ mod tests {
             events: HOOK_EVENTS.iter().map(|e| e.to_string()).collect(),
             config: [("url".into(), callback.into()), ("content_type".into(), "json".into())].into(),
         }
+    }
+
+    #[test]
+    fn identifies_loopback_callbacks_without_guessing_remote_addresses() {
+        for raw in ["http://127.0.0.1:8796/hook", "http://[::1]/hook", "http://localhost./hook"] {
+            assert!(loopback_url(raw));
+        }
+        assert!(!loopback_url("https://forge.example.test"));
     }
 
     #[test]

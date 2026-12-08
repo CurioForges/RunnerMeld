@@ -33,8 +33,9 @@ class ControlWireTest(TestCase):
     def test_control_does_not_infer_launch_or_stop(self):
         host = Mock()
         host.control.return_value = "unrecognized result"
-        self.assertEqual(apply_host_command(host, "launch"), "unknown")
-        host.spawn.assert_called_once_with("linux", "x64")
+        with patch("provider_azure_pipelines.host_commands.host_target", return_value=("windows", "x64")):
+            self.assertEqual(apply_host_command(host, "launch"), "unknown")
+        host.spawn.assert_called_once_with("windows", "x64")
         host.control.side_effect = ["graceful acknowledgment", "runner_graceful_requested"]
         self.assertEqual(apply_host_command(host, "graceful"), "stopping")
         host.control.assert_called_with("inspect")

@@ -94,7 +94,7 @@ async fn gitea_request_bytes(
     Ok(bytes.to_vec())
 }
 
-/// Verified on CE 1.27.3: POST returns the active instance token, initializing
+/// On the verified Gitea versions below, POST returns the active instance token, initializing
 /// it only if absent. Automatic setup must not assume other versions do this.
 pub(crate) async fn instance_registration_token(url: &str, admin: &str) -> Result<String, &'static str> {
     #[derive(Deserialize)]
@@ -136,7 +136,9 @@ pub(crate) async fn supports_automatic_setup(url: &str, admin: &str) -> Result<(
     struct Version { version: String }
     let result = setup_request(url, admin, Method::GET, &["api", "v1", "version"], &[], None)
         .await?.json::<Version>().await.map_err(|_| "gitea_version_unknown")?;
-    if result.version != "1.27.3" { return Err("gitea_setup_version_unverified"); }
+    if !matches!(result.version.as_str(), "1.27.3" | "28.3.0" | "28.4.2") {
+        return Err("gitea_setup_version_unverified");
+    }
     Ok(())
 }
 

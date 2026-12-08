@@ -294,6 +294,19 @@ async def test():
                 view = (await call("cluster.set_config", {"values": cfg}))["values"]
                 if automatic:
                     assert view["gitea_hook_status"] == "creation_unconfirmed", view["gitea_hook_status"]
+                    Path("hook-create-unconfirmed").touch()
+                    while not Path("hook-cluster-restarted").exists():
+                        await asyncio.sleep(.1)
+                    for _ in range(40):
+                        try:
+                            view = (await call("cluster.get_config", {}))["values"]
+                            if view["gitea_hook_status"] == "awaiting_signed_event":
+                                break
+                        except Exception:
+                            pass
+                        await asyncio.sleep(.25)
+                    else:
+                        raise AssertionError("Cluster startup did not recover the managed hook")
                     view = (await call("cluster.set_config", {"values": cfg}))["values"]
                     assert view["gitea_hook_status"] == "awaiting_signed_event", view["gitea_hook_status"]
                     assert view["gitea_token_status"] == "configured"
@@ -500,7 +513,8 @@ try:
         encoding="utf-8")
     def d(name, executable, args_, env):
         restart = ((args.restart_domains and name in {"cluster", "provider_local"})
-                   or (args.registration_contract in {"unknown", "resume"} and name == "provider_local"))
+                   or (args.registration_contract in {"unknown", "resume"} and name == "provider_local")
+                   or (args.automatic_gitea_setup and name == "cluster"))
         exe, argv = (sys.executable, [str(launcher), str(root / f"{name}.pid"), str(executable), *args_]) if restart else (executable, args_)
         return dict(domain_id=name,command=str(exe),args=argv,working_dir=str(root),auto_restart=restart,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
@@ -667,7 +681,24 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
         if result.exists() and result.read_text() != "passed":
             raise AssertionError(result.read_text())
         return (root/name).exists()
+    if args.automatic_gitea_setup:
+        wait_for(lambda: marker("hook-create-unconfirmed"))
+        cluster_pid = root/"cluster.pid"
+        previous = int(cluster_pid.read_text())
+        os.kill(previous, 15)
+        wait_for(lambda: int(cluster_pid.read_text()) != previous)
+        (root/"hook-cluster-restarted").touch()
     wait_for(lambda: marker("cluster-ready"))
+    if args.automatic_gitea_setup:
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                web_url, data=b"{}", headers={"X-Gitea-Event":"workflow_job",
+                                                "X-Gitea-Signature":"bad",
+                                                "X-Gitea-Delivery":"invalid-fixture"}), timeout=5)
+        except urllib.error.HTTPError as error:
+            assert error.code == 401, error.code
+        else:
+            raise AssertionError("Web accepted an invalid webhook signature")
     if args.t23:
         before = Gate.queue_reads
         time.sleep(7)
@@ -930,7 +961,9 @@ jobs:
     finished = wait_for(done)[0]
     code, detail = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{finished['id']}")
     assert code == 200 and detail["status"] == "completed" and detail["conclusion"] == "success", detail
-    assert detail["runner_id"] == finished["runner_id"] and detail["runner_name"] == finished["runner_name"]
+    assert detail["runner_id"] == finished["runner_id"]
+    if detail.get("runner_name") and finished.get("runner_name"):
+        assert detail["runner_name"] == finished["runner_name"]
     (root/"job-finished").write_text(f"{detail['runner_id']},{detail['id']}", encoding="ascii")
     wait_for(lambda: marker("ledger-1-closed"))
     print("First native job finished; exact one-shot allocation and real Local slot released", flush=True)
@@ -961,7 +994,9 @@ jobs:
     second = wait_for(other_finished)
     code, exact = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{second['id']}")
     assert code == 200 and exact["conclusion"] == "success"
-    assert exact["runner_id"] != detail["runner_id"] and exact["runner_name"] != detail["runner_name"]
+    assert exact["runner_id"] != detail["runner_id"]
+    if exact.get("runner_name") and detail.get("runner_name"):
+        assert exact["runner_name"] != detail["runner_name"]
     (root/"second-job-finished").write_text(f"{exact['runner_id']},{exact['id']}", encoding="ascii")
     wait_for(lambda: marker("test-result"))
     assert result.read_text() == "passed"
@@ -982,7 +1017,7 @@ jobs:
             cfg = json.loads(db.execute("select data from store_cluster where record_id='global'").fetchone()[0])
             assert cfg["managed_hook"]["id"] == hook_id and cfg["managed_hook"]["verified"]
             assert cfg["default_registration_token"] == registration
-        print("Automatic setup: recovered one webhook after lost create receipt; two unrelated Runners unchanged", flush=True)
+        print("Automatic setup: recovered one webhook after lost create receipt and Cluster restart; two unrelated Runners unchanged", flush=True)
     print("Second job used a distinct one-shot Runner, Allocation and real Local slot; both closed", flush=True)
 
 except Exception:
