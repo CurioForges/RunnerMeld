@@ -103,7 +103,7 @@ class AzureRuntimeAdapter:
         runtime = resource["runner_runtime"]
         attempt = resource.get("azure_run")
         if attempt is None:
-            return (runtime["phase"] == "never_started" and "start" not in runtime["operations"]
+            return (runtime["phase"] == "never_started"
                     and resource.get("provider_instance_ref") == resource["resource_id"]
                     and not resource.get("azure_build_scope"))
         start = runtime.get("operations", {}).get("start", {}).get("id")
@@ -115,6 +115,8 @@ class AzureRuntimeAdapter:
                     target.organization, target.project, str(target.pipeline_id)):
                 return False
             provisioner = RunProvisioner(self.get_store(), self.make_client(config), target)
+            if provisioner.submission_rejected(resource, start):
+                return runtime["phase"] == "never_started"
             evidence = await provisioner.observe(resource, start)
         except (IdentityConflict, KeyError, TypeError, ValueError):
             return False

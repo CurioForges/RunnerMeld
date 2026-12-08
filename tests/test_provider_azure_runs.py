@@ -87,6 +87,14 @@ class AzureRunTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IdentityConflict):
             await self.provisioner.submit(row, "replacement-op")
 
+    async def test_explicit_rejection_is_not_lost_receipt(self):
+        self.client.run_pipeline.side_effect = AzurePipelinesApiError("rejected", status_code=403)
+        self.assertIsNone(await self.provisioner.submit(self.row, self.op))
+        self.assertTrue(self.provisioner.submission_rejected(self.saved[-1], self.op))
+        self.assertIsNone(await self.provisioner.observe(self.saved[-1], self.op))
+        self.client.list_runs.assert_not_awaited()
+        self.client.run_pipeline.assert_awaited_once()
+
     async def test_pinned_id_that_disagrees_cannot_be_replaced(self):
         self.client.run_pipeline.return_value = {"id": 301}
         self.client.get_run.return_value = {"id": 302}
@@ -115,6 +123,11 @@ class AzureRunTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_build.return_value = {
             "id": 301, "definition": {"id": 17}, "status": "completed", "result": "canceled",
         }
+        self.client.get_build_timeline.return_value = []
+        self.assertTrue(await self.provisioner.compute_ended(evidence))
+        self.client.get_build.return_value["result"] = "succeeded"
+        self.assertFalse(await self.provisioner.compute_ended(evidence))
+        self.client.get_build.return_value["result"] = "canceled"
         self.client.get_build_timeline.return_value = [{"type": "Job", "state": "completed"}]
         self.assertFalse(await self.provisioner.compute_ended(evidence))
         self.client.get_build_timeline.return_value = [{"type": "Job", "state": "completed", "result": "canceled"}]

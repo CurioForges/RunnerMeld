@@ -118,3 +118,11 @@ Azure 域现在直接装配公共 ProviderDomain / register_handlers。配置写
 已有凭证实测 [List Runs](https://learn.microsoft.com/en-us/rest/api/azure/devops/pipelines/runs/list?view=azure-devops-rest-7.1) 和 [Get Run](https://learn.microsoft.com/en-us/rest/api/azure/devops/pipelines/runs/get?view=azure-devops-rest-7.1)：历史列表有普通模板参数，但没携带 self 仓库的 ref/SHA；单条详情能回读它们，且可核对原模板非秘密标记。新增 RunProvisioner 在公共 start 意图之后、发请求前，同一资源行持久化确定性标记和目标（组织、项目、流水线、分支、提交、镜像）。它至多发一次 Run 请求；回执丢失后仅按标记列出候选，再用单条 Get 验证，不能用时间或相似名称匹配。缺失、重复、错位或不可读均不恢复为肯定受理，也不重发 POST。Microsoft 文档说明 List Runs 上限为 10,000，查不到不证明从未创建。
 
 计算结束与 Runner 退出是两回事。绑定 Run 后只有 Run/Build 均终态、匹配定向 Build 且 Timeline 恰有一个已完成且有结果的 Job，才作为 Azure 计算侧结束证据；普通取消受理、Timeline 不完整和无 Job 的终态暂不释放。受管 release 只有在公共生命周期已经认定 Runner 终态后才会检查此证据。排队实现没有接到实际宿主的 register/launch，因为还没有可信的远程命令和结果通道；未向 Azure 提交任务，未放开云规格。
+
+### 当前优先项：真实宿主和控制通路
+
+以公共 `create_resource → start_resource → stop_resource → release_resource` 的真实 Azure 执行为准。现有流水线固定版本的 bootstrap 只读取普通模板参数，既没有映射 `System.AccessToken`，也没有安全传递 Runner 注册凭证的入口。`tests/azure_hosted_probe.yml` 是供同一定义的隔离分支使用的候选：一个 5 分钟 Linux x64 job，无 repo checkout，不连接 Gitea。第一步下载独立固定 SHA-256 的宿主制品、用公共 `host_bundle` 安装并执行 `host_runtime`；第二步仅用 Azure 作业令牌读写本 Build 的专用探针属性。探针不传任何 Runner 凭证，不接受任意命令，也不代表可信的双向生产控制通路。按 [Azure 作业令牌文档](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/access-tokens?view=azure-devops)，实际权限还取决于 job scope 和 Build Service identity；不要为探针扩大组织权限。
+
+- 实测现有定义的 [Pipeline Preview](https://learn.microsoft.com/en-us/rest/api/azure/devops/pipelines/preview/preview?view=azure-devops-rest-7.1) 用 `yamlOverride` 展开该候选，HTTP 200，预览前后 Build ID 不变。使用的是占位制品 URL；没有部署、排队或新增云费用。WSL 上用本地归档通过了第一步的哈希、安装和 native fence/inspect 命令；租户的作业权限和制品可达性未验证。
+- 审查四个边界：明确的提交拒绝不再与丢回执共用读回路径；公共 start 意图已存在但还没有写 Azure 尝试时，在停止后的纯计算释放阶段可确认未提交。已写尝试而 POST 尚未发出（与已发出却丢回执不可区分）仍是未知，不自动重发。历史 Azure 存在 `completed/canceled` 且成功读取的 Timeline 没有 Job、但仍有 `startTime` 的记录；该类事实只结清 Azure 计算，不推导原生退出或身份清理。主动撤销排队尚未接入：只允许针对已核对归属、未授权启动的原 Build，并要让撤销竞态中的宿主拿不到注册/启动许可；普通运行中 stop 仍由原生 supervisor 处理，不用平台取消代替。
+- 下一次真实试验需要同一定义指向已审查的隔离源码版本、可达且固定摘要的制品，以及已核实的免费额度。若探针通过，再把可用的事实/命令通路接进同一 ManagedRunner；不要扩展另外一套状态机或把探针结果当端到端验收。

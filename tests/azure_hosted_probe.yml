@@ -1,0 +1,93 @@
+# Candidate for the existing Azure pipeline; submit to the preview API first.
+# No Gitea, host registration token, checkout, or business job.
+trigger: none
+pr: none
+parameters:
+- name: hostArchiveUrl
+  type: string
+  default: ''
+- name: hostArchiveSha256
+  type: string
+  default: ''
+jobs:
+- job: ProviderHostProbe
+  timeoutInMinutes: 5
+  cancelTimeoutInMinutes: 1
+  pool:
+    vmImage: ubuntu-24.04
+  steps:
+  - checkout: none
+  - bash: |
+      set -euo pipefail
+      umask 077
+      test "$(uname -s)/$(uname -m)" = Linux/x86_64
+      [[ "$RM_ARCHIVE_URL" == https://* ]]
+      [[ "$RM_ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]]
+      root="$(mktemp -d)"
+      trap 'rm -rf -- "$root"' EXIT
+      curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 30 --max-filesize 8388608 --output "$root/host.zip" -- "$RM_ARCHIVE_URL"
+      printf '%s  %s\n' "$RM_ARCHIVE_SHA" "$root/host.zip" | sha256sum --check --status
+      unzip -p "$root/host.zip" host_bundle.py > "$root/host_bundle.py"
+      python3 -I "$root/host_bundle.py" "$root/payload" --archive "$root/host.zip" --sha256 "$RM_ARCHIVE_SHA" >/dev/null
+      mkdir "$root/work" "$root/witness"
+      host() {
+        python3 -I "$root/payload/host_runtime.py" --work "$root/work" --witness "$root/witness" "$@"
+      }
+      host prepare
+      test "$(host fence)" = true
+      test "$(host inspect)" = never_started
+      printf 'RUNNERMELD_HOST_V1 %s linux-x64 format=2 native=never_started\n' "$RM_BUILD_ID"
+    displayName: Install the pinned common host and execute its native runtime
+    env:
+      RM_ARCHIVE_URL: ${{ parameters.hostArchiveUrl }}
+      RM_ARCHIVE_SHA: ${{ parameters.hostArchiveSha256 }}
+      RM_BUILD_ID: $(Build.BuildId)
+  - bash: |
+      set -euo pipefail
+      python3 -I - <<'PY'
+      import json, os, re, urllib.error, urllib.parse, urllib.request
+
+      class NoRedirect(urllib.request.HTTPRedirectHandler):
+          def redirect_request(self, req, fp, code, msg, headers, newurl):
+              return None
+
+      collection, project, build, job, token = (
+          os.environ.get(key, "") for key in
+          ("RM_COLLECTION", "RM_PROJECT", "RM_BUILD_ID", "RM_JOB_ID", "RM_JOB_TOKEN")
+      )
+      if not (re.fullmatch(r"https://dev\.azure\.com/[A-Za-z0-9-]+/?", collection)
+              and all(re.fullmatch(r"[a-fA-F0-9-]{36}", x) for x in (project, job))
+              and re.fullmatch(r"[1-9][0-9]{0,9}", build) and token and not token.startswith("$(")):
+          raise SystemExit("missing or invalid Azure job identity/token")
+      key = "runnermeld-host-probe-v1"
+      value = f"{build}/{job}/native-never-started"
+      url = f"{collection.rstrip('/')}/{project}/_apis/build/builds/{build}/properties"
+      opener = urllib.request.build_opener(NoRedirect())
+      headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+      patch = [{"op": "add", "path": f"/{key}", "value": value}]
+      query = urllib.parse.urlencode({"api-version": "7.1", "filter": key})
+      try:
+          with opener.open(urllib.request.Request(
+              url + "?api-version=7.1", method="PATCH",
+              headers={**headers, "Content-Type": "application/json-patch+json"},
+              data=json.dumps(patch).encode(),
+          ), timeout=10):
+              pass
+          with opener.open(urllib.request.Request(url + "?" + query, headers=headers), timeout=10) as reply:
+              found = json.loads(reply.read(65537))
+      except urllib.error.HTTPError as exc:
+          raise SystemExit(f"Azure own-Build Properties request failed: HTTP {exc.code}") from None
+      except (urllib.error.URLError, TimeoutError, ValueError):
+          raise SystemExit("Azure own-Build Properties request failed") from None
+      if not isinstance(found, dict) or found.get(key) != value:
+          raise SystemExit("Azure own-Build Properties readback mismatch")
+      print(f"RUNNERMELD_AZURE_JOB_PROPERTY_V1 {build}/{job}")
+      PY
+    displayName: Check whether this Azure job can write and read its own Build property
+    env:
+      RM_COLLECTION: $(System.CollectionUri)
+      RM_PROJECT: $(System.TeamProjectId)
+      RM_BUILD_ID: $(Build.BuildId)
+      RM_JOB_ID: $(System.JobId)
+      RM_JOB_TOKEN: $(System.AccessToken)

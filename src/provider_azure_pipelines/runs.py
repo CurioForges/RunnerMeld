@@ -78,7 +78,12 @@ class RunProvisioner:
             raise IdentityConflict()
         if "candidate_id" in prior and azure_id(prior["candidate_id"]) is None:
             raise IdentityConflict()
+        if prior.get("rejected") is True and "candidate_id" in prior:
+            raise IdentityConflict()
         return prior
+
+    def submission_rejected(self, resource, operation_id):
+        return self._attempt(resource, operation_id).get("rejected") is True
 
     async def submit(self, resource, operation_id):
         runtime, marker = self._identity(resource, operation_id)
@@ -97,8 +102,12 @@ class RunProvisioner:
                     "vmImage": self.target.vm_image, "rmInstanceName": marker,
                 },
             )
-        except AzurePipelinesApiError:
-            # Even a definite rejection closes this attempt to automatic replay.
+        except AzurePipelinesApiError as exc:
+            # Only explicit admission rejections are conclusive. A transport
+            # failure, throttling or server failure can hide a committed run.
+            if not exc.outcome_unknown and exc.status_code in {400, 401, 403, 422}:
+                pending["rejected"] = True
+                await self.store.save_resource(resource)
             return None
         candidate_id = azure_id(receipt.get("id"))
         if candidate_id is not None:
@@ -125,6 +134,8 @@ class RunProvisioner:
             self._identity(resource, operation_id)
             return None
         attempt = self._attempt(resource, operation_id)
+        if attempt.get("rejected") is True:
+            return None
         marker = attempt["marker"]
         try:
             candidate_id = attempt.get("candidate_id")
@@ -174,7 +185,12 @@ class RunProvisioner:
         except AzurePipelinesApiError as exc:
             raise AdapterUnavailable() from exc
         jobs = [row for row in records if str(row.get("type")).lower() == "job"]
-        # Managed Azure specs currently require exactly one hosted job.
+        if not jobs and str(build.get("result")).lower() in {"failed", "canceled", "cancelled"}:
+            # Observed on a canceled Build: startTime can be populated even
+            # when the terminal Timeline contains no host Job. This releases
+            # Azure compute only, not Runner exit or identity cleanup.
+            return True
+        # A hosted run with jobs must match the single-Job contract.
         return (len(jobs) == 1 and str(jobs[0].get("state")).lower() == "completed"
                 and str(jobs[0].get("result")).lower() in
                 {"succeeded", "succeededwithissues", "failed", "canceled", "cancelled", "skipped", "abandoned"})
