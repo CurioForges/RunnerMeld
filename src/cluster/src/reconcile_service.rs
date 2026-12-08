@@ -22,12 +22,18 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[derive(Default)]
 pub struct LiveSupplySnapshot {
     pub active_providers: HashSet<String>,
     pub supply_map: HashMap<(String, String), SpecSupply>,
     pub shared_pools: HashMap<(String, String), SharedPoolSnapshot>,
     pub spec_quotas: HashMap<(String, String), QuotaSupplyInfo>,
     occupied_resources: HashMap<String, Vec<OccupiedResource>>,
+}
+
+// Timestamps are not state changes. The notification is sent only after the new view is readable.
+fn runner_observations_changed(previous: &Value, current: &Value) -> bool {
+    previous["gitea_url"] != current["gitea_url"] || previous["runners"] != current["runners"]
 }
 
 /// Strictly parses active `provider_*` domain IDs from a `query_runtime` response.
@@ -400,6 +406,24 @@ impl ClusterService {
         })
     }
 
+    async fn publish_runner_observations(&self, gitea_url: &str, observed_at: &str, runners: serde_json::Map<String, Value>) {
+        const KEY: &str = "runner_observations";
+        let current = json!({ "gitea_url": gitea_url, "observed_at": observed_at, "runners": runners });
+        let previous = match self.sdk.storage_query(json!({"record_id": KEY, "limit": 1})).await {
+            Ok(response) => extract_rows_strict(&response, KEY, false).ok().and_then(|rows| rows.into_iter().next()),
+            Err(_) => None,
+        };
+        if previous.as_ref().is_some_and(|row| !runner_observations_changed(row, &current)) {
+            return;
+        }
+        match self.sdk.storage_insert(KEY, KEY, current, true).await {
+            Ok(_) => self.notify_changed(KEY, Some(KEY)).await,
+            Err(err) => {
+                let _ = self.sdk.log("WARN", &format!("Runner observation publication failed: {err}"), json!({})).await;
+            }
+        }
+    }
+
     pub async fn run_reconcile(self: &Arc<Self>) -> Result<Value, DomainExecutionFailed> {
         let (
             hard_stop_allocations,
@@ -485,6 +509,24 @@ impl ClusterService {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
                 let open_allocs = self.load_open_allocations().await?;
+                // Publish the already-observed Gitea facts for the console; never plan from this view.
+                let mut observed_runners = serde_json::Map::new();
+                if let Some((_, jobs, runners)) = &gitea_authority {
+                    let assignments = GiteaAssignments::new(jobs, runners);
+                    for a in &open_allocs {
+                        if let Some(r) = assignments.observed(a, &gitea_url) {
+                            let state = if assignments.busy(r) { "busy" }
+                                else if assignments.protects(a.gitea_runner_id, &a.labels) { "unknown" }
+                                else if r.disabled || r.status == "offline" { "offline" }
+                                else if r.status == "online" { "idle" } else { "unknown" };
+                            observed_runners.insert(a.allocation_id.clone(), json!({
+                                "runner_id": r.id, "runner_name": r.name, "state": state,
+                                "job": crate::resource_jobs::project_job(a, &gitea_url, jobs),
+                            }));
+                        }
+                    }
+                }
+                self.publish_runner_observations(&gitea_url, &now, observed_runners).await;
                 let mut external_by_spec = HashMap::new();
                 for (pid, resources) in &occupied_resources {
                     let external = external_occupancy(pid, resources, &open_allocs)
@@ -756,6 +798,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runner_observation_events_track_busy_idle_and_disappearance_not_time() {
+        let busy = json!({"gitea_url":"https://gitea.example","observed_at":"t1","runners":{
+            "a":{"runner_id":7,"runner_name":"r","state":"busy"}
+        }});
+        let mut next = busy.clone();
+        next["observed_at"] = json!("t2");
+        assert!(!runner_observations_changed(&busy, &next));
+        next["runners"]["a"]["state"] = json!("idle");
+        assert!(runner_observations_changed(&busy, &next));
+        assert!(runner_observations_changed(&next, &busy));
+        assert!(runner_observations_changed(&busy, &json!({"gitea_url":"https://gitea.example","runners":{}})));
+    }
+
+    #[test]
     fn fi01_fi02_rejects_malformed_runtime_and_truncated_or_invalid_spec_snapshots() {
         assert!(parse_active_providers_from_runtime(&json!({})).is_err());
         assert!(parse_active_providers_from_runtime(&json!({"domains": "bad"})).is_err());
@@ -817,11 +873,11 @@ mod tests {
     #[test]
     fn inconsistent_gitea_views_do_not_feed_the_capacity_solver() {
         let queued = GiteaActionJob {
-            id: 1, status: "queued".into(), runner_name: None, runner_id: None, name: String::new(),
+            display: None, id: 1, status: "queued".into(), runner_name: None, runner_id: None, name: String::new(),
             labels: vec!["linux".into()],
         };
         let mut running = GiteaActionJob {
-            id: 2, status: "in_progress".into(),
+            display: None, id: 2, status: "in_progress".into(),
             runner_name: Some("runner-a".into()), ..queued.clone()
         };
         let runner = GiteaRunner {
@@ -846,7 +902,7 @@ mod tests {
             status: "offline".into(), disabled: false, ephemeral: false,
         });
         let job = GiteaActionJob {
-            id: 1, status: "in_progress".into(), runner_name: Some("debian".into()),
+            display: None, id: 1, status: "in_progress".into(), runner_name: Some("debian".into()),
             runner_id: Some(4), name: String::new(), labels: vec!["linux".into()],
         };
         assert!(validate_gitea_capacity_snapshot(&[], &[], &runners).is_ok());

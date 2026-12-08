@@ -203,6 +203,8 @@ impl ClusterService {
         if cfg.webhook_callback_url.is_empty() { return Ok(()); }
         cfg.gitea_setup_error = self.provision_gitea_setup(&mut cfg).await?.err().map(str::to_owned);
         self.persist_config(&cfg).await?;
+        self.persist_meta(&cfg).await?;
+        self.notify_changed("cluster_meta", Some("state")).await;
         Ok(())
     }
 
@@ -276,6 +278,9 @@ impl ClusterService {
             if !hook.verified {
                 hook.verified = true;
                 self.persist_config(&latest).await?;
+                if self.persist_meta(&latest).await.is_ok() {
+                    self.notify_changed("cluster_meta", Some("state")).await;
+                }
             }
         }
         self.request_reconcile();
