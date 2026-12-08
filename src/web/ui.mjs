@@ -201,7 +201,7 @@ tbody tr:hover{background:#F6F3EB}
 .resource-phase{display:flex;align-items:center;justify-content:center;padding:1px 2px;font-size:10px;line-height:15px;white-space:nowrap;font-weight:650}
 .resource-phase+.resource-phase{border-left:1px solid var(--paper)}
 .resource-phase:not([aria-current]){opacity:.58}
-.resource-phase[aria-current]{box-shadow:inset 0 -2px currentColor}
+.resource-phase[aria-current]{font-weight:800}
 .resource-phase.st-released{background:#E9ECE9;color:#414F48}
 .resource-phase.st-unknown{background:#F1EBDF;color:#5B6068}
 .resource-phase.st-failed{background:#F7E3DE;color:#7D2F1E}
