@@ -66,3 +66,14 @@
 - 作业身份、控制密钥和注册凭证不进入 Runner 环境；一次性 Runner 使用无特权独立账号，不能访问 Azure 凭证、原生监督证据目录或 Docker socket。注册凭证只经 Azure secret variable 传入，不用普通模板参数；固定摘要校验宿主与原生 Runner 二进制。
 - 只有带已确认原生退出或未启动事实的资源才走公共释放；Azure 取消接收不等于释放，需查到绑定 Build 的终态。提交拒绝、提交结果不明分开保存；结果不明不重发。未启动终态若成功读到无 Job 的 Timeline，可结束无 Runner 身份的清理。
 - 到目前为止：已通过公共处理器调用链的本地回归、Linux 原生监督的停止凭据验证，以及原 Azure 流水线的固定提交预览。实际 Job 身份权限、计算额度、原生 Runner 接单和释放尚未做线上验收。Azure 不发布可分配供应，避免仓促触发。
+
+### Azure DevOps 组织免费额度与 PAT
+
+- 额度来自组织级 TaskAgent `getTaskHubLicenseDetails("build", false, true)` 由固定版本微软 Node SDK 调用，接口版本 `7.2-preview.3`。不再读取项目构建历时估算免费分钟；失败、认证拒绝或数据不完整时报告未知，不启动付费容量。
+- 复用现有 Azure DevOps PAT，不另设凭证。额度请求固定发往 `https://dev.azure.com`，不跟随重定向。CurioForge 以微软官方 Node SDK 17.0.2 对照验证：`vso.entitlements` 单独、相关权限组合、勾齐界面全部 80 项自定义权限均 HTTP 401（响应体 0 字节），同期签发的 **Full access** PAT 为 HTTP 200：免费 1800 分钟、已用 225、免费并行位 1、付费并行位 0。Full access 是当前唯一实测可用的 PAT 选项；这不代表已知微软的内部授权判定。
+- 查到额度不等于托管 Runner 全链路已验收，本改动不解除现有 Azure 分配屏障，也不包含凭证存储加密改造。
+
+### 官方 SDK 运行依赖
+
+- Azure DevOps 的额度、流水线、Build、Timeline、控制属性都经 `azure-devops-node-api@17.0.2`；Python 进程仅经本地 stdin/stdout 传参，不自行构造 HTTP 请求。PAT 与 Azure Job Bearer 不进入进程参数、日志或流水线打包。Gitea 注册及原生运行器仍由公共生命周期处理，不是 Azure DevOps API。
+- 控制端需要 Node.js 20+，部署时从仓库根执行 `npm ci --prefix src/provider_azure_pipelines --omit=dev --ignore-scripts`。安装为 Python wheel 时，对已安装的 `provider_azure_pipelines` 目录执行同样的 `npm ci`。Linux 宿主的配套探针提交 [e7c8565](https://github.com/CurioForges/runner/commit/e7c856556f0979ac0c7ca80e65979c17feb0b7a9) 在启动 `host_job` 前安装同一锁定依赖。两端必须随这次变更一起切换。

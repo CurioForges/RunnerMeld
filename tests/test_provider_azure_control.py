@@ -1,5 +1,5 @@
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from provider_azure_pipelines.client import AzurePipelinesClient, AzurePipelinesApiError
 from provider_azure_pipelines.control import sign, verify
@@ -43,20 +43,33 @@ class ControlWireTest(TestCase):
 class AzurePropertyTest(IsolatedAsyncioTestCase):
     async def test_fixed_key_scoped_request_and_no_arbitrary_property(self):
         client = AzurePipelinesClient("https://dev.azure.com", "org", "unused")
-        client._request = AsyncMock(return_value={"runnermeld-host-v1-fact": "sample"})
+        client._call = AsyncMock(return_value="sample")
         self.assertEqual(await client.get_control_property("p", 81, "fact"), "sample")
-        client._request.assert_awaited_once_with("GET", "/p/_apis/build/builds/81/properties",
-                                                params={"filter": "runnermeld-host-v1-fact"})
+        client._call.assert_awaited_once_with("readProperty", project="p", buildId=81,
+                                             key="runnermeld-host-v1-fact")
         await client.put_host_command("p", 81, "command")
-        client._request.assert_awaited_with("PATCH", "/p/_apis/build/builds/81/properties",
-                                          body=[{"op": "add", "path": "/runnermeld-host-v1-command",
-                                                 "value": "command"}],
-                                          content_type="application/json-patch+json")
+        client._call.assert_awaited_with("writeProperty", project="p", buildId=81,
+                                        key="runnermeld-host-v1-command", wire="command")
         with self.assertRaises(ValueError):
             await client.get_control_property("p", 81, "../other")
-        client._request.return_value = {"runnermeld-host-v1-fact": 7}
+        client._call.return_value = 7
         with self.assertRaises(AzurePipelinesApiError):
             await client.get_control_property("p", 81, "fact")
+
+    async def test_sdk_bridge_does_not_replay_or_expose_pat(self):
+        client = AzurePipelinesClient("https://dev.azure.com", "org", "test-only-pat")
+        for response, unknown in ((b'{"ok":false,"status":401}', False),
+                                  (b'{"ok":false,"status":503}', True),
+                                  (b"", True)):
+            worker = Mock(returncode=0, communicate=AsyncMock(return_value=(response, b"")))
+            with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=worker)) as start:
+                with self.assertRaises(AzurePipelinesApiError) as error:
+                    await client.run_pipeline("p", 1)
+                self.assertEqual(error.exception.outcome_unknown, unknown)
+                self.assertNotIn("test-only-pat", str(error.exception))
+                self.assertNotIn("test-only-pat", repr(start.call_args))
+                start.assert_awaited_once()
+                worker.communicate.assert_awaited_once()
 
 
 class AzureHostedJobTest(IsolatedAsyncioTestCase):
@@ -126,14 +139,13 @@ class AzureHostedJobTest(IsolatedAsyncioTestCase):
 
         guid = "1b370ba5-cc54-4c3a-878c-5f7841f4b2d5"
         client = AzureJobClient("https://dev.azure.com/example/", guid, 81, "job-token")
-        self.assertEqual(client._auth_header(), "Bearer job-token")
-        client._request = AsyncMock(return_value={"runnermeld-host-v1-command": "sample"})
+        self.assertEqual(client._mode, "bearer")
+        client._call = AsyncMock(return_value="sample")
         self.assertEqual(await client.read_command(), "sample")
         await client.write_fact("fact")
-        client._request.assert_awaited_with(
-            "PATCH", f"/{guid}/_apis/build/builds/81/properties",
-            body=[{"op": "add", "path": "/runnermeld-host-v1-fact", "value": "fact"}],
-            content_type="application/json-patch+json",
+        client._call.assert_awaited_with(
+            "writeProperty", project=guid, buildId=81,
+            key="runnermeld-host-v1-fact", wire="fact",
         )
         for collection in ("http://dev.azure.com/example", "https://dev.azure.com.example.net/example"):
             with self.assertRaises(ValueError):

@@ -169,8 +169,11 @@ def main():
         sign(key, **scope, lane="fact", sequence=1, action="unknown")
         # An allowlist, not subtraction of known variable names. In particular
         # the shared host's inherited environment must not contain job secrets.
+        node = os.environ.get("RUNNERMELD_AZURE_NODE")
         os.environ.clear()
         os.environ.update(PATH="/usr/local/bin:/usr/bin:/bin", LANG="C.UTF-8", HOME="/root")
+        if node:
+            os.environ["RUNNERMELD_AZURE_NODE"] = node
         os.umask(0o077)
         with tempfile.TemporaryDirectory(prefix="runnermeld-azure-", dir="/var/tmp") as directory:
             host = private_runtime(Path(directory), args.archive, args.archive_sha256, args.runner,

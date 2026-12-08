@@ -1,4 +1,4 @@
-"""Azure configuration, specification defaults and project usage observations."""
+"""Azure configuration, specification defaults and organization quota observations."""
 
 from __future__ import annotations
 
@@ -9,21 +9,8 @@ from typing import Any
 
 PROVIDER_ID = "provider_azure_pipelines"
 
-FREE_HOSTED_MINUTES_PER_MONTH = 1800.0
-PROJECT_BUILD_SAMPLE = "azure_project_build_sample"
-
-
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def next_month_reset_iso(now: datetime | None = None) -> str:
-    dt = now or datetime.now(timezone.utc)
-    if dt.month == 12:
-        nxt = datetime(dt.year + 1, 1, 1, tzinfo=timezone.utc)
-    else:
-        nxt = datetime(dt.year, dt.month + 1, 1, tzinfo=timezone.utc)
-    return nxt.isoformat().replace("+00:00", "Z")
 
 
 def mask_secret_hint(secret: str) -> str:
@@ -130,61 +117,32 @@ def is_configured(cfg: dict[str, Any]) -> bool:
     )
 
 
-def _parse_iso(ts: Any) -> datetime | None:
-    if not isinstance(ts, str) or not ts.strip():
-        return None
-    try:
-        value = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
-        return value if value.tzinfo is not None else None
-    except ValueError:
-        return None
-
-
-def build_quota_from_builds(
-    builds: list[dict[str, Any]],
-    cfg: dict[str, Any],
-    specs: dict[str, dict[str, Any]] | None = None,
-    *,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    ref_now = now or datetime.now(timezone.utc)
-    month_start = datetime(ref_now.year, ref_now.month, 1, tzinfo=timezone.utc)
-    all_spec_ids = sorted((specs or {}).keys())
-
-    used_seconds = 0.0
-    for b in builds:
-        if not isinstance(b, dict):
-            continue
-        started = _parse_iso(b.get("startTime"))
-        finished = _parse_iso(b.get("finishTime"))
-        if not started or not finished:
-            continue
-        # Project build wall time is not billed hosted job time; exclude queue
-        # wait and leave still-active local resources to the legacy estimate.
-        used_seconds += max(0.0, (min(finished, ref_now) - max(started, month_start)).total_seconds())
-
-    used_min = round(used_seconds / 60.0, 2)
+def build_organization_quota(document, cfg, specs) -> dict[str, Any]:
+    fields = (
+        "hostedAgentMinutesFreeCount", "hostedAgentMinutesUsedCount",
+        "freeHostedLicenseCount", "purchasedHostedLicenseCount",
+    )
+    if (not isinstance(document, dict)
+            or document.get("failedToReachAllProviders") is not False
+            or type(document.get("hostedLicensesArePremium")) is not bool
+            or any(type(document.get(key)) is not int or document[key] < 0 for key in fields)):
+        raise ValueError("incomplete Azure hosted license details")
+    limit, used, free_slots, paid_slots = (document[key] for key in fields)
     return {
-        "status": "estimated",
-        "organization_quota_status": "unknown",
-        "usage_source": PROJECT_BUILD_SAMPLE,
-        "sample_complete": None,  # shared transport does not expose continuation headers
-        "project_build_minutes": used_min,
-        "dimensions": [
-            {
-                "name": "azure_hosted_minutes",
-                "scope": "provider",
-                "spec_id": None,
-                "spec_ids": all_spec_ids,
-                "unit": "minute",
-                "limit": FREE_HOSTED_MINUTES_PER_MONTH,
-                "used": used_min,
-                "remaining": round(max(0.0, FREE_HOSTED_MINUTES_PER_MONTH - used_min), 2),
-                "soft_limit_remaining": int(cfg.get("minutes_soft_remaining", 120)),
-                "hard_limit_remaining": int(cfg.get("minutes_hard_remaining", 30)),
-                "reset_at": next_month_reset_iso(ref_now),
-            }
-        ],
+        "status": "authoritative",
+        "organization_quota_status": "authoritative",
+        "usage_source": "azure_task_hub_license",
+        "free_hosted_license_count": free_slots,
+        "purchased_hosted_license_count": paid_slots,
+        "hosted_licenses_are_premium": document["hostedLicensesArePremium"],
+        "dimensions": [{
+            "name": "azure_hosted_minutes", "scope": "provider", "spec_id": None,
+            "spec_ids": sorted(specs), "unit": "minute", "limit": limit, "used": used,
+            "remaining": max(0, limit - used),
+            "soft_limit_remaining": int(cfg.get("minutes_soft_remaining", 120)),
+            "hard_limit_remaining": int(cfg.get("minutes_hard_remaining", 30)),
+            "reset_at": None,
+        }],
         "observed_at": utc_now(),
     }
 
@@ -198,7 +156,7 @@ def build_settings_schema() -> dict[str, Any]:
             {
                 "section_id": "connection",
                 "title": "Azure DevOps 接入配置",
-                "description": "填写组织名、项目名与 PAT（需 Build Read & execute 权限）；请明确填写目标 Pipeline ID。",
+                "description": "填写组织名、项目名与 PAT；组织级免费额度查询目前仅验证 Full access 可用。",
                 "fields": [
                     {
                         "key": "enabled",
@@ -251,7 +209,7 @@ def build_settings_schema() -> dict[str, Any]:
                         "key": "api_token",
                         "widget": "secret",
                         "label": "Azure DevOps PAT",
-                        "description": "在 Azure DevOps User Settings -> Personal Access Tokens 创建（Build: Read & execute）；回读脱敏、留空保原值。",
+                        "description": "同时用于流水线操作及组织免费额度查询；后者当前仅验证 Full access 可用。回读脱敏、留空保原值。",
                         "placeholder": "输入 Azure DevOps PAT",
                         "required": False,
                     },
@@ -260,18 +218,8 @@ def build_settings_schema() -> dict[str, Any]:
             {
                 "section_id": "thresholds",
                 "title": "月度免费托管分钟保护水位线",
-                "description": "Microsoft 托管代理每月免费 1,800 分钟（共享覆盖 Windows / macOS / Linux，单并发）。",
+                "description": "额度由组织级 Azure 接口返回；失败时不使用项目记录估算。",
                 "fields": [
-                    {
-                        "key": "quota_policy",
-                        "widget": "select",
-                        "label": "免费额度保护策略",
-                        "options": [
-                            {"value": "strict_free", "label": "严格免费（需核实组织免费额度）"},
-                            {"value": "estimated_allowed", "label": "允许按项目用量样本估算准入（非免费额度确认）"},
-                        ],
-                        "required": True,
-                    },
                     {
                         "key": "minutes_soft_remaining",
                         "widget": "number",

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from datetime import datetime, timezone
 from uuid import uuid4
 
 from atelier_sdk import AtelierDomain
@@ -17,10 +16,10 @@ from runnermeld_provider_base.reservation import ReservationIdentity
 from runnermeld_provider_base.runner import gitea_runner as instance_runner
 from runnermeld_provider_base.store import StorageReadError
 
-from .client import AzurePipelinesApiError, AzurePipelinesClient
+from .client import AzurePipelinesApiError, AzurePipelinesClient, read_organization_hosted_license
 from .hosted_resource import AzureHostedResource, ended, matches_build, scope
 from .state import (
-    PROVIDER_ID, build_quota_from_builds,
+    PROVIDER_ID, build_organization_quota,
     build_settings_schema, default_config, default_quota, default_specs,
     is_configured, mask_secret_hint, validate_config_update,
 )
@@ -141,17 +140,24 @@ class AzurePipelinesComputeProvider(ProviderDomain):
     async def fetch_azure_supply(self, config, specs):
         if not is_configured(config):
             return SupplyFacts(default_quota())
-        now = datetime.now(timezone.utc)
-        since = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        try:
-            builds = await self._client(config).list_builds(config["project"], min_time=since.isoformat())
-        except AzurePipelinesApiError:
-            return SupplyFacts(default_quota(), status_reasons={"degraded": "Azure usage unavailable"})
-        quota = build_quota_from_builds(builds, config, specs, now=now)
-        # Neither paid/free entitlement nor organization-wide parallel capacity
-        # is proven by this project sample. Do not synthesize a shared pool.
+        organization = config["organization"]
+        pat = config["api_token"]
+        quota = default_quota()
+        reason = "Azure organization quota requires a valid dev.azure.com organization"
+        if (config["api_base"].rstrip("/") == "https://dev.azure.com"
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,49}", organization)):
+            try:
+                details = await read_organization_hosted_license(organization, pat)
+                quota = build_organization_quota(details, config, specs)
+                reason = "Azure hosted runtime not verified"
+            except AzurePipelinesApiError as exc:
+                reason = ("Azure organization quota credential was rejected"
+                          if exc.status_code in (401, 403) else "Azure organization quota unavailable")
+            except ValueError:
+                reason = "Azure organization quota response was incomplete"
+        # Reading the quota does not verify native Runner cleanup or authorize compute.
         return SupplyFacts(quota, stages={sid: ("blocked", "azure_runtime_unverified") for sid in specs},
-                           status_reasons={"degraded": "Azure hosted runtime not verified"})
+                           status_reasons={"degraded": reason})
 
     def project(self, config, specs, resources):
         # Strip stale public capability flags; no config or old ledger can turn

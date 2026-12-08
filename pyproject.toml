@@ -31,3 +31,6 @@ Issues = "https://github.com/CurioForges/RunnerMeld/issues"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["provider_*", "runnermeld_provider_base"]
+
+[tool.setuptools.package-data]
+provider_azure_pipelines = ["sdk_bridge.cjs", "package.json", "package-lock.json"]

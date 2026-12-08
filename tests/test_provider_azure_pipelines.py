@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -12,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from provider_azure_pipelines.domain import AzurePipelinesComputeProvider  # noqa: E402
-from provider_azure_pipelines.client import AzurePipelinesApiError, AzurePipelinesClient  # noqa: E402
-from provider_azure_pipelines.state import build_quota_from_builds, default_config  # noqa: E402
+from provider_azure_pipelines.client import AzurePipelinesApiError  # noqa: E402
+from provider_azure_pipelines.state import build_organization_quota, default_config  # noqa: E402
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
 from runnermeld_provider_base.domain import ProviderDomain  # noqa: E402
 from runnermeld_provider_base.publication import SupplyFacts  # noqa: E402
@@ -67,12 +66,6 @@ class FakeAzureClient:
 
     async def list_pipelines(self, project: str):
         return [{"id": 7, "name": "runner-bridge"}]
-
-    async def list_builds(self, project: str, *, min_time=None):
-        now = datetime.now(timezone.utc)
-        start = datetime(now.year, now.month, 1, 2, 0, 0, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-        end = datetime(now.year, now.month, 1, 2, 30, 0, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-        return [{"id": 101, "startTime": start, "finishTime": end}]
 
     async def run_pipeline(self, project, pipeline_id, *, branch="main", template_parameters=None, variables=None):
         self.calls.append(("run_pipeline", project, pipeline_id, template_parameters, variables))
@@ -249,14 +242,23 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         await self.configure()
         self.sdk.store["current"]["data"]["status"] = "authoritative"
         error = AzurePipelinesApiError("transport error", retryable=True)
-        with patch.object(FakeAzureClient, "list_builds", AsyncMock(side_effect=[error, []])):
+        details = {
+            "hostedAgentMinutesFreeCount": 1800, "hostedAgentMinutesUsedCount": 225,
+            "freeHostedLicenseCount": 1, "purchasedHostedLicenseCount": 0,
+            "hostedLicensesArePremium": False, "failedToReachAllProviders": False,
+        }
+        with patch("provider_azure_pipelines.domain.read_organization_hosted_license",
+                   AsyncMock(side_effect=[error, details])) as read:
             await self.provider.reconcile({})
             self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
             await self.provider.reconcile({})
+            read.assert_awaited_with("curioforge", "test-token")
         quota = self.sdk.store["current"]["data"]
-        self.assertEqual(quota["status"], "estimated")
-        self.assertEqual(quota["organization_quota_status"], "unknown")
-        self.assertIsNone(quota["sample_complete"])
+        self.assertEqual(quota["status"], "authoritative")
+        self.assertEqual(quota["dimensions"][0]["remaining"], 1575)
+        self.assertEqual(quota["free_hosted_license_count"], 1)
+        self.assertEqual(quota["purchased_hosted_license_count"], 0)
+        self.assertNotIn("test-token", repr(quota))
         self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
         self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"], [])
 
@@ -296,26 +298,18 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sdk.store["global"]["data"]["project"], "runner")
         self.assertEqual(self.sdk.store["res:legacy"]["data"]["state"], "ready")
 
-    async def test_build_list_rejects_malformed_envelope(self):
-        client = AzurePipelinesClient("https://dev.azure.com", "org", "fixture-only")
-        for value in ({}, {"value": [None]}):
-            with patch.object(client, "_request", new_callable=AsyncMock, return_value=value):
-                with self.assertRaises(AzurePipelinesApiError):
-                    await client.list_builds("project")
+    async def test_quota_read_rejects_non_microsoft_origin(self):
+        config = dict(default_config(), api_base="https://example.com", organization="curioforge",
+                      project="runner", api_token="test-token")
+        with patch("provider_azure_pipelines.domain.read_organization_hosted_license",
+                   new_callable=AsyncMock) as read:
+            supply = await self.provider.fetch_azure_supply(config, {})
+        self.assertEqual(supply.quota["status"], "unknown")
+        read.assert_not_awaited()
 
-    def test_project_minutes_exclude_queue_and_clip_billing_window(self):
-        now = datetime(2026, 12, 8, 8, tzinfo=timezone.utc)
-        quota = build_quota_from_builds([
-            {"startTime": "2026-11-30T23:45:00Z", "finishTime": "2026-12-01T00:10:00Z"},
-            {"queueTime": "2026-12-02T00:00:00Z"},
-            {"startTime": "2026-12-03T00:00:00Z"},
-            {"startTime": "2026-12-04T00:00:00", "finishTime": "2026-12-04T01:00:00Z"},
-            {"queueTime": "2026-12-05T00:00:00Z", "startTime": "2026-12-05T00:30:00Z",
-             "finishTime": "2026-12-05T00:35:00Z"},
-        ], default_config(), now=now)
-        self.assertEqual(quota["project_build_minutes"], 15.0)
-        self.assertEqual(quota["dimensions"][0]["remaining"], 1785.0)
-        self.assertEqual(quota["status"], "estimated")
+    def test_incomplete_hosted_license_is_not_authoritative(self):
+        with self.assertRaises(ValueError):
+            build_organization_quota({"hostedAgentMinutesUsedCount": 225}, default_config(), {})
 
 
 if __name__ == "__main__":
