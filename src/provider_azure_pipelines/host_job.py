@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 from shutil import copyfile
 
 from runnermeld_provider_base import host_bundle
@@ -22,6 +23,12 @@ from runnermeld_provider_base.runner import parameters
 from .client import AzureJobClient, AzurePipelinesApiError
 from .control import read, sign
 from .host_commands import apply_host_command
+
+
+def _windows_startup_timing(phase, started):
+    if os.name == "nt":
+        print(f"RunnerMeld startup phase={phase} elapsed_ms={round((monotonic() - started) * 1000)}",
+              flush=True)
 
 
 class HostedRunner:
@@ -40,14 +47,22 @@ class HostedRunner:
             if self._token is None:
                 return "unknown", None
             token, self._token = self._token, None
+            started = monotonic()
             self.host.register(self.target, token)
+            _windows_startup_timing("runner_registration", started)
+            started = monotonic()
             self._registration_id = self.host.identity(self.target)
+            _windows_startup_timing("runner_identity", started)
             if self._registration_id is None:
                 return "unknown", None
             return "registered", self._registration_id
         if action in {"prepare", "launch"} and self._registration_id is None:
             return "unknown", None
-        return apply_host_command(self.host, action), None
+        started = monotonic()
+        fact = apply_host_command(self.host, action)
+        if action in {"prepare", "launch"}:
+            _windows_startup_timing("host_prepare" if action == "prepare" else "runner_launch", started)
+        return fact, None
 
     def inspect(self):
         return native_fact(self.host.control("inspect"))[0], None
@@ -60,6 +75,7 @@ async def serve(client, runner, key, scope, *, interval=2):
     restartable on the same job: the native and registration effects might
     already have happened. A new job attempt must not consume those commands.
     """
+    entered = monotonic()
     sequence = 0
     action = None
     fact = None
@@ -79,6 +95,8 @@ async def serve(client, runner, key, scope, *, interval=2):
                 else:
                     if incoming == sequence + 1:
                         sequence, action = incoming, verb
+                        if action == "register":
+                            _windows_startup_timing("wait_for_register", entered)
                         try:
                             result, identity = await asyncio.to_thread(runner.apply, action)
                         except (OSError, ValueError, subprocess.SubprocessError):
@@ -242,8 +260,10 @@ def main():
         os.umask(0o077)
         with directory as root:
             if os.name == "nt":
+                started = monotonic()
                 host = private_windows_runtime(Path(root), args.archive, args.archive_sha256,
                                                args.runner, args.runner_sha256)
+                _windows_startup_timing("bundle_and_hashes", started)
             else:
                 host = private_runtime(Path(root), args.archive, args.archive_sha256, args.runner,
                                        args.runner_sha256, args.account)
