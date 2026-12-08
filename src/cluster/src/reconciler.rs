@@ -58,8 +58,25 @@ pub fn mask_secret_hint(secret: &str) -> String {
     }
 }
 
+/// Public runtime facts shared by the overview and the legacy config view.
+pub(crate) fn gitea_setup_status(cfg: &ClusterConfig) -> Value {
+    json!({
+        "registration": if cfg.default_registration_token.is_empty() {"not_configured"} else {"configured"},
+        "webhook": match &cfg.managed_hook {
+            Some(_) if cfg.webhook_callback_url.is_empty() => "not_configured",
+            Some(hook) if hook.verified => "verified",
+            Some(hook) if hook.id.is_some() => "awaiting_signed_event",
+            Some(_) => "creation_unconfirmed",
+            None if !cfg.webhook_secret.is_empty() => "manual",
+            None => "not_configured",
+        },
+        "diagnostic": cfg.gitea_setup_error.as_deref().unwrap_or(""),
+    })
+}
+
 /// Return a browser-safe redacted view of `ClusterConfig` (never echoes plaintext tokens).
 pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
+    let setup = gitea_setup_status(cfg);
     json!({
         "gitea_url": cfg.gitea_url,
         "default_registration_token": "",
@@ -73,18 +90,9 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "webhook_secret_hint": mask_secret_hint(&cfg.webhook_secret),
         "allow_instance_token_lookup": cfg.allow_instance_token_lookup,
         "webhook_callback_url": cfg.webhook_callback_url,
-        "gitea_token_status": if cfg.default_registration_token.is_empty() {"not_configured"} else {"configured"},
-        "gitea_hook_status": match &cfg.managed_hook {
-            Some(_) if cfg.webhook_callback_url.is_empty() => "not_configured",
-            Some(hook) if hook.verified => "verified",
-            Some(hook) if hook.id.is_some() => "awaiting_signed_event",
-            Some(_) => "creation_unconfirmed",
-            None if !cfg.webhook_secret.is_empty() => "manual",
-            None => "not_configured",
-        },
-        "gitea_setup_error": cfg.gitea_setup_error.as_deref().unwrap_or(""),
-
-
+        "gitea_token_status": setup["registration"],
+        "gitea_hook_status": setup["webhook"],
+        "gitea_setup_error": setup["diagnostic"],
     })
 }
 
@@ -135,13 +143,13 @@ pub fn derive_runner_labels(os: &str, arch: &str, gpu: Option<&str>) -> Vec<Stri
 pub fn build_settings_schema() -> Value {
     json!({
         "group_title": "Runner Cluster",
-        "group_description": "原生逻辑 Runner 自动协调、Gitea 接入与可用性控制全局参数",
+        "group_description": "设置 Gitea 接入；运行器注册和任务通知由系统自动配置。",
         "order": 5,
         "sections": [
             {
                 "section_id": "gitea",
                 "title": "Gitea 接入配置",
-                "description": "配置 Gitea 实例与注册凭据。Cluster 按任务需求和厂商供给下达资源指令；原生 Runner 由所属 Provider 注册和管理。",
+                "description": "填写实例地址、管理员令牌和 Gitea 能访问的任务通知地址。",
                 "fields": [
                     {
                         "key": "gitea_url",
@@ -155,41 +163,16 @@ pub fn build_settings_schema() -> Value {
                         "key": "webhook_callback_url",
                         "widget": "text",
                         "label": "System Webhook 回调地址",
-                        "description": "填入 Gitea 可达的完整 /api/webhooks/gitea 地址即可自动接入；留空保留现有手动配置。",
+                        "description": "填写 Gitea 能访问的完整回调地址。保存后自动创建通知；已有手动通知不会被替换。",
                         "placeholder": "https://runnermeld.example.org/api/webhooks/gitea"
-                    },
-                    {"key":"gitea_token_status","widget":"text","label":"实例注册令牌状态","readonly":true},
-                    {"key":"gitea_hook_status","widget":"text","label":"System Webhook 状态","readonly":true},
-                    {"key":"gitea_setup_error","widget":"text","label":"接入诊断","readonly":true},
-                    {
-                        "key": "default_registration_token",
-                        "widget": "secret",
-                        "label": "默认 Gitea Runner 注册令牌",
-                        "description": "直接粘贴 Gitea 管理后台生成的注册令牌；自动扩容新 Runner 时使用，回读脱敏、不写日志。",
-                        "placeholder": "输入 Gitea Runner 注册令牌",
-                        "required": false
                     },
                     {
                         "key": "admin_api_token",
                         "widget": "secret",
-                        "label": "Gitea 管理员 API 令牌（可选）",
-                        "description": "需具备 write:admin 权限；填写后在永久缩容或删除规格时自动调用 DELETE /api/v1/admin/actions/runners/{id} 清理远端记录。",
-                        "placeholder": "可选：输入 Gitea 管理员 PAT",
-                        "required": false
-                    },
-                    {
-                        "key": "webhook_secret",
-                        "widget": "secret",
-                        "label": "Gitea System Webhook 验签密钥",
-                        "description": "用于校验 POST /api/webhooks/gitea 的 X-Gitea-Signature (HMAC-SHA256)；回读脱敏、不写日志。",
-                        "placeholder": "输入与 Gitea System Webhook 一致的密钥",
-                        "required": false
-                    },
-                    {
-                        "key": "allow_instance_token_lookup",
-                        "widget": "toggle",
-                        "label": "授权检查 Gitea 实例级注册令牌",
-                        "description": "通过 Gitea 官方实例级接口核对当前令牌。此接口在没有有效实例令牌时会创建令牌；默认关闭。不开启时不会启动新 Runner。"
+                        "label": "Gitea 管理员令牌",
+                        "description": "用于读取任务、自动获取实例注册令牌、创建任务通知，以及清理已退出的运行器。令牌须具备 write:admin 权限。",
+                        "placeholder": "输入 Gitea 管理员访问令牌",
+                        "required": true
                     }
                 ]
             }
@@ -295,6 +278,25 @@ mod tests {
         let kept = validate_config_update(&saved, &json!({ "default_registration_token": "" }))
             .expect("empty update should keep existing token");
         assert_eq!(kept.default_registration_token, "tok_abcd1234");
+    }
+
+    #[test]
+    fn settings_schema_has_only_connection_inputs_and_public_status_has_no_credentials() {
+        let schema = build_settings_schema();
+        let fields = schema["sections"][0]["fields"].as_array().unwrap();
+        assert_eq!(fields.iter().map(|f| f["key"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["gitea_url", "webhook_callback_url", "admin_api_token"]);
+        let cfg = ClusterConfig {
+            default_registration_token: "private-registration-value".into(),
+            admin_api_token: "private-admin-value".into(),
+            webhook_secret: "private-signing-value".into(),
+            webhook_callback_url: "https://runner.example/api/webhooks/gitea".into(),
+            managed_hook: Some(ManagedHook { owner: "private-owner".into(), id: Some(4), verified: true }),
+            ..ClusterConfig::default()
+        };
+        assert_eq!(gitea_setup_status(&cfg), json!({
+            "registration": "configured", "webhook": "verified", "diagnostic": ""
+        }));
     }
 
     #[test]

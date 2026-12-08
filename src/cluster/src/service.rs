@@ -9,7 +9,7 @@ use crate::allocation::AllocationRecord;
 use crate::peer_watcher::{
     extract_observation_envelope, extract_observed_domain_states, PeerRegistrationTracker, PeerTransition,
 };
-use crate::reconciler::{build_settings_schema, ClusterConfig};
+use crate::reconciler::{build_settings_schema, gitea_setup_status, ClusterConfig};
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -407,6 +407,7 @@ impl ClusterService {
         let meta = json!({
             "cluster_status": "ready",
             "gitea_url": cfg.gitea_url,
+            "gitea_setup": gitea_setup_status(cfg),
             "updated_at": now_iso(),
         });
         self.sdk

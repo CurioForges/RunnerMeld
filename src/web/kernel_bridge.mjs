@@ -308,6 +308,7 @@ export class KernelBridge {
         online: clusterRt.active,
         cluster_status: clusterRt.active ? clusterMeta?.cluster_status || "unknown" : clusterRt.status,
         gitea_url: clusterRt.active ? clusterMeta?.gitea_url ?? null : null,
+        gitea_setup: clusterRt.active ? clusterMeta?.gitea_setup ?? null : null,
         updated_at: clusterRt.active ? clusterMeta?.updated_at ?? null : null,
         runners,
         matrix_slots: matrixSlots,
@@ -367,7 +368,13 @@ export class KernelBridge {
           { timeout: 5000 }
         );
         const data = receipt?.data && typeof receipt.data === "object" ? receipt.data : {};
-        values = data.values && typeof data.values === "object" ? data.values : data;
+        const supplied = isObject(data.values) ? data.values : data;
+        for (const field of schema.sections.flatMap((section) => section.fields)) {
+          const keys = field.widget === "secret" ? [field.key, field.key + "_configured", field.key + "_hint"] : [field.key];
+          for (const key of keys) {
+            if (Object.hasOwn(supplied, key)) values[key] = supplied[key];
+          }
+        }
       } catch (err) {
         error = formatDomainError(err).body.error.message;
       }

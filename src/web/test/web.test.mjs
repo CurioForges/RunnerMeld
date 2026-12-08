@@ -586,3 +586,41 @@ test("resource lifecycle uses the matching matrix allocation, and clocks yield t
   delete resource.compute_usage;
   assert.match(render(), /st-unknown" aria-current="step">未知/);
 });
+
+test("Gitea settings render only declared inputs and report setup on the overview", async () => {
+  const registry = new SettingsSchemaRegistry();
+  registry.register("cluster", {group_title:"Runner Cluster",sections:[{
+    section_id:"gitea",title:"Gitea 接入配置",fields:[
+      {key:"gitea_url",widget:"text",label:"Gitea 实例地址",required:true},
+      {key:"webhook_callback_url",widget:"text",label:"任务通知地址"},
+      {key:"admin_api_token",widget:"secret",label:"管理员令牌",required:true},
+    ],
+  }]});
+  const fake = createFakeDomain();
+  const getRuntime = fake.queryRuntime.bind(fake);
+  fake.queryRuntime = async () => ({domains:(await getRuntime()).domains.filter((row) => row.domain_id === "cluster")});
+  const getRequest = fake.request.bind(fake);
+  fake.request = async (target, ...args) => {
+    if (target === "cluster.get_config") return { data:{gitea_url:"https://gitea.example",
+      webhook_callback_url:"https://runner.example/api/webhooks/gitea",admin_api_token:"",
+      admin_api_token_configured:true,default_registration_token:"",webhook_secret_hint:"hidden",
+      gitea_hook_status:"verified",allow_instance_token_lookup:true} };
+    return getRequest(target, ...args);
+  };
+  const {groups} = await new KernelBridge(fake, registry).getSettingsGroups();
+  assert.deepEqual(Object.keys(groups[0].values).sort(), [
+    "admin_api_token", "admin_api_token_configured", "gitea_url", "webhook_callback_url"
+  ]);
+  const content = {innerHTML:"", addEventListener(){}};
+  const document = {querySelector:()=>content, addEventListener(){}};
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const ctx = vm.createContext({document,structuredClone,groups,URL});
+  vm.runInContext(script + "\n;settingsData={groups};renderSettings();",ctx);
+  assert.deepEqual(Array.from(content.innerHTML.matchAll(/data-field="([^"]+)"/g), m=>m[1]),
+    ["gitea_url","webhook_callback_url","admin_api_token"]);
+  assert.doesNotMatch(content.innerHTML,/任务通知状态|注册令牌状态|接入提示|hidden/);
+  const payload = vm.runInContext("JSON.stringify(editableSettingsValues(groups[0].schema, {...groups[0].values, gitea_hook_status:'verified', webhook_secret:'never resend'}))",ctx);
+  assert.deepEqual(Object.keys(JSON.parse(payload)).sort(), ["admin_api_token","gitea_url","webhook_callback_url"]);
+  vm.runInContext("overview={cluster:{online:true,gitea_url:'https://gitea.example',gitea_setup:{registration:'configured',webhook:'verified',diagnostic:''}}}; renderObserve();",ctx);
+  assert.match(content.innerHTML,/注册令牌：已配置 · 任务通知：已验证/);
+});

@@ -488,24 +488,18 @@ const QUOTA_NAMES = {azure_hosted_minutes:"每月免费托管额度", circleci_c
   dev_cpu_core_hours:"CPU 使用额度", dev_gpu_core_hours:"GPU 使用额度"};
 const QUOTA_UNITS = {minute:"分钟", credit:"点", core_hour:"核时", slot:"个"};
 const GROUP_TEXT = {
-  cluster:["Gitea 与运行器", "连接 Gitea，设置任务通知和运行器注册方式。", "任务接入"],
+  cluster:["Gitea 接入设置", "连接 Gitea 后，系统会配置运行器注册和任务通知。", "任务接入"],
   provider_azure_pipelines:["Azure Pipelines", "设置托管运行器、免费额度保护和平台规格。", "云厂商"]
 };
 const SECTION_TEXT = {
-  "Gitea 接入配置":["Gitea 连接", "配置实例地址、任务通知和运行器凭据。"],
+  "Gitea 接入配置":["Gitea 连接", "只需填写连接地址和管理员令牌，不必另填注册令牌或验签密钥。"],
   "Azure DevOps 接入配置":["Azure DevOps 连接", "选择托管运行器使用的组织、项目和流水线。"],
   "月度免费托管分钟保护水位线":["免费额度保护", "根据剩余额度限制新任务或停止运行器。"],
   "托管代理平台规格（spec.capacity）":["运行器规格", "选择要提供的系统、架构和并发数量。"]
 };
 const FIELD_TEXT = {
-  webhook_callback_url:["任务通知地址", "填写 Gitea 能访问的完整回调地址；留空保留现有手动配置。"],
-  gitea_token_status:["注册令牌状态"],
-  gitea_hook_status:["任务通知状态"],
-  gitea_setup_error:["接入提示"],
-  default_registration_token:["Gitea 运行器注册令牌", "用于在 Gitea 注册按需启动的运行器。"],
-  admin_api_token:["Gitea 管理员令牌", "用于读取任务、配置通知和清理已退出的运行器。"],
-  webhook_secret:["任务通知验证密钥", "用于确认通知来自你的 Gitea。"],
-  allow_instance_token_lookup:["允许检查实例注册令牌", "没有有效的实例令牌时，Gitea 可能创建一个。关闭后不会启动新的运行器。"],
+  webhook_callback_url:["任务通知地址", "填写 Gitea 能访问的完整回调地址。若已经手动配置通知，可以留空。"],
+  admin_api_token:["Gitea 管理员令牌", "需要 write:admin 权限。系统用它自动获取注册令牌、创建任务通知并清理退出的运行器。"],
   organization:["组织名称", "填写 Azure DevOps 网址中的组织名。"],
   project:["项目名称"],
   pipeline_id:["流水线 ID", "填写要用于托管运行器的 Azure 流水线数字 ID。"],
@@ -515,7 +509,7 @@ const FIELD_TEXT = {
 };
 const REG_TEXT = {registered:"已注册", configured:"已配置", unknown:"待确认",
   awaiting_signed_event:"等待收到首条通知", verified:"已验证", missing:"未配置",
-  not_configured:"未配置", manual:"手动配置"};
+  not_configured:"未配置", manual:"手动配置", creation_unconfirmed:"等待确认是否创建"};
 const RUN_STATE_TEXT = {running:"运行中", exited:"已退出", reserved:"待启动", registering:"注册中",
   never_started:"未启动", requesting:"准备中", executing:"已分配", releasing:"回收中",
   uncertain:"待确认", unresolved_uncertain:"待确认"};
@@ -530,10 +524,20 @@ function fieldCopy(field, groupId) {
   return words ? { ...field, label: words[0], description: words[1] ?? field.description } : field;
 }
 
-function settingValue(field, value) {
-  return field.readonly && ["gitea_token_status", "gitea_hook_status"].includes(field.key)
-    ? (REG_TEXT[value] || "待确认") : value;
+function editableSettingsValues(schema, values) {
+  return Object.fromEntries(schema.sections.flatMap((section) => section.fields)
+    .filter((field) => !field.readonly && Object.hasOwn(values, field.key))
+    .map((field) => [field.key, values[field.key]]));
 }
+
+const GITEA_SETUP_HELP = {
+  gitea_setup_admin_token_missing:"请填写 Gitea 管理员令牌。",
+  gitea_setup_admin_permission:"请检查管理员令牌权限。",
+  gitea_setup_api_unavailable:"当前 Gitea 未提供所需的管理接口。",
+  gitea_setup_unreachable:"暂时连不上 Gitea。",
+  gitea_callback_loopback_not_reachable:"Gitea 无法访问 RunnerMeld 的本机回环地址。",
+  gitea_manual_webhook_preserved:"已保留现有手动任务通知。",
+};
 
 function operationCopy(log, level, providerMap) {
   const component = String(log.component || log.source_domain || "");
@@ -748,6 +752,9 @@ function renderObserve() {
   const o = overview || { providers: [], resources: [], logs: [], cluster: { runners: [], allocations: [] } };
   const incomplete = o.view_status === "incomplete";
   const kpiNumber = (n) => incomplete ? "?" : n;
+  const gitea = o.cluster?.gitea_setup;
+  const giteaDiagnostic = gitea?.diagnostic
+    ? GITEA_SETUP_HELP[gitea.diagnostic] || "接入未完成，请检查连接和任务通知地址。" : "";
   const providers = (o.providers || []).filter((p) => p.online);
   const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
   const clusterOnline = Boolean(o.cluster?.online);
@@ -794,7 +801,10 @@ function renderObserve() {
       <div class="kpi"><div class="kpi-top">可用规格 / 全部规格</div><div class="kpi-val">\${kpiNumber(healthySpecs)}<span> / \${kpiNumber(allSpecs.length)}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 最多同时运行 \${kpiNumber(effectiveCap)}</div></div>
       <div class="kpi"><div class="kpi-top">运行器（当前 / 目标）</div><div class="kpi-val">\${kpiNumber(runners.length)}<span> / \${kpiNumber(targetRunners)}</span></div><div class="kpi-sub">空闲 \${kpiNumber(idleRunners)} · 执行中 \${kpiNumber(busyRunners)} · 受限 \${kpiNumber(constrainedRunners)}</div></div>
       <div class="kpi"><div class="kpi-top">在用资源 / 已启动运行器</div><div class="kpi-val">\${activeResources}<span> / \${kpiNumber(runningDaemons)}</span></div><div class="kpi-sub">正在回收 \${kpiNumber(releasingResources)} · 状态待确认 \${kpiNumber(uncertainResources)}</div></div>
-      <div class="kpi"><div class="kpi-top">Gitea 接入</div><div class="kpi-val"><span class="kpi-status">\${!clusterOnline ? "待确认" : o.cluster?.gitea_url ? "已配置" : "未配置"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "暂时无法读取连接设置")}</div></div>
+      <div class="kpi"><div class="kpi-top">Gitea 接入</div><div class="kpi-val"><span class="kpi-status">\${!clusterOnline ? "待确认" : o.cluster?.gitea_url ? "已配置" : "未配置"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "暂时无法读取连接设置")}</div>
+        \${clusterOnline && gitea ? \`<div class="kpi-sub">注册令牌：\${esc(REG_TEXT[gitea.registration] || "待确认")} · 任务通知：\${esc(REG_TEXT[gitea.webhook] || "待确认")}</div>
+          \${giteaDiagnostic ? \`<div class="kpi-sub">\${esc(giteaDiagnostic)}</div>\` : ""}\` : ""}
+      </div>
     </section>
 
     <div class="sec-head">
@@ -1103,7 +1113,7 @@ function renderSettings() {
                 <h3>\${esc(SECTION_TEXT[sec.title]?.[0] || sec.title)}</h3>
                 \${(SECTION_TEXT[sec.title]?.[1] || sec.description) ? \`<p class="sec-desc">\${esc(SECTION_TEXT[sec.title]?.[1] || sec.description)}</p>\` : ""}
                 <div class="field-grid">
-                  \${sec.fields.map((f) => renderWidget(fieldCopy(f, active.domain_id), settingValue(f, draftValues[f.key]), !active.online, active.values)).join("")}
+                  \${sec.fields.map((f) => renderWidget(fieldCopy(f, active.domain_id), draftValues[f.key], !active.online, active.values)).join("")}
                 </div>
               </div>
             \`).join("")}
@@ -1151,11 +1161,7 @@ function renderSettings() {
       const btn = $("#btn-save-settings");
       btn.disabled = true;
       try {
-        const payloadValues = {};
-        for (const [k, v] of Object.entries(draftValues)) {
-          if (k.endsWith("_configured") || k.endsWith("_hint")) continue;
-          payloadValues[k] = v;
-        }
+        const payloadValues = editableSettingsValues(active.schema, draftValues);
         await apiJson(\`/api/settings/\${encodeURIComponent(selectedDomain)}\`, {
           method: "PUT",
           body: JSON.stringify({ values: payloadValues }),
