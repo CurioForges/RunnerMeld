@@ -75,29 +75,19 @@ class AzurePipelinesClient:
         pipeline_id: int | str,
         *,
         branch: str = "main",
-        revision: str | None = None,
         template_parameters: dict[str, Any] | None = None,
         variables: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")
         ref_name = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
-        source = {"refName": ref_name}
-        if revision is not None:
-            source["version"] = revision
-        body: dict[str, Any] = {"resources": {"repositories": {"self": source}}}
+        body: dict[str, Any] = {
+            "resources": {"repositories": {"self": {"refName": ref_name}}},
+        }
         if template_parameters:
             body["templateParameters"] = template_parameters
         if variables:
             body["variables"] = variables
         return await self._request("POST", f"/{proj}/_apis/pipelines/{pipeline_id}/runs", body=body)
-
-    async def list_runs(self, project: str, pipeline_id: int) -> list[dict[str, Any]]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
-        response = await self._request("GET", f"/{proj}/_apis/pipelines/{pipeline_id}/runs")
-        rows = response.get("value")
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise AzurePipelinesApiError("Azure run list returned an invalid envelope")
-        return rows
 
     async def get_run(self, project: str, pipeline_id: int | str, run_id: int | str) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")
@@ -106,16 +96,6 @@ class AzurePipelinesClient:
     async def get_build(self, project: str, build_id: int | str) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")
         return await self._request("GET", f"/{proj}/_apis/build/builds/{build_id}")
-
-    async def get_build_timeline(self, project: str, build_id: int | str) -> list[dict[str, Any]]:
-        proj = urllib.parse.quote(project.strip("/"), safe="")
-        if not str(build_id).isascii() or not str(build_id).isdecimal() or int(build_id) <= 0:
-            raise ValueError("invalid Azure build ID")
-        timeline = await self._request("GET", f"/{proj}/_apis/build/builds/{build_id}/timeline")
-        records = timeline.get("records")
-        if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
-            raise AzurePipelinesApiError("Azure build timeline returned an invalid envelope")
-        return records
 
     async def cancel_build(self, project: str, build_id: int | str) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")

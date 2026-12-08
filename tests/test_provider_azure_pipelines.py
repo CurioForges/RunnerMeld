@@ -215,18 +215,6 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sdk.store["global"]["data"]["project"], "runner")
         self.assertEqual(self.sdk.store["res:legacy"]["data"]["state"], "ready")
 
-    async def test_timeline_is_a_scoped_observation_not_a_build_write(self):
-        client = AzurePipelinesClient("https://dev.azure.com", "org", "fixture-only")
-        done = {"type": "Job", "state": "completed"}
-        with patch.object(client, "_request", new_callable=AsyncMock, return_value={"records": [done]}) as request:
-            self.assertEqual(await client.get_build_timeline("project", 7), [done])
-            request.assert_awaited_once_with("GET", "/project/_apis/build/builds/7/timeline")
-            with self.assertRaises(ValueError):
-                await client.get_build_timeline("project", "../8")
-        with patch.object(client, "_request", new_callable=AsyncMock, return_value={}):
-            with self.assertRaises(AzurePipelinesApiError):
-                await client.get_build_timeline("project", 7)
-
     async def test_build_list_rejects_malformed_envelope(self):
         client = AzurePipelinesClient("https://dev.azure.com", "org", "fixture-only")
         for value in ({}, {"value": [None]}):
