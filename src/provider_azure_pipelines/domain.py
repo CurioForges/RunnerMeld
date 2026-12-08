@@ -9,12 +9,13 @@ from uuid import uuid4
 from atelier_sdk import AtelierDomain
 from runnermeld_provider_base.domain import ProviderDomain, fail
 from runnermeld_provider_base.handlers import register_handlers
-from runnermeld_provider_base.lifecycle import VERSION, AdapterUnavailable
+from runnermeld_provider_base.lifecycle import VERSION, AdapterUnavailable, IdentityConflict
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts, utc_now
 from runnermeld_provider_base.reservation import ReservationIdentity
 from runnermeld_provider_base.store import StorageReadError
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient
+from .runs import RunProvisioner, RunTarget
 from .state import (
     PROVIDER_ID, build_quota_from_builds,
     build_settings_schema, default_config, default_quota, default_specs,
@@ -91,16 +92,33 @@ def ended(build):
 class AzureRuntimeAdapter:
     """Fail closed until the hosted job's authenticated control transport exists."""
 
+    def __init__(self, get_store, make_client):
+        self.get_store = get_store
+        self.make_client = make_client
+
     def open_resource(self, _config, _resource):
         raise AdapterUnavailable()
 
-    async def release_compute(self, _config, resource, _operation_id):
+    async def release_compute(self, config, resource, _operation_id):
         runtime = resource["runner_runtime"]
-        # Only a pure local reservation with no start authorization has no
-        # possible Azure side effect. Never claim an unseen hosted job is gone.
-        return (runtime["phase"] == "never_started" and "start" not in runtime["operations"]
-                and resource.get("provider_instance_ref") == resource["resource_id"]
-                and not resource.get("azure_build_scope"))
+        attempt = resource.get("azure_run")
+        if attempt is None:
+            return (runtime["phase"] == "never_started" and "start" not in runtime["operations"]
+                    and resource.get("provider_instance_ref") == resource["resource_id"]
+                    and not resource.get("azure_build_scope"))
+        start = runtime.get("operations", {}).get("start", {}).get("id")
+        if not start or not is_configured(config) or not isinstance(attempt, dict):
+            return False
+        try:
+            target = RunTarget(*attempt["target"])
+            if (config["organization"], config["project"], str(config["pipeline_id"])) != (
+                    target.organization, target.project, str(target.pipeline_id)):
+                return False
+            provisioner = RunProvisioner(self.get_store(), self.make_client(config), target)
+            evidence = await provisioner.observe(resource, start)
+        except (IdentityConflict, KeyError, TypeError, ValueError):
+            return False
+        return evidence is not None and await provisioner.compute_ended(evidence)
 
     async def lookup_runner(self, _target, _admin, _identity):
         raise AdapterUnavailable()
@@ -116,7 +134,8 @@ class AzurePipelinesComputeProvider(ProviderDomain):
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
             apply_spec_updates=apply_spec_updates, format_config=format_config,
-            runtime_adapter=AzureRuntimeAdapter(), allocate_identity=reservation_identity,
+            runtime_adapter=AzureRuntimeAdapter(lambda: self.store, self._client),
+            allocate_identity=reservation_identity,
             fetch_supply=self.fetch_azure_supply,
         )
 

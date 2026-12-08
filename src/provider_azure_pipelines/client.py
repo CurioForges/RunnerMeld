@@ -75,19 +75,29 @@ class AzurePipelinesClient:
         pipeline_id: int | str,
         *,
         branch: str = "main",
+        revision: str | None = None,
         template_parameters: dict[str, Any] | None = None,
         variables: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")
         ref_name = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
-        body: dict[str, Any] = {
-            "resources": {"repositories": {"self": {"refName": ref_name}}},
-        }
+        source = {"refName": ref_name}
+        if revision is not None:
+            source["version"] = revision
+        body: dict[str, Any] = {"resources": {"repositories": {"self": source}}}
         if template_parameters:
             body["templateParameters"] = template_parameters
         if variables:
             body["variables"] = variables
         return await self._request("POST", f"/{proj}/_apis/pipelines/{pipeline_id}/runs", body=body)
+
+    async def list_runs(self, project: str, pipeline_id: int) -> list[dict[str, Any]]:
+        proj = urllib.parse.quote(project.strip("/"), safe="")
+        response = await self._request("GET", f"/{proj}/_apis/pipelines/{pipeline_id}/runs")
+        rows = response.get("value")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise AzurePipelinesApiError("Azure run list returned an invalid envelope")
+        return rows
 
     async def get_run(self, project: str, pipeline_id: int | str, run_id: int | str) -> dict[str, Any]:
         proj = urllib.parse.quote(project.strip("/"), safe="")
