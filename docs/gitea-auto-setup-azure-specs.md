@@ -19,7 +19,7 @@ PR #7 基线的源码位置：`src/provider_azure_pipelines/domain.py` 的 `open
 - 所有真实可提供且宿主能力匹配的规格加入同一个组织级托管共享并发池。免费并发=1 表示任何规格合计同时最多运行一单，不是只允许一个规格。配置容量、镜像、OS/arch、真实支持能力与并发/分钟额度分开表达。
 - Azure 只负责镜像/规格事实、真实资源申请及释放、部署对应宿主制品、通过现有 Build Properties 传送控制与证明。保留官方 Node SDK 17.0.2、现有单 PAT、组织额度、身份绑定、丢回执回收；不复制生命周期，不新增模式、SDK 服务或独立账本。
 - 消除按固定 spec_id 或 ubuntu-24.04 的业务流程硬编码，按实际平台与可验证制品/引导能力进行装配。Windows/macOS 的启动引导、权限隔离、制品、原生监督控制与退出证明通过公共软件包及必要平台适配实现。宿主公共环境、注册、启动、停止归基础包；Azure 传输适配可以选择平台所需的引导入口，但不得复制处理器、状态机或环境安装器。仅因验收顺序不同不应永久封死规格；同时不能仅删除判断就谎报可用。若确有厂商不提供所需镜像/架构或公共包不支持平台，公布真实原因，提交实证和最小修订方案。
-- 现有 Linux x64 不回归；对 Windows x64、macOS ARM64 先核实 Azure 实际镜像和架构、公共制品与免费槽支持。每个真实支持的平台用同一生命周期做最短真机链路：申请 → 注册 → 授权启动 → Gitea 接单 → 原生退出 → Azure 释放 → 身份清理。验证多规格共享单槽、外部占用去重、阈值和未知保护，不启用付费资源。未验平台单独列出，不假装通过；不要为了固定三种规格伪造实际供应。
+- 标准免费池支持 Linux x64、Windows x64、macOS x64（Intel），全部通过公共生命周期接入。配置 OS/架构与镜像标签，不把历史验收镜像写成白名单。验收只记录实测范围，不控制准入；Azure 拒绝时保留 HTTP 状态和错误摘要。
 - 不修改 Cluster 容量算法以适配 Azure；若公共宿主工具确有平台缺口，仅按真实证据补平台通用能力，并回归 Local/现有 Azure Linux。
 
 ## 3. Gitea 自动接入：用户只配置实例地址与管理员 API Token（另有必要的可达回调地址）
@@ -31,14 +31,14 @@ PR #7 基线的源码位置：`src/provider_azure_pipelines/domain.py` 的 `open
 
 ### 3.1 注册令牌
 - 通过既有管理员 API Token 获取实例级注册令牌，沿用现有 Cluster 权威配置与受管 Runner 契约，将获取的令牌只用于已有 Provider 启动通路；无需用户再抄写令牌，不增加 repo/org/job 级注册模式。
-- 优先复用现有有效配置/获取现有 token；只有明确验证接口不会破坏其他使用者的令牌时才能自动调用获取/创建。若目标版本的操作会轮换整个实例共享注册令牌，不能隐式重置；明确记录限制并保护已有配置，必要时由用户单独授权重置。不得每次启动/每个 Allocation 轮换 token。失败、403、版本不支持时给出可操作诊断，不进行无限重试或盲切旧接口。
+- 使用管理员 PAT 调用实例级令牌 API，重复获取不轮换已存在令牌。不以版本号决定准入；真实权限、资源不存在、响应格式或传输错误由实际调用返回。不使用废弃接口猜测或切换到 repo/org/job 注册。
 - 迁移已有配置：保留原注册令牌、管理员 PAT、Webhook 密钥，直到新自动配置已实际可用；不要删除旧有效数据。密钥及 token 不返回明文 Web UI、日志、测试证据、公开记录或源代码。
 
 ### 3.2 System Webhook 自动管理
 - Cluster 使用既有管理员 API Token，通过系统 hook API 创建并维护 RunnerMeld 自己的 Webhook，自动生成独立加密安全随机密钥（至少 32 字节随机熵），存入现有 Cluster 私有配置；不拿管理员 PAT 作为签名密钥。Web 接收原始 body 的既有验签链路不变，拒绝无效签名。
 - Webhook 回调地址必须是 Gitea 实际可达的现有 Web 接收入口；本机 127.0.0.1 不是异机可达地址。不猜测公网地址、不创建公网隧道、不修改 Gitea 全局 ALLOWED_HOST_LIST、不关闭验证。自动发现可信部署地址不可行时，只要求用户提供必要的回调地址。
 - 只订阅实际需要的 workflow_run / workflow_job；只操作本实例持久化且已核实归属的 hook ID。不得修改/删除其他 hook，也不能按 URL 或名称模糊认领他人配置。对现有手动 hook，保护原配置并验证是否可明确接管；无归属证据先报告，不强行覆盖或制造重复投递。
-- 复用既有配置/持久化与事件通知机制，预写生成的密钥和操作意图，创建/更新失败或回执丢失时可查证，重复保存/重启不会重复创建 hook 或轮换密钥。仅在显式重新配置或已证实必须修复的情况下更新自有 hook。对旧密钥不可回读的情况通过真实签名事件确认一致性，不能把 GET 配置成功当成验签已通过。
+- 保存或启动时扫描完整的 System Webhook 列表。已归属的 hook 优先恢复关联或 PATCH 自身配置；确实不存在才有限补建，复用持久化标记和独立 HMAC 密钥。创建结果未知时先查证，再决定是否补建。手工及归属不明的 hook 保持原样。配置改变或 ID 替换后不沿用旧验证状态；收到真实有效签名后才标记 verified。
 - 配置页由原有声明式 schema 暴露脱敏的自动获取/配置/验证状态及必要错误，正常流程隐藏手工注册令牌与签名密钥必填项。优先复用现有配置处理器与 Web 路由，不新增服务、周期轮询、全局协调器。初始化、配置变更和明确的重新配置操作可以触发自动管理；不改变纯事件驱动的容量控制。
 - 管理员 PAT、实例注册 token、独立 hook secret 是三种不同凭据。使用现有 Cluster 私有存储边界；本轮不为 Azure 或 Cluster另造加密体系，不扩大到统一密钥存储重构。限制敏感值传输，保留目前的凭据配置兼容读取。
 
@@ -53,10 +53,10 @@ P0 锁定基线、定位真实问题和实际 CE API 语义；P1 完成 Cluster 
 
 ## P0–P3 阶段记录
 
-- 隔离 Gitea CE 1.27.3 / 28.3.0、EE 28.4.2（无现网配置或许可证）：实例级 registration-token POST 在无令牌时初始化，重复 POST 及已有令牌时返回同一值；同路径 GET 返回 404。自动接入只启用已验证的版本语义，不猜其他版本。既有手动令牌及 Webhook 密钥保留。
-- 上述三个测试版本的 hook 创建、列表及单项查询可回读完整回调 URL，但不回读签名密钥和 is_system_webhook。先在 Cluster 私有配置持久化随机回调标识及独立 HMAC 密钥；只有精确且唯一的匹配才补记 hook ID。没有确定匹配就不重复 POST。受管状态只有收到通过现有验签入口的真实事件后才显示 verified。
+- 历史实测 Gitea CE 1.27.3 / 28.3.0、EE 28.4.2：实例级 registration-token POST 在缺失时初始化，重复请求返回同一值；同路径 GET 返回 404。这些版本是验收证据，不是运行白名单。
+- 历史实测 System Webhook 可读到精确回调 URL 和归属标记，不能读回签名密钥；创建前先持久化随机标记及独立 HMAC 密钥。最终实现继续使用标记确认归属，不根据普通 URL 认领。
 - 隔离验收新增 `probe_cluster_ce_windows.py --automatic-gitea-setup` 模式：Gitea 实际处理创建，再由测试网关丢弃回执；在 Cluster 重启时恢复唯一 hook，重复保存仍只有一条。CE 28.3.0 和 EE 28.4.2 的真实 workflow_run/job 经 Web 返回 202，错误签名返回 401；每个版本有两个不同的原生 Local 一次性 Runner 接单、退出并回收，两条无关同名 Runner 未被更改。两次均在独立 SQLite 与回调地址运行，没有改现网实例。该验收不代替 Azure 真机验收。
-- Azure 规格准入从规格 ID 改为已验证模板、镜像与 OS/架构匹配，共用一个免费槽。已有资源即使规格后来不可申请，仍计入占用并保留原释放路径。Windows x64 的公共宿主引导与真实验收见下文。
+- Azure 规格由 OS/架构和镜像标签描述，共享现有免费池；老资源仍沿用已保存的提交回执和释放路径。
 - 标准池 `macOS-latest` 指向 Intel，不符合 ARM64。微软公布的新 `macos-26-arm64` 属于[按量付费池](https://learn.microsoft.com/en-us/azure/devops/release-notes/2026/sprint-275-update#apple-silicon-for-macos-pipeline-agents-pay-as-you-go-preview)，旧 ARM64 免费预览[暂停开放](https://learn.microsoft.com/en-us/azure/devops/pipelines/agents/hosted#macos-15-arm64-image-limited-public-preview-paused)。未证明本组织已获旧预览资格，不提交 ARM64 作业。
 
 - Windows 宿主能力（不是 Runner 验收）：Azure 免费 Microsoft-hosted 池 `windows-2025` [Build #88](https://dev.azure.com/CurioForge/runner/_build/results?buildId=88) 已 `Completed/Succeeded`。日志证明 x64、控制器具有管理员权限，独立普通用户在指定工作区可写、不能读取受保护文件。验收脚本：[azure-windows-host-capability.yml](../tests/fixtures/azure-windows-host-capability.yml)。#87 的首轮仅证明 x64 与控制器权限，因跨用户进程退出码不可读未验过 ACL；#88 改以子进程写入的精确 SID 证明。两次均无 Gitea 注册、未开启付费池。接下来需要将低权限启动接入同一公共 supervisor，并在真实 Azure 上验证忙碌 Runner 可优雅停止、完成任务并释放，之前不将 Windows 标为可分配。
@@ -65,7 +65,7 @@ P0 锁定基线、定位真实问题和实际 CE API 语义；P1 完成 Cluster 
 
 - 同一已固定的 [Linux/Windows 宿主模板 `d57f56a`](https://github.com/CurioForges/runner/commit/d57f56ad7daeda363e103dbe44eb3a164f2f112f) 按 `rmHost` 选择引导；确权、授权、观测和回收仍走同一公共处理器。Azure 组织只用一个免费并发池，`linux-x64` / `windows-x64` 都进入同一个池。
 - [Azure #89](https://dev.azure.com/CurioForge/runner/_build/results?buildId=89)：真实 Gitea run #1099 / job #1944 / Runner #16。工作流验证为 Windows x64、非管理员、继承 `runnermeld-base-v2`，未获得控制器凭据。任务执行中收到已签名的 `graceful`（序号 4），仍完整执行并成功；同序号真实原生 `exited` 先于 Azure 结束，随后 Provider 已释放，Gitea Runner #16 返回 404。测试失败时的强制释放路径未作为这条证据。
-- 新模板的配置组合：隔离流水线分支 `dot/azure-host-multi`，`RUNNERMELD_AZURE_HOST_COMMIT=d57f56ad7daeda363e103dbe44eb3a164f2f112f`，Linux 镜像 `ubuntu-24.04`，Windows 镜像 `windows-2025`。原 Linux 单平台模板仍可使用，本轮不部署或改动已有实例。
+- 当时隔离验收的模板版本为 `d57f56a`。这是历史证据，不再是 Provider 的固定分支或部署配置要求。
 
 ### 同模板 Linux 回归及 Local 双平台回归
 
@@ -75,4 +75,11 @@ P0 锁定基线、定位真实问题和实际 CE API 语义；P1 完成 Cluster 
 ### 多规格模板的 AZ09 提交回执回归
 
 - [Azure #91](https://dev.azure.com/CurioForge/runner/_build/results?buildId=91)：使用同一模板的 Windows 规格，真实提交后只丢掉成功回执，再重启隔离 Provider。原操作未二次提交，最终找到同一 Build 用于撤销。Azure 终态取消、Provider released / never_started / cleanup=none；未发出注册或启动指令，没有创建 Gitea Runner。
-- 未部署现网；macOS ARM64 没有证实可由该组织的免费池提供，因此不声明可分配。现有单免费并发没有改动。
+- 未部署现网。macOS ARM64 不属于默认三规格；标准池的既有预览资格不能从公开目录推断，按量付费池一律不进入。
+
+## 最终审查后的统一宿主
+
+- [微软标准托管池](https://learn.microsoft.com/en-us/azure/devops/pipelines/agents/hosted?view=azure-devops#software)有上述三个默认平台。默认镜像可以替换；原来把 `macOS-latest` 标为 ARM64 的默认规格迁移成 macOS x64，保留开关和容量，不删除仍有回收义务的规格。
+- [宿主模板 PR](https://github.com/CurioForges/runner/pull/5)以实际绑定仓库的默认分支为基线。Provider 通过 Azure SDK 查询 Pipeline 定义及绑定仓库，再取仓库 HEAD。按实际分支、提交 SHA 和流水线版本发送统一参数，不按开发分支或镜像名准入。预览确认展开后的单个作业明确使用标准 `Azure Pipelines` 池，不提交计算任务，也不存在按量付费回退。
+- `rmHost` 传配置的 Azure 镜像标签；`rmHostPlatform` 选择统一宿主引导。提交前仍持久化原步骤身份、实际分支、SHA 与目标摘要，释放和丢回执恢复只认原 Build，不追随默认分支移动。
+- Azure 实际预览对 Linux `ubuntu-24.04` / `ubuntu-26.04`、Windows `windows-2025` / `windows-2022`、macOS `macOS-26` 均展开为标准池单作业。预览不是派发或真机证据；macOS x64 已有宿主引导实现，未宣称真机通过。

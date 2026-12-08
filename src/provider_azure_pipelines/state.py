@@ -29,7 +29,6 @@ def default_config() -> dict[str, Any]:
         "organization": "",
         "project": "",
         "pipeline_id": "",
-        "default_branch": "main",
         "api_token": "",
         "quota_policy": "strict_free",
         "minutes_soft_remaining": 120,
@@ -59,10 +58,10 @@ def default_specs() -> dict[str, dict[str, Any]]:
             "capabilities": {"stoppable": False, "persistent_workspace": False},
             "updated_at": now,
         },
-        "macos-arm64": {
-            "spec_id": "macos-arm64",
-            "display_name": "Azure Hosted macOS (macOS-latest)",
-            "vm_image": "macOS-latest",
+        "macos-x64": {
+            "spec_id": "macos-x64",
+            "display_name": "Azure Hosted macOS x64",
+            "vm_image": "macOS-26",
             "enabled": True,
             "allocatable": False,
             "supply_stage": "blocked",
@@ -70,10 +69,10 @@ def default_specs() -> dict[str, dict[str, Any]]:
             "capacity": 1,
             "active_count": 0,
             "os": "macos",
-            "arch": "arm64",
+            "arch": "x64",
             "lifecycle_mode": "ephemeral",
             "execution_protocols": ["pipeline"],
-            "hardware": {"cpu_cores": 3, "memory_mb": 7168, "disk_gb": 14, "gpu": None},
+            "hardware": {"cpu_cores": 3, "memory_mb": 14336, "disk_gb": 14, "gpu": None},
             "boot_timeout_seconds": 240,
             "capabilities": {"stoppable": False, "persistent_workspace": False},
             "updated_at": now,
@@ -198,14 +197,6 @@ def build_settings_schema() -> dict[str, Any]:
                         "required": False,
                     },
                     {
-                        "key": "default_branch",
-                        "widget": "text",
-                        "label": "默认分支",
-                        "placeholder": "main",
-                        "max_length": 80,
-                        "required": True,
-                    },
-                    {
                         "key": "api_token",
                         "widget": "secret",
                         "label": "Azure DevOps PAT",
@@ -256,6 +247,8 @@ def build_settings_schema() -> dict[str, Any]:
                         "max_items": 8,
                         "item_fields": [
                             {"key": "spec_id", "widget": "text", "label": "规格 ID", "required": True},
+                            {"key": "os", "widget": "text", "label": "OS"},
+                            {"key": "arch", "widget": "text", "label": "Architecture"},
                             {"key": "vm_image", "widget": "text", "label": "vmImage 标签", "required": True},
                             {
                                 "key": "capacity",
@@ -282,6 +275,7 @@ def validate_config_update(
         raise ValueError("values 必须为对象")
 
     next_cfg = deepcopy(current)
+    next_cfg.pop("default_branch", None)  # Old deployments could point at a temporary branch.
     spec_updates: list[dict[str, Any]] | None = None
 
     if "enabled" in incoming:
@@ -295,7 +289,7 @@ def validate_config_update(
             raise ValueError("display_name 必须为 1–64 字符的非空字符串")
         next_cfg["display_name"] = val.strip()
 
-    for key in ("organization", "project", "pipeline_id", "default_branch"):
+    for key in ("organization", "project", "pipeline_id"):
         if key in incoming:
             val = incoming[key]
             if not isinstance(val, str) or len(val.strip()) > 120:
@@ -343,9 +337,15 @@ def validate_config_update(
                 raise ValueError(f"spec_capacities[{idx}] 必须填写 spec_id 与 vm_image")
             if isinstance(cap, bool) or not isinstance(cap, (int, float)) or int(cap) != cap or not (1 <= int(cap) <= 10):
                 raise ValueError(f"spec_capacities[{idx}].capacity 必须为 1–10 的整数")
+            platform = {key: str(item[key]).strip().lower() for key in ("os", "arch")
+                        if item.get(key)}
+            if (("os" in platform and platform["os"] not in {"linux", "windows", "macos"})
+                or ("arch" in platform and platform["arch"] not in {"x64", "arm64"})):
+                raise ValueError(f"spec_capacities[{idx}]: invalid OS or architecture")
             parsed_specs.append(
                 {
                     "spec_id": sid,
+                    **platform,
                     "vm_image": vmi,
                     "capacity": int(cap),
                     "enabled": bool(item.get("enabled", True)),

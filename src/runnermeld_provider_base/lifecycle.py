@@ -167,8 +167,10 @@ class ManagedRunner:
             except AdapterUnavailable:
                 # The original submission may have committed; only observe it.
                 pass
-            except IdentityConflict:
+            except IdentityConflict as exc:
                 self._registration_unknown(runtime)
+                if str(exc):
+                    runtime['diagnostic'] = str(exc)
                 await self.store.save_resource(res)
                 return result(res)
         if runtime["phase"] in {"registering", "registration_unknown"}:

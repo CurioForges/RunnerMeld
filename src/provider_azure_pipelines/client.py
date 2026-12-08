@@ -13,12 +13,26 @@ from typing import Any
 from atelier_provider_http import HttpRequestError
 
 
+_SHA = re.compile(r"[0-9a-f]{40}")
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
 class AzurePipelinesApiError(HttpRequestError):
     """A sanitized SDK failure with the original write-outcome semantics."""
 
 
 _WRITE_OPERATIONS = {"runPipeline", "cancelBuild", "writeProperty"}
 _BRIDGE = Path(__file__).with_name("sdk_bridge.cjs")
+
+
+def _branch_ref(value):
+    if not isinstance(value, str) or not value.startswith("refs/heads/"):
+        return False
+    # Git ref syntax, not a naming convention such as main/master.
+    return (not value.endswith(".") and ".." not in value and "@{" not in value
+            and not re.search(r"[\x00-\x20\x7f~^:?*\[\\]", value)
+            and all(part and not part.startswith(".") and not part.endswith(".lock")
+                    for part in value.split("/")))
 
 
 def _positive_id(value: int | str) -> int:
@@ -28,6 +42,33 @@ def _positive_id(value: int | str) -> int:
     if number >= 2**31:
         raise ValueError("invalid Azure identifier")
     return number
+
+
+async def _github_head(repo: str, timeout: float) -> tuple[str, str]:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "ls-remote", "--symref", "--exit-code", f"https://github.com/{repo}.git", "HEAD",
+            env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            output, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except (TimeoutError, asyncio.CancelledError):
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise
+        lines = output.decode("utf-8").splitlines()
+        if proc.returncode != 0 or len(lines) != 2:
+            raise ValueError
+        branch = re.fullmatch(r"ref: (refs/heads/[^\t]+)\tHEAD", lines[0])
+        commit = re.fullmatch(r"([0-9a-f]{40})\tHEAD", lines[1])
+        if not branch or not commit:
+            raise ValueError
+        return branch[1], commit[1]
+    except (OSError, TimeoutError, ValueError):
+        raise AzurePipelinesApiError("Cannot read HEAD of the bound GitHub repository") from None
 
 
 class AzurePipelinesClient:
@@ -96,29 +137,65 @@ class AzurePipelinesClient:
     async def list_pipelines(self, project: str) -> list[dict[str, Any]]:
         return await self._call("listPipelines", project=project)
 
+    async def pipeline_source(self, project: str, pipeline_id: int | str) -> tuple[str, str, int]:
+        source = await self._call("pipelineSource", project=project, pipelineId=_positive_id(pipeline_id))
+        if not isinstance(source, dict) or type(source.get("pipelineVersion")) is not int:
+            raise AzurePipelinesApiError("Azure pipeline source is unavailable")
+        branch, commit = source.get("branch"), source.get("commit")
+        if "githubRepository" in source:
+            repo = source["githubRepository"]
+            if not isinstance(repo, str) or not _REPO.fullmatch(repo) or any(
+                part in {".", ".."} for part in repo.split("/")
+            ):
+                raise AzurePipelinesApiError("Invalid bound GitHub repository")
+            # Use the bound Git repository's own HEAD, not the pipeline's
+            # potentially stale manual-build branch setting. Never pass its Azure PAT.
+            branch, commit = await _github_head(repo, self.timeout)
+        if (not _branch_ref(branch)
+                or not isinstance(commit, str) or not _SHA.fullmatch(commit)):
+            raise AzurePipelinesApiError("Azure pipeline source branch or revision is unavailable")
+        return branch, commit, _positive_id(source["pipelineVersion"])
+
+    async def preview_standard_host(self, project, pipeline_id, *, branch, revision, pipeline_version,
+                                    template_parameters):
+        result = await self._call(
+            "previewStandardHost", project=project, pipelineId=_positive_id(pipeline_id),
+            pipelineVersion=_positive_id(pipeline_version), body={
+                "previewRun": True,
+                "resources": {"repositories": {"self": {"refName": branch, "version": revision}}},
+                "templateParameters": template_parameters,
+            },
+        )
+        if result is not True:
+            raise AzurePipelinesApiError("Pipeline preview did not select one standard Azure Pipelines host")
+
     async def run_pipeline(
         self,
         project: str,
         pipeline_id: int | str,
         *,
-        branch: str = "main",
+        branch: str | None = None,
         template_parameters: dict[str, Any] | None = None,
         variables: dict[str, dict[str, Any]] | None = None,
         revision: str | None = None,
+        pipeline_version: int | None = None,
     ) -> dict[str, Any]:
-        ref_name = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
-        body: dict[str, Any] = {
-            "resources": {"repositories": {"self": {"refName": ref_name}}},
-        }
+        body: dict[str, Any] = {}
+        if branch is not None:
+            ref_name = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+            if not _branch_ref(ref_name):
+                raise ValueError("invalid Azure pipeline branch")
+            body["resources"] = {"repositories": {"self": {"refName": ref_name}}}
         if revision is not None:
-            if not re.fullmatch(r"[0-9a-f]{40}", revision):
-                raise ValueError("expected a pinned Azure pipeline commit")
+            if branch is None or not _SHA.fullmatch(revision):
+                raise ValueError("expected a pinned Azure pipeline commit and branch")
             body["resources"]["repositories"]["self"]["version"] = revision
         if template_parameters:
             body["templateParameters"] = template_parameters
         if variables:
             body["variables"] = variables
-        return await self._call("runPipeline", project=project, pipelineId=_positive_id(pipeline_id), body=body)
+        return await self._call("runPipeline", project=project, pipelineId=_positive_id(pipeline_id), body=body,
+                                pipelineVersion=_positive_id(pipeline_version) if pipeline_version else None)
 
     async def get_run(self, project: str, pipeline_id: int | str, run_id: int | str) -> dict[str, Any]:
         return await self._call("getRun", project=project, pipelineId=_positive_id(pipeline_id),

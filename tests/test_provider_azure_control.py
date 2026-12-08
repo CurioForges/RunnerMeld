@@ -58,6 +58,16 @@ class AzurePropertyTest(IsolatedAsyncioTestCase):
         with self.assertRaises(AzurePipelinesApiError):
             await client.get_control_property("p", 81, "fact")
 
+    async def test_pipeline_pin_comes_from_bound_repository_not_assumed_main(self):
+        c = AzurePipelinesClient("https://dev.azure.com", "org", "azure-only-pat")
+        c._call = AsyncMock(return_value={"githubRepository": "example/runner", "pipelineVersion": 6})
+        with patch("provider_azure_pipelines.client._github_head",
+                   new_callable=AsyncMock, return_value=("refs/heads/release+stable", "b" * 40)) as read:
+            self.assertEqual(await c.pipeline_source("p", 81), ("refs/heads/release+stable", "b" * 40, 6))
+            read.assert_awaited_once_with("example/runner", 20.0)
+        c._call.return_value = {"branch": "refs/heads/team/other", "commit": "c" * 40, "pipelineVersion": 2}
+        self.assertEqual(await c.pipeline_source("p", 81), ("refs/heads/team/other", "c" * 40, 2))
+
     async def test_sdk_bridge_does_not_replay_or_expose_pat(self):
         client = AzurePipelinesClient("https://dev.azure.com", "org", "test-only-pat")
         for response, unknown in ((b'{"ok":false,"status":401}', False),

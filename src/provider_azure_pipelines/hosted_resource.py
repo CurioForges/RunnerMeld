@@ -13,7 +13,7 @@ from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConfl
 from .client import AzurePipelinesApiError
 from .control import read, sign
 from .state import default_specs
-from .targets import MULTI_HOST_BRANCH, hosted_target_issue
+from .targets import hosted_target_issue
 
 
 def scope(config):
@@ -36,16 +36,12 @@ def ended(build):
 
 
 class AzureHostedResource:
-    def __init__(self, client, store, config, resource, revision):
+    def __init__(self, client, store, config, resource):
         self.config = config
         self.client = client
         self.store = store
         self.row = resource
         self.scope = scope(config)
-        self.branch = config.get("default_branch") or "main"
-        if not self.branch.startswith("refs/"):
-            self.branch = f"refs/heads/{self.branch}"
-        self.revision = revision
         self.secret = config.get("api_token")
         self.project, self.pipeline = self.scope[2:]
         self.runtime = resource["runner_runtime"]
@@ -71,20 +67,33 @@ class AzureHostedResource:
     async def register(self, target, token, operation_id):
         if operation_id != self.operation or self.receipt() is not None:
             raise IdentityConflict()
-        if not self.revision or not target["url"].startswith("https://"):
-            self.row["azure_run"] = {"scope": self.scope, "start": self.operation, "submit": "rejected"}
-            await self.store.save_resource(self.row)
-            raise IdentityConflict()
-        host_parameters = {}
-        if self.branch == MULTI_HOST_BRANCH:
-            specs, _ = await self.store.load_specs(default_specs)
-            spec = specs.get(self.row["spec_id"], {})
-            if hosted_target_issue(self.config, spec, self.revision) is not None:
-                raise IdentityConflict()
-            host_parameters["rmHost"] = spec["vm_image"]
+        specs, _ = await self.store.load_specs(default_specs)
+        spec = specs.get(self.row["spec_id"], {})
+        issue = hosted_target_issue(self.config, spec)
         encoded_target = base64.b64encode(json.dumps(target).encode()).decode("ascii")
+        identity = {"rmResourceId": self.row["resource_id"], "rmOperationId": operation_id}
+        if issue or not target["url"].startswith("https://"):
+            self.row["azure_run"] = {"scope": self.scope, "start": self.operation, "submit": "rejected",
+                                     "error": issue or "azure_runner_target_requires_https"}
+            await self.store.save_resource(self.row)
+            raise IdentityConflict(self.row["azure_run"]["error"])
+        parameters = {**identity, "rmTarget": encoded_target, "rmHost": spec["vm_image"],
+                      "rmHostPlatform": f'{spec["os"]}-{spec["arch"]}'}
+        try:
+            branch, revision, pipeline_version = await self.client.pipeline_source(self.project, self.pipeline)
+            # Read-only expansion checks the pinned template is actually dispatching
+            # to the standard pool. Do not pass registration or controller secrets.
+            await self.client.preview_standard_host(
+                self.project, self.pipeline, branch=branch, revision=revision, pipeline_version=pipeline_version,
+                template_parameters=parameters,
+            )
+        except AzurePipelinesApiError as error:
+            self.row["azure_run"] = {"scope": self.scope, "start": self.operation, "submit": "rejected",
+                                     "error": str(error), "http_status": error.status_code}
+            await self.store.save_resource(self.row)
+            raise IdentityConflict(str(error)) from None
         receipt = {"scope": self.scope, "start": self.operation, "submit": "pending",
-                   "branch": self.branch, "revision": self.revision,
+                   "branch": branch, "revision": revision, "pipeline_version": pipeline_version,
                    "attempted_at": datetime.now(timezone.utc).isoformat(),
                    "target_digest": hashlib.sha256(encoded_target.encode("ascii")).hexdigest()}
         self.row["azure_run"] = receipt
@@ -92,11 +101,8 @@ class AzureHostedResource:
         await self.store.save_resource(self.row)
         try:
             run = await self.client.run_pipeline(
-                self.project, self.pipeline, branch=self.branch, revision=self.revision,
-                template_parameters={
-                    "rmResourceId": self.row["resource_id"], "rmOperationId": operation_id,
-                    "rmTarget": encoded_target, **host_parameters,
-                }, variables={
+                self.project, self.pipeline, branch=branch, revision=revision, pipeline_version=pipeline_version,
+                template_parameters=parameters, variables={
                     "RM_CONTROL_KEY": {"isSecret": True, "value": self.key().hex()},
                     "RM_REGISTER_TOKEN": {"isSecret": True, "value": token},
                 },
@@ -104,9 +110,9 @@ class AzureHostedResource:
         except AzurePipelinesApiError as error:
             # Only explicit 4xx rejections. A transport error can be post-submit.
             if not error.outcome_unknown and error.status_code in {400, 401, 403, 404, 422, 429}:
-                receipt["submit"] = "rejected"
+                receipt.update(submit="rejected", error=str(error), http_status=error.status_code)
                 await self.store.save_resource(self.row)
-                raise IdentityConflict() from None
+                raise IdentityConflict(str(error)) from None
             raise AdapterUnavailable() from None
         run_id = run.get("id")
         if type(run_id) is not int or not 0 < run_id < 2**31:

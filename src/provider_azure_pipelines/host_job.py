@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 from shutil import copyfile
 
@@ -106,10 +107,14 @@ def private_runtime(root, archive, archive_sha, binary, binary_sha, account):
     import pwd
 
     user = pwd.getpwnam(account)
-    if os.geteuid() != 0 or user.pw_uid < 1000 or os.getgrouplist(account, user.pw_gid) != [user.pw_gid]:
+    os_name, arch = host_bundle.host_target()
+    minimum_uid = 1000 if os_name == "linux" else 500
+    if os.geteuid() != 0 or user.pw_uid < minimum_uid or user.pw_gid < 500:
         raise ValueError("expected root controller and a dedicated unprivileged Runner user")
-    if host_bundle.host_target() != ("linux", "x64"):
-        raise ValueError("Azure host target is not Linux x64")
+    if os_name == "linux" and os.getgrouplist(account, user.pw_gid) != [user.pw_gid]:
+        raise ValueError("Runner user has unexpected supplementary groups")
+    if os_name not in {"macos", "linux"} or arch != "x64":
+        raise ValueError("Azure Unix bootstrap does not match its host")
     # The job must prepare a fresh locked filesystem before launching any Runner.
     root.chmod(0o755)
     bundle = root / "bundle"
@@ -132,18 +137,34 @@ def private_runtime(root, archive, archive_sha, binary, binary_sha, account):
     home.mkdir(mode=0o700)
     os.chown(home, user.pw_uid, user.pw_gid)
     launcher = root / "run-as-workload-user"
-    # setpriv execs the Runner in the same PID so the existing supervisor
-    # still owns the native signal and exact child exit observation.
-    launcher.write_text(
-        "#!/bin/sh\n"
-        f"export HOME={shlex.quote(str(home))}\n"
-        f"umask 077\nexec /usr/bin/setpriv --reuid={user.pw_uid} --regid={user.pw_gid} "
-        "--clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "
-        f"{shlex.quote(str(pinned))} \"$@\"\n", encoding="ascii",
-    )
+    if os_name == "linux":
+        # setpriv execs in place: the shared supervisor owns the exact child PID.
+        launcher.write_text(
+            "#!/bin/sh\n"
+            f"export HOME={shlex.quote(str(home))}\n"
+            f"umask 077\nexec /usr/bin/setpriv --reuid={user.pw_uid} --regid={user.pw_gid} "
+            "--clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "
+            f"{shlex.quote(str(pinned))} \"$@\"\n", encoding="ascii",
+        )
+    else:
+        # macOS has no setpriv. The root-owned launcher relinquishes all
+        # controller credentials and execs the exact child without a sudo parent.
+        launcher.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -I -c "
+            + shlex.quote(
+                "import os,sys; uid=int(sys.argv[1]); gid=int(sys.argv[2]); "
+                "os.setgroups([]); os.setgid(gid); os.setuid(uid); "
+                "(os.getuid() == os.geteuid() == uid and os.getgid() == os.getegid() == gid) or sys.exit(1); "
+                "os.environ['HOME']=sys.argv[3]; os.umask(0o077); "
+                "os.execv(sys.argv[4],sys.argv[4:])"
+            )
+            + f" {user.pw_uid} {user.pw_gid} {shlex.quote(str(home))} {shlex.quote(str(pinned))} \"$@\"\n",
+            encoding="utf-8",
+        )
     launcher.chmod(0o755)
     (work / "daemon.log").touch(mode=0o600, exist_ok=False)
-    return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename("linux"), launcher)
+    return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename(os_name), launcher)
 
 
 def private_windows_runtime(root, archive, archive_sha, binary, binary_sha):
@@ -209,7 +230,10 @@ def main():
         else:
             if not args.account or args.windows_root is not None:
                 raise ValueError("expected a dedicated Unix account")
-            system = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
+            macos = host_bundle.host_target()[0] == "macos"
+            system = {"PATH": "/usr/local/bin:/usr/bin:/bin",
+                      "LANG": "en_US.UTF-8" if macos else "C.UTF-8",
+                      "HOME": "/var/root" if macos else "/root"}
             directory = tempfile.TemporaryDirectory(prefix="runnermeld-azure-", dir="/var/tmp")
         os.environ.clear()
         os.environ.update(system)

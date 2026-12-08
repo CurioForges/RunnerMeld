@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from uuid import uuid4
 
@@ -33,18 +32,21 @@ def occupied(row):
 
 def format_config(config, specs):
     values = dict(config)
+    values.pop("default_branch", None)
     token = str(values.pop("api_token", "") or "")
     values.update(api_token="", api_token_configured=bool(token), api_token_hint=mask_secret_hint(token),
                   spec_capacities=[{
                       "spec_id": sid, "vm_image": spec["vm_image"], "capacity": spec["capacity"],
                       "enabled": spec["enabled"],
+                      "os": spec.get("os", "").replace("unknown", ""),
+                      "arch": spec.get("arch", "").replace("unknown", ""),
                   } for sid, spec in sorted(specs.items())])
     return {"values": values}
 
 
 def apply_spec_updates(config, next_cfg, specs, resources, updates):
     active = [row for row in resources.values() if occupied(row)]
-    if (scope(config) != scope(next_cfg) or config.get("default_branch") != next_cfg.get("default_branch")) and active:
+    if scope(config) != scope(next_cfg) and active:
         fail("conflict", "Cannot change Azure target while resources still occupy capacity")
     if updates is None:
         return []
@@ -53,7 +55,8 @@ def apply_spec_updates(config, next_cfg, specs, resources, updates):
         fail("invalid_request", "Use unique Azure specifications; disable the last one instead of deleting it")
     for row in active:
         sid = row.get("spec_id")
-        if sid not in incoming or incoming[sid]["vm_image"] != specs.get(sid, {}).get("vm_image"):
+        if sid not in incoming or any(key in incoming[sid] and incoming[sid][key] != specs.get(sid, {}).get(key)
+                                      for key in ("vm_image", "os", "arch")):
             fail("conflict", "Cannot remove or repoint an occupied Azure specification")
     defaults = default_specs()
     removed = sorted(set(specs) - set(incoming))
@@ -62,7 +65,8 @@ def apply_spec_updates(config, next_cfg, specs, resources, updates):
     for sid, item in incoming.items():
         spec = specs.setdefault(sid, {
             **defaults.get(sid, defaults["linux-x64"]),
-            "display_name": f"Azure Hosted {sid}", "os": "unknown", "arch": "unknown",
+            "display_name": f"Azure Hosted {sid}",
+            **({"os": "unknown", "arch": "unknown"} if sid not in defaults else {}),
         })
         spec.update(item)
     return removed
@@ -74,18 +78,16 @@ def reservation_identity(_spec):
 
 
 class AzureRuntimeAdapter:
-    def __init__(self, client, revision=None):
+    def __init__(self, client):
         self.client = client
-        self.revision = revision
         self.store = None
 
     def open_resource(self, config, resource):
-        current = resource.get("azure_run")
-        if (not self.revision and not current) or not is_configured(config):
+        if not is_configured(config):
             raise AdapterUnavailable()
         if scope(config)[0] != "https://dev.azure.com" or not re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3]):
             raise AdapterUnavailable()
-        return AzureHostedResource(self.client(config), self.store, config, resource, self.revision)
+        return AzureHostedResource(self.client(config), self.store, config, resource)
 
     async def release_compute(self, config, resource, _operation_id):
         if resource.get("azure_build_scope"):
@@ -122,8 +124,7 @@ class AzureRuntimeAdapter:
 class AzurePipelinesComputeProvider(ProviderDomain):
     def __init__(self, sdk_domain, client_factory=AzurePipelinesClient):
         self._client_factory = client_factory
-        revision = os.environ.get("RUNNERMELD_AZURE_HOST_COMMIT", "")
-        adapter = AzureRuntimeAdapter(self._client, revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None)
+        adapter = AzureRuntimeAdapter(self._client)
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
@@ -133,7 +134,23 @@ class AzurePipelinesComputeProvider(ProviderDomain):
             fetch_supply=self.fetch_azure_supply,
         )
         adapter.store = self.store
-        self._azure_adapter = adapter
+
+    async def bootstrap(self):
+        # The original default labelled Intel macOS-latest as ARM64. Replace only
+        # that retired default, preserving explicit alternative images and live rows.
+        async with self.lock:
+            specs, stored = await self.store.load_specs(default_specs)
+            old = specs.get("macos-arm64")
+            if stored and old and str(old.get("vm_image", "")).casefold() == "macos-latest":
+                if "macos-x64" not in specs:
+                    new = default_specs()["macos-x64"]
+                    new.update(enabled=old["enabled"], capacity=old["capacity"])
+                    await self.sdk.storage_insert("spec:macos-x64", "spec", new, upsert=True)
+                resources = await self.store.load_resources()
+                if not any(row.get("spec_id") == "macos-arm64" and occupied(row)
+                           for row in resources.values()):
+                    await self.sdk.storage_delete(record_id="spec:macos-arm64")
+        await super().bootstrap()
 
     def _client(self, config):
         return self._client_factory(config["api_base"], config["organization"], config["api_token"])
@@ -150,13 +167,13 @@ class AzurePipelinesComputeProvider(ProviderDomain):
             try:
                 details = await read_organization_hosted_license(organization, pat)
                 quota = build_organization_quota(details, config, specs)
-                reason = "Azure hosted runtime not verified"
+                reason = "Azure hosted runtime unavailable"
             except AzurePipelinesApiError as exc:
                 reason = ("Azure organization quota credential was rejected"
                           if exc.status_code in (401, 403) else "Azure organization quota unavailable")
             except ValueError:
                 reason = "Azure organization quota response was incomplete"
-        compatibility = {sid: hosted_target_issue(config, spec, self._azure_adapter.revision)
+        compatibility = {sid: hosted_target_issue(config, spec)
                          for sid, spec in specs.items()}
         eligible = sorted(sid for sid, issue in compatibility.items() if issue is None)
         stages = {sid: ("blocked", issue or reason) for sid, issue in compatibility.items()}
@@ -217,7 +234,7 @@ class AzurePipelinesComputeProvider(ProviderDomain):
         for spec in specs.values():
             caps = dict(spec.get("capabilities") or {})
             caps.pop("runner_lifecycle_version", None)
-            if hosted_target_issue(config, spec, self._azure_adapter.revision) is None:
+            if hosted_target_issue(config, spec) is None:
                 caps.update(runner_lifecycle_version=VERSION, stoppable=True)
             spec["capabilities"] = caps
         return super().project(config, specs, resources)
