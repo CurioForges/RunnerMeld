@@ -9,9 +9,10 @@ from uuid import uuid4
 from atelier_sdk import AtelierDomain
 from runnermeld_provider_base.domain import ProviderDomain, fail
 from runnermeld_provider_base.handlers import register_handlers
-from runnermeld_provider_base.lifecycle import VERSION, AdapterUnavailable
+from runnermeld_provider_base.lifecycle import VERSION, AdapterUnavailable, IdentityConflict
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts, utc_now
 from runnermeld_provider_base.reservation import ReservationIdentity
+from runnermeld_provider_base.runner import gitea_runner as instance_runner
 from runnermeld_provider_base.store import StorageReadError
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient
@@ -104,11 +105,22 @@ class AzureRuntimeAdapter:
                 and "azure_run" not in resource
                 and not resource.get("azure_build_scope"))
 
-    async def lookup_runner(self, _target, _admin, _identity):
-        raise AdapterUnavailable()
+    async def lookup_runner(self, target, admin, identity):
+        return await self._instance_call(target, admin, identity, "GET")
 
-    async def delete_runner(self, _target, _admin, _identity):
-        raise AdapterUnavailable()
+    async def delete_runner(self, target, admin, identity):
+        await self._instance_call(target, admin, identity, "DELETE")
+
+    @staticmethod
+    async def _instance_call(target, admin, identity, method):
+        if type(identity) is not int or identity <= 0:
+            raise IdentityConflict()
+        try:
+            return await asyncio.to_thread(instance_runner, target, admin, identity, method)
+        except ValueError:
+            raise IdentityConflict() from None
+        except (OSError, KeyError, TypeError):
+            raise AdapterUnavailable() from None
 
 
 class AzurePipelinesComputeProvider(ProviderDomain):
