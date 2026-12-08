@@ -31,6 +31,11 @@ pub struct LiveSupplySnapshot {
     occupied_resources: HashMap<String, Vec<OccupiedResource>>,
 }
 
+// Timestamps are not state changes. The notification is sent only after the new view is readable.
+fn runner_observations_changed(previous: &Value, current: &Value) -> bool {
+    previous["gitea_url"] != current["gitea_url"] || previous["runners"] != current["runners"]
+}
+
 /// Strictly parses active `provider_*` domain IDs from a `query_runtime` response.
 pub(crate) fn parse_active_providers_from_runtime(rt: &Value) -> Result<Vec<String>, String> {
     let mut active_providers = Vec::new();
@@ -401,6 +406,24 @@ impl ClusterService {
         })
     }
 
+    async fn publish_runner_observations(&self, gitea_url: &str, observed_at: &str, runners: serde_json::Map<String, Value>) {
+        const KEY: &str = "runner_observations";
+        let current = json!({ "gitea_url": gitea_url, "observed_at": observed_at, "runners": runners });
+        let previous = match self.sdk.storage_query(json!({"record_id": KEY, "limit": 1})).await {
+            Ok(response) => extract_rows_strict(&response, KEY, false).ok().and_then(|rows| rows.into_iter().next()),
+            Err(_) => None,
+        };
+        if previous.as_ref().is_some_and(|row| !runner_observations_changed(row, &current)) {
+            return;
+        }
+        match self.sdk.storage_insert(KEY, KEY, current, true).await {
+            Ok(_) => self.notify_changed(KEY, Some(KEY)).await,
+            Err(err) => {
+                let _ = self.sdk.log("WARN", &format!("Runner observation publication failed: {err}"), json!({})).await;
+            }
+        }
+    }
+
     pub async fn run_reconcile(self: &Arc<Self>) -> Result<Value, DomainExecutionFailed> {
         let (
             hard_stop_allocations,
@@ -502,11 +525,7 @@ impl ClusterService {
                         }
                     }
                 }
-                if let Err(err) = self.sdk.storage_insert("runner_observations", "runner_observations", json!({
-                    "gitea_url": gitea_url, "observed_at": now, "runners": observed_runners,
-                }), true).await {
-                    let _ = self.sdk.log("WARN", &format!("Runner observation publication failed: {err}"), json!({})).await;
-                }
+                self.publish_runner_observations(&gitea_url, &now, observed_runners).await;
                 let mut external_by_spec = HashMap::new();
                 for (pid, resources) in &occupied_resources {
                     let external = external_occupancy(pid, resources, &open_allocs)
@@ -776,6 +795,20 @@ impl ClusterService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_observation_events_track_busy_idle_and_disappearance_not_time() {
+        let busy = json!({"gitea_url":"https://gitea.example","observed_at":"t1","runners":{
+            "a":{"runner_id":7,"runner_name":"r","state":"busy"}
+        }});
+        let mut next = busy.clone();
+        next["observed_at"] = json!("t2");
+        assert!(!runner_observations_changed(&busy, &next));
+        next["runners"]["a"]["state"] = json!("idle");
+        assert!(runner_observations_changed(&busy, &next));
+        assert!(runner_observations_changed(&next, &busy));
+        assert!(runner_observations_changed(&busy, &json!({"gitea_url":"https://gitea.example","runners":{}})));
+    }
 
     #[test]
     fn fi01_fi02_rejects_malformed_runtime_and_truncated_or_invalid_spec_snapshots() {
