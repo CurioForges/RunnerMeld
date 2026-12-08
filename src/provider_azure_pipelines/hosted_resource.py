@@ -123,37 +123,47 @@ class AzureHostedResource:
         # apply this command only with its own Build ID and operation key.
         await self.send(run_id, None, None, "register")
 
-    async def build(self):
+    def accepted_receipt(self):
         receipt = self.receipt()
         if not receipt or receipt.get("submit") != "accepted":
             raise AdapterUnavailable()
+        return receipt
+
+    async def build(self):
+        receipt = self.accepted_receipt()
         run_id = receipt["id"]
         try:
             build = await self.client.get_build(self.project, run_id)
         except AzurePipelinesApiError:
             raise AdapterUnavailable() from None
-        if not (matches_build(build, str(run_id), self.pipeline)
+        self.verify_build(receipt, build)
+        return run_id, build
+
+    def verify_build(self, receipt, build):
+        if not (matches_build(build, str(receipt["id"]), self.pipeline)
                 and build.get("sourceVersion") == receipt["revision"]
                 and build.get("sourceBranch") == receipt["branch"]):
             raise IdentityConflict()
-        return run_id, build
 
     def binding(self, run_id):
         return dict(run_id=run_id, resource_id=self.row["resource_id"], operation_id=self.operation)
 
     async def mailbox(self):
-        run_id, build = await self.build()
+        receipt = self.accepted_receipt()
+        run_id = receipt["id"]
+        try:
+            snapshot = await self.client.read_host_mailbox(self.project, run_id)
+        except AzurePipelinesApiError:
+            raise AdapterUnavailable() from None
+        build = snapshot["build"]
+        self.verify_build(receipt, build)
         scope = self.binding(run_id)
-        rows = []
-        for lane in ("command", "fact"):
-            try:
-                wire = await self.client.get_control_property(self.project, run_id, lane)
-                rows.append(read(wire, self.key(), **scope, lane=lane) if wire is not None else None)
-            except AzurePipelinesApiError:
-                raise AdapterUnavailable() from None
-            except (ValueError, TypeError, RecursionError):
-                raise IdentityConflict() from None
-        command, fact = rows
+        try:
+            command, fact = (read(snapshot[lane], self.key(), **scope, lane=lane)
+                             if snapshot[lane] is not None else None
+                             for lane in ("command", "fact"))
+        except (ValueError, TypeError, RecursionError):
+            raise IdentityConflict() from None
         if fact and (command is None or fact[0] > command[0]):
             raise IdentityConflict()
         return run_id, build, command, fact

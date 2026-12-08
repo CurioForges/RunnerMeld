@@ -233,6 +233,15 @@ class AzurePipelinesClient:
             raise ValueError("unknown hosted control lane")
         return f"runnermeld-host-v1-{lane}"
 
+    async def read_host_mailbox(self, project: str, build_id: int) -> dict[str, Any]:
+        value = await self._call("readMailbox", project=project, buildId=_positive_id(build_id))
+        if (not isinstance(value, dict) or not isinstance(value.get("build"), dict)
+                or any(lane not in value or (value[lane] is not None and
+                       (type(value[lane]) is not str or len(value[lane]) > 1024))
+                       for lane in ("command", "fact"))):
+            raise AzurePipelinesApiError("invalid Azure hosted mailbox")
+        return value
+
     async def get_control_property(self, project: str, build_id: int, lane: str) -> str | None:
         value = await self._call("readProperty", project=project, buildId=_positive_id(build_id),
                                  key=self._control_property(lane))

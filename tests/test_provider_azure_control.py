@@ -58,6 +58,18 @@ class AzurePropertyTest(IsolatedAsyncioTestCase):
         with self.assertRaises(AzurePipelinesApiError):
             await client.get_control_property("p", 81, "fact")
 
+    async def test_mailbox_reads_both_signed_lanes_in_one_sdk_call(self):
+        client = AzurePipelinesClient("https://dev.azure.com", "org", "unused")
+        valid = {"build": {"id": 81}, "command": None, "fact": "example"}
+        client._call = AsyncMock(return_value=valid)
+        self.assertEqual(await client.read_host_mailbox("runner", 81), valid)
+        client._call.assert_awaited_once_with("readMailbox", project="runner", buildId=81)
+        for bad in ({"build": {}, "command": None}, {**valid, "fact": 1}, {**valid, "fact": "x" * 1025},
+                    {**valid, "build": None}):
+            client._call.return_value = bad
+            with self.assertRaises(AzurePipelinesApiError):
+                await client.read_host_mailbox("runner", 81)
+
     async def test_pipeline_pin_comes_from_bound_repository_not_assumed_main(self):
         c = AzurePipelinesClient("https://dev.azure.com", "org", "azure-only-pat")
         c._call = AsyncMock(return_value={"githubRepository": "example/runner", "pipelineVersion": 6})
