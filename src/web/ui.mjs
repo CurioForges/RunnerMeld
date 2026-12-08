@@ -326,12 +326,12 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
     <div class="brand-title">
       <strong>CurioForge</strong>
       <small>RUNNERMELD</small>
-      <span class="view-pill" id="view-pill">资源观测</span>
+      <span class="view-pill" id="view-pill">算力总览</span>
     </div>
   </div>
   <div class="top-actions">
     <span class="conn-pill" id="conn-pill"><span class="dot"></span>连接中</span>
-    <button class="btn sm" id="btn-settings" type="button" title="按域管理设置项"></button>
+    <button class="btn sm" id="btn-settings" type="button" title="打开设置"></button>
   </div>
 </header>
 
@@ -386,7 +386,7 @@ async function apiJson(url, opts = {}) {
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(body?.error?.message || \`请求失败 (\${res.status})\`);
+    throw new Error(({401:"没有操作权限",403:"没有操作权限",404:"找不到这条记录",409:"当前状态不允许这项操作，请刷新后重试"})[res.status] || (res.status === 400 ? "请检查填写的设置" : "暂时无法完成操作，请稍后重试"));
   }
   return body;
 }
@@ -414,20 +414,20 @@ function resetDraftForSelected() {
 }
 
 function updateTopbar() {
-  $("#view-pill").textContent = view === "observe" ? "资源观测" : "域设置";
+  $("#view-pill").textContent = view === "observe" ? "算力总览" : "设置";
   const pill = $("#conn-pill");
   if (overview?.kernel_connected) {
     pill.className = "conn-pill ok";
-    pill.innerHTML = '<span class="dot"></span>内核在线';
+    pill.innerHTML = '<span class="dot"></span>服务在线';
   } else {
     pill.className = "conn-pill warn";
-    pill.innerHTML = '<span class="dot"></span>等待域上线';
+    pill.innerHTML = '<span class="dot"></span>暂未连接';
   }
   const settingsButton = $("#btn-settings");
   const isSettingsView = view === "settings";
   settingsButton.classList.toggle("active-toggle", isSettingsView);
   settingsButton.innerHTML = isSettingsView
-    ? ico("back") + "<span>返回观测</span>"
+    ? ico("back") + "<span>返回总览</span>"
     : ico("settings") + "<span>设置</span>";
 }
 
@@ -468,6 +468,79 @@ function badge(label, cls) {
   return \`<span class="badge \${cls || "muted"}"><span class="dot"></span>\${esc(label)}</span>\`;
 }
 
+const PROVIDER_STATUS_TEXT = {
+  ready:"可提供算力", degraded:"部分功能不可用", disabled:"已停用",
+  unconfigured:"待配置", blocked:"暂不可用", offline:"离线", error:"异常"
+};
+const QUOTA_NAMES = {azure_hosted_minutes:"每月免费托管额度", circleci_credits:"CircleCI 点数",
+  dev_cpu_core_hours:"CPU 使用额度", dev_gpu_core_hours:"GPU 使用额度"};
+const QUOTA_UNITS = {minute:"分钟", credit:"点", core_hour:"核时", slot:"个"};
+const GROUP_TEXT = {
+  cluster:["Gitea 与运行器", "连接 Gitea，设置任务通知和运行器注册方式。", "任务接入"],
+  provider_azure_pipelines:["Azure Pipelines", "设置托管运行器、免费额度保护和平台规格。", "云厂商"]
+};
+const SECTION_TEXT = {
+  "Gitea 接入配置":["Gitea 连接", "配置实例地址、任务通知和运行器凭据。"],
+  "Azure DevOps 接入配置":["Azure DevOps 连接", "选择托管运行器使用的组织、项目和流水线。"],
+  "月度免费托管分钟保护水位线":["免费额度保护", "根据剩余额度限制新任务或停止运行器。"],
+  "托管代理平台规格（spec.capacity）":["运行器规格", "选择要提供的系统、架构和并发数量。"]
+};
+const FIELD_TEXT = {
+  webhook_callback_url:["任务通知地址", "填写 Gitea 能访问的完整回调地址；留空保留现有手动配置。"],
+  gitea_token_status:["注册令牌状态"],
+  gitea_hook_status:["任务通知状态"],
+  gitea_setup_error:["接入提示"],
+  default_registration_token:["Gitea 运行器注册令牌", "用于在 Gitea 注册按需启动的运行器。"],
+  admin_api_token:["Gitea 管理员令牌", "用于读取任务、配置通知和清理已退出的运行器。"],
+  webhook_secret:["任务通知验证密钥", "用于确认通知来自你的 Gitea。"],
+  allow_instance_token_lookup:["允许检查实例注册令牌", "没有有效的实例令牌时，Gitea 可能创建一个。关闭后不会启动新的运行器。"],
+  organization:["组织名称", "填写 Azure DevOps 网址中的组织名。"],
+  project:["项目名称"],
+  pipeline_id:["流水线 ID", "填写要用于托管运行器的 Azure 流水线数字 ID。"],
+  api_token:["Azure DevOps 访问令牌", "用于操作流水线和查询免费额度。目前已验证完整权限令牌可查询。"],
+  minutes_soft_remaining:["停止新任务时的剩余额度（分钟）"],
+  minutes_hard_remaining:["停止运行器时的剩余额度（分钟）"]
+};
+const REG_TEXT = {registered:"已注册", configured:"已配置", unknown:"待确认",
+  awaiting_signed_event:"等待收到首条通知", verified:"已验证", missing:"未配置",
+  not_configured:"未配置", manual:"手动配置"};
+const RUN_STATE_TEXT = {running:"运行中", exited:"已退出", reserved:"待启动", registering:"注册中",
+  never_started:"未启动", requesting:"准备中", executing:"已分配", releasing:"回收中",
+  uncertain:"待确认", unresolved_uncertain:"待确认"};
+
+function groupCopy(group) {
+  return GROUP_TEXT[group.domain_id] ||
+    [group.schema.group_title, group.schema.group_description || "管理该厂商的运行器设置。", "云厂商"];
+}
+
+function fieldCopy(field, groupId) {
+  const words = GROUP_TEXT[groupId] ? FIELD_TEXT[field.key] : null;
+  return words ? { ...field, label: words[0], description: words[1] ?? field.description } : field;
+}
+
+function settingValue(field, value) {
+  return field.readonly && ["gitea_token_status", "gitea_hook_status"].includes(field.key)
+    ? (REG_TEXT[value] || "待确认") : value;
+}
+
+function operationCopy(log, level, providerMap) {
+  const component = String(log.component || log.source_domain || "");
+  const raw = String(log.message || log.msg || "");
+  const source = raw.includes("provider_azure_pipelines") ? "Azure Pipelines"
+    : providerMap.get(component)?.display_name || GROUP_TEXT[component]?.[0]
+      || ({cluster:"运行器", web:"控制台", http_server:"控制台", settings_registry:"设置"})[component] || "服务";
+  const severity = ({INFO:"信息", WARN:"提醒", WARNING:"提醒", ERROR:"错误", DEBUG:"调试"})[level] || "信息";
+  let message;
+  if (/web HTTP server listening/i.test(raw)) message = "控制台已就绪";
+  else if (/Registered declarative settings schema|Registered cluster settings schema/i.test(raw)) message = "设置已可用";
+  else if (/Provider .+ registered with cluster/i.test(raw)) message = "云厂商已接入";
+  else if (/Gitea authority snapshot failed/i.test(raw)) message = "暂时无法获取 Gitea 任务状态";
+  else if (/webhook.+(fail|reject)|(?:fail|reject).+webhook/i.test(raw)) message = "未能接收 Gitea 任务通知";
+  else message = level === "ERROR" ? "操作失败，请检查连接和设置"
+    : level === "WARN" || level === "WARNING" ? "部分状态未能确认" : "收到一条运行记录";
+  return {source, severity, message};
+}
+
 function renderQuotaDimensions(provider, runners) {
   const quota = provider?.quota;
   const dims = quota?.dimensions || [];
@@ -489,7 +562,7 @@ function renderQuotaDimensions(provider, runners) {
   };
 
   if (!dims.length) {
-    return \`<div class="quota-block"><div class="quota-hdr"><span>配额状态</span><strong>\${esc(quota?.status || "unknown")}</strong></div></div>\`;
+    return \`<div class="quota-block"><div class="quota-hdr"><span>配额状态</span><strong>\${esc(({authoritative:"已获取", unavailable:"暂不可用", unconfigured:"待配置"})[quota?.status] || "待确认")}</strong></div></div>\`;
   }
   return \`<div class="quota-block">\${dims.map((d, idx) => {
     const limit = Number(d.limit || 0);
@@ -515,7 +588,7 @@ function renderQuotaDimensions(provider, runners) {
       ? \`<div class="quota-specs">\${poolPill}\${specPills}</div>\`
       : "";
     return \`<div class="quota-row">
-      <div class="quota-hdr"><span>\${esc(d.name || "quota")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(d.unit || "")}</strong></div>
+      <div class="quota-hdr"><span>\${esc(QUOTA_NAMES[d.name] || d.label || "使用额度")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(QUOTA_UNITS[d.unit] || "")}</strong></div>
       \${specsRow}
       <div class="bar"><div class="bar-fill \${low ? "low" : ""}" style="width:\${pct}%"></div></div>
       <div class="quota-foot"><span>已用 \${fmtNum(used)}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
@@ -583,7 +656,7 @@ function resourceJobUrl(value) {
 
 function resourceCards(resources, overview, providerMap, incomplete) {
   if (!resources.length) return '<div class="empty">' +
-    (incomplete ? '计算资源未核实' : '没有底层计算资源记录') + '</div>';
+    (incomplete ? '暂时无法获取计算资源' : '暂无计算资源记录') + '</div>';
   const key = (row) => JSON.stringify([row.provider_id, row.resource_id]);
   const jobs = new Map((overview.resource_jobs || []).map((row) => [key(row), row]));
   return resources.slice(0, 30).map((resource) => {
@@ -593,25 +666,25 @@ function resourceCards(resources, overview, providerMap, incomplete) {
     const platform = [spec?.os, spec?.arch && String(spec.arch).toUpperCase()]
       .filter((value) => value && value !== "unknown" && value !== "UNKNOWN").join(" / ");
     const title = job?.name || (job ? "任务 #" + job.job_id :
-      overview.resource_jobs_status === "unavailable" ? "任务信息暂不可用" : "未确认关联任务");
+      overview.resource_jobs_status === "unavailable" ? "任务信息暂不可用" : "暂无已确认的任务");
     const href = resourceJobUrl(job?.url);
     const titleHtml = href ? \`<a href="\${esc(href)}" target="_blank" rel="noopener noreferrer">\${esc(title)}</a>\` : esc(title);
     const [label, cls] = RES_LABELS[resource.state] || [resource.state || "unknown", "muted"];
     const began = Number.isFinite(job?.started_at_ms) && job.started_at_ms > 0 ? job.started_at_ms : null;
     const live = job?.status === "in_progress" && began !== null && ["ready", "starting"].includes(resource.state);
     const time = resourceDuration(live ? Math.max(0, Date.now() - began) : job?.duration_ms);
-    const runner = job?.runner_name || (job?.runner_id ? "#" + job.runner_id : "—");
+    const runner = job?.runner_id ? "#" + job.runner_id : job?.runner_name || "—";
     return \`<article class="resource-card">
       <div class="resource-card-head"><div class="resource-card-title">\${titleHtml}</div>\${badge(label, cls)}</div>
       <dl class="resource-card-facts">
-        <div><dt>运行器</dt><dd title="\${esc(runner)}">\${esc(runner)}</dd></div>
+        <div><dt>运行器</dt><dd title="\${esc(job?.runner_name || runner)}">\${esc(runner)}</dd></div>
         <div><dt>架构</dt><dd title="\${esc(platform || resource.spec_id || "—")}">\${esc(platform || resource.spec_id || "—")}</dd></div>
         <div class="resource-card-times">
-          <div><dt title="Azure 宿主作业占用时间，不含排队；不是账单扣费金额">云占用</dt><dd>\${esc(resourceDuration(resource.compute_usage?.duration_ms))}</dd></div>
+          <div><dt title="云端资源占用时间，不含排队，也不代表费用">云占用</dt><dd>\${esc(resourceDuration(resource.compute_usage?.duration_ms))}</dd></div>
           <div><dt>任务执行</dt><dd\${live ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
         </div>
       </dl>
-      <code class="resource-card-id">\${esc(provider?.display_name || resource.provider_id)} · \${esc(resource.resource_id)}</code>
+      <code class="resource-card-id">\${esc(provider?.display_name || "云厂商")} · \${esc(resource.spec_id || "规格待确认")}</code>
     </article>\`;
   }).join("");
 }
@@ -654,25 +727,25 @@ function renderObserve() {
   $("#content").innerHTML = \`
     <div class="page-head">
       <div>
-        <div class="eyebrow">COMPUTE SUPPLY &amp; RUNNER AVAILABILITY</div>
-        <h1>算力供给与运行器可用性观测</h1>
-        <p>单一真相源直读 kernel.storage · Cluster 按厂商规格容量自动协调逻辑 Runner，无需手动逐个维护。</p>
+        <div class="eyebrow">RUNNERMELD</div>
+        <h1>算力与任务总览</h1>
+        <p>查看可用算力、运行器状态和任务用时。</p>
       </div>
-      <div class="timestamp">观测时间<b>\${esc(fmtTime(o.observed_at))}</b></div>
+      <div class="timestamp">更新时间<b>\${esc(fmtTime(o.observed_at))}</b></div>
     </div>
 
-    \${incomplete ? '<div class="card empty" role="status" data-view-status="incomplete">状态读取不完整。问号表示尚未核实，不代表没有运行器或资源。</div>' : ""}
+    \${incomplete ? '<div class="card empty" role="status" data-view-status="incomplete">部分状态暂未获取，问号不代表没有资源。</div>' : ""}
     <section class="kpis">
-      <div class="kpi"><div class="kpi-top">可分配规格 / 规格总数</div><div class="kpi-val">\${kpiNumber(healthySpecs)}<span> / \${kpiNumber(allSpecs.length)}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 有效并发上限 \${kpiNumber(effectiveCap)}</div></div>
-      <div class="kpi"><div class="kpi-top">逻辑 Runner（实际 / 目标）</div><div class="kpi-val">\${kpiNumber(runners.length)}<span> / \${kpiNumber(targetRunners)}</span></div><div class="kpi-sub">空闲 \${kpiNumber(idleRunners)} · 执行中 \${kpiNumber(busyRunners)} · 受限 \${kpiNumber(constrainedRunners)}</div></div>
-      <div class="kpi"><div class="kpi-top">活跃资源 / 运行中 Runner</div><div class="kpi-val">\${activeResources}<span> / \${kpiNumber(runningDaemons)}</span></div><div class="kpi-sub">回收中资源 \${kpiNumber(releasingResources)} · 待对账资源 \${kpiNumber(uncertainResources)}</div></div>
-      <div class="kpi"><div class="kpi-top">Gitea 调度平台</div><div class="kpi-val"><span class="kpi-status">\${clusterOnline ? "已连接" : "未连接"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "等待调度域上线")}</div></div>
+      <div class="kpi"><div class="kpi-top">可用规格 / 全部规格</div><div class="kpi-val">\${kpiNumber(healthySpecs)}<span> / \${kpiNumber(allSpecs.length)}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 最多同时运行 \${kpiNumber(effectiveCap)}</div></div>
+      <div class="kpi"><div class="kpi-top">运行器（当前 / 目标）</div><div class="kpi-val">\${kpiNumber(runners.length)}<span> / \${kpiNumber(targetRunners)}</span></div><div class="kpi-sub">空闲 \${kpiNumber(idleRunners)} · 执行中 \${kpiNumber(busyRunners)} · 受限 \${kpiNumber(constrainedRunners)}</div></div>
+      <div class="kpi"><div class="kpi-top">在用资源 / 已启动运行器</div><div class="kpi-val">\${activeResources}<span> / \${kpiNumber(runningDaemons)}</span></div><div class="kpi-sub">正在回收 \${kpiNumber(releasingResources)} · 状态待确认 \${kpiNumber(uncertainResources)}</div></div>
+      <div class="kpi"><div class="kpi-top">Gitea 接入</div><div class="kpi-val"><span class="kpi-status">\${!clusterOnline ? "待确认" : o.cluster?.gitea_url ? "已配置" : "未配置"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "暂时无法读取连接设置")}</div></div>
     </section>
 
     <div class="sec-head">
-      <h2>厂商算力供给与原生额度</h2>
+      <h2>云厂商与可用额度</h2>
       <div class="sec-meta">
-        <span>额度以厂商原生单位展示，不跨厂商相加 · 调整规格容量即自动扩缩 Runner</span>
+        <span>额度和并发上限按厂商分别显示。</span>
       </div>
     </div>
     <section class="providers-grid">
@@ -681,9 +754,9 @@ function renderObserve() {
           <div class="card-top">
             <div>
               <div class="card-title">\${esc(p.display_name)}</div>
-              <div class="card-sub">\${esc(p.provider_id)} · 域在线</div>
+              <div class="card-sub">\${esc(p.online ? "服务在线" : "服务离线")}</div>
             </div>
-            \${p.status === "unknown" ? badge("状态未知", "warn") : !p.enabled ? badge("已停用", "muted") : badge(p.status === "ready" ? "允许供给" : p.status, p.status === "ready" ? "good" : "warn")}
+            \${p.status === "unknown" ? badge("状态未知", "warn") : !p.enabled ? badge("已停用", "muted") : badge(PROVIDER_STATUS_TEXT[p.status] || "暂不可用", p.status === "ready" ? "good" : "warn")}
           </div>
           \${renderQuotaDimensions(p, matrixSlots)}
           <div class="spec-list">
@@ -691,26 +764,26 @@ function renderObserve() {
               <div class="spec-item">
                 <div>
                   <code>\${esc(s.spec_id)}</code>
-                  <div class="spec-meta">目标并发 \${fmtNum(s.capacity)} · 活跃 \${fmtNum(s.active_count || 0)} · \${esc(s.lifecycle_mode || "ephemeral")}</div>
+                  <div class="spec-meta">并发目标 \${fmtNum(s.capacity)} · 活跃 \${fmtNum(s.active_count || 0)} · \${esc(({ephemeral:"按需启动", persistent:"常驻"})[s.lifecycle_mode] || "方式待确认")}</div>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px">
-                  \${s.enabled && s.allocatable ? badge("可分配", "good") : badge(s.supply_stage || "不可分配", "warn")}
-                  <input type="checkbox" class="switch" data-spec-toggle="\${esc(p.provider_id)}|\${esc(s.spec_id)}" \${s.enabled ? "checked" : ""} aria-label="切换规格开关">
+                  \${s.enabled && s.allocatable ? badge("可分配", "good") : badge(!s.enabled ? "已停用" : s.supply_stage === "blocked" ? "暂不可用" : "不可分配", "warn")}
+                  <input type="checkbox" class="switch" data-spec-toggle="\${esc(p.provider_id)}|\${esc(s.spec_id)}" \${s.enabled ? "checked" : ""} aria-label="启用或停用此规格">
                 </div>
               </div>
-            \`).join("") : p.specs_status === "unknown" ? '<div class="empty">规格未核实</div>' : '<div class="empty" style="padding:12px">暂无规格记录</div>'}
+            \`).join("") : p.specs_status === "unknown" ? '<div class="empty">暂时无法获取规格</div>' : '<div class="empty" style="padding:12px">暂无规格</div>'}
           </div>
           <div class="card-actions">
-            <button class="btn sm" type="button" data-provider-reconcile="\${esc(p.provider_id)}">\${ico("refresh")}对账刷新</button>
+            <button class="btn sm" type="button" data-provider-reconcile="\${esc(p.provider_id)}">\${ico("refresh")}刷新额度与状态</button>
             <button class="btn sm" type="button" data-open-domain-settings="\${esc(p.provider_id)}">\${ico("settings")}厂商设置</button>
           </div>
         </article>
-      \`).join("") : incomplete ? '<div class="empty">厂商域未核实</div>' : '<div class="card empty">当前没有在线的 provider_* 厂商域</div>'}
+      \`).join("") : incomplete ? '<div class="empty">暂时无法获取厂商状态</div>' : '<div class="card empty">暂无在线厂商</div>'}
     </section>
 
     \${clusterOnline ? \`
     <div class="sec-head">
-      <h2>Cluster 运行器槽位（按平台分组）</h2>
+      <h2>运行器槽位</h2>
       <div class="filters">
         <div class="matrix-legend">
           <span class="legend-item"><i class="legend-swatch st-idle"></i>空闲待命</span>
@@ -720,7 +793,7 @@ function renderObserve() {
           <span class="legend-item"><i class="legend-swatch st-constrained"></i>并发受限</span>
           <span class="legend-item"><i class="legend-swatch st-offline"></i>离线</span>
         </div>
-        <button class="btn sm" type="button" id="btn-cluster-reconcile">\${ico("refresh")}协调巡检</button>
+        <button class="btn sm" type="button" id="btn-cluster-reconcile">\${ico("refresh")}检查运行器状态</button>
       </div>
     </div>
     <section class="matrix-groups">
@@ -764,7 +837,7 @@ function renderObserve() {
             const archText = String(r.arch || "x64").toUpperCase();
             const idxText = "#" + String(r.index || 1).padStart(2, "0");
             const tip = [
-              r.slot_only ? "逻辑槽位（尚无 Runner）" : \`Runner ID: \${r.runner_id}\`,
+              r.slot_only ? "此槽位尚未启动运行器" : \`Runner ID: \${r.runner_id}\`,
               \`厂商: \${p?.display_name || r.provider_id}\`,
               \`规格: \${r.spec_id}\`,
               \`平台: \${sec.label} / \${archText}\`,
@@ -775,7 +848,7 @@ function renderObserve() {
               <div class="tile-top"><span class="tile-vendor">\${esc(vendor)}</span><span class="tile-idx">\${esc(idxText)}</span></div>
               <div class="tile-arch">\${esc(archText)}</div>
             </button>\`;
-          }).join("")}</div>\` : incomplete ? '<div class="empty">运行器未核实</div>' : '<div class="empty" style="padding:14px">该平台当前无逻辑 Runner</div>'}
+          }).join("")}</div>\` : incomplete ? '<div class="empty">暂时无法获取运行器状态</div>' : '<div class="empty" style="padding:14px">此平台暂无运行器槽位</div>'}
         </div>\`;
       }).join("")}
     </section>
@@ -783,35 +856,35 @@ function renderObserve() {
 
     <section class="lower-grid">
       <div class="panel">
-        <div class="panel-head"><h3>底层计算资源实例（Provider）</h3><small class="sec-meta">\${resources.length} 条展示记录（历史为限量样本）</small></div>
+        <div class="panel-head"><h3>计算资源与任务</h3><small class="sec-meta">\${resources.length} 条近期记录</small></div>
         <div class="resource-card-list">\${resourceCards(resources, o, providerMap, incomplete)}</div>
       </div>
 
       <div class="panel">
-        <div class="panel-head"><h3>调度与运行日志（hub_logs）</h3><small class="sec-meta">\${(o.logs || []).length} 条</small></div>
+        <div class="panel-head"><h3>运行动态</h3><small class="sec-meta">\${(o.logs || []).length} 条</small></div>
         <div class="panel-body logs">
           \${(o.logs || []).length ? o.logs.map((l) => {
             const lvl = String(l.level || "INFO").toUpperCase();
             const dotColor = lvl === "ERROR" ? "var(--red)" : (lvl === "WARN" || lvl === "WARNING") ? "var(--orange)" : "var(--gray)";
-            const src = l.component || l.source_domain || "kernel";
+            const event = operationCopy(l, lvl, providerMap);
             const tsText = typeof l.ts === "number" && Number.isFinite(l.ts)
               ? new Date(l.ts * 1000).toTimeString().slice(0, 8)
               : String(l.timestamp || "").slice(11, 19);
             return \`
             <div class="log-row">
               <span class="dot" style="margin-top:6px;color:\${dotColor}"></span>
-              <div>\${esc(l.message || l.msg || "")}<small>\${esc(src)} · \${esc(lvl)}</small></div>
+              <div>\${esc(event.message)}<small>\${esc(event.source)} · \${esc(event.severity)}</small></div>
               <time>\${esc(tsText)}</time>
             </div>
           \`;
-          }).join("") : '<div class="empty">暂无运行日志记录</div>'}
+          }).join("") : '<div class="empty">暂无运行动态</div>'}
         </div>
       </div>
     </section>
 
     <footer class="footer">
       <span>CURIOFORGE · RUNNERMELD</span>
-      <span>单一真相源（kernel.storage）· 不接管 Gitea 任务调度</span>
+      <span>按需启用云端运行器</span>
     </footer>
   \`;
 }
@@ -937,21 +1010,21 @@ function renderSettings() {
   $("#content").innerHTML = \`
     <div class="page-head">
       <div>
-        <div class="eyebrow">SETTINGS / UNIFIED DECLARATIVE REGISTRY</div>
-        <h1>域设置（按域分组透传）</h1>
-        <p>所有设置项由各域上线时动态注册至 web 域，统一组件渲染并原样透传回各自所属域管理。</p>
+        <div class="eyebrow">SETTINGS</div>
+        <h1>连接与算力设置</h1>
+        <p>配置 Gitea 连接、云厂商和运行器规格。</p>
       </div>
-      <div class="timestamp">已注册设置域<b>\${groups.length} 个</b></div>
+      <div class="timestamp">设置分组<b>\${groups.length} 个</b></div>
     </div>
 
     \${groups.length ? \`
       <div class="settings-shell">
         <aside class="panel">
-          <div class="panel-head"><h3>已注册域</h3><small class="sec-meta">按域分组</small></div>
+          <div class="panel-head"><h3>设置分组</h3><small class="sec-meta">按用途分组</small></div>
           <div class="group-nav">
             \${groups.map((g) => \`
               <button type="button" class="group-btn \${g.domain_id === selectedDomain ? "selected" : ""}" data-select-group="\${esc(g.domain_id)}">
-                <div><strong>\${esc(g.schema.group_title)}</strong><small>\${esc(g.domain_id)}</small></div>
+                <div><strong>\${esc(groupCopy(g)[0])}</strong><small>\${esc(groupCopy(g)[2])}</small></div>
                 \${g.online ? badge("在线", "good") : badge("离线", "warn")}
               </button>
             \`).join("")}
@@ -961,10 +1034,10 @@ function renderSettings() {
         <section class="panel">
           <div class="settings-head">
             <div>
-              <h2>\${esc(active.schema.group_title)}</h2>
-              <p>\${esc(active.schema.group_description || active.domain_id)}</p>
+              <h2>\${esc(groupCopy(active)[0])}</h2>
+              <p>\${esc(groupCopy(active)[1])}</p>
             </div>
-            \${active.online ? badge("直接透传至 " + active.domain_id, "good") : badge("域离线 · 只读", "warn")}
+            \${active.online ? badge("可编辑", "good") : badge("服务未连接 · 只读", "warn")}
           </div>
 
           \${active.error ? \`<div style="padding:10px 20px;background:#faf2ee;border-bottom:1px solid #e2c3b7;color:var(--red);font-size:12px">\${esc(active.error)}</div>\` : ""}
@@ -972,24 +1045,24 @@ function renderSettings() {
           <form id="settings-form">
             \${active.schema.sections.map((sec) => \`
               <div class="form-section">
-                <h3>\${esc(sec.title)}</h3>
-                \${sec.description ? \`<p class="sec-desc">\${esc(sec.description)}</p>\` : ""}
+                <h3>\${esc(SECTION_TEXT[sec.title]?.[0] || sec.title)}</h3>
+                \${(SECTION_TEXT[sec.title]?.[1] || sec.description) ? \`<p class="sec-desc">\${esc(SECTION_TEXT[sec.title]?.[1] || sec.description)}</p>\` : ""}
                 <div class="field-grid">
-                  \${sec.fields.map((f) => renderWidget(f, draftValues[f.key], !active.online, active.values)).join("")}
+                  \${sec.fields.map((f) => renderWidget(fieldCopy(f, active.domain_id), settingValue(f, draftValues[f.key]), !active.online, active.values)).join("")}
                 </div>
               </div>
             \`).join("")}
             <div class="form-footer">
-              <span id="form-msg" class="form-msg">\${dirty ? "存在未保存的修改" : "配置值实时读取自所属域，web 域不留副本"}</span>
+              <span id="form-msg" class="form-msg">\${dirty ? "存在未保存的修改" : "没有未保存的修改"}</span>
               <div style="display:flex;gap:8px">
                 <button type="button" class="btn" id="btn-reset-settings" \${dirty ? "" : "disabled"}>撤销修改</button>
-                <button type="submit" class="btn primary" id="btn-save-settings" \${active.online ? "" : "disabled"}>保存并透传至 \${esc(active.domain_id)}</button>
+                <button type="submit" class="btn primary" id="btn-save-settings" \${active.online ? "" : "disabled"}>保存设置</button>
               </div>
             </div>
           </form>
         </section>
       </div>
-    \` : '<div class="card empty">尚未收到任何域的 register_settings_schema 注册消息。厂商域或 cluster 域上线后将自动在此分组展示。</div>'}
+    \` : '<div class="card empty">暂时没有可编辑的设置。</div>'}
   \`;
 
   const form = $("#settings-form");
@@ -1033,7 +1106,7 @@ function renderSettings() {
           body: JSON.stringify({ values: payloadValues }),
         });
         dirty = false;
-        toast(\`已透传保存至 \${selectedDomain}\`);
+        toast(\`设置已保存\`);
         await loadSettings();
       } catch (err) {
         $("#form-msg").textContent = err.message;
@@ -1063,25 +1136,25 @@ function openRunnerDetailModal(runnerId) {
     ? (p?.shared_pools || []).find((pl) => pl.pool_id === r.pool_id)
     : null;
   const st = normalizeMatrixState(r);
-  const [daemonLbl] = DAEMON_LABELS[r.daemon_state] || [r.daemon_state || "—"];
+  const [daemonLbl] = DAEMON_LABELS[r.daemon_state] || [RUN_STATE_TEXT[r.daemon_state] || "待确认"];
 
   const dlg = $("#modal");
   dlg.innerHTML = \`
     <div class="panel-head">
-      <h3>运行器详情 · \${esc(r.slot_only ? r.spec_id : r.runner_id)}</h3>
+      <h3>运行器详情 · \${esc(r.slot_only ? r.spec_id : r.display_name || "运行器")}</h3>
       <button class="dlg-close" type="button" id="dlg-close">×</button>
     </div>
     <div class="panel-body">
       <dl class="detail-grid">
-        <dt>矩阵状态</dt><dd><span class="pool-chip st-\${st}">\${esc(MATRIX_LABELS[st])}</span>\${r.constrained_reason ? \` <span style="color:var(--muted)">（\${esc(r.constrained_reason)}）</span>\` : ""}</dd>
-        <dt>Gitea 注册身份</dt><dd><code>\${esc(r.gitea_runner_name || "—")}</code> · \${esc(r.registration_state || "—")}</dd>
-        <dt>守护进程状态</dt><dd>\${esc(daemonLbl)} (<code>\${esc(r.daemon_state || "—")}</code>)</dd>
-        <dt>静态绑定</dt><dd>\${esc(p?.display_name || r.provider_id)} / <code>\${esc(r.spec_id)}</code></dd>
+        <dt>可用状态</dt><dd><span class="pool-chip st-\${st}">\${esc(MATRIX_LABELS[st])}</span>\${r.constrained_reason ? \` <span style="color:var(--muted)">（\${esc(r.constrained_reason)}）</span>\` : ""}</dd>
+        <dt>Gitea 运行器</dt><dd><code>\${esc(r.gitea_runner_name || "—")}</code> · \${esc(REG_TEXT[r.registration_state] || "—")}</dd>
+        <dt>运行状态</dt><dd>\${esc(daemonLbl)}</dd>
+        <dt>厂商与规格</dt><dd>\${esc(p?.display_name || r.provider_id)} / <code>\${esc(r.spec_id)}</code></dd>
         <dt>平台与架构</dt><dd>\${esc(String(r.os || "—").toUpperCase())} / \${esc(String(r.arch || "—").toUpperCase())}</dd>
         <dt>Gitea 标签</dt><dd>\${(r.labels || []).map((l) => \`<span class="tag">\${esc(l)}</span>\`).join("") || "—"}</dd>
-        <dt>当前容量分配</dt><dd>\${alloc ? \`<code>\${esc(alloc.allocation_id)}</code>（阶段：\${esc(alloc.session_phase || "—")}）\` : "当前无已知分配"}</dd>
-        <dt>关联计算资源</dt><dd>\${res ? \`<code>\${esc(res.resource_id)}</code> · \${esc(res.state)}\${res.provider_instance_ref ? \` (\${esc(res.provider_instance_ref)})\` : ""}\` : (alloc?.resource_id ? \`<code>\${esc(alloc.resource_id)}</code>\` : "—")}</dd>
-        <dt>共享并发池</dt><dd>\${pool ? \`\${esc(pool.name || pool.pool_id)}（\${Number(pool.active || 0) + Number(pool.reserved || 0)} / \${Number(pool.limit || 0)}）\` : "无跨规格共享池限制"}</dd>
+        <dt>当前分配</dt><dd>\${alloc ? \`<code>\${esc(alloc.spec_id || r.spec_id)}</code>（\${esc(RUN_STATE_TEXT[alloc.session_phase] || "待确认")}）\` : "暂无计算资源分配"}</dd>
+        <dt>关联计算资源</dt><dd>\${res ? \`<code>\${esc(res.spec_id || r.spec_id)}</code> · \${esc(RES_LABELS[res.state]?.[0] || "待确认")}\` : (alloc?.resource_id ? \`<code>\${esc(alloc.resource_id)}</code>\` : "—")}</dd>
+        <dt>共享并发</dt><dd>\${pool ? \`\${esc(pool.name || pool.pool_id)}（\${Number(pool.active || 0) + Number(pool.reserved || 0)} / \${Number(pool.limit || 0)}）\` : "不受共享并发限制"}</dd>
         <dt>最近更新时间</dt><dd>\${esc(fmtTime(r.updated_at))}</dd>
         \${r.last_error ? \`<dt>最近错误</dt><dd style="color:var(--red)">\${esc(r.last_error)}</dd>\` : ""}
       </dl>
@@ -1101,7 +1174,7 @@ $("#btn-settings").onclick = async () => {
     updateTopbar();
     await loadSettings().catch((e) => toast(e.message));
   } else {
-    if (dirty && !confirm("存在未保存的设置修改，确定返回观测页？")) return;
+    if (dirty && !confirm("有未保存的修改，确定返回总览？")) return;
     dirty = false;
     view = "observe";
     updateTopbar();
@@ -1128,7 +1201,7 @@ document.addEventListener("click", async (e) => {
       return;
     }
     if (btn.dataset.selectGroup) {
-      if (dirty && !confirm("切换域将丢弃当前未保存修改，继续？")) return;
+      if (dirty && !confirm("切换设置分组会丢弃未保存的修改，继续？")) return;
       selectedDomain = btn.dataset.selectGroup;
       resetDraftForSelected();
       renderSettings();
@@ -1150,7 +1223,7 @@ document.addEventListener("click", async (e) => {
       const pid = btn.dataset.providerReconcile;
       try {
         await apiJson(\`/api/providers/\${encodeURIComponent(pid)}/reconcile\`, { method: "POST", body: "{}" });
-        toast(\`已触发 \${pid} 权威对账\`);
+        toast(\`厂商状态已更新\`);
         await loadOverview();
       } catch (err) { toast(err.message); }
       return;
@@ -1158,7 +1231,7 @@ document.addEventListener("click", async (e) => {
     if (btn.id === "btn-cluster-reconcile") {
       try {
         await apiJson("/api/cluster/reconcile", { method: "POST", body: "{}" });
-        toast("已触发 cluster 状态协调巡检");
+        toast("运行器状态已更新");
         await loadOverview();
       } catch (err) { toast(err.message); }
       return;
@@ -1194,7 +1267,7 @@ document.addEventListener("click", async (e) => {
         method: "POST",
         body: JSON.stringify({ spec_id: sid, enabled: input.checked }),
       });
-      toast(\`已更新 \${pid} / \${sid} 供给开关\`);
+      toast(\`\${input.checked ? "规格已启用" : "规格已停用"}\`);
       await loadOverview();
     } catch (err) {
       input.checked = !input.checked;
@@ -1212,7 +1285,7 @@ es.addEventListener("invalidate", () => {
 
 updateTopbar();
 loadOverview().catch((err) => {
-  $("#content").innerHTML = \`<div class="card empty">加载状态失败：\${esc(err.message)}</div>\`;
+  $("#content").innerHTML = \`<div class="card empty">暂时无法加载：\${esc(err.message)}</div>\`;
 });
 setInterval(() => {
   document.querySelectorAll("[data-resource-started]").forEach((node) => {
