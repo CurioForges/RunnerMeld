@@ -162,6 +162,7 @@ button:disabled{cursor:not-allowed;opacity:.5}
 
 .st-idle{background:#E4F0E9;border-color:#B4D3C0;color:#1F4E37}
 .st-busy{background:#FBF0D9;border-color:#E3C58A;color:#6B4A0F}
+.st-creating, .pool-chip.st-creating{background:#E4ECF8;border-color:#B4C7E6;color:#29496F}
 .st-constrained{background:#F7E3DE;border-color:#DFB0A3;color:#7D2F1E}
 .st-offline{background:#EAE7DF;border-color:#D2CEC4;color:#5B6068}
 
@@ -413,6 +414,7 @@ function updateTopbar() {
 const MATRIX_LABELS = {
   idle: "空闲待命",
   busy: "执行中",
+  creating: "创建中",
   constrained: "并发受限",
   offline: "离线",
   unknown: "未知",
@@ -458,6 +460,7 @@ function renderQuotaDimensions(provider, runners) {
     const list = (runners || []).filter((r) => r.provider_id === provider.provider_id && r.spec_id === sid);
     const states = list.map(normalizeMatrixState);
     if (states.includes("busy")) return "busy";
+    if (states.includes("creating")) return "creating";
     if (states.includes("constrained")) return "constrained";
     if (states.includes("idle")) return "idle";
     return "offline";
@@ -508,8 +511,8 @@ function vendorShortLabel(providerId, displayName) {
 
 function normalizeMatrixState(r) {
   const ms = String(r?.matrix_state || "").toLowerCase();
-  if (ms === "idle" || ms === "busy" || ms === "constrained" || ms === "offline" || ms === "unknown") return ms;
-  return "offline";
+  if (ms === "idle" || ms === "busy" || ms === "creating" || ms === "constrained" || ms === "offline" || ms === "unknown") return ms;
+  return "unknown";
 }
 
 function computeEffectiveCapacity(providers) {
@@ -639,6 +642,7 @@ function renderObserve() {
         <div class="matrix-legend">
           <span class="legend-item"><i class="legend-swatch st-idle"></i>空闲待命</span>
           <span class="legend-item"><i class="legend-swatch st-busy"></i>执行中</span>
+          <span class="legend-item"><i class="legend-swatch st-creating"></i>创建中</span>
           <span class="legend-item"><i class="legend-swatch st-constrained"></i>并发受限</span>
           <span class="legend-item"><i class="legend-swatch st-offline"></i>离线</span>
         </div>
@@ -662,7 +666,8 @@ function renderObserve() {
         const cBusy = list.filter((r) => normalizeMatrixState(r) === "busy").length;
         const cCon = list.filter((r) => normalizeMatrixState(r) === "constrained").length;
         const cOff = list.filter((r) => normalizeMatrixState(r) === "offline").length;
-        const cUnknown = list.length - cIdle - cBusy - cCon - cOff;
+        const cCreating = list.filter((r) => normalizeMatrixState(r) === "creating").length;
+        const cUnknown = list.length - cIdle - cBusy - cCon - cOff - cCreating;
         return \`<div class="os-group">
           <div class="os-head">
             <div class="os-title">\${esc(sec.label)}</div>
@@ -670,6 +675,7 @@ function renderObserve() {
               <span>总数 <b>\${list.length}</b></span>
               <span>空闲 <b>\${cIdle}</b></span>
               <span>执行中 <b>\${cBusy}</b></span>
+              \${cCreating ? \`<span>创建中 <b>\${cCreating}</b></span>\` : ""}
               <span>受限 <b>\${cCon}</b></span>
               <span>离线 <b>\${cOff}</b></span>
               \${cUnknown ? \`<span>未知 <b>\${cUnknown}</b></span>\` : ""}

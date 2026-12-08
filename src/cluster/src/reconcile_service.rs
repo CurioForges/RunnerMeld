@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[derive(Default)]
 pub struct LiveSupplySnapshot {
     pub active_providers: HashSet<String>,
     pub supply_map: HashMap<(String, String), SpecSupply>,

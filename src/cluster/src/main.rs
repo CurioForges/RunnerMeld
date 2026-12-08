@@ -13,6 +13,7 @@ mod gitea_client;
 mod management;
 mod peer_watcher;
 mod reconcile_service;
+mod runner_matrix;
 mod reconciler;
 mod service;
 
@@ -71,6 +72,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         domain.handler("handle_gitea_webhook", "Verify Gitea System Webhook signature and wake reconcile worker (A01)", move |msg| {
             let s = s.clone();
             async move { s.handle_gitea_webhook(msg.data).await }
+        });
+    }
+
+    {
+        let s = svc.clone();
+        domain.handler("get_runner_matrix", "Read Cluster runner slot states without scheduling", move |_msg| {
+            let s = s.clone();
+            async move { s.get_runner_matrix().await }
         });
     }
 

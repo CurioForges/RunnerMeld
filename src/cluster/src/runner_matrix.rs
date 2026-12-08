@@ -1,0 +1,263 @@
+//! Read-only Runner matrix. Cluster owns the projection; Web only renders it.
+
+use crate::allocation::AllocationRecord;
+use crate::reconcile_service::LiveSupplySnapshot;
+use crate::service::{extract_rows_strict, fail, ClusterService};
+use atelier_sdk::DomainExecutionFailed;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value) -> &'static str {
+    let row = resource.unwrap_or(&Value::Null);
+    let lifecycle = row["state"].as_str();
+    let daemon = row["runner_runtime"]["phase"].as_str();
+    if matches!(lifecycle, Some("creating" | "starting"))
+        || matches!(daemon, Some("reserved" | "registering"))
+            && !matches!(lifecycle, Some("released" | "stopped" | "failed"))
+        || (resource.is_none()
+            && a.session_phase == "requesting"
+            && a.create_authorized
+            && a.resource_id.is_none())
+    {
+        return "creating";
+    }
+    if matches!(lifecycle, Some("released" | "stopped" | "failed"))
+        || matches!(daemon, Some("exited" | "never_started"))
+    {
+        return "offline";
+    }
+
+    let observed = &evidence["runners"][&a.allocation_id];
+    if a.gitea_runner_id.is_some_and(|id| id > 0)
+        && evidence["gitea_url"].as_str().is_some()
+        && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
+        && observed["runner_id"].as_u64() == a.gitea_runner_id
+        && observed["runner_name"].as_str().is_some()
+        && observed["runner_name"].as_str() == a.gitea_runner_name.as_deref()
+    {
+        return match observed["state"].as_str() {
+            Some("busy") => "busy",
+            Some("idle") => "idle",
+            Some("offline") => "offline",
+            _ => "unknown",
+        };
+    }
+    "unknown"
+}
+
+fn project(
+    allocations: &[AllocationRecord],
+    supply: &LiveSupplySnapshot,
+    resources: &HashMap<String, Value>,
+    evidence: &Value,
+) -> Value {
+    let mut runners = Vec::new();
+    let mut represented = HashSet::new();
+    for a in allocations.iter().filter(|a| a.session_phase != "closed") {
+        let key = (a.provider_id.clone(), a.spec_id.clone());
+        let spec = supply.supply_map.get(&key);
+        let resource = resources.get(&a.allocation_id).filter(|row| a.owns(row));
+        let state = runner_state(a, resource, evidence);
+        represented.insert(key);
+        runners.push(json!({
+            "runner_id": a.runner_id,
+            "provider_id": a.provider_id,
+            "spec_id": a.spec_id,
+            "display_name": a.gitea_runner_name.as_deref().unwrap_or(&a.allocation_id),
+            "gitea_runner_name": a.gitea_runner_name,
+            "active_allocation_id": a.allocation_id,
+            "registration_state": if a.gitea_runner_id.is_some() { "registered" } else { "unknown" },
+            "daemon_state": resource.and_then(|row| row["runner_runtime"]["phase"].as_str()).unwrap_or("unknown"),
+            "matrix_state": state,
+            "constrained_reason": (state == "unknown").then_some("尚未确认 Gitea 运行器状态"),
+            "os": spec.map(|s| &s.os),
+            "arch": spec.map(|s| &s.arch),
+            "pool_id": spec.and_then(|s| s.pool_id.as_ref()),
+            "updated_at": a.finished_at.as_deref().unwrap_or(&a.started_at),
+        }));
+    }
+
+    let order = |row: &Value| {
+        ["provider_id", "spec_id", "runner_id"]
+            .map(|key| row[key].as_str().unwrap_or("").to_owned())
+    };
+    runners.sort_by_cached_key(order);
+    let mut matrix_slots = runners.clone();
+    for (key, spec) in &supply.supply_map {
+        if represented.contains(key) {
+            continue;
+        }
+        let pool = spec
+            .pool_id
+            .as_ref()
+            .and_then(|pool_id| supply.shared_pools.get(&(key.0.clone(), pool_id.clone())));
+        let full = pool.is_some_and(|pool| pool.active.saturating_add(pool.reserved) >= pool.limit);
+        let state = if !spec.provider_enabled || !spec.spec_enabled {
+            "offline"
+        } else if full {
+            "constrained"
+        } else if spec.allocatable {
+            "idle"
+        } else {
+            "offline"
+        };
+        matrix_slots.push(json!({
+            "runner_id": format!("slot:{}", json!([key.0, key.1])),
+            "slot_only": true,
+            "provider_id": key.0,
+            "spec_id": key.1,
+            "os": spec.os,
+            "arch": spec.arch,
+            "pool_id": spec.pool_id,
+            "matrix_state": state,
+            "constrained_reason": (state == "constrained").then_some("共享并发已满"),
+        }));
+    }
+    matrix_slots.sort_by_cached_key(order);
+    json!({"runners": runners, "matrix_slots": matrix_slots})
+}
+
+impl ClusterService {
+    pub(crate) async fn get_runner_matrix(&self) -> Result<Value, DomainExecutionFailed> {
+        let allocations = self.load_open_allocations().await?;
+        let supply = self.read_live_supply().await?;
+        let evidence = if let Ok(response) = self
+            .sdk
+            .storage_query(json!({
+                "record_id": "runner_observations", "limit": 1,
+            }))
+            .await
+        {
+            extract_rows_strict(&response, "runner observations", false)
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let mut resources = HashMap::new();
+        for a in &allocations {
+            let Some(id) = &a.resource_id else { continue };
+            if !supply.active_providers.contains(&a.provider_id) {
+                continue;
+            }
+            let response = self
+                .sdk
+                .storage_query(json!({
+                    "domain": a.provider_id, "record_id": format!("res:{id}"), "limit": 1,
+                }))
+                .await
+                .map_err(|e| fail("storage_error", format!("Read Runner resource: {e}"), true))?;
+            let rows = extract_rows_strict(&response, "runner resource", false)
+                .map_err(|e| fail("storage_error", e, true))?;
+            if let Some(row) = rows.into_iter().next() {
+                resources.insert(a.allocation_id.clone(), row);
+            }
+        }
+        Ok(project(&allocations, &supply, &resources, &evidence))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reconciler::{SharedPoolSnapshot, SpecSupply};
+
+    #[test]
+    fn registered_and_provisioning_runners_and_unallocated_slots_share_one_projection() {
+        let mut supply = LiveSupplySnapshot::default();
+        for os in ["linux", "windows", "macos"] {
+            let spec_id = format!("{os}-x64");
+            supply.supply_map.insert(
+                ("azure".into(), spec_id.clone()),
+                SpecSupply {
+                    provider_id: "azure".into(),
+                    provider_display_name: "Azure".into(),
+                    spec_id,
+                    os: os.into(),
+                    arch: "x64".into(),
+                    managed_runner: true,
+                    gpu: None,
+                    provider_enabled: true,
+                    spec_enabled: true,
+                    allocatable: true,
+                    supply_stage: "healthy".into(),
+                    capacity: 1,
+                    active_count: 0,
+                    pool_id: Some("free".into()),
+                },
+            );
+        }
+        supply.shared_pools.insert(
+            ("azure".into(), "free".into()),
+            SharedPoolSnapshot {
+                pool_id: "free".into(),
+                name: "Free".into(),
+                limit: 1,
+                active: 0,
+                externally_active: 0,
+                reserved: 1,
+                spec_ids: ["linux-x64", "macos-x64", "windows-x64"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            },
+        );
+        let mut a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"a", "runner_id":"runner-a", "provider_id":"azure", "spec_id":"linux-x64",
+            "resource_id":"res", "gitea_runner_name":"rm-a", "gitea_url":"https://gitea.example",
+            "labels":[], "create_op_id":"create-a", "create_authorized":true,
+            "start_authorized":true, "cleanup_pending":false, "session_phase":"executing",
+            "started_at":"2026-12-08T03:00:00Z",
+        })).unwrap();
+        let mut resources = HashMap::from([(
+            "a".into(),
+            json!({
+                "resource_id":"res","spec_id":"linux-x64","client_ref":"a","runner_contract":1,
+                "state":"creating","runner_runtime":{"phase":"registering","operations":{"create":{"id":"create-a"}}},
+            }),
+        )]);
+        let view = project(std::slice::from_ref(&a), &supply, &resources, &Value::Null);
+        assert_eq!(view["runners"].as_array().unwrap().len(), 1);
+        assert_eq!(view["runners"][0]["matrix_state"], "creating");
+        let slots = view["matrix_slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 3);
+        assert!(slots
+            .iter()
+            .skip(1)
+            .all(|r| r["slot_only"] == true && r["matrix_state"] == "constrained"));
+
+        resources.get_mut("a").unwrap()["runner_runtime"]["operations"]["create"]["id"] =
+            json!("other");
+        assert_eq!(
+            project(std::slice::from_ref(&a), &supply, &resources, &Value::Null)["runners"][0]
+                ["matrix_state"],
+            "unknown"
+        );
+        a.gitea_runner_id = Some(7);
+        let mut evidence = json!({"gitea_url":"https://gitea.example","runners":{"a":{"runner_id":7,"runner_name":"rm-a","state":"busy"}}});
+        assert_eq!(
+            project(std::slice::from_ref(&a), &supply, &resources, &evidence)["runners"][0]
+                ["matrix_state"],
+            "busy"
+        );
+        evidence["runners"]["a"]["runner_name"] = json!("another");
+        assert_eq!(
+            project(std::slice::from_ref(&a), &supply, &resources, &evidence)["runners"][0]
+                ["matrix_state"],
+            "unknown"
+        );
+        supply
+            .shared_pools
+            .get_mut(&("azure".into(), "free".into()))
+            .unwrap()
+            .reserved = 0;
+        a.session_phase = "closed".into();
+        let view = project(&[a], &supply, &resources, &evidence);
+        assert!(view["runners"].as_array().unwrap().is_empty());
+        assert!(view["matrix_slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["matrix_state"] == "idle"));
+    }
+}

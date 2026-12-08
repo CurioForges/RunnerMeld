@@ -3,7 +3,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { INDEX_HTML } from "../ui.mjs";
 import { WebHttpServer } from "../http_server.mjs";
-import { KernelBridge, projectRunners } from "../kernel_bridge.mjs";
+import { KernelBridge } from "../kernel_bridge.mjs";
 import { SchemaValidationError, SettingsSchemaRegistry } from "../schema_registry.mjs";
 
 const SAMPLE_PROVIDER_SCHEMA = {
@@ -162,6 +162,10 @@ function createFakeDomain() {
     },
     async request(target, messageType, params, data) {
       requests.push({ target, messageType, params, data });
+      if (target === "cluster.get_runner_matrix") {
+        const runners = [{runner_id:"runner-cnb-01",matrix_state:"creating"}];
+        return {status:"completed",data:{runners,matrix_slots:runners}};
+      }
       if (target === "provider_cnb.get_config") {
         return { status: "completed", data: { values: structuredClone(providerConfig) } };
       }
@@ -244,7 +248,7 @@ test("WebHttpServer serves sidebar-free CurioForge UI, stateless overview, setti
     assert.ok(!html.includes("btn-toggle-offline-providers"), "Offline domain toggle button must not exist");
     assert.ok(!html.includes('id="btn-register-runner"'), "Manual register runner button must be removed");
     assert.ok(html.includes("runner-matrix"), "OS-grouped runner status matrix must be present");
-    assert.ok(html.includes("st-constrained"), "4-state matrix styles must be present");
+    assert.ok(html.includes("st-constrained"), "matrix styles must be present");
 
     // 2. Stateless overview reads directly from authoritative tables
     const ovRes = await fetch(`${base}/api/overview`);
@@ -363,26 +367,6 @@ test("Gitea webhook returns 202 only when Cluster accepts the wrapped request", 
   }
 });
 
-test("Cloud Runner view includes only open one-shot allocations", () => {
-  const c = { runner_id: "cloud-alloc-1", provider_id: "provider_cnb", spec_id: "linux", allocation_id: "alloc-1", session_phase: "executing" };
-  const out = projectRunners([c, { ...c, allocation_id: "retired", session_phase: "closed" }], []);
-  assert.deepEqual(out.map((x) => x.runner_id), ["cloud-alloc-1"]);
-  assert.equal(out[0].matrix_state, "unknown");
-});
-
-test("A new one-shot Local runner is shown without a RunnerRecord and disappears when closed", () => {
-  const a = { runner_id: "local-alloc-1", provider_id: "provider_local", spec_id: "windows-x64",
-    allocation_id: "alloc-1", session_phase: "executing", gitea_runner_name: "rm-local-alloc-1" };
-  const out = projectRunners([a], [{ provider_id: "provider_local", specs: [{ spec_id: "windows-x64", os: "windows" }] }]);
-  assert.equal(out.length, 1);
-  assert.equal(out[0].runner_id, "local-alloc-1");
-  assert.equal(out[0].active_allocation_id, "alloc-1");
-  assert.equal(out[0].os, "windows");
-  assert.equal(out[0].matrix_state, "unknown");
-  assert.deepEqual(projectRunners([{ ...a, session_phase: "closed" }], []), []);
-});
-
-
 test("long ledgers cannot hide active allocations; incomplete views render as unknown", async () => {
   const provider = "provider_local";
   const current = { allocation_id:"active", resource_id:"active-slot", session_phase:"executing",
@@ -406,6 +390,12 @@ test("long ledgers cannot hide active allocations; incomplete views render as un
       return {domains:[{domain_id:provider,status:"active"},{domain_id:"cluster",status:"active"}]};
     },
     queryLogs: async () => ({ logs:[] }),
+    async request(target) {
+      assert.equal(target, "cluster.get_runner_matrix");
+      if (input === "matrix-unavailable") throw new Error("Cluster matrix unavailable");
+      const runners = input === "empty" ? [] : [{runner_id:"r",daemon_state:"running",matrix_state:"creating"}];
+      return {data:{runners, matrix_slots:runners}};
+    },
     async storageQuery({domain, category, record_id, filter, limit}) {
       let selected;
       if (record_id === "state") {
@@ -437,9 +427,11 @@ test("long ledgers cannot hide active allocations; incomplete views render as un
   assert.equal(view.resources.length, 50);
   assert.equal(view.active_resource_count, 1);
   assert.equal(view.resources[0].resource_id, "active-slot");
-  resource.runner_runtime.operations.create.id = "wrong";
-  assert.equal((await bridge.getOverview()).cluster.runners[0].daemon_state, "unknown");
-  resource.runner_runtime.operations.create.id = "create-active";
+  assert.equal(view.cluster.matrix_slots[0].matrix_state, "creating");
+  input = "matrix-unavailable";
+  view = await bridge.getOverview();
+  assert.ok(view.unavailable_sources.includes("cluster.matrix"));
+  assert.deepEqual(view.cluster.matrix_slots, []);
 
   input = "failure";
   view = await bridge.getOverview();
@@ -473,30 +465,15 @@ test("long ledgers cannot hide active allocations; incomplete views render as un
 });
 
 test("original matrix displays slots without adding them to Runner counts", async () => {
-  const {projectMatrixSlots, projectRunners} = await import("../kernel_bridge.mjs");
   const {INDEX_HTML} = await import("../ui.mjs");
   const vm = await import("node:vm");
   const specs = ["linux","windows","macos"].map(os => ({
     spec_id: os + "-x64", os, arch: "x64", enabled:true, allocatable:true,
   }));
-  const pool = {pool_id:"free", limit:1, active:0, reserved:1, spec_ids:specs.map(s => s.spec_id)};
-  const provider = {provider_id:"azure", enabled:true, online:true, specs, shared_pools:[pool]};
-  const allocation = {allocation_id:"a", runner_id:"r", provider_id:"azure", spec_id:"linux-x64",
-    session_phase:"executing", gitea_url:"https://gitea.example", gitea_runner_id:7, gitea_runner_name:"test-runner"};
-  const unknown = projectRunners([allocation], [provider]);
-  assert.equal(unknown[0].matrix_state, "unknown");
-  const observed = {gitea_url:allocation.gitea_url, runners:{a:{runner_id:7, runner_name:"test-runner",state:"busy"}}};
-  const runners = projectRunners([allocation], [provider], [], observed);
-  assert.equal(projectRunners([allocation], [provider], [], {...observed, gitea_url:"other"})[0].matrix_state, "unknown");
-  const states = slots => Object.fromEntries(slots.map(r => [r.os,r.matrix_state]));
-  assert.deepEqual(states(projectMatrixSlots(unknown,[provider],true)),
-    {linux:"unknown",windows:"constrained",macos:"constrained"});
-  pool.reserved = 0;
-  pool.active = 1;
-  let matrix_slots = projectMatrixSlots(runners,[provider],true);
-  assert.deepEqual(states(matrix_slots), {linux:"busy",windows:"constrained",macos:"constrained"});
-  assert.equal(runners.length,1);
-  assert.equal(matrix_slots.filter(r => r.slot_only).length,2);
+  const provider = {provider_id:"azure", enabled:true, online:true, specs};
+  const runners = [{runner_id:"r", provider_id:"azure", spec_id:"linux-x64", os:"linux", arch:"x64", matrix_state:"creating"}];
+  const matrix_slots = [...runners, ...specs.slice(1).map(s => ({...s, provider_id:"azure",
+    runner_id:s.spec_id, slot_only:true, matrix_state:"constrained"}))];
   const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
   const content = {innerHTML:""};
   const document = {querySelector:()=>content, addEventListener(){}};
@@ -505,11 +482,7 @@ test("original matrix displays slots without adding them to Runner counts", asyn
   });
   assert.equal((content.innerHTML.match(/data-runner-detail=/g)||[]).length,3);
   assert.equal((content.innerHTML.match(/runner-tile st-constrained/g)||[]).length,2);
-  assert.match(content.innerHTML,/runner-tile st-busy/);
+  assert.match(content.innerHTML,/runner-tile st-creating/);
   assert.doesNotMatch(content.innerHTML,/matrix-specs/);
-  pool.active = 0;
-  assert.deepEqual(states(projectMatrixSlots([],[provider],true)), {linux:"idle",windows:"idle",macos:"idle"});
-  assert.deepEqual(states(projectMatrixSlots([],[provider],false)), {linux:"unknown",windows:"unknown",macos:"unknown"});
-  specs[2].enabled = false;
-  assert.equal(states(projectMatrixSlots([],[provider],true)).macos,"offline");
+  assert.match(content.innerHTML, /创建中/);
 });
