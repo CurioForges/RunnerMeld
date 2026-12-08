@@ -52,6 +52,9 @@ try {
   $runner = Join-Path $private 'act_runner.exe'
   Invoke-WebRequest -Uri $runnerUrl -OutFile $runner -TimeoutSec 60
   Write-Host ("RunnerMeld startup phase=runner_download elapsed_ms=" + $startupTimer.ElapsedMilliseconds)
+  # Only the one-shot registration skips loading the fresh user profile.
+  # The Runner daemon still loads it, and older hosts can opt out.
+  if ($null -eq $env:RM_WINDOWS_REGISTER_NO_PROFILE) { $env:RM_WINDOWS_REGISTER_NO_PROFILE = '1' }
   $env:RUNNERMELD_AZURE_NODE = (Get-Command node.exe -ErrorAction Stop).Source
   $entry = 'import runpy,sys; sys.path[:0]=sys.argv[1:3]; del sys.argv[1:3]; runpy.run_module("provider_azure_pipelines.host_job",run_name="__main__",alter_sys=True)'
   & python.exe -I -c $entry (Join-Path $Source 'host-src') (Join-Path $Source 'atelier_provider_http-0.1.0-py3-none-any.whl') --archive (Join-Path $Source 'runnermeld-host-0.1.0-windows-x64.zip') --archive-sha256 $ArchiveSha256 --runner $runner --runner-sha256 $RunnerSha256 --windows-root $root

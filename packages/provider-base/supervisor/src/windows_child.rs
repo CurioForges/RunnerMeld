@@ -77,6 +77,10 @@ pub(crate) struct Child {
 
 impl Child {
     pub(crate) fn spawn(executable: &OsStr, args: &[OsString], grouped: bool) -> io::Result<Self> {
+        Self::spawn_with_logon(executable, args, grouped, LOGON_WITH_PROFILE)
+    }
+
+    fn spawn_with_logon(executable: &OsStr, args: &[OsString], grouped: bool, logon_flags: u32) -> io::Result<Self> {
         let credentials = PathBuf::from(env::var_os(CREDENTIAL_ENV).ok_or(invalid("missing private Windows user configuration"))?);
         if !credentials.is_absolute() || !Path::new(executable).is_absolute() {
             return Err(invalid("Windows workload paths must be absolute"));
@@ -107,7 +111,7 @@ impl Child {
         let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let flags = CREATE_UNICODE_ENVIRONMENT | if grouped { CREATE_NEW_PROCESS_GROUP } else { CREATE_NO_WINDOW };
         let success = unsafe { CreateProcessWithLogonW(
-            user.as_ptr(), domain.as_ptr(), password.as_ptr(), LOGON_WITH_PROFILE,
+            user.as_ptr(), domain.as_ptr(), password.as_ptr(), logon_flags,
             exe.as_ptr(), command.as_mut_ptr(), flags, vars.as_ptr().cast(),
             work.as_ptr(), &startup, &mut information,
         ) };
@@ -144,7 +148,8 @@ impl Child {
     }
 }
 
-pub(crate) fn register(executable: &OsStr) -> io::Result<()> {
+pub(crate) fn register(executable: &OsStr, without_profile: bool) -> io::Result<()> {
+    use std::time::Instant;
     use std::io::Read;
     let mut input = Vec::new();
     io::stdin().lock().take(8193).read_to_end(&mut input)?;
@@ -155,8 +160,17 @@ pub(crate) fn register(executable: &OsStr) -> io::Result<()> {
         return Err(invalid("Windows helper accepts registration only"));
     }
     let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    let child = Child::spawn(executable, &args, false)?;
-    match child.wait(50_000)? {
+    // A new Azure job account has no user settings to load for this one-shot
+    // command. Keep the same account, inherited-variable whitelist and ACLs.
+    let started = Instant::now();
+    let child = Child::spawn_with_logon(executable, &args, false,
+        if without_profile { 0 } else { LOGON_WITH_PROFILE })?;
+    let spawn_ms = started.elapsed().as_millis();
+    let wait_started = Instant::now();
+    let result = child.wait(50_000)?;
+    println!("RunnerMeld startup phase=register_spawn elapsed_ms={spawn_ms}");
+    println!("RunnerMeld startup phase=register_child_wait elapsed_ms={}", wait_started.elapsed().as_millis());
+    match result {
         Some(0) => Ok(()),
         Some(_) => Err(io::Error::other("Windows Runner registration failed")),
         None => {

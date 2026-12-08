@@ -14,8 +14,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     match action.to_str() {
         #[cfg(windows)]
-        Some("register") if args.next().is_none() => {
-            windows_child::register(dir.as_os_str())?;
+        Some("register" | "register-no-profile") if args.next().is_none() => {
+            windows_child::register(dir.as_os_str(), action == "register-no-profile")?;
         }
         Some("run") => {
             let executable = args.next().ok_or("missing native executable")?;
