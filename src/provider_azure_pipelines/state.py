@@ -25,6 +25,7 @@ STAGE_SEVERITY = {
 }
 
 FREE_HOSTED_MINUTES_PER_MONTH = 1800.0
+PROJECT_BUILD_SAMPLE = "azure_project_build_sample"
 
 
 def utc_now() -> str:
@@ -130,6 +131,7 @@ def default_specs() -> dict[str, dict[str, Any]]:
 def default_quota() -> dict[str, Any]:
     return {
         "status": "unknown",
+        "organization_quota_status": "unknown",
         "dimensions": [],
         "observed_at": utc_now(),
     }
@@ -147,7 +149,8 @@ def _parse_iso(ts: Any) -> datetime | None:
     if not isinstance(ts, str) or not ts.strip():
         return None
     try:
-        return datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        value = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        return value if value.tzinfo is not None else None
     except ValueError:
         return None
 
@@ -167,15 +170,21 @@ def build_quota_from_builds(
     for b in builds:
         if not isinstance(b, dict):
             continue
-        started = _parse_iso(b.get("startTime") or b.get("queueTime"))
-        if not started or started < month_start:
+        started = _parse_iso(b.get("startTime"))
+        finished = _parse_iso(b.get("finishTime"))
+        if not started or not finished:
             continue
-        finished = _parse_iso(b.get("finishTime")) or ref_now
-        used_seconds += max(0.0, (finished - started).total_seconds())
+        # Project build wall time is not billed hosted job time; exclude queue
+        # wait and leave still-active local resources to the legacy estimate.
+        used_seconds += max(0.0, (min(finished, ref_now) - max(started, month_start)).total_seconds())
 
     used_min = round(used_seconds / 60.0, 2)
     return {
-        "status": "authoritative",
+        "status": "estimated",
+        "organization_quota_status": "unknown",
+        "usage_source": PROJECT_BUILD_SAMPLE,
+        "sample_complete": None,  # shared transport does not expose continuation headers
+        "project_build_minutes": used_min,
         "dimensions": [
             {
                 "name": "azure_hosted_minutes",
@@ -198,7 +207,7 @@ def build_quota_from_builds(
 def build_settings_schema() -> dict[str, Any]:
     return {
         "group_title": "Azure Pipelines",
-        "group_description": "Microsoft 托管全平台算力（Windows / macOS / Linux，零绑卡每月刷新 1,800 分钟，1 并发）",
+        "group_description": "Microsoft 托管代理；实际免费额度与并发以 Azure 组织为准",
         "order": 50,
         "sections": [
             {
@@ -273,8 +282,8 @@ def build_settings_schema() -> dict[str, Any]:
                         "widget": "select",
                         "label": "免费额度保护策略",
                         "options": [
-                            {"value": "strict_free", "label": "严格免费（未拉取到用量即拒绝分配）"},
-                            {"value": "estimated_allowed", "label": "允许估算额度准入"},
+                            {"value": "strict_free", "label": "严格免费（需核实组织免费额度）"},
+                            {"value": "estimated_allowed", "label": "允许按项目用量样本估算准入（非免费额度确认）"},
                         ],
                         "required": True,
                     },
@@ -493,6 +502,23 @@ def recompute_spec_admission(
     resources: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     now = utc_now()
+    # Old records labelled "authoritative" were built from project samples.
+    # No verified organization quota source exists in this Azure adapter yet.
+    # Only estimates written by this version for the current cycle survive.
+    dimensions = quota.get("dimensions")
+    if (
+        quota.get("status") != "estimated"
+        or quota.get("usage_source") != PROJECT_BUILD_SAMPLE
+        or not isinstance(dimensions, list)
+        or len(dimensions) != 1
+        or not isinstance(dimensions[0], dict)
+        or dimensions[0].get("name") != "azure_hosted_minutes"
+        or dimensions[0].get("reset_at") != next_month_reset_iso()
+    ):
+        quota.clear()
+        quota.update(default_quota())
+    quota["organization_quota_status"] = "unknown"
+
     active_by_spec: dict[str, int] = {sid: 0 for sid in specs}
     for res in resources.values():
         if res.get("state") in ACTIVE_RESOURCE_STATES:

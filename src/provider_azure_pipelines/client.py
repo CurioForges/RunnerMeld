@@ -65,7 +65,9 @@ class AzurePipelinesClient:
         proj = urllib.parse.quote(project.strip("/"), safe="")
         resp = await self._request("GET", f"/{proj}/_apis/build/builds", params={"minTime": min_time})
         vals = resp.get("value")
-        return vals if isinstance(vals, list) else []
+        if not isinstance(vals, list) or any(not isinstance(build, dict) for build in vals):
+            raise AzurePipelinesApiError("Azure build list returned an invalid envelope")
+        return vals
 
     async def run_pipeline(
         self,

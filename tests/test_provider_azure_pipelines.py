@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from provider_azure_pipelines.domain import AzurePipelinesComputeProvider  # noqa: E402
-from provider_azure_pipelines.client import AzurePipelinesApiError  # noqa: E402
+from provider_azure_pipelines.client import AzurePipelinesApiError, AzurePipelinesClient  # noqa: E402
+from provider_azure_pipelines.state import build_quota_from_builds, default_config  # noqa: E402
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
 
 
@@ -125,21 +126,94 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             await recovery
         self.assertEqual(reads.await_count, 3)
         self.assertEqual([call.args[0] for call in sleep.await_args_list], [5, 10])
-        self.assertEqual(self.sdk.store["current"]["data"]["status"], "authoritative")
-        self.assertTrue(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
+        self.assertEqual(self.sdk.store["current"]["data"]["status"], "estimated")
+        self.assertEqual(self.sdk.store["current"]["data"]["organization_quota_status"], "unknown")
+        self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
+
+    async def test_project_estimate_blocks_strict_free_and_never_submits_run(self):
+        await self.provider.set_config({"values": {
+            "organization": "curioforge", "project": "runner", "api_token": "test-token",
+        }})
+        out = await self.provider.reconcile({"quota_only": True})
+        self.assertEqual(out["quota_status"], "estimated")
+        self.assertEqual(out["organization_quota_status"], "unknown")
+        quota = self.sdk.store["current"]["data"]
+        self.assertEqual(quota["usage_source"], "azure_project_build_sample")
+        self.assertIsNone(quota["sample_complete"])
+        self.assertEqual(quota["project_build_minutes"], quota["dimensions"][0]["api_used"])
+        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["allocatable_reason"], "quota_unavailable")
+        with self.assertRaises(DomainExecutionFailed) as err:
+            await self.provider.create_resource({"operation_id": "guard", "client_ref": "lab", "spec_id": "linux-x64"})
+        self.assertEqual(err.exception.payload["error"]["code"], "quota_unavailable")
+        self.assertFalse(any(c[0] == "run_pipeline" for client in self.clients for c in client.calls))
+
+    async def test_legacy_quota_cannot_authorize_new_jobs_after_restart(self):
+        await self.provider.set_config({"values": {
+            "organization": "curioforge", "project": "runner", "api_token": "test-token",
+            "quota_policy": "estimated_allowed",
+        }})
+        quota = self.sdk.store["current"]["data"]
+        quota["status"] = "authoritative"
+        quota.pop("usage_source")
+        # Exercise startup before any live query of replacement quota.
+        await self.provider.bootstrap()
+        self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
+        self.assertEqual(self.sdk.store["current"]["data"]["dimensions"], [])
+        self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
+
+    async def test_estimate_from_previous_cycle_cannot_admit(self):
+        await self.provider.set_config({"values": {
+            "organization": "curioforge", "project": "runner", "api_token": "test-token",
+            "quota_policy": "estimated_allowed",
+        }})
+        self.sdk.store["current"]["data"]["dimensions"][0]["reset_at"] = "2020-01-01T00:00:00Z"
+        await self.provider.bootstrap()
+        self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
+        self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
+
+    async def test_scope_change_clears_project_sample_before_refresh(self):
+        await self.provider.set_config({"values": {
+            "organization": "curioforge", "project": "runner", "api_token": "test-token",
+            "quota_policy": "estimated_allowed",
+        }})
+        with patch.object(self.provider, "reconcile", new_callable=AsyncMock):
+            await self.provider.set_config({"values": {"project": "different"}})
+        self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
+        self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
+
+    async def test_build_list_rejects_malformed_envelope(self):
+        client = AzurePipelinesClient("https://dev.azure.com", "org", "fixture-only")
+        for value in ({}, {"value": [None]}):
+            with patch.object(client, "_request", new_callable=AsyncMock, return_value=value):
+                with self.assertRaises(AzurePipelinesApiError):
+                    await client.list_builds("project")
+
+    def test_project_minutes_exclude_queue_and_clip_billing_window(self):
+        now = datetime(2026, 12, 8, 8, tzinfo=timezone.utc)
+        quota = build_quota_from_builds([
+            {"startTime": "2026-11-30T23:45:00Z", "finishTime": "2026-12-01T00:10:00Z"},
+            {"queueTime": "2026-12-02T00:00:00Z"},
+            {"startTime": "2026-12-03T00:00:00Z"},
+            {"startTime": "2026-12-04T00:00:00", "finishTime": "2026-12-04T01:00:00Z"},
+            {"queueTime": "2026-12-05T00:00:00Z", "startTime": "2026-12-05T00:30:00Z",
+             "finishTime": "2026-12-05T00:35:00Z"},
+        ], default_config(), now=now)
+        self.assertEqual(quota["project_build_minutes"], 15.0)
+        self.assertEqual(quota["dimensions"][0]["remaining"], 1785.0)
+        self.assertEqual(quota["status"], "estimated")
 
     async def test_multi_os_quota_and_run_lifecycle(self):
         await self.provider.set_config(
             {
                 "operation_id": "op-azp-1",
-                "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788"},
+                "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788",
+                           "quota_policy": "estimated_allowed"},
             }
         )
         self.assertEqual(self.sdk.store["global"]["data"]["pipeline_id"], "7")
         dim = self.sdk.store["current"]["data"]["dimensions"][0]
         self.assertEqual(dim["name"], "azure_hosted_minutes")
-        self.assertEqual(dim["used"], 30.0)
-        self.assertEqual(dim["remaining"], 1770.0)
+        self.assertEqual(dim["remaining"], 1800.0 - dim["used"])
         self.assertTrue(self.sdk.store["spec:windows-x64"]["data"]["allocatable"])
         self.assertTrue(self.sdk.store["spec:macos-arm64"]["data"]["allocatable"])
 
@@ -151,6 +225,8 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         acc = await self.provider.acquire_access({"resource_id": res_id})
         self.assertEqual(acc["access"]["run_id"], "202")
 
+        await self.provider.set_config({"values": {"quota_policy": "strict_free"}})
+        self.assertFalse(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
         rel = await self.provider.release_resource({"operation_id": "op-azp-rel1", "resource_id": res_id})
         self.assertEqual(rel["state"], "releasing")
         self.assertEqual(self.sdk.store["spec:windows-x64"]["data"]["active_count"], 1)
@@ -182,7 +258,8 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         await self.provider.set_config(
             {
                 "operation_id": "op-azp-pool-cfg",
-                "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788"},
+                "values": {"organization": "curioforge", "project": "runner", "api_token": "azp_pat_7788",
+                           "quota_policy": "estimated_allowed"},
             }
         )
         # 1. Allocate linux-x64 -> occupies shared pool 1/1
@@ -245,6 +322,7 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
     async def test_lost_create_response_reserves_capacity_and_target_cannot_move(self):
         await self.provider.set_config({"values": {
             "organization": "curioforge", "project": "runner", "api_token": "fake",
+            "quota_policy": "estimated_allowed",
         }})
         with patch.object(FakeAzureClient, "run_pipeline", new_callable=AsyncMock) as create:
             create.side_effect = AzurePipelinesApiError("timeout", retryable=True, outcome_unknown=True)

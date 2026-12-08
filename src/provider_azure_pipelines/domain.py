@@ -234,6 +234,9 @@ class AzurePipelinesComputeProvider:
             ):
                 _fail("conflict", "Cannot change Azure target while resources still occupy capacity")
 
+            if _build_scope(config) != _build_scope(next_cfg) or config.get("api_token") != next_cfg.get("api_token"):
+                quota = default_quota()
+
             removed_ids: list[str] = []
             if spec_updates is not None:
                 incoming_ids = {item["spec_id"] for item in spec_updates}
@@ -700,6 +703,7 @@ class AzurePipelinesComputeProvider:
             project = config["project"]
             pipe_id = str(config.get("pipeline_id") or "").strip()
             observed_scope = _build_scope(config)
+            observed_token = config.get("api_token")
             client = self._make_client(config)
 
         discovered_pipe_id = ""
@@ -719,12 +723,11 @@ class AzurePipelinesComputeProvider:
             network_error = exc.retryable and exc.status_code is None
             async with self.lock:
                 config, specs, quota, resources = await self._load_state_locked()
-                if _build_scope(config) != observed_scope:
+                if _build_scope(config) != observed_scope or config.get("api_token") != observed_token:
                     _fail("conflict", "Azure target changed during refresh", retryable=True)
                 if discovered_pipe_id:
                     config["pipeline_id"] = discovered_pipe_id
-                quota["status"] = "unknown"
-                quota["observed_at"] = utc_now()
+                quota = default_quota()
                 await self._publish_locked(config, quota, specs, resources, write_config=bool(discovered_pipe_id))
                 if network_error and (self._quota_recovery is None or self._quota_recovery.done()):
                     self._quota_recovery = self._spawn(self._recover_quota_after_network_failure())
@@ -738,7 +741,7 @@ class AzurePipelinesComputeProvider:
         changed_resources: list[dict[str, Any]] = []
         async with self.lock:
             config, specs, _quota, resources = await self._load_state_locked()
-            if _build_scope(config) != observed_scope:
+            if _build_scope(config) != observed_scope or config.get("api_token") != observed_token:
                 _fail("conflict", "Azure target changed during refresh", retryable=True)
             if discovered_pipe_id:
                 config["pipeline_id"] = discovered_pipe_id
@@ -767,6 +770,7 @@ class AzurePipelinesComputeProvider:
                 "quota_only": quota_only,
                 "provider_status": meta["status"],
                 "quota_status": quota["status"],
+                "organization_quota_status": quota["organization_quota_status"],
                 "observed_at": quota["observed_at"],
             }
 
