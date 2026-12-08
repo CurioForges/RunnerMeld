@@ -1,0 +1,22 @@
+# Azure Provider 验收矩阵
+
+范围：PR #7，Azure Pipelines 免费 Linux x64 单并发，固定宿主版本 `290e155e78a5f7a6bab08200cc7926d188487a0d`。不将本地模拟、平台取消、真实原生退出混为一谈。以下不是对 Windows/macOS 或其他厂商的支持声明。
+
+| 项目 | 实际证据 | 仍须验证 |
+| --- | --- | --- |
+| AZ01 公共装配 | 公共十 Handler 复用；自动回归验证拒绝旧 create、保留和按原作用域释放旧资源 | 无真实旧 Azure 占用记录被迁移；旧资源测试为本地 |
+| AZ02 宿主 | Build 75、76 在 `ubuntu-24.04` 运行固定宿主；启动步骤查验 Linux/x86_64、ZIP 与原生 Runner 摘要；实际 Gitea 原生任务成功 | 未独立在真实任务内遍历所有工具 PATH/PYTHONPATH |
+| AZ03 额度 | 真组织账户和免费单槽，无付费授权。使用真实额度事实，在隔离环境将软／硬阈值临时提高或禁用，公共 create 均拒绝 | 未人为耗尽额度；非零外部占用和接口未知仍区分本地回归与真机证据 |
+| AZ04 预留和幂等 | 真实 Kernel 的公共 Handler：重复 create 返回同一资源；撤销未启动的预留不产生 Azure 提交记录。真实 start 绑定 Azure Build 75/76/77 | 提交成功但回执丢失的原 ID 恢复见 AZ09 |
+| AZ05 签名事件闭环 | [Gitea #1093](https://atelier.hurcaguari.top/CurioForge/runnermeld-pr7-azure-acceptance/actions/runs/1093) → Cluster → Build 75 → Runner 7 / Job 1938，原生退出并释放 | 已通过本次 Linux x64 范围 |
+| AZ06 一次性身份 | #1093 / Runner 7 / Build 75 与 [#1094](https://atelier.hurcaguari.top/CurioForge/runnermeld-pr7-azure-acceptance/actions/runs/1094) / Runner 8 / Build 76 依次执行，各自只领一单、各自释放与清理；没有复用 | 已通过本次 Linux x64 范围 |
+| AZ07 优雅停止 | 自然退出与主动 graceful 是两种证据；不拿 Build 75/76 的释放冒充主动 stop | 空闲、忙碌真实停止分别登记 |
+| AZ08 首单撤销 | 真实公共 Handler：授权前没有 Azure 提交；Azure Build 77 已受理且未获准注册时撤销，真实 Azure 终态，未发布 launch | 迟到注册身份已被创建的竞争窗口仍需另验 |
+| AZ09 回执丢失、重启 | 对 Build 77 执行真实取消，测试端丢弃 Azure 已返回的 `Cancelling`，同一个 release ID 在终态前一直占用，直到官方 SDK 查询 Build 77 为 `Completed/Canceled` 才释放，未重提 Build | start/受理回执丢失、原 ID 恢复和重启场景不宣称通过 |
+| AZ10 权威释放、身份清理 | 75/76 有原生退出、平台完成回收、Provider `released`、Gitea 原身份 404。77 属于真实取消分支，Azure 终态后 Provider 释放，且签名指令和事实两端都为空，`cleanup=none` | 74 的 Azure 计算已终态，但残留 `cleanup=pending`；不能混报为已清理。其他超时场景未验 |
+| AZ11 不回归 | Python 74 通过、1 项既有跳过；Node Bridge 解析测试通过；Cluster Rust 20 通过；真实 Kernel 长账本完整读取 520 条并拒绝错标身份。相对改造基线未改 Cluster、Local、公共生命周期、Kernel 或其他厂商 | 标准 Windows T23 在本机两次超时，未记通过 |
+| AZ12 支持边界 | 固定宿主提交及公共制品，当前只记录 Azure Linux x64 | 不宣称其他规格已验证 |
+
+## AZ09 的已确认差距
+
+现实现先保存已提交意图，再调用 Azure；若 HTTP 成功回执丢失，本地只留下原 operation、固定提交和 `pending`，不会再次提交，也不会把未知当成释放。新增本地回归确认重建 Provider 后仍保留同一原操作，不重提、不误释放。当前 Provider 没有查回这一 Build ID 的实现。已对真实 Build 74/75 用官方 SDK 的 `getRun` 验证：`templateParameters` 回读含 `rmResourceId`、`rmOperationId`，可以作为未来按原操作核验的证据；不以“最近一次 Build”代替身份，不将只读可行性计作恢复通过。

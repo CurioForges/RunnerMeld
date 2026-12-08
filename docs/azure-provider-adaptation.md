@@ -95,3 +95,5 @@
 - Gitea run **1093** / Job **1938** 由一次性 Runner **7** 完成；Gitea API 确认成功，日志含 Linux/x86_64 检查后的 `RUNNERMELD_PR7_NATIVE_JOB_OK`。Azure Build Properties 实测收到 `registered → prepared → running → exited`，最后一条原生退出事实已校验 HMAC。
 - 原生退出后公共生命周期释放宿主：Azure Build 为 `completed/canceled`（预期的宿主回收，不是 Gitea 任务失败），Provider 记录 `released`、`cleanup=complete`，Gitea 查询临时 Runner **7** 返回 404。验证期间未使用付费槽。
 - 这次通过的是 Linux x64 的成功闭环，不把 Windows/macOS、其他厂商或全部异常分支记为真机通过。
+
+逐项异常结论及未验证边界见 [Azure Provider 验收矩阵](azure-provider-acceptance-matrix.md)。

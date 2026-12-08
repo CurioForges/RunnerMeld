@@ -238,6 +238,56 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fixture-admin", repr(self.sdk.store))
         self.assertIn(("cancel_build", "runner", 202), client.calls)
 
+    async def test_lost_azure_acceptance_receipt_survives_restart_without_resubmission(self):
+        await self.configure()
+        client = self.provider._client_factory("https://dev.azure.com", "curioforge", "test-token")
+        client.run_pipeline = AsyncMock(side_effect=AzurePipelinesApiError(
+            "submission response lost", outcome_unknown=True))
+        client.cancel_build = AsyncMock()
+        client.get_build = AsyncMock()
+        self.provider._client_factory = lambda *_: client
+        self.provider._azure_adapter.revision = "a" * 40
+
+        def healthy(config, specs, resources):
+            specs["linux-x64"]["capabilities"]["runner_lifecycle_version"] = 1
+            return SupplyFacts({"status": "authoritative", "dimensions": [], "observed_at": "fixture"},
+                               stages={"linux-x64": ("healthy", None)}).project(
+                config, specs, resources, "provider_azure_pipelines")
+
+        base = {"client_ref": "lost-acceptance", "spec_id": "linux-x64", "runner_contract": 1}
+        with patch.object(self.provider, "project", side_effect=healthy):
+            reservation = await self.provider.create_resource({**base, "operation_id": "reserve"})
+            base["resource_id"] = reservation["resource_id"]
+            start = {**base, "operation_id": "same-original-start",
+                     "runner": {"url": "https://git.example.test", "labels": ["linux-x64"],
+                                "name": "fixture", "mode": "ephemeral"},
+                     "registration_token": "fixture-registration", "admin_api_token": "fixture-admin"}
+            first = await self.provider.start_resource(start)
+            first_phase = first["runner_runtime"]["phase"]
+
+        restarted = AzurePipelinesComputeProvider(self.sdk, client_factory=lambda *_: client)
+        restarted._azure_adapter.revision = "a" * 40
+        with patch.object(restarted, "project", side_effect=healthy):
+            await restarted.bootstrap()
+            retried = await restarted.start_resource(start)
+            retried_phase = retried["runner_runtime"]["phase"]
+            stop = {**base, "operation_id": "withdraw", "mode": "graceful"}
+            await restarted.stop_resource(stop)
+            release = {**base, "operation_id": "release", "admin_api_token": "fixture-admin"}
+            held = await restarted.release_resource(release)
+
+        self.assertEqual(first_phase, "registration_unknown")
+        self.assertEqual(retried_phase, "registration_unknown")
+        self.assertNotEqual(held["state"], "released")
+        persisted = self.sdk.store["res:" + base["resource_id"]]["data"]
+        self.assertEqual(persisted["azure_run"]["start"], start["operation_id"])
+        self.assertEqual(persisted["azure_run"]["submit"], "pending")
+        self.assertNotIn("id", persisted["azure_run"])
+        client.run_pipeline.assert_awaited_once()
+        client.cancel_build.assert_not_called()
+        client.get_build.assert_not_called()
+
+
     async def test_common_refresh_replaces_old_quota_and_recovers_read_errors(self):
         await self.configure()
         self.sdk.store["current"]["data"]["status"] = "authoritative"
