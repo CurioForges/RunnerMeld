@@ -389,8 +389,12 @@ class CnbComputeProvider:
             resources[res_id] = resource
             await self._publish_locked(config, quota, specs, resources, changed_resources=[resource])
 
-        # Call the CNB SDK outside the lock.
+        # Call the CNB SDK outside the lock. A missing ref is not a cloud
+        # resource, and must not cause a fallback to another architecture.
         try:
+            branch_info = await client.get_branch(repo, branch)
+            if branch_info.get("name") != branch:
+                raise CnbApiError("CNB did not confirm the exact requested branch")
             if is_build_mode:
                 # This legacy submission is a CI pipeline, not a dev workspace.
                 # Refuse any unrecognized/non-CPU specification instead of
@@ -439,6 +443,9 @@ class CnbComputeProvider:
                     env=build_env,
                 )
             else:
+                prior_workspaces = await client.workspace_inventory(repo, branch)
+                if any(row.get("branch") == branch for row in prior_workspaces):
+                    raise CnbApiError("CNB workspace already exists on the requested branch")
                 start_resp = await client.start_workspace(repo, branch=branch)
             sn = str(start_resp.get("sn") or "").strip()
             if is_build_mode and start_resp.get("success") is False and not sn:
@@ -719,11 +726,11 @@ class CnbComputeProvider:
                         if str(info.get("status") or "").lower() not in BUILD_TERMINAL_STATES:
                             raise exc
                 else:
-                    try:
-                        await client.stop_workspace(sn)
-                    except CnbApiError:
-                        pass  # Deletion is the authoritative release operation.
-                    await client.delete_workspace(sn)
+                    branch = res.get("branch")
+                    if not isinstance(branch, str) or not branch:
+                        _fail("provider_error", "CNB workspace branch is not recorded")
+                    if not await client.release_workspace(repo, branch, sn):
+                        _fail("resource_not_ready", "CNB workspace closure/deletion is not confirmed", retryable=True)
             except CnbApiError as exc:
                 _fail("provider_error", str(exc), retryable=exc.retryable)
 
@@ -838,15 +845,11 @@ class CnbComputeProvider:
                                 res["updated_at"] = utc_now()
                                 changed_resources.append(res)
                             elif remote_status == "closed" and res.get("state") in ("ready", "creating", "uncertain"):
-                                res["state"] = "released"
+                                # Further release still has to delete the closed workspace.
+                                res["state"] = "stopping"
                                 res["updated_at"] = utc_now()
                                 self._ephemeral_access.pop(res["resource_id"], None)
                                 changed_resources.append(res)
-                        elif res.get("state") in ("uncertain", "ready", "creating"):
-                            res["state"] = "released"
-                            res["updated_at"] = utc_now()
-                            self._ephemeral_access.pop(res["resource_id"], None)
-                            changed_resources.append(res)
             meta = await self._publish_locked(
                 config, quota, specs, resources, changed_resources=changed_resources
             )

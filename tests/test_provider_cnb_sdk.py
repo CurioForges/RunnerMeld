@@ -53,6 +53,23 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["config"], "test-yaml")
         self.assertEqual(body["sync"], "false")
 
+    async def test_workspace_release_waits_for_closed_and_checks_inventory_after_delete(self):
+        def inventory(status):
+            return response({"hasMore": False, "list": [
+                {"sn": "test-sn", "slug": "org/repo", "branch": "test",
+                 "pipeline_id": "pipe-1", "status": status},
+            ]})
+        payloads = [inventory("running"), response({"sn": "test-sn"}),
+                    inventory("closed"), response({"code": 0}),
+                    response({"hasMore": False, "list": []})]
+        with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=payloads) as send:
+            self.assertFalse(await self.client.release_workspace("org/repo", "test", "test-sn"))
+            self.assertTrue(await self.client.release_workspace("org/repo", "test", "test-sn"))
+        stop, delete = [c.args[0] for c in send.call_args_list if c.args[0].method == "POST"]
+        self.assertEqual(stop.path_url, "/workspace/stop")
+        self.assertEqual(delete.path_url, "/workspace/delete")
+        self.assertEqual(json.loads(delete.body)["pipelineId"], "pipe-1")
+
     async def test_redirect_does_not_replay_write_and_rejection_omits_body(self):
         redirect = response({}, 307, Location="https://different.example.invalid/")
         rejected = response({"errmsg": "bad key fixture-token"}, 403)

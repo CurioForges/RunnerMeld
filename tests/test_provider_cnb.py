@@ -87,6 +87,13 @@ class FakeCnbClient:
         self.calls.append(("list_workspaces", slug))
         return [{"sn": self.started_sn, "status": "running", "slug": slug}]
 
+    async def workspace_inventory(self, repo_slug: str, branch: str):
+        return []
+
+    async def get_branch(self, repo_slug: str, branch: str):
+        self.calls.append(("get_branch", repo_slug, branch))
+        return {"name": branch}
+
     async def start_workspace(self, repo_slug: str, branch: str = "main"):
         self.calls.append(("start_workspace", repo_slug, branch))
         return {"sn": self.started_sn, "buildLogUrl": "https://cnb.cool/logs/9988"}
@@ -101,6 +108,10 @@ class FakeCnbClient:
     async def stop_workspace(self, sn: str):
         self.calls.append(("stop_workspace", sn))
         return {"sn": sn, "message": "stopped"}
+
+    async def release_workspace(self, repo_slug, branch, sn):
+        await self.delete_workspace(sn)
+        return True
 
     async def delete_workspace(self, sn: str):
         self.calls.append(("delete_workspace", sn))
@@ -232,6 +243,32 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(start.await_args.kwargs["branch"], "arm64")
             self.assertIn("cnb:arch:arm64:v8", start.await_args.kwargs["config_yaml"])
         self.assertEqual(self.sdk.store[f"res:{created['resource_id']}"]["data"]["mode"], "build")
+
+    async def test_missing_workspace_branch_never_calls_start(self):
+        await self.provider.set_config({
+            "operation_id": "op-config-branch",
+            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+        })
+        request = {"operation_id": "op-missing-branch", "client_ref": "alloc-missing-branch", "spec_id": "linux-arm64"}
+        with patch.object(FakeCnbClient, "get_branch", new=AsyncMock(side_effect=CnbApiError("CNB branch not found", status_code=404))) as branch, \
+             patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
+            with self.assertRaises(DomainExecutionFailed) as err:
+                await self.provider.create_resource(request)
+            self.assertFalse(err.exception.payload["error"]["details"]["outcome_unknown"])
+            branch.assert_awaited_once_with("org/runner", "arm64")
+            start.assert_not_awaited()
+
+    async def test_existing_workspace_is_not_reopened(self):
+        await self.provider.set_config({
+            "operation_id": "op-config-existing",
+            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+        })
+        request = {"operation_id": "op-existing", "client_ref": "alloc-existing", "spec_id": "linux-x64"}
+        with patch.object(FakeCnbClient, "workspace_inventory", new=AsyncMock(return_value=[{"branch": "main", "status": "closed"}])), \
+             patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
+            with self.assertRaises(DomainExecutionFailed):
+                await self.provider.create_resource(request)
+            start.assert_not_awaited()
 
     async def test_workspace_without_new_sn_is_not_adopted_or_confirmed_released(self):
         await self.provider.set_config({
