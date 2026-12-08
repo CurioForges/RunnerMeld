@@ -14,7 +14,7 @@
 
 ## 2. Azure：规格与并发分离，宿主平台差异归约
 
-已知源码位置：`src/provider_azure_pipelines/domain.py` 的 `open_resource`、`fetch_azure_supply`、`_host_target_enabled`、`project` 写死 linux-x64，公共共享池成员仅 linux-x64；`host_job.py` 仅支持 Linux x64 宿主引导。PR #7 的真实验收范围是 Linux x64，而非 Azure 厂商只能提供一种规格。
+PR #7 基线的源码位置：`src/provider_azure_pipelines/domain.py` 的 `open_resource`、`fetch_azure_supply`、`_host_target_enabled`、`project` 写死 linux-x64，公共共享池成员仅 linux-x64；`host_job.py` 仅支持 Linux x64 宿主引导。PR #7 的真实验收范围是 Linux x64，而非 Azure 厂商只能提供一种规格。
 
 - 所有真实可提供且宿主能力匹配的规格加入同一个组织级托管共享并发池。免费并发=1 表示任何规格合计同时最多运行一单，不是只允许一个规格。配置容量、镜像、OS/arch、真实支持能力与并发/分钟额度分开表达。
 - Azure 只负责镜像/规格事实、真实资源申请及释放、部署对应宿主制品、通过现有 Build Properties 传送控制与证明。保留官方 Node SDK 17.0.2、现有单 PAT、组织额度、身份绑定、丢回执回收；不复制生命周期，不新增模式、SDK 服务或独立账本。
@@ -56,7 +56,23 @@ P0 锁定基线、定位真实问题和实际 CE API 语义；P1 完成 Cluster 
 - 隔离 Gitea CE 1.27.3 / 28.3.0、EE 28.4.2（无现网配置或许可证）：实例级 registration-token POST 在无令牌时初始化，重复 POST 及已有令牌时返回同一值；同路径 GET 返回 404。自动接入只启用已验证的版本语义，不猜其他版本。既有手动令牌及 Webhook 密钥保留。
 - 上述三个测试版本的 hook 创建、列表及单项查询可回读完整回调 URL，但不回读签名密钥和 is_system_webhook。先在 Cluster 私有配置持久化随机回调标识及独立 HMAC 密钥；只有精确且唯一的匹配才补记 hook ID。没有确定匹配就不重复 POST。受管状态只有收到通过现有验签入口的真实事件后才显示 verified。
 - 隔离验收新增 `probe_cluster_ce_windows.py --automatic-gitea-setup` 模式：Gitea 实际处理创建，再由测试网关丢弃回执；在 Cluster 重启时恢复唯一 hook，重复保存仍只有一条。CE 28.3.0 和 EE 28.4.2 的真实 workflow_run/job 经 Web 返回 202，错误签名返回 401；每个版本有两个不同的原生 Local 一次性 Runner 接单、退出并回收，两条无关同名 Runner 未被更改。两次均在独立 SQLite 与回调地址运行，没有改现网实例。该验收不代替 Azure 真机验收。
-- Azure 规格准入从规格 ID 改为已验证模板、镜像与 OS/架构匹配，共用一个免费槽。已有资源即使规格后来不可申请，仍计入占用并保留原释放路径。Windows x64 的公共 Azure 宿主引导仍须完成和实测。
+- Azure 规格准入从规格 ID 改为已验证模板、镜像与 OS/架构匹配，共用一个免费槽。已有资源即使规格后来不可申请，仍计入占用并保留原释放路径。Windows x64 的公共宿主引导与真实验收见下文。
 - 标准池 `macOS-latest` 指向 Intel，不符合 ARM64。微软公布的新 `macos-26-arm64` 属于[按量付费池](https://learn.microsoft.com/en-us/azure/devops/release-notes/2026/sprint-275-update#apple-silicon-for-macos-pipeline-agents-pay-as-you-go-preview)，旧 ARM64 免费预览[暂停开放](https://learn.microsoft.com/en-us/azure/devops/pipelines/agents/hosted#macos-15-arm64-image-limited-public-preview-paused)。未证明本组织已获旧预览资格，不提交 ARM64 作业。
 
 - Windows 宿主能力（不是 Runner 验收）：Azure 免费 Microsoft-hosted 池 `windows-2025` [Build #88](https://dev.azure.com/CurioForge/runner/_build/results?buildId=88) 已 `Completed/Succeeded`。日志证明 x64、控制器具有管理员权限，独立普通用户在指定工作区可写、不能读取受保护文件。验收脚本：[azure-windows-host-capability.yml](../tests/fixtures/azure-windows-host-capability.yml)。#87 的首轮仅证明 x64 与控制器权限，因跨用户进程退出码不可读未验过 ACL；#88 改以子进程写入的精确 SID 证明。两次均无 Gitea 注册、未开启付费池。接下来需要将低权限启动接入同一公共 supervisor，并在真实 Azure 上验证忙碌 Runner 可优雅停止、完成任务并释放，之前不将 Windows 标为可分配。
+
+### Windows 原生生命周期：Build #89
+
+- 同一已固定的 [Linux/Windows 宿主模板 `d57f56a`](https://github.com/CurioForges/runner/commit/d57f56ad7daeda363e103dbe44eb3a164f2f112f) 按 `rmHost` 选择引导；确权、授权、观测和回收仍走同一公共处理器。Azure 组织只用一个免费并发池，`linux-x64` / `windows-x64` 都进入同一个池。
+- [Azure #89](https://dev.azure.com/CurioForge/runner/_build/results?buildId=89)：真实 Gitea run #1099 / job #1944 / Runner #16。工作流验证为 Windows x64、非管理员、继承 `runnermeld-base-v2`，未获得控制器凭据。任务执行中收到已签名的 `graceful`（序号 4），仍完整执行并成功；同序号真实原生 `exited` 先于 Azure 结束，随后 Provider 已释放，Gitea Runner #16 返回 404。测试失败时的强制释放路径未作为这条证据。
+- 新模板的配置组合：隔离流水线分支 `dot/azure-host-multi`，`RUNNERMELD_AZURE_HOST_COMMIT=d57f56ad7daeda363e103dbe44eb3a164f2f112f`，Linux 镜像 `ubuntu-24.04`，Windows 镜像 `windows-2025`。原 Linux 单平台模板仍可使用，本轮不部署或改动已有实例。
+
+### 同模板 Linux 回归及 Local 双平台回归
+
+- [Azure #90](https://dev.azure.com/CurioForge/runner/_build/results?buildId=90) 与 Windows #89 使用同一模板修订。真实 Gitea run #1100 / job #1945 / Runner #17：验证 `runnermeld-base-v2` 的 PATH 含 Bash、Git、curl、tar、Node、npm、Python、jq，Python 和 pip 正常；本次系统 pip 情形下 PYTHONPATH 保持未设置，不重算 PR #7 的非空继承证据。原生退出后，Azure 终态、Provider `released`、Gitea 404。
+- Linux 和 Windows Local T23 均以新增公共 supervisor 复跑：4 个 Runner 就绪，3 个接单成功，取消第 4 个排队任务后，其空闲 Runner 分别通过 SIGTERM、Ctrl-Break 原生停止，4 份资源全部关闭。Windows 使用已校验的基础软件包缓存，避免实时下载影响并发时序。
+
+### 多规格模板的 AZ09 提交回执回归
+
+- [Azure #91](https://dev.azure.com/CurioForge/runner/_build/results?buildId=91)：使用同一模板的 Windows 规格，真实提交后只丢掉成功回执，再重启隔离 Provider。原操作未二次提交，最终找到同一 Build 用于撤销。Azure 终态取消、Provider released / never_started / cleanup=none；未发出注册或启动指令，没有创建 Gitea Runner。
+- 未部署现网；macOS ARM64 没有证实可由该组织的免费池提供，因此不声明可分配。现有单免费并发没有改动。
