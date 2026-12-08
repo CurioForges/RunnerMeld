@@ -10,7 +10,7 @@
 | AZ04 预留和幂等 | 真实 Kernel 的公共 Handler：重复 create 返回同一资源；撤销未启动的预留不产生 Azure 提交记录。真实 start 绑定 Azure Build 75/76/77 | 提交成功但回执丢失的原 ID 恢复见 AZ09 |
 | AZ05 签名事件闭环 | [Gitea #1093](https://atelier.hurcaguari.top/CurioForge/runnermeld-pr7-azure-acceptance/actions/runs/1093) → Cluster → Build 75 → Runner 7 / Job 1938，原生退出并释放 | 已通过本次 Linux x64 范围 |
 | AZ06 一次性身份 | #1093 / Runner 7 / Build 75 与 [#1094](https://atelier.hurcaguari.top/CurioForge/runnermeld-pr7-azure-acceptance/actions/runs/1094) / Runner 8 / Build 76 依次执行，各自只领一单、各自释放与清理；没有复用 | 已通过本次 Linux x64 范围 |
-| AZ07 优雅停止 | Build 78 / Runner 9 在线且空闲，公共 stop 写入第 4 条 HMAC graceful，宿主签名回报同序号 exited；随后 Azure 终态、Provider 释放、Runner 9 返回 404 | 忙碌 Runner 另验；75/76 的自然退出不计主动 stop |
+| AZ07 优雅停止 | Build 78 / Runner 9 在线且空闲，公共 stop 写入第 4 条 HMAC graceful，宿主签名回报同序号 exited；随后 Azure 终态、Provider 释放、Runner 9 返回 404 | 忙碌试验未通过：Build 79/Gitea 1095 试验提前撤销；Build 80 宿主已运行，但测试端超时，未取得签名 graceful 指令。不能用兜底平台取消或 75/76 的自然退出充当忙碌停机证据 |
 | AZ08 首单撤销 | 真实公共 Handler：授权前没有 Azure 提交；Azure Build 77 已受理且未获准注册时撤销，真实 Azure 终态，未发布 launch | 迟到注册身份已被创建的竞争窗口仍需另验 |
 | AZ09 回执丢失、重启 | 对 Build 77 执行真实取消，测试端丢弃 Azure 已返回的 `Cancelling`，同一个 release ID 在终态前一直占用，直到官方 SDK 查询 Build 77 为 `Completed/Canceled` 才释放，未重提 Build | start/受理回执丢失、原 ID 恢复和重启场景不宣称通过 |
 | AZ10 权威释放、身份清理 | 75/76 有原生退出、平台完成回收、Provider `released`、Gitea 原身份 404。77 属于真实取消分支，Azure 终态后 Provider 释放，且签名指令和事实两端都为空，`cleanup=none` | 74 的 Azure 计算已终态，但残留 `cleanup=pending`；不能混报为已清理。其他超时场景未验 |
