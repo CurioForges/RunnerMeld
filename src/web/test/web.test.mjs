@@ -513,4 +513,3 @@ test("original matrix displays slots without adding them to Runner counts", asyn
   specs[2].enabled = false;
   assert.equal(states(projectMatrixSlots([],[provider],true)).macos,"offline");
 });
-
