@@ -252,6 +252,25 @@ export class KernelBridge {
       ...historyRows.filter((r) => !activeKeys.has(JSON.stringify([r.provider_id, r.resource_id]))).sort(newestFirst),
     ].slice(0, 50);
 
+    // Job identity is owned by Cluster; the Web bridge forwards only visible resource references.
+    const resourceRefs = visibleResources.slice(0, 30)
+      .filter((r) => typeof r.client_ref === "string" && r.client_ref.startsWith("alloc-"))
+      .map((r) => ({ provider_id: r.provider_id, resource_id: r.resource_id, allocation_id: r.client_ref }));
+    let resourceJobs = [];
+    let resourceJobsStatus = "not_linked";
+    if (clusterRt.active && resourceRefs.length) {
+      try {
+        const receipt = await this.domain.request("cluster.get_resource_jobs", "GetResourceJobs",
+          {}, { resources: resourceRefs }, { timeout: 8000 });
+        if (!Array.isArray(receipt?.data?.jobs)) throw new Error("invalid Cluster job projection");
+        resourceJobs = receipt.data.jobs;
+        resourceJobsStatus = receipt.data.history_unavailable ? "unavailable" : "available";
+      } catch {
+        // The resource cards remain usable even when Gitea metadata is unavailable.
+        resourceJobsStatus = "unavailable";
+      }
+    }
+
     let logs = [];
     try {
       const logRes = await this.domain.queryLogs({ limit: 200 });
@@ -297,6 +316,8 @@ export class KernelBridge {
       },
       providers,
       resources: visibleResources,
+      resource_jobs: resourceJobs,
+      resource_jobs_status: resourceJobsStatus,
       logs,
     };
   }

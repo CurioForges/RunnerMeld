@@ -162,6 +162,10 @@ function createFakeDomain() {
     },
     async request(target, messageType, params, data) {
       requests.push({ target, messageType, params, data });
+      if (target === "cluster.get_resource_jobs") {
+        assert.deepEqual(data.resources, [{provider_id:"provider_cnb", resource_id:"res-01", allocation_id:"alloc-01"}]);
+        return {data:{jobs:[{provider_id:"provider_cnb",resource_id:"res-01",job_id:509,name:"smoke"}]}};
+      }
       if (target === "cluster.get_runner_matrix") {
         const runners = [{runner_id:"runner-cnb-01",matrix_state:"creating"}];
         return {status:"completed",data:{runners,matrix_slots:runners}};
@@ -491,4 +495,26 @@ test("original matrix displays slots without adding them to Runner counts", asyn
   });
   assert.match(content.innerHTML, /runner-tile st-releasing/);
   assert.match(content.innerHTML, /回收中/);
+});
+
+
+test("resource cards show the confirmed task, link, runner, architecture and actual execution time", () => {
+  const content = {innerHTML:""};
+  const document = {querySelector:()=>content, addEventListener(){}};
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const resource = {provider_id:"provider_cnb",resource_id:"res-01",spec_id:"linux-x64",state:"released"};
+  const provider = {provider_id:"provider_cnb",display_name:"CNB",online:true,specs:[{spec_id:"linux-x64",os:"linux",arch:"x64"}]};
+  const job = {provider_id:"provider_cnb",resource_id:"res-01",job_id:509,name:"<smoke>",runner_name:"Runner 380",
+    status:"completed",duration_ms:11000,url:"https://forge.example/org/repo/actions/runs/295/jobs/509"};
+  const fixture = {providers:[provider],cluster:{online:true,runners:[]},resources:[resource],resource_jobs:[job]};
+  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {document,fixture,URL});
+  assert.match(content.innerHTML, /resource-card-title.*href="https:\/\/forge\.example\/org\/repo\/actions\/runs\/295\/jobs\/509"/);
+  assert.match(content.innerHTML, /&lt;smoke&gt;/);
+  assert.match(content.innerHTML, /Runner 380/);
+  assert.match(content.innerHTML, /linux \/ X64/);
+  assert.match(content.innerHTML, /11 秒/);
+  assert.doesNotMatch(content.innerHTML, /data-resource-started=/);
+  job.url = "javascript:alert(1)";
+  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {document,fixture,URL});
+  assert.doesNotMatch(content.innerHTML, /javascript:alert/);
 });

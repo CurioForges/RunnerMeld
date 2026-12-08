@@ -521,6 +521,7 @@ impl ClusterService {
                                 else if r.status == "online" { "idle" } else { "unknown" };
                             observed_runners.insert(a.allocation_id.clone(), json!({
                                 "runner_id": r.id, "runner_name": r.name, "state": state,
+                                "job": crate::resource_jobs::project_job(a, &gitea_url, jobs),
                             }));
                         }
                     }
@@ -872,11 +873,11 @@ mod tests {
     #[test]
     fn inconsistent_gitea_views_do_not_feed_the_capacity_solver() {
         let queued = GiteaActionJob {
-            id: 1, status: "queued".into(), runner_name: None, runner_id: None, name: String::new(),
+            display: None, id: 1, status: "queued".into(), runner_name: None, runner_id: None, name: String::new(),
             labels: vec!["linux".into()],
         };
         let mut running = GiteaActionJob {
-            id: 2, status: "in_progress".into(),
+            display: None, id: 2, status: "in_progress".into(),
             runner_name: Some("runner-a".into()), ..queued.clone()
         };
         let runner = GiteaRunner {
@@ -901,7 +902,7 @@ mod tests {
             status: "offline".into(), disabled: false, ephemeral: false,
         });
         let job = GiteaActionJob {
-            id: 1, status: "in_progress".into(), runner_name: Some("debian".into()),
+            display: None, id: 1, status: "in_progress".into(), runner_name: Some("debian".into()),
             runner_id: Some(4), name: String::new(), labels: vec!["linux".into()],
         };
         assert!(validate_gitea_capacity_snapshot(&[], &[], &runners).is_ok());

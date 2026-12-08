@@ -191,6 +191,17 @@ tbody tr:hover{background:#F6F3EB}
 .empty{padding:26px 16px;text-align:center;color:var(--muted);font-size:12px}
 
 .lower-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:12px;margin-top:24px;align-items:stretch}
+
+.resource-card-list{flex:1;min-height:0;overflow-y:auto;display:grid;align-content:start;gap:9px;padding:10px}
+.resource-card{border:1px solid var(--border);border-radius:10px;padding:11px 13px;background:var(--paper);min-width:0}
+.resource-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.resource-card-title{font-weight:650;overflow-wrap:anywhere;min-width:0}
+.resource-card-title a{color:inherit;text-decoration:underline;text-underline-offset:3px}
+.resource-card-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:8px;margin:9px 0 0}
+.resource-card-facts dt,.resource-card-id{font-size:11px;color:var(--muted)}
+.resource-card-facts dd{margin:2px 0 0;overflow-wrap:anywhere}
+.resource-card-id{display:block;margin-top:7px;overflow-wrap:anywhere}
+
 .lower-grid>.panel{display:flex;flex-direction:column;height:380px}
 .lower-grid .table-scroll{flex:1;min-height:0;overflow-y:auto}
 .lower-grid thead th{position:sticky;top:0;z-index:1}
@@ -546,6 +557,54 @@ function computeEffectiveCapacity(providers) {
   return total;
 }
 
+
+function resourceDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  const seconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? minutes + " 分 " + (seconds % 60) + " 秒" : seconds + " 秒";
+}
+
+function resourceJobUrl(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+
+function resourceCards(resources, overview, providerMap, incomplete) {
+  if (!resources.length) return '<div class="empty">' +
+    (incomplete ? '计算资源未核实' : '没有底层计算资源记录') + '</div>';
+  const key = (row) => JSON.stringify([row.provider_id, row.resource_id]);
+  const jobs = new Map((overview.resource_jobs || []).map((row) => [key(row), row]));
+  return resources.slice(0, 30).map((resource) => {
+    const job = jobs.get(key(resource));
+    const provider = providerMap.get(resource.provider_id);
+    const spec = provider?.specs?.find((s) => s.spec_id === resource.spec_id);
+    const platform = [spec?.os, spec?.arch && String(spec.arch).toUpperCase()]
+      .filter((value) => value && value !== "unknown" && value !== "UNKNOWN").join(" / ");
+    const title = job?.name || (job ? "任务 #" + job.job_id :
+      overview.resource_jobs_status === "unavailable" ? "任务信息暂不可用" : "未确认关联任务");
+    const href = resourceJobUrl(job?.url);
+    const titleHtml = href ? \`<a href="\${esc(href)}" target="_blank" rel="noopener noreferrer">\${esc(title)}</a>\` : esc(title);
+    const [label, cls] = RES_LABELS[resource.state] || [resource.state || "unknown", "muted"];
+    const began = Number.isFinite(job?.started_at_ms) && job.started_at_ms > 0 ? job.started_at_ms : null;
+    const live = job?.status === "in_progress" && began !== null && ["ready", "starting"].includes(resource.state);
+    const time = resourceDuration(live ? Math.max(0, Date.now() - began) : job?.duration_ms);
+    const runner = job?.runner_name || (job?.runner_id ? "#" + job.runner_id : "—");
+    return \`<article class="resource-card">
+      <div class="resource-card-head"><div class="resource-card-title">\${titleHtml}</div>\${badge(label, cls)}</div>
+      <dl class="resource-card-facts">
+        <div><dt>运行器</dt><dd>\${esc(runner)}</dd></div>
+        <div><dt>系统 / 架构</dt><dd>\${esc(platform || resource.spec_id || "—")}</dd></div>
+        <div><dt>执行耗时</dt><dd\${live ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
+      </dl>
+      <code class="resource-card-id">\${esc(provider?.display_name || resource.provider_id)} · \${esc(resource.resource_id)}</code>
+    </article>\`;
+  }).join("");
+}
+
 function renderObserve() {
   const o = overview || { providers: [], resources: [], logs: [], cluster: { runners: [], allocations: [] } };
   const incomplete = o.view_status === "incomplete";
@@ -714,23 +773,7 @@ function renderObserve() {
     <section class="lower-grid">
       <div class="panel">
         <div class="panel-head"><h3>底层计算资源实例（Provider）</h3><small class="sec-meta">\${resources.length} 条展示记录（历史为限量样本）</small></div>
-        <div class="table-scroll">
-          <table>
-            <thead><tr><th>Resource ID</th><th>厂商 / 规格</th><th>模式</th><th>厂商状态</th><th title="也包含直接向厂商申请的资源">申请引用</th></tr></thead>
-            <tbody>
-              \${resources.length ? resources.slice(0, 30).map((r) => {
-                const [lbl, cls] = RES_LABELS[r.state] || [r.state || "unknown", "muted"];
-                return \`<tr>
-                  <td><code>\${esc(r.resource_id)}</code></td>
-                  <td><code>\${esc(r.provider_id)}</code> / <code>\${esc(r.spec_id)}</code></td>
-                  <td>\${esc(r.lifecycle_mode || "—")}</td>
-                  <td>\${badge(lbl, cls)}</td>
-                  <td><code>\${esc(r.client_ref || "—")}</code></td>
-                </tr>\`;
-              }).join("") : incomplete ? '<tr><td colspan="5" class="empty">资源未核实</td></tr>' : '<tr><td colspan="5" class="empty">当前无活跃计算资源（空闲在线 Runner 零算力消耗）</td></tr>'}
-            </tbody>
-          </table>
-        </div>
+        <div class="resource-card-list">\${resourceCards(resources, o, providerMap, incomplete)}</div>
       </div>
 
       <div class="panel">
@@ -1160,6 +1203,11 @@ updateTopbar();
 loadOverview().catch((err) => {
   $("#content").innerHTML = \`<div class="card empty">加载状态失败：\${esc(err.message)}</div>\`;
 });
+setInterval(() => {
+  document.querySelectorAll("[data-resource-started]").forEach((node) => {
+    node.textContent = resourceDuration(Math.max(0, Date.now() - Number(node.dataset.resourceStarted)));
+  });
+}, 1000);
 </script>
 </body>
 </html>
