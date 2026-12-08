@@ -70,6 +70,15 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delete.path_url, "/workspace/delete")
         self.assertEqual(json.loads(delete.body)["pipelineId"], "pipe-1")
 
+    async def test_build_status_retains_live_numeric_labels(self):
+        body = {"status": "success", "pipelinesStatus": {"p": {
+            "status": "success", "labels": [{"key": "cpus", "value": [2]}],
+        }}}
+        with patch.object(requests.adapters.HTTPAdapter, "send", return_value=response(body)) as send:
+            self.assertEqual(await self.client.get_build_status("org/repo", "test-sn"), body)
+        self.assertEqual(send.call_args.args[0].path_url, "/org/repo/-/build/status/test-sn")
+
+
     async def test_redirect_does_not_replay_write_and_rejection_omits_body(self):
         redirect = response({}, 307, Location="https://different.example.invalid/")
         rejected = response({"errmsg": "bad key fixture-token"}, 403)
@@ -86,6 +95,16 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CnbQuotaTests(unittest.TestCase):
+    def test_both_build_architectures_and_terminal_evidence(self):
+        from provider_cnb.build import render, terminal
+        self.assertIn("cnb:arch:amd64", render("main", "x64", 2))
+        self.assertIn("cnb:arch:arm64:v8", render("main", "arm64", 2))
+        with self.assertRaises(ValueError):
+            render("main", "arm64", 17)
+        self.assertFalse(terminal({"status": "error", "pipelinesStatus": {}}))
+        self.assertFalse(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "pending"}}}))
+        self.assertTrue(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "success"}}}))
+
     def test_paid_total_and_missing_usage_do_not_count_as_free(self):
         from provider_cnb.state import remaining_free_core_seconds
 

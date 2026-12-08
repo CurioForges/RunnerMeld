@@ -76,6 +76,15 @@ class CnbClient:
         sdk = CNBClient(base_url=self.api_base, api_key=self.api_token, timeout=self.timeout, max_retries=0)
         with sdk.session:
             sdk.session.hooks["response"].append(_reject_redirect)
+            if (service, method) == ("build", "get_build_status"):
+                # python-cnb 1.29.15 models live labels/metrics too narrowly.
+                # Keep its authenticated HTTP path and retain the provider's
+                # exact status facts instead of silently losing the response.
+                repo, run = args
+                value = sdk.request(method="GET", endpoint=f"/{repo}/-/build/status/{run}")
+                if not isinstance(value, dict) or not isinstance(value.get("status"), str):
+                    raise CNBAPIError()
+                return value
             model = getattr(getattr(sdk.cnb, service), method)(*args, **kwargs)
             if model is None:
                 raise CNBAPIError()
@@ -168,8 +177,8 @@ class CnbClient:
         return match(await self.workspace_inventory(repo_slug, branch)) is None
 
     async def start_build(self, repo_slug: str, *, branch="main", event="api_trigger_runnermeld",
-                          title="Ephemeral compute", config_yaml="", env=None) -> dict[str, Any]:
-        body = dto.StartBuildReq(branch=branch, event=event, title=title, sync="false",
+                          title="Ephemeral compute", config_yaml="", env=None, sha=None) -> dict[str, Any]:
+        body = dto.StartBuildReq(branch=branch, sha=sha, event=event, title=title, sync="false",
                                  config=config_yaml or None,
                                  env={str(k): str(v) for k, v in env.items()} if env else None)
         return await self._call("build", "start_build", self._slug(repo_slug), body, write=True)

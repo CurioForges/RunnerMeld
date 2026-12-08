@@ -8,6 +8,8 @@ any upper-layer consumer coupling.
 from __future__ import annotations
 
 from copy import deepcopy
+
+from .build import render as validate_build_branch
 from datetime import datetime, timezone
 from typing import Any
 
@@ -53,6 +55,7 @@ def default_config() -> dict[str, Any]:
         "api_base": "https://api.cnb.cool",
         "org_slug": "",
         "workspace_repo": "",
+        "build_branch": "main",
         "api_token": "",
         "quota_policy": "strict_free",
         "cpu_soft_remaining_hours": 40,
@@ -354,6 +357,15 @@ def build_settings_schema() -> dict[str, Any]:
                         "required": False,
                     },
                     {
+                        "key": "build_branch",
+                        "widget": "text",
+                        "label": "普通构建源码分支",
+                        "description": "x64 与 ARM64 共用此源码分支；节点架构单独指定。",
+                        "placeholder": "main",
+                        "max_length": 180,
+                        "required": False,
+                    },
+                    {
                         "key": "api_token",
                         "widget": "secret",
                         "label": "CNB 访问令牌（Access Token）",
@@ -487,6 +499,14 @@ def validate_config_update(
             if not isinstance(val, str) or len(val.strip()) > 180:
                 raise ValueError(f"{slug_key} 必须为不超过 180 字符的字符串")
             next_cfg[slug_key] = val.strip().strip("/")
+
+    if "build_branch" in incoming:
+        branch = incoming["build_branch"]
+        if not isinstance(branch, str):
+            raise ValueError("CNB build branch is invalid")
+        branch = branch.strip()
+        validate_build_branch(branch, "x64", 1)
+        next_cfg["build_branch"] = branch
 
     if "api_token" in incoming:
         val = incoming["api_token"]

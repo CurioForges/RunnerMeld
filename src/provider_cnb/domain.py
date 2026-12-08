@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -18,6 +19,7 @@ from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from runnermeld_provider_base.peer_link import create_provider_peer_link
 from runnermeld_provider_base.store import ProviderStore, StorageReadError
 
+from .build import EVENT as BUILD_EVENT, render as render_build, terminal as build_ended
 from .client import CnbApiError, CnbClient, parse_ssh_command
 from .state import (
     ACTIVE_RESOURCE_STATES,
@@ -37,7 +39,6 @@ from .state import (
 )
 
 domain = AtelierDomain("provider_cnb")
-BUILD_TERMINAL_STATES = {"success", "failed", "error", "cancel", "canceled", "timeout"}
 
 
 def _fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
@@ -364,7 +365,7 @@ class CnbComputeProvider:
                 )
 
             repo = config["workspace_repo"]
-            branch = str(spec.get("branch") or "main")
+            branch = str((config.get("build_branch") or "main") if is_build_mode else (spec.get("branch") or "main"))
             spec_arch = str(spec.get("arch") or "x64").lower()
             spec_cpus = int((spec.get("hardware") or {}).get("cpu_cores") or 8)
             client = self._make_client(config)
@@ -413,31 +414,21 @@ class CnbComputeProvider:
                 floor = max(300 * spec_cpus, 3600 * int(config["cpu_hard_remaining_hours"]))
                 if remaining is None or remaining <= floor:
                     raise CnbApiError("CNB build free quota unavailable or insufficient")
-                cnb_tag = "cnb:arch:arm64:v8" if spec_arch == "arm64" else "cnb:arch:amd64"
-                event_name = "api_trigger_compute"
-                build_branch = branch
-                inline_yaml = (
-                    "$:\n"
-                    f"  {event_name}:\n"
-                    f"    - runner:\n"
-                    f"        tags: {cnb_tag}\n"
-                    f"        cpus: {spec_cpus}\n"
-                    f"      docker:\n"
-                    f"        image: rust:bookworm\n"
-                    f"      stages:\n"
-                    f"        - name: bootstrap\n"
-                    f"          script: |\n"
-                    f"            set -eu\n"
-                    f"            printf '%s' \"$RM_BOOTSTRAP_B64\" | base64 -d > /tmp/rm_bootstrap.sh\n"
-                    f"            chmod +x /tmp/rm_bootstrap.sh\n"
-                    f"            bash /tmp/rm_bootstrap.sh\n"
-                )
+                try:
+                    inline_yaml = render_build(branch, spec_arch, spec_cpus)
+                except ValueError as exc:
+                    raise CnbApiError(str(exc)) from None
+                commit = branch_info.get("commit")
+                revision = commit.get("sha") if isinstance(commit, dict) else None
+                if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+                    raise CnbApiError("CNB build source commit is unverified")
                 build_env = {str(k): str(v) for k, v in raw_env.items()}
                 build_env["RM_BOOTSTRAP_B64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
                 start_resp = await client.start_build(
                     repo,
-                    branch=build_branch,
-                    event=event_name,
+                    branch=branch,
+                    sha=revision,
+                    event=BUILD_EVENT,
                     title=f"Compute {spec_id} {res_id}",
                     config_yaml=inline_yaml,
                     env=build_env,
@@ -468,7 +459,7 @@ class CnbComputeProvider:
             _fail("provider_error", str(exc), retryable=exc.retryable,
                   details={"resource_id": res_id, "outcome_unknown": exc.outcome_unknown})
 
-        initial_state = "ready" if is_build_mode else "creating"
+        initial_state = "creating"
         async with self.lock:
             config, specs, quota, resources = await self._load_state_locked()
             res = resources[res_id]
@@ -512,7 +503,7 @@ class CnbComputeProvider:
             try:
                 info = await client.get_build_status(repo, sn)
                 st = str(info.get("status") or "").lower()
-                if st in BUILD_TERMINAL_STATES:
+                if build_ended(info):
                     new_state = "released" if st == "success" else "failed"
                     async with self.lock:
                         config, specs, quota, resources = await self._load_state_locked()
@@ -595,6 +586,8 @@ class CnbComputeProvider:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
             if res.get("state") != "ready":
                 _fail("conflict", f"计算资源 '{res_id}' 当前处于 {res.get('state')}，仅 ready 状态可签发接入凭据")
+            if res.get("mode") == "build":
+                _fail("conflict", "CNB builds do not expose Workspace SSH access")
             access = deepcopy(self._ephemeral_access.get(res_id))
             sn = res.get("provider_instance_ref")
             repo = config["workspace_repo"]
@@ -653,6 +646,8 @@ class CnbComputeProvider:
             res = resources.get(res_id)
             if not res:
                 _fail("not_found", f"未找到计算资源 '{res_id}'")
+            if res.get("mode") == "build":
+                _fail("invalid_request", "CNB build stop requires release_resource; cancellation is not graceful")
             sn = res.get("provider_instance_ref")
             res["state"] = "stopping"
             res["updated_at"] = utc_now()
@@ -717,14 +712,16 @@ class CnbComputeProvider:
                 _fail("provider_unavailable", "CNB 配置不可用，无法释放计算资源", retryable=True)
             try:
                 if mode == "build":
-                    try:
-                        await client.stop_build(repo, sn)
-                    except CnbApiError as exc:
-                        if exc.status_code != 422 or "STOP_FAIL_WRONG_STATUS" not in str(exc):
-                            raise
+                    info = await client.get_build_status(repo, sn)
+                    if not build_ended(info):
+                        try:
+                            await client.stop_build(repo, sn)
+                        except CnbApiError as exc:
+                            if exc.status_code != 422 or "STOP_FAIL_WRONG_STATUS" not in str(exc):
+                                raise
                         info = await client.get_build_status(repo, sn)
-                        if str(info.get("status") or "").lower() not in BUILD_TERMINAL_STATES:
-                            raise exc
+                        if not build_ended(info):
+                            _fail("resource_not_ready", "CNB build termination is not confirmed", retryable=True)
                 else:
                     branch = res.get("branch")
                     if not isinstance(branch, str) or not branch:
@@ -812,7 +809,7 @@ class CnbComputeProvider:
             try:
                 binfo = await client.get_build_status(repo, bsn)
                 bst = str(binfo.get("status") or "").lower()
-                if bst:
+                if build_ended(binfo):
                     build_status_map[rid] = bst
             except CnbApiError:
                 pass
@@ -828,10 +825,9 @@ class CnbComputeProvider:
                 for rid, bst in build_status_map.items():
                     res = resources.get(rid)
                     if res and res.get("state") in ("creating", "ready", "uncertain"):
-                        if bst in BUILD_TERMINAL_STATES:
-                            res["state"] = "released" if bst == "success" else "failed"
-                            res["updated_at"] = utc_now()
-                            changed_resources.append(res)
+                        res["state"] = "released" if bst == "success" else "failed"
+                        res["updated_at"] = utc_now()
+                        changed_resources.append(res)
                 if ws_fetched:
                     for res in resources.values():
                         sn = res.get("provider_instance_ref")

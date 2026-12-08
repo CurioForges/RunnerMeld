@@ -92,7 +92,7 @@ class FakeCnbClient:
 
     async def get_branch(self, repo_slug: str, branch: str):
         self.calls.append(("get_branch", repo_slug, branch))
-        return {"name": f"refs/heads/{branch}"}
+        return {"name": f"refs/heads/{branch}", "commit": {"sha": "a" * 40}}
 
     async def start_workspace(self, repo_slug: str, branch: str = "main"):
         self.calls.append(("start_workspace", repo_slug, branch))
@@ -240,7 +240,9 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
              patch.object(FakeCnbClient, "get_charge_volume", new=AsyncMock(return_value=usage)), \
              patch.object(FakeCnbClient, "start_build", new=AsyncMock(return_value={"sn": "build-1"}), create=True) as start:
             created = await self.provider.create_resource(req)
-            self.assertEqual(start.await_args.kwargs["branch"], "arm64")
+            self.assertEqual(start.await_args.kwargs["branch"], "main")
+            self.assertEqual(start.await_args.kwargs["sha"], "a" * 40)
+            self.assertEqual(created["state"], "creating")
             self.assertIn("cnb:arch:arm64:v8", start.await_args.kwargs["config_yaml"])
         self.assertEqual(self.sdk.store[f"res:{created['resource_id']}"]["data"]["mode"], "build")
 
@@ -310,7 +312,7 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(DomainExecutionFailed):
                     await self.provider.release_resource(request)
             self.assertEqual(self.sdk.store["res:build"]["data"]["state"], "releasing")
-            with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "success"}), create=True):
+            with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "success", "pipelinesStatus": {"p": {"status": "success"}}}), create=True):
                 result = await self.provider.release_resource(request)
         self.assertEqual(result["state"], "released")
 
