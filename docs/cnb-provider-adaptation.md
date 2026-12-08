@@ -63,3 +63,5 @@ ARM64 测试分支没有现成工作区；确认开发 CPU 总额度等于免费
 - 现有令牌调用原生 NpcStart，CNB 明确返回 HTTP 403 / 10023，缺 repo-npc-start:r；未产生构建 SN。只读冒烟不需要提升到工作模式；按官方文档，原生 NPC 的 CPU 计入开发池，模型调用另计 AI Credits。
 - 对照使用 BuildStart，传入 CodeBuddy 身份和 workMode=false，给 main 提交一条不调用模型的沙箱脚本。该次流水线真实成功（约 12.1 秒），构建状态未返回 NPC 身份，组织计量只观察到普通构建增加 80 核秒，开发与 AI 用量均未变化。这只能证明本次参数未获得 NPC 计费，不能推断原生 NpcStart 的实测计量。
 - SDK 的 Git 分支详情实际返回 refs/heads/main，校验接受同一分支的短名或完整引用，不接受其它分支。另记录：部分构建状态响应的 labels 包含数字，SDK 1.29.15 DTO 将其声明为字符串；本次用 OpenAPI 响应核实终态与计量，不把 SDK 解析失败当作资源仍在运行。
+
+更换含 repo-npc-start:r 的测试令牌后，原生 api@npc 以 CodeBuddy、workMode=false 真机执行成功。CNB 记录运行 5.323 秒，调用方约 10.7 秒观测到成功，npc go 阶段日志出现预期测试标记。本次完整样本的组织用量变化：开发 CPU +24 核秒、构建 CPU +0，观察窗口内未见 AI Credits 变化。另一次提前停止的原生样本也只观察到开发 CPU +8 核秒。两次已确认终态；没有部署、没有启用 8796 CNB 调度，也没有将 NPC 当作原生 Runner 入口。
