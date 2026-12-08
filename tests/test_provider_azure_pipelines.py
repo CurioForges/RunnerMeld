@@ -414,7 +414,23 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             facts = await self.provider.fetch_azure_supply(cfg, specs)
             self.assertEqual(facts.pools[0]["externally_active"], 0)
             self.assertEqual(facts.stages["linux-x64"], ("healthy", None))
-            self.assertEqual(facts.stages["windows-x64"][0], "blocked")
+            self.assertEqual(facts.stages["windows-x64"], ("blocked", "azure_host_bootstrap_unavailable"))
+            self.assertEqual(facts.stages["macos-arm64"], ("blocked", "azure_image_arch_mismatch"))
+            specs["macos-arm64"]["vm_image"] = "macos-26-arm64"
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.stages["macos-arm64"], ("blocked", "azure_paid_pool_required"))
+            # Supported targets are platform/image facts, not public spec IDs.
+            specs["linux-second"] = dict(specs["linux-x64"], spec_id="linux-second")
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["limit"], 1)
+            self.assertEqual(facts.pools[0]["spec_ids"], ["linux-second", "linux-x64"])
+            self.assertEqual(facts.stages["linux-second"], ("healthy", None))
+            self.sdk.store["res:held-ineligible"] = {"record_id":"res:held-ineligible", "category":"resource", "data":{
+                "resource_id":"held-ineligible", "spec_id":"windows-x64", "state":"creating", "runner_contract":1,
+            }}
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["spec_ids"], ["linux-second", "linux-x64", "windows-x64"])
+            self.assertFalse(facts.stages["windows-x64"][0] == "healthy")
             quota["purchasedHostedLicenseCount"] = 1
             facts = await self.provider.fetch_azure_supply(cfg, specs)
             self.assertEqual(facts.stages["linux-x64"], ("blocked", "azure_free_only_unconfirmed"))
