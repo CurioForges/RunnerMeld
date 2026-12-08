@@ -91,7 +91,7 @@ function extractDomains(runtimePayload) {
 }
 
 // Runner rows are a view of the only runtime ledger, not availability claims.
-export function projectRunners(allocations, providers, resources = []) {
+export function projectRunners(allocations, providers, resources = [], evidence = null) {
   const open = allocations.filter((a) => a.session_phase !== "closed");
   const result = [];
   for (const a of open) {
@@ -105,6 +105,10 @@ export function projectRunners(allocations, providers, resources = []) {
       && typeof a.create_op_id === "string" && a.create_op_id.length > 0
       && r.runner_runtime?.operations?.create?.id === a.create_op_id);
     const phase = resource?.runner_runtime?.phase ?? "unknown";
+    const observed = evidence?.gitea_url === a.gitea_url && a.gitea_runner_id > 0
+      ? evidence?.runners?.[a.allocation_id] : null;
+    const state = observed?.runner_id === a.gitea_runner_id && observed?.runner_name === a.gitea_runner_name
+      && ["busy", "idle", "offline"].includes(observed?.state) ? observed.state : "unknown";
     result.push({
       runner_id: a.runner_id ?? a.allocation_id,
       provider_id: a.provider_id,
@@ -114,8 +118,8 @@ export function projectRunners(allocations, providers, resources = []) {
       active_allocation_id: a.allocation_id,
       registration_state: "unknown",
       daemon_state: phase,
-      matrix_state: "unknown",
-      constrained_reason: "运行器进程状态不代表 Gitea 忙闲",
+      matrix_state: state,
+      constrained_reason: state === "unknown" ? "尚未确认 Gitea 运行器状态" : null,
       os: spec?.os,
       arch: spec?.arch,
       pool_id: pool?.pool_id,
@@ -123,6 +127,32 @@ export function projectRunners(allocations, providers, resources = []) {
     });
   }
   return result;
+}
+
+// One logical slot for specs with no allocation; do not count it as a real Runner.
+export function projectMatrixSlots(runners, providers, allocationsKnown) {
+  const slots = [...runners];
+  const represented = new Set(runners.map(r => JSON.stringify([r.provider_id, r.spec_id])));
+  for (const p of providers) for (const s of p.specs || []) {
+    const key = JSON.stringify([p.provider_id, s.spec_id]);
+    if (represented.has(key)) continue;
+    const pool = p.shared_pools?.find(pl => pl.spec_ids?.includes(s.spec_id));
+    const occupied = pool ? pool.active + pool.reserved : null; // active already includes external usage
+    const capped = Number.isFinite(occupied) && Number.isFinite(pool?.limit) && occupied >= pool.limit;
+    const enabled = p.enabled !== false && s.enabled !== false;
+    const available = enabled && p.online && s.allocatable === true;
+    const state = !enabled || !p.online ? "offline"
+      : !allocationsKnown ? "unknown"
+      : capped ? "constrained"
+      : available ? "idle" : s.allocatable === false ? "offline" : "unknown";
+    slots.push({
+      runner_id: "slot:" + key, slot_only: true, provider_id: p.provider_id, spec_id: s.spec_id,
+      os: s.os, arch: s.arch, pool_id: pool?.pool_id, updated_at: s.updated_at,
+      matrix_state: state, constrained_reason: state === "constrained" ? "共享并发已满"
+        : state === "offline" ? s.allocatable_reason ?? p.status_reason : null,
+    });
+  }
+  return slots;
 }
 
 export function formatDomainError(err) {
@@ -253,17 +283,21 @@ export class KernelBridge {
     let runners = [];
     let allocations = [];
     let cleanupObligations = [];
+    let allocationsKnown = false;
     if (clusterRt.active) {
-      const [clusterMetaRows, open, cleanup] = await Promise.all([
+      const [clusterMetaRows, open, cleanup, evidence] = await Promise.all([
         read("cluster.meta", () => this.readView({ domain: "cluster", record_id: "state" }, { limit: 2 })),
         read("cluster.allocations", () => this.readByState(
           "cluster", "allocation", "session_phase", OPEN_ALLOCATIONS, "allocation_id")),
         read("cluster.cleanup", () => this.readView({
           domain: "cluster", category: "allocation", filter: { session_phase: "closed", cleanup_pending: true },
         }, { identity: "allocation_id" })),
+        this.readView({ domain: "cluster", record_id: "runner_observations" }, { limit: 2 })
+          .then(rows => rows[0] ?? null).catch(() => null),
       ]);
       clusterMeta = clusterMetaRows?.[0];
       if (clusterMetaRows && !clusterMeta?.cluster_status) unavailable.push("cluster.meta");
+      allocationsKnown = open !== null;
       allocations = open ?? [];
       cleanupObligations = cleanup ?? [];
       const linked = [...activeResources];
@@ -275,7 +309,7 @@ export class KernelBridge {
         if (exact?.[0]?.resource_id === a.resource_id) linked.push(exact[0]);
         else if (exact) unavailable.push("cluster.linked_resources");
       }
-      runners = projectRunners(allocations, providers, linked);
+      runners = projectRunners(allocations, providers, linked, evidence);
     }
 
     runners.sort((a, b) => {
@@ -333,6 +367,7 @@ export class KernelBridge {
         gitea_url: clusterRt.active ? clusterMeta?.gitea_url ?? null : null,
         updated_at: clusterRt.active ? clusterMeta?.updated_at ?? null : null,
         runners,
+        matrix_slots: clusterRt.active ? projectMatrixSlots(runners, providers, allocationsKnown) : [],
         allocations,
         cleanup_obligations: cleanupObligations,
       },

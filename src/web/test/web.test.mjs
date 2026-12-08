@@ -472,29 +472,45 @@ test("long ledgers cannot hide active allocations; incomplete views render as un
   assert.equal(view.cluster.runners.length, 0);
 });
 
-
-test("the matrix keeps all eligible specs without inventing runners from shared concurrency", async () => {
-  const {INDEX_HTML, projectMatrixSpecs} = await import("../ui.mjs");
-  const specs = ["linux", "windows", "macos"].map(os => ({
-    spec_id: os + "-x64", os, arch: "x64", enabled: true, allocatable: true,
+test("original matrix displays slots without adding them to Runner counts", async () => {
+  const {projectMatrixSlots, projectRunners} = await import("../kernel_bridge.mjs");
+  const {INDEX_HTML} = await import("../ui.mjs");
+  const vm = await import("node:vm");
+  const specs = ["linux","windows","macos"].map(os => ({
+    spec_id: os + "-x64", os, arch: "x64", enabled:true, allocatable:true,
   }));
-  const provider = { online: true, enabled: true, provider_id: "azure", specs,
-    shared_pools: [{ limit: 1, used: 1, spec_ids: specs.map(s => s.spec_id) }] };
-  const all = projectMatrixSpecs([provider]);
-  assert.deepEqual(all.map(s => [s.spec_id, s.allocatable]), specs.map(s => [s.spec_id, true]));
-  assert.equal(all.some(s => "runner_id" in s), false);
-  assert.equal(projectMatrixSpecs([{ ...provider, enabled: false }]).some(s => s.allocatable), false);
-  assert.equal(projectMatrixSpecs([{ ...provider, online: false }]).length, 0);
-  const script = INDEX_HTML.match(/<script>([\s\S]*?)<\/script>/)[1];
-  const {Script} = await import("node:vm");
-  new Script(script);
-  const content = { innerHTML: "" };
-  const document = { querySelector: () => content, addEventListener() {} };
-  const runners = [{ runner_id: "linux-1", spec_id: "linux-x64", provider_id: "azure",
-    os: "linux", arch: "x64", matrix_state: "busy" }];
-  new Script(script.split("// Connect SSE")[0] + "; overview = fixture; renderObserve();")
-    .runInNewContext({ document, fixture: { providers: [provider], cluster: { online: true, runners } } });
-  const matrix = content.innerHTML.split('class="matrix-groups"')[1].split("</section>")[0];
-  for (const spec of specs) assert.ok(matrix.includes(spec.spec_id + '</code><span class="badge good">'));
-  assert.equal((matrix.match(/data-runner-detail=/g) || []).length, 1);
+  const pool = {pool_id:"free", limit:1, active:0, reserved:1, spec_ids:specs.map(s => s.spec_id)};
+  const provider = {provider_id:"azure", enabled:true, online:true, specs, shared_pools:[pool]};
+  const allocation = {allocation_id:"a", runner_id:"r", provider_id:"azure", spec_id:"linux-x64",
+    session_phase:"executing", gitea_url:"https://gitea.example", gitea_runner_id:7, gitea_runner_name:"test-runner"};
+  const unknown = projectRunners([allocation], [provider]);
+  assert.equal(unknown[0].matrix_state, "unknown");
+  const observed = {gitea_url:allocation.gitea_url, runners:{a:{runner_id:7, runner_name:"test-runner",state:"busy"}}};
+  const runners = projectRunners([allocation], [provider], [], observed);
+  assert.equal(projectRunners([allocation], [provider], [], {...observed, gitea_url:"other"})[0].matrix_state, "unknown");
+  const states = slots => Object.fromEntries(slots.map(r => [r.os,r.matrix_state]));
+  assert.deepEqual(states(projectMatrixSlots(unknown,[provider],true)),
+    {linux:"unknown",windows:"constrained",macos:"constrained"});
+  pool.reserved = 0;
+  pool.active = 1;
+  let matrix_slots = projectMatrixSlots(runners,[provider],true);
+  assert.deepEqual(states(matrix_slots), {linux:"busy",windows:"constrained",macos:"constrained"});
+  assert.equal(runners.length,1);
+  assert.equal(matrix_slots.filter(r => r.slot_only).length,2);
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const content = {innerHTML:""};
+  const document = {querySelector:()=>content, addEventListener(){}};
+  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {
+    document, fixture:{providers:[provider],cluster:{online:true,runners,matrix_slots}},
+  });
+  assert.equal((content.innerHTML.match(/data-runner-detail=/g)||[]).length,3);
+  assert.equal((content.innerHTML.match(/runner-tile st-constrained/g)||[]).length,2);
+  assert.match(content.innerHTML,/runner-tile st-busy/);
+  assert.doesNotMatch(content.innerHTML,/matrix-specs/);
+  pool.active = 0;
+  assert.deepEqual(states(projectMatrixSlots([],[provider],true)), {linux:"idle",windows:"idle",macos:"idle"});
+  assert.deepEqual(states(projectMatrixSlots([],[provider],false)), {linux:"unknown",windows:"unknown",macos:"unknown"});
+  specs[2].enabled = false;
+  assert.equal(states(projectMatrixSlots([],[provider],true)).macos,"offline");
 });
+

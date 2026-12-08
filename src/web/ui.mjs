@@ -5,19 +5,6 @@
  * filesystem reads and complies cleanly with Atelier Kernel's C4 static gate.
  */
 
-// Specs describe eligibility; runner rows describe real allocations.
-export function projectMatrixSpecs(providers) {
-  return providers.filter(p => p.online).flatMap(p => (p.specs || []).map(s => ({
-    spec_id: s.spec_id,
-    provider_id: p.provider_id,
-    provider_name: p.display_name,
-    os: String(s.os || "").toLowerCase(),
-    enabled: Boolean(p.enabled && s.enabled),
-    allocatable: Boolean(p.enabled && s.enabled && s.allocatable),
-    reason: s.allocatable_reason ?? p.status_reason ?? null,
-  })));
-}
-
 export const INDEX_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -161,7 +148,6 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .os-title{font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px}
 .os-stats{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font:10px var(--mono);color:var(--muted)}
 .os-stats b{color:var(--ink);font-weight:600}
-.matrix-specs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}.matrix-spec{display:inline-flex;align-items:center;gap:7px;padding:4px 8px;border:1px solid var(--border);border-radius:6px}.matrix-spec code{font-size:12px}
 .runner-matrix{display:grid;grid-template-columns:repeat(auto-fill,minmax(94px,1fr));gap:7px;align-content:start}
 .runner-tile{
   height:58px;padding:6px 8px;border-radius:5px;border:1px solid transparent;
@@ -333,7 +319,6 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
-const projectMatrixSpecs = ${projectMatrixSpecs.toString()};
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? "—").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -561,9 +546,9 @@ function renderObserve() {
   const kpiNumber = (n) => incomplete ? "?" : n;
   const providers = (o.providers || []).filter((p) => p.online);
   const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
-  const matrixSpecs = projectMatrixSpecs(providers);
   const clusterOnline = Boolean(o.cluster?.online);
   const runners = clusterOnline ? (o.cluster?.runners || []) : [];
+  const matrixSlots = clusterOnline ? (o.cluster?.matrix_slots ?? runners) : [];
   const allocations = clusterOnline ? (o.cluster?.allocations || []) : [];
   const resources = o.resources || [];
 
@@ -585,7 +570,7 @@ function renderObserve() {
     { key: "macos", label: "macOS" },
   ];
   const knownOs = new Set(osSections.map((s) => s.key));
-  if ([...runners, ...matrixSpecs].some((r) => !knownOs.has(String(r.os || "").toLowerCase())))
+  if (matrixSlots.some((r) => !knownOs.has(String(r.os || "").toLowerCase())))
     osSections.push({ key: "unknown", label: "平台未知" });
 
   const archRank = (a) => (String(a || "").toLowerCase() === "x64" ? 0 : 1);
@@ -624,7 +609,7 @@ function renderObserve() {
             </div>
             \${p.status === "unknown" ? badge("状态未知", "warn") : !p.enabled ? badge("已停用", "muted") : badge(p.status === "ready" ? "允许供给" : p.status, p.status === "ready" ? "good" : "warn")}
           </div>
-          \${renderQuotaDimensions(p, runners)}
+          \${renderQuotaDimensions(p, matrixSlots)}
           <div class="spec-list">
             \${(p.specs || []).length ? p.specs.map((s) => \`
               <div class="spec-item">
@@ -662,8 +647,7 @@ function renderObserve() {
     </div>
     <section class="matrix-groups">
       \${osSections.map((sec) => {
-        const specs = matrixSpecs.filter(s => knownOs.has(s.os) ? s.os === sec.key : sec.key === "unknown");
-        const list = runners
+        const list = matrixSlots
           .filter((r) => {
             const os = String(r.os || "").toLowerCase();
             return knownOs.has(os) ? os === sec.key : sec.key === "unknown";
@@ -677,7 +661,8 @@ function renderObserve() {
         const cIdle = list.filter((r) => normalizeMatrixState(r) === "idle").length;
         const cBusy = list.filter((r) => normalizeMatrixState(r) === "busy").length;
         const cCon = list.filter((r) => normalizeMatrixState(r) === "constrained").length;
-        const cOff = list.length - cIdle - cBusy - cCon;
+        const cOff = list.filter((r) => normalizeMatrixState(r) === "offline").length;
+        const cUnknown = list.length - cIdle - cBusy - cCon - cOff;
         return \`<div class="os-group">
           <div class="os-head">
             <div class="os-title">\${esc(sec.label)}</div>
@@ -687,14 +672,9 @@ function renderObserve() {
               <span>执行中 <b>\${cBusy}</b></span>
               <span>受限 <b>\${cCon}</b></span>
               <span>离线 <b>\${cOff}</b></span>
+              \${cUnknown ? \`<span>未知 <b>\${cUnknown}</b></span>\` : ""}
             </div>
           </div>
-
-          \${specs.length ? \`<div class="matrix-specs" aria-label="厂商规格">\${specs.map(s => {
-            const vendor = vendorShortLabel(s.provider_id, s.provider_name);
-            const state = !s.enabled ? "已停用" : s.allocatable ? "可分配" : "暂不可分配";
-            return \`<span class="matrix-spec" title="\${esc(s.reason || state)}"><code>\${esc(vendor)} · \${esc(s.spec_id)}</code>\${badge(state, !s.enabled ? "muted" : s.allocatable ? "good" : "warn")}</span>\`;
-          }).join("")}</div>\` : ""}
           \${list.length ? \`<div class="runner-matrix">\${list.map((r) => {
             const st = normalizeMatrixState(r);
             const p = providerMap.get(r.provider_id);
@@ -702,7 +682,7 @@ function renderObserve() {
             const archText = String(r.arch || "x64").toUpperCase();
             const idxText = "#" + String(r.index || 1).padStart(2, "0");
             const tip = [
-              \`Runner ID: \${r.runner_id}\`,
+              r.slot_only ? "逻辑槽位（尚无 Runner）" : \`Runner ID: \${r.runner_id}\`,
               \`厂商: \${p?.display_name || r.provider_id}\`,
               \`规格: \${r.spec_id}\`,
               \`平台: \${sec.label} / \${archText}\`,
@@ -713,7 +693,7 @@ function renderObserve() {
               <div class="tile-top"><span class="tile-vendor">\${esc(vendor)}</span><span class="tile-idx">\${esc(idxText)}</span></div>
               <div class="tile-arch">\${esc(archText)}</div>
             </button>\`;
-          }).join("")}</div>\` : incomplete ? '<div class="empty">运行器未核实</div>' : '<div class="empty" style="padding:14px">当前未分配 Runner</div>'}
+          }).join("")}</div>\` : incomplete ? '<div class="empty">运行器未核实</div>' : '<div class="empty" style="padding:14px">该平台当前无逻辑 Runner</div>'}
         </div>\`;
       }).join("")}
     </section>
@@ -999,7 +979,7 @@ function renderSettings() {
 }
 
 function openRunnerDetailModal(runnerId) {
-  const runners = overview?.cluster?.runners || [];
+  const runners = overview?.cluster?.matrix_slots ?? overview?.cluster?.runners ?? [];
   const allocations = overview?.cluster?.allocations || [];
   const resources = overview?.resources || [];
   const providers = overview?.providers || [];
@@ -1022,7 +1002,7 @@ function openRunnerDetailModal(runnerId) {
   const dlg = $("#modal");
   dlg.innerHTML = \`
     <div class="panel-head">
-      <h3>运行器详情 · \${esc(r.runner_id)}</h3>
+      <h3>运行器详情 · \${esc(r.slot_only ? r.spec_id : r.runner_id)}</h3>
       <button class="dlg-close" type="button" id="dlg-close">×</button>
     </div>
     <div class="panel-body">

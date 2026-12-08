@@ -485,6 +485,27 @@ impl ClusterService {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
                 let open_allocs = self.load_open_allocations().await?;
+                // Publish the already-observed Gitea facts for the console; never plan from this view.
+                let mut observed_runners = serde_json::Map::new();
+                if let Some((_, jobs, runners)) = &gitea_authority {
+                    let assignments = GiteaAssignments::new(jobs, runners);
+                    for a in &open_allocs {
+                        if let Some(r) = assignments.observed(a, &gitea_url) {
+                            let state = if assignments.busy(r) { "busy" }
+                                else if assignments.protects(a.gitea_runner_id, &a.labels) { "unknown" }
+                                else if r.disabled || r.status == "offline" { "offline" }
+                                else if r.status == "online" { "idle" } else { "unknown" };
+                            observed_runners.insert(a.allocation_id.clone(), json!({
+                                "runner_id": r.id, "runner_name": r.name, "state": state,
+                            }));
+                        }
+                    }
+                }
+                if let Err(err) = self.sdk.storage_insert("runner_observations", "runner_observations", json!({
+                    "gitea_url": gitea_url, "observed_at": now, "runners": observed_runners,
+                }), true).await {
+                    let _ = self.sdk.log("WARN", &format!("Runner observation publication failed: {err}"), json!({})).await;
+                }
                 let mut external_by_spec = HashMap::new();
                 for (pid, resources) in &occupied_resources {
                     let external = external_occupancy(pid, resources, &open_allocs)
