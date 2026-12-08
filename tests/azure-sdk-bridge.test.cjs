@@ -66,3 +66,13 @@ test("recover only one exact Run from a complete and bounded Azure Build listing
     assert.equal(await recover(), null);
     assert.equal(rest.get, original);
 });
+
+test("expanded YAML must use a single standard Azure Pipelines host", () => {
+    const {usesStandardHost} = require("../src/provider_azure_pipelines/sdk_bridge.cjs");
+    const raw = "jobs:\n- job: Host\n  pool:\n    name: Azure Pipelines\n    vmImage: macOS-26\n";
+    assert.equal(usesStandardHost(raw, "macOS-26"), true);
+    assert.equal(usesStandardHost("stages:\n- stage: implicit\n" + raw.split("\n").map(line => "  " + line).join("\n"), "macOS-26"), true);
+    assert.equal(usesStandardHost(raw, "windows-2022"), false);
+    assert.equal(usesStandardHost(raw.replace("Azure Pipelines", "GitHub-hosted"), "macOS-26"), false);
+    assert.equal(usesStandardHost(raw + "- job: Extra\n", "macOS-26"), false);
+});

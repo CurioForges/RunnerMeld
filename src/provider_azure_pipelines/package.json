@@ -5,6 +5,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "azure-devops-node-api": "17.0.2"
+    "azure-devops-node-api": "17.0.2",
+    "yaml": "2.9.1"
   }
 }

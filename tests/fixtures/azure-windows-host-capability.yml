@@ -1,0 +1,68 @@
+trigger: none
+pr: none
+jobs:
+- job: WindowsHostCapability
+  timeoutInMinutes: 4
+  cancelTimeoutInMinutes: 1
+  pool:
+    name: Azure Pipelines
+    vmImage: windows-2025
+  steps:
+  - checkout: none
+  - powershell: |
+      $ErrorActionPreference = 'Stop'
+      if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') { throw 'unexpected architecture' }
+      Write-Output 'RM_WINDOWS_X64_OK'
+      $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+      if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'host controller cannot allocate a local workload identity' }
+      Write-Output 'RM_WINDOWS_CONTROLLER_ADMIN_OK'
+      $id = [guid]::NewGuid().ToString('N')
+      $name = 'rm' + $id.Substring(0,12)
+      $root = Join-Path $env:ProgramData "RunnerMeldProbe-$id"
+      $work = Join-Path $root 'work'
+      $private = Join-Path $root 'private'
+      $user = $null
+      try {
+          New-Item -ItemType Directory -Path $work,$private | Out-Null
+          $password = ConvertTo-SecureString ("R1!"+[guid]::NewGuid().ToString('N')+[guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $user = New-LocalUser -Name $name -Password $password -AccountNeverExpires
+          $identity = [string]$user.SID
+          & icacls.exe $root /grant "*$($identity):(RX)" | Out-Null
+          if ($LASTEXITCODE) { throw 'root ACL failed' }
+          & icacls.exe $work /grant "*$($identity):(OI)(CI)(M)" | Out-Null
+          if ($LASTEXITCODE) { throw 'work ACL failed' }
+          & icacls.exe $private /inheritance:r /grant '*S-1-5-18:(OI)(CI)(F)' '*S-1-5-32-544:(OI)(CI)(F)' | Out-Null
+          if ($LASTEXITCODE) { throw 'private ACL failed' }
+          Set-Content -LiteralPath (Join-Path $private 'example.txt') -Value 'Synthetic boundary probe, not a credential.'
+          $child = @'
+      $ErrorActionPreference = "Stop"
+      $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+      $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+      if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 91 }
+      $denied = $false
+      try {
+          [void][IO.File]::ReadAllText((Join-Path $PSScriptRoot "../private/example.txt"))
+      } catch {
+          $denied = $_.Exception -is [UnauthorizedAccessException] -or $_.Exception.InnerException -is [UnauthorizedAccessException]
+      }
+      if (!$denied) { exit 92 }
+      [IO.File]::WriteAllText((Join-Path $PSScriptRoot "whoami.txt"), $identity.User.Value)
+      exit 0
+      '@
+          $file = Join-Path $work 'verify.ps1'
+          Set-Content -LiteralPath $file -Value $child -Encoding UTF8
+          $cred = [PSCredential]::new("$env:COMPUTERNAME\$name",$password)
+          $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',('"{0}"' -f $file)) -Credential $cred -WindowStyle Hidden -WorkingDirectory $work -PassThru
+          if (!$p.WaitForExit(30000)) { $p.Kill(); throw 'workload identity probe timed out' }
+          $witness = Join-Path $work 'whoami.txt'
+          if (!(Test-Path -LiteralPath $witness) -or (Get-Content -LiteralPath $witness -Raw).Trim() -ne $identity) { throw "workload identity/ACL proof not written ($($p.ExitCode))" }
+          Write-Output 'RM_WINDOWS_SEPARATE_USER_AND_PRIVATE_ACL_OK'
+      } finally {
+          if ($user) { Remove-LocalUser -SID $user.SID }
+          if (Test-Path -LiteralPath $root) {
+              $resolved = (Resolve-Path -LiteralPath $root).Path
+              if ($resolved -ne $root -or (Split-Path -Leaf $resolved) -ne "RunnerMeldProbe-$id" -or (Split-Path -Parent $resolved) -ne $env:ProgramData) { throw 'refusing unexpected cleanup target' }
+              Remove-Item -LiteralPath $resolved -Recurse
+          }
+      }
+    displayName: Verify disposable Windows x64 workload identity and ACL

@@ -33,4 +33,4 @@ where = ["src"]
 include = ["provider_*", "runnermeld_provider_base"]
 
 [tool.setuptools.package-data]
-provider_azure_pipelines = ["sdk_bridge.cjs", "package.json", "package-lock.json"]
+provider_azure_pipelines = ["sdk_bridge.cjs", "package.json", "package-lock.json", "windows_host_bootstrap.ps1"]

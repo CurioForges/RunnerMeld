@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from uuid import uuid4
 
@@ -18,6 +17,7 @@ from runnermeld_provider_base.store import StorageReadError
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient, read_organization_hosted_license
 from .hosted_resource import AzureHostedResource, ended, matches_build, scope
+from .targets import hosted_target_issue
 from .state import (
     PROVIDER_ID, build_organization_quota,
     build_settings_schema, default_config, default_quota, default_specs,
@@ -32,18 +32,21 @@ def occupied(row):
 
 def format_config(config, specs):
     values = dict(config)
+    values.pop("default_branch", None)
     token = str(values.pop("api_token", "") or "")
     values.update(api_token="", api_token_configured=bool(token), api_token_hint=mask_secret_hint(token),
                   spec_capacities=[{
                       "spec_id": sid, "vm_image": spec["vm_image"], "capacity": spec["capacity"],
                       "enabled": spec["enabled"],
+                      "os": spec.get("os", "").replace("unknown", ""),
+                      "arch": spec.get("arch", "").replace("unknown", ""),
                   } for sid, spec in sorted(specs.items())])
     return {"values": values}
 
 
 def apply_spec_updates(config, next_cfg, specs, resources, updates):
     active = [row for row in resources.values() if occupied(row)]
-    if (scope(config) != scope(next_cfg) or config.get("default_branch") != next_cfg.get("default_branch")) and active:
+    if scope(config) != scope(next_cfg) and active:
         fail("conflict", "Cannot change Azure target while resources still occupy capacity")
     if updates is None:
         return []
@@ -52,7 +55,8 @@ def apply_spec_updates(config, next_cfg, specs, resources, updates):
         fail("invalid_request", "Use unique Azure specifications; disable the last one instead of deleting it")
     for row in active:
         sid = row.get("spec_id")
-        if sid not in incoming or incoming[sid]["vm_image"] != specs.get(sid, {}).get("vm_image"):
+        if sid not in incoming or any(key in incoming[sid] and incoming[sid][key] != specs.get(sid, {}).get(key)
+                                      for key in ("vm_image", "os", "arch")):
             fail("conflict", "Cannot remove or repoint an occupied Azure specification")
     defaults = default_specs()
     removed = sorted(set(specs) - set(incoming))
@@ -61,7 +65,8 @@ def apply_spec_updates(config, next_cfg, specs, resources, updates):
     for sid, item in incoming.items():
         spec = specs.setdefault(sid, {
             **defaults.get(sid, defaults["linux-x64"]),
-            "display_name": f"Azure Hosted {sid}", "os": "unknown", "arch": "unknown",
+            "display_name": f"Azure Hosted {sid}",
+            **({"os": "unknown", "arch": "unknown"} if sid not in defaults else {}),
         })
         spec.update(item)
     return removed
@@ -73,19 +78,16 @@ def reservation_identity(_spec):
 
 
 class AzureRuntimeAdapter:
-    def __init__(self, client, revision=None):
+    def __init__(self, client):
         self.client = client
-        self.revision = revision
         self.store = None
 
     def open_resource(self, config, resource):
-        current = resource.get("azure_run")
-        if (not self.revision and not current) or not is_configured(config):
+        if not is_configured(config):
             raise AdapterUnavailable()
-        if (resource.get("spec_id") != "linux-x64" or scope(config)[0] != "https://dev.azure.com"
-                or not re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3])):
+        if scope(config)[0] != "https://dev.azure.com" or not re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3]):
             raise AdapterUnavailable()
-        return AzureHostedResource(self.client(config), self.store, config, resource, self.revision)
+        return AzureHostedResource(self.client(config), self.store, config, resource)
 
     async def release_compute(self, config, resource, _operation_id):
         if resource.get("azure_build_scope"):
@@ -122,8 +124,7 @@ class AzureRuntimeAdapter:
 class AzurePipelinesComputeProvider(ProviderDomain):
     def __init__(self, sdk_domain, client_factory=AzurePipelinesClient):
         self._client_factory = client_factory
-        revision = os.environ.get("RUNNERMELD_AZURE_HOST_COMMIT", "")
-        adapter = AzureRuntimeAdapter(self._client, revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None)
+        adapter = AzureRuntimeAdapter(self._client)
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
@@ -133,7 +134,23 @@ class AzurePipelinesComputeProvider(ProviderDomain):
             fetch_supply=self.fetch_azure_supply,
         )
         adapter.store = self.store
-        self._azure_adapter = adapter
+
+    async def bootstrap(self):
+        # The original default labelled Intel macOS-latest as ARM64. Replace only
+        # that retired default, preserving explicit alternative images and live rows.
+        async with self.lock:
+            specs, stored = await self.store.load_specs(default_specs)
+            old = specs.get("macos-arm64")
+            if stored and old and str(old.get("vm_image", "")).casefold() == "macos-latest":
+                if "macos-x64" not in specs:
+                    new = default_specs()["macos-x64"]
+                    new.update(enabled=old["enabled"], capacity=old["capacity"])
+                    await self.sdk.storage_insert("spec:macos-x64", "spec", new, upsert=True)
+                resources = await self.store.load_resources()
+                if not any(row.get("spec_id") == "macos-arm64" and occupied(row)
+                           for row in resources.values()):
+                    await self.sdk.storage_delete(record_id="spec:macos-arm64")
+        await super().bootstrap()
 
     def _client(self, config):
         return self._client_factory(config["api_base"], config["organization"], config["api_token"])
@@ -150,70 +167,74 @@ class AzurePipelinesComputeProvider(ProviderDomain):
             try:
                 details = await read_organization_hosted_license(organization, pat)
                 quota = build_organization_quota(details, config, specs)
-                reason = "Azure hosted runtime not verified"
+                reason = "Azure hosted runtime unavailable"
             except AzurePipelinesApiError as exc:
                 reason = ("Azure organization quota credential was rejected"
                           if exc.status_code in (401, 403) else "Azure organization quota unavailable")
             except ValueError:
                 reason = "Azure organization quota response was incomplete"
-        stages = {sid: ("blocked", "azure_platform_unverified") for sid in specs}
+        compatibility = {sid: hosted_target_issue(config, spec)
+                         for sid, spec in specs.items()}
+        eligible = sorted(sid for sid, issue in compatibility.items() if issue is None)
+        stages = {sid: ("blocked", issue or reason) for sid, issue in compatibility.items()}
         if quota["status"] != "authoritative":
-            return SupplyFacts(quota, status_reasons={"degraded": reason})
-        pools = ()
-        linux = specs.get("linux-x64")
-        if linux:
-            gates = (
-                (quota["purchased_hosted_license_count"] != 0 or quota["hosted_licenses_are_premium"]
-                 or quota["free_hosted_license_count"] < 1, "azure_free_only_unconfirmed"),
-                (quota["dimensions"][0]["remaining"] <= max(11, config["minutes_soft_remaining"],
-                                                           config["minutes_hard_remaining"]),
-                 "azure_free_minutes_below_threshold"),
-            )
-            block = next((label for blocked, label in gates if blocked), None)
-            if not block:
-                try:
-                    observation = await self._client(config).hosted_pool_occupancy(config["project"])
-                    project_id = observation["projectId"].casefold()
-                    if not project_id or not isinstance(observation["requests"], list):
-                        raise ValueError("invalid hosted job observation")
-                    rows = await self.store.load_resources()
-                    managed = {
-                        str(row["azure_run"]["id"]) for row in rows.values()
-                        if row.get("state") in ACTIVE_RESOURCE_STATES and row.get("spec_id") == "linux-x64"
-                        and row.get("azure_run", {}).get("scope") == scope(config)
-                        and row["azure_run"].get("submit") == "accepted" and type(row["azure_run"].get("id")) is int
-                    }
-                    outside = {
-                        (job["poolId"], job["id"]) for job in observation["requests"]
-                        if not (str(job.get("projectId") or "").casefold() == project_id
-                                and str(job.get("planType") or "").casefold() == "build"
-                                and str(job.get("pipelineId")) == str(config["pipeline_id"])
-                                and str(job.get("buildId")) in managed)
-                    }
-                    pools = ({"pool_id": "azure-hosted-free", "name": "Azure hosted free",
-                              "limit": 1, "externally_active": len(outside), "spec_ids": ["linux-x64"]},)
-                except (AzurePipelinesApiError, StorageReadError, AttributeError, TypeError, KeyError, ValueError):
-                    block = "azure_hosted_occupancy_unknown"
-            if not block and not self._host_target_enabled(config, linux):
-                block = "azure_runtime_unverified"
-            if not block and pools[0]["externally_active"]:
-                block = "azure_hosted_pool_busy"
-            stages["linux-x64"] = ("blocked", block) if block else ("healthy", None)
-            reason = block
-        return SupplyFacts(quota, pools=pools, stages=stages, status_reasons={"degraded": reason})
+            return SupplyFacts(quota, stages=stages, status_reasons={"degraded": reason})
+        if not eligible:
+            return SupplyFacts(quota, stages=stages,
+                               status_reasons={"degraded": next(iter(compatibility.values()), None)})
 
-    def _host_target_enabled(self, config, spec):
-        return (self._azure_adapter.revision is not None and spec.get("spec_id") == "linux-x64"
-                and spec.get("vm_image") == "ubuntu-24.04"
-                and config.get("default_branch") in {"dot/azure-host-probe", "refs/heads/dot/azure-host-probe"}
-                and scope(config)[0] == "https://dev.azure.com"
-                and bool(re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3])))
+        pools = ()
+        gates = (
+            (quota["purchased_hosted_license_count"] != 0 or quota["hosted_licenses_are_premium"]
+             or quota["free_hosted_license_count"] < 1, "azure_free_only_unconfirmed"),
+            (quota["dimensions"][0]["remaining"] <= max(11, config["minutes_soft_remaining"],
+                                                       config["minutes_hard_remaining"]),
+             "azure_free_minutes_below_threshold"),
+        )
+        block = next((label for blocked, label in gates if blocked), None)
+        if not block:
+            try:
+                observation = await self._client(config).hosted_pool_occupancy(config["project"])
+                project_id = observation["projectId"].casefold()
+                if not project_id or not isinstance(observation["requests"], list):
+                    raise ValueError("invalid hosted job observation")
+                rows = await self.store.load_resources()
+                managed = {
+                    str(row["azure_run"]["id"]) for row in rows.values()
+                    if row.get("state") in ACTIVE_RESOURCE_STATES
+                    and row.get("azure_run", {}).get("scope") == scope(config)
+                    and row["azure_run"].get("submit") == "accepted" and type(row["azure_run"].get("id")) is int
+                }
+                outside = {
+                    (job["poolId"], job["id"]) for job in observation["requests"]
+                    if not (str(job.get("projectId") or "").casefold() == project_id
+                            and str(job.get("planType") or "").casefold() == "build"
+                            and str(job.get("pipelineId")) == str(config["pipeline_id"])
+                            and str(job.get("buildId")) in managed)
+                }
+                # Retain members with live obligations even if a template
+                # becomes unavailable between admission and release.
+                held_specs = {
+                    row.get("spec_id") for row in rows.values()
+                    if row.get("runner_contract") == VERSION
+                    and row.get("state") in ACTIVE_RESOURCE_STATES and row.get("spec_id") in specs
+                }
+                pools = ({"pool_id": "azure-hosted-free", "name": "Azure hosted free",
+                          "limit": 1, "externally_active": len(outside),
+                          "spec_ids": sorted(set(eligible) | held_specs)},)
+                if outside:
+                    block = "azure_hosted_pool_busy"
+            except (AzurePipelinesApiError, StorageReadError, AttributeError, TypeError, KeyError, ValueError):
+                block = "azure_hosted_occupancy_unknown"
+        for sid in eligible:
+            stages[sid] = ("blocked", block) if block else ("healthy", None)
+        return SupplyFacts(quota, pools=pools, stages=stages, status_reasons={"degraded": block})
 
     def project(self, config, specs, resources):
         for spec in specs.values():
             caps = dict(spec.get("capabilities") or {})
             caps.pop("runner_lifecycle_version", None)
-            if self._host_target_enabled(config, spec):
+            if hosted_target_issue(config, spec) is None:
                 caps.update(runner_lifecycle_version=VERSION, stoppable=True)
             spec["capabilities"] = caps
         return super().project(config, specs, resources)

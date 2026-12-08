@@ -15,6 +15,12 @@ pub struct ClusterConfig {
     pub webhook_secret: String,
     #[serde(default)]
     pub allow_instance_token_lookup: bool,
+    #[serde(default)]
+    pub webhook_callback_url: String,
+    #[serde(default)]
+    pub(crate) managed_hook: Option<ManagedHook>,
+    #[serde(default)]
+    pub(crate) gitea_setup_error: Option<String>,
 
 }
 
@@ -26,8 +32,18 @@ impl Default for ClusterConfig {
             admin_api_token: String::new(),
             webhook_secret: String::new(),
             allow_instance_token_lookup: false,
+            webhook_callback_url: String::new(),
+            managed_hook: None,
+            gitea_setup_error: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManagedHook {
+    pub(crate) owner: String,
+    pub(crate) id: Option<u64>,
+    pub(crate) verified: bool,
 }
 
 pub fn mask_secret_hint(secret: &str) -> String {
@@ -56,6 +72,17 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "webhook_secret_configured": !cfg.webhook_secret.is_empty(),
         "webhook_secret_hint": mask_secret_hint(&cfg.webhook_secret),
         "allow_instance_token_lookup": cfg.allow_instance_token_lookup,
+        "webhook_callback_url": cfg.webhook_callback_url,
+        "gitea_token_status": if cfg.default_registration_token.is_empty() {"not_configured"} else {"configured"},
+        "gitea_hook_status": match &cfg.managed_hook {
+            Some(_) if cfg.webhook_callback_url.is_empty() => "not_configured",
+            Some(hook) if hook.verified => "verified",
+            Some(hook) if hook.id.is_some() => "awaiting_signed_event",
+            Some(_) => "creation_unconfirmed",
+            None if !cfg.webhook_secret.is_empty() => "manual",
+            None => "not_configured",
+        },
+        "gitea_setup_error": cfg.gitea_setup_error.as_deref().unwrap_or(""),
 
 
     })
@@ -125,6 +152,16 @@ pub fn build_settings_schema() -> Value {
                         "required": true
                     },
                     {
+                        "key": "webhook_callback_url",
+                        "widget": "text",
+                        "label": "System Webhook 回调地址",
+                        "description": "填入 Gitea 可达的完整 /api/webhooks/gitea 地址即可自动接入；留空保留现有手动配置。",
+                        "placeholder": "https://runnermeld.example.org/api/webhooks/gitea"
+                    },
+                    {"key":"gitea_token_status","widget":"text","label":"实例注册令牌状态","readonly":true},
+                    {"key":"gitea_hook_status","widget":"text","label":"System Webhook 状态","readonly":true},
+                    {"key":"gitea_setup_error","widget":"text","label":"接入诊断","readonly":true},
+                    {
                         "key": "default_registration_token",
                         "widget": "secret",
                         "label": "默认 Gitea Runner 注册令牌",
@@ -172,6 +209,25 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
         next.gitea_url = s.to_string();
     }
 
+    if let Some(v) = obj.get("webhook_callback_url") {
+        let raw = v.as_str().ok_or("webhook_callback_url must be a URL")?.trim();
+        let callback = if raw.is_empty() { String::new() } else {
+            let url = url::Url::parse(raw).map_err(|_| "webhook_callback_url invalid")?;
+            if !matches!(url.scheme(), "http" | "https") || url.host().is_none()
+                || !url.username().is_empty() || url.password().is_some()
+                || url.query().is_some() || url.fragment().is_some()
+                || !url.path().ends_with("/api/webhooks/gitea") || raw.len() > 512 {
+                return Err("webhook_callback_url must be the full reachable /api/webhooks/gitea URL without query or fragment".into());
+            }
+            url.to_string()
+        };
+        if current.webhook_callback_url != callback {
+            if let Some(hook) = &mut next.managed_hook {
+                hook.verified = false;
+            }
+        }
+        next.webhook_callback_url = callback;
+    }
     if let Some(v) = obj.get("default_registration_token") {
         let s = v.as_str().map(str::trim).unwrap_or("");
         if s.len() > 512 {
@@ -198,6 +254,9 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
             return Err("webhook_secret 长度不能超过 512 字符".to_string());
         }
         if !s.is_empty() {
+            if current.managed_hook.is_some() && current.webhook_secret != s {
+                return Err("managed_hook_secret_cannot_be_overwritten".into());
+            }
             next.webhook_secret = s.to_string();
         }
     }
@@ -205,6 +264,9 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
     if crate::gitea_client::normalize_gitea_url(&current.gitea_url)
         != crate::gitea_client::normalize_gitea_url(&next.gitea_url)
     {
+        if current.managed_hook.is_some() {
+            return Err("managed_hook_instance_change_requires_explicit_migration".into());
+        }
         next.allow_instance_token_lookup = false;
     }
     if let Some(v) = obj.get("allow_instance_token_lookup") {
@@ -233,6 +295,27 @@ mod tests {
         let kept = validate_config_update(&saved, &json!({ "default_registration_token": "" }))
             .expect("empty update should keep existing token");
         assert_eq!(kept.default_registration_token, "tok_abcd1234");
+    }
+
+    #[test]
+    fn callback_can_move_without_replacing_the_owned_hook_or_its_secret() {
+        let old = ClusterConfig {
+            webhook_callback_url: "https://old.example/api/webhooks/gitea".into(),
+            webhook_secret: "durable-secret".into(),
+            managed_hook: Some(ManagedHook { owner: "opaque-marker".into(), id: Some(7), verified: true }),
+            ..ClusterConfig::default()
+        };
+        let edited = validate_config_update(&old, &json!({
+            "webhook_callback_url": "https://new.example/api/webhooks/gitea"
+        })).unwrap();
+        assert_eq!(edited.webhook_callback_url, "https://new.example/api/webhooks/gitea");
+        assert_eq!(edited.webhook_secret, old.webhook_secret);
+        assert_eq!(edited.managed_hook, Some(ManagedHook {
+            owner: "opaque-marker".into(), id: Some(7), verified: false,
+        }));
+        let dormant = validate_config_update(&edited, &json!({"webhook_callback_url": ""})).unwrap();
+        assert_eq!(redacted_config_json(&dormant)["gitea_hook_status"], "not_configured");
+        assert_eq!(dormant.managed_hook, edited.managed_hook);
     }
 
     #[test]

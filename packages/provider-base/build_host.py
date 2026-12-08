@@ -22,7 +22,8 @@ def build(output: Path, target_dir: Path, offline: bool) -> Path:
     rustc = subprocess.check_output(["rustc", "-vV"], text=True)
     target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
     rust_arch = {"x64": "x86_64", "arm64": "aarch64"}[arch]
-    if target.split("-", 1)[0] != rust_arch or os_name not in target.split("-"):
+    rust_os = "darwin" if os_name == "macos" else os_name
+    if target.split("-", 1)[0] != rust_arch or rust_os not in target.split("-"):
         raise ValueError(f"Rust host {target} does not match {os_name}/{arch}")
     crate = PROJECT / "supervisor" / "Cargo.toml"
     version = tomllib.loads(crate.read_text(encoding="utf-8"))["package"]["version"]

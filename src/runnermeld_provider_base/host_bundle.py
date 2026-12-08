@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def host_target():
-    os_name = {"Windows": "windows", "Linux": "linux"}.get(platform.system())
+    os_name = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(platform.system())
     arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(
         platform.machine().lower()
     )

@@ -67,7 +67,14 @@ class FakeAzureClient:
     async def list_pipelines(self, project: str):
         return [{"id": 7, "name": "runner-bridge"}]
 
-    async def run_pipeline(self, project, pipeline_id, *, branch="main", template_parameters=None, variables=None):
+    async def pipeline_source(self, project, pipeline_id):
+        return "refs/heads/main", "a" * 40, 1
+
+    async def preview_standard_host(self, project, pipeline_id, **kwargs):
+        return None
+
+    async def run_pipeline(self, project, pipeline_id, **kwargs):
+        template_parameters, variables = kwargs.get("template_parameters"), kwargs.get("variables")
         self.calls.append(("run_pipeline", project, pipeline_id, template_parameters, variables))
         return {"id": 202, "state": "inProgress", "_links": {"web": {"href": "https://dev.azure.com/curio/runner/_build/results?buildId=202"}}}
 
@@ -117,7 +124,7 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             "azure_build_scope": ["https://dev.azure.com", "curioforge", "runner", "7"],
         }}
 
-    async def test_shared_domain_replaces_legacy_create_and_blocks_managed(self):
+    async def test_shared_domain_requires_lifecycle_contract_and_authoritative_supply(self):
         self.assertIsInstance(self.provider, ProviderDomain)
         self.assertIs(type(self.provider).create_resource, ProviderDomain.create_resource)
         cfg = {"operation_id": "create", "client_ref": "lab", "spec_id": "linux-x64"}
@@ -125,19 +132,18 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         for version in ({}, {"runner_contract": 1}):
             with self.assertRaises(DomainExecutionFailed) as err:
                 await self.provider.create_resource({**cfg, **version})
-            self.assertEqual(err.exception.payload["error"]["code"], "not_supported")
+            self.assertEqual(err.exception.payload["error"]["code"], "capacity_unavailable" if version else "not_supported")
         await self.provider.set_config({"values": {"quota_policy": "estimated_allowed"}})
         spec = self.sdk.store["spec:linux-x64"]["data"]
         self.assertFalse(spec["allocatable"])
-        self.assertNotIn("runner_lifecycle_version", spec["capabilities"])
+        self.assertEqual(spec["capabilities"]["runner_lifecycle_version"], 1)
         self.assertFalse(any(k.startswith("res:") for k in self.sdk.store))
         self.assertFalse(any(call[0] == "run_pipeline" for c in self.clients for call in c.calls))
 
     async def test_shared_reservation_and_release_do_not_provision_when_not_started(self):
         await self.configure()
         base_request = {"client_ref": "lab", "spec_id": "linux-x64", "runner_contract": 1}
-        # Inject hypothetical verified supply only into this test. The actual
-        # Azure adapter keeps it disabled until its host control has evidence.
+        # Isolate allocation/cleanup from the vendor quota and occupancy APIs.
         def fixture_projection(config, specs, resources):
             specs["linux-x64"]["capabilities"]["runner_lifecycle_version"] = 1
             return SupplyFacts({"status": "authoritative", "dimensions": [], "observed_at": "fixture"},
@@ -163,16 +169,15 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         await self.configure()
         revision = "a" * 40
         adapter = self.provider.managed.adapter
-        adapter.revision = revision
         client = self.provider._client_factory("https://dev.azure.com", "curioforge", "test-token")
         self.provider._client_factory = lambda *_: client
         build_state = {"status": "notStarted", "result": None}
         fields = {}
 
-        async def queue(project, pipeline, *, branch, revision, template_parameters, variables):
+        async def queue(project, pipeline, *, branch, revision, pipeline_version, template_parameters, variables):
             fields.update(run_id=202, resource_id=template_parameters["rmResourceId"],
                           operation_id=template_parameters["rmOperationId"])
-            self.assertEqual(set(template_parameters), {"rmResourceId", "rmOperationId", "rmTarget"})
+            self.assertEqual(set(template_parameters), {"rmResourceId", "rmOperationId", "rmTarget", "rmHost", "rmHostPlatform"})
             self.assertTrue(all(row["isSecret"] is True for row in variables.values()))
             self.assertEqual(variables["RM_REGISTER_TOKEN"]["value"], "fixture-registration")
             self.assertEqual(branch, "refs/heads/main")
@@ -247,7 +252,6 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         client.get_build = AsyncMock()
         client.find_accepted_build = AsyncMock(return_value=None)
         self.provider._client_factory = lambda *_: client
-        self.provider._azure_adapter.revision = "a" * 40
 
         def healthy(config, specs, resources):
             specs["linux-x64"]["capabilities"]["runner_lifecycle_version"] = 1
@@ -267,7 +271,6 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             first_phase = first["runner_runtime"]["phase"]
 
         restarted = AzurePipelinesComputeProvider(self.sdk, client_factory=lambda *_: client)
-        restarted._azure_adapter.revision = "a" * 40
         with patch.object(restarted, "project", side_effect=healthy):
             await restarted.bootstrap()
             retried = await restarted.start_resource(start)
@@ -383,7 +386,6 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
     async def test_azure_single_free_slot_counts_only_external_unfinished_jobs(self):
         from provider_azure_pipelines.state import default_specs
         await self.configure()
-        self.provider._azure_adapter.revision = "a" * 40
         cfg = dict(default_config(), organization="curioforge", project="runner", pipeline_id="7",
                    api_token="test-token", default_branch="dot/azure-host-probe")
         specs = default_specs()
@@ -414,10 +416,91 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             facts = await self.provider.fetch_azure_supply(cfg, specs)
             self.assertEqual(facts.pools[0]["externally_active"], 0)
             self.assertEqual(facts.stages["linux-x64"], ("healthy", None))
-            self.assertEqual(facts.stages["windows-x64"][0], "blocked")
+            self.assertEqual(facts.stages["windows-x64"], ("healthy", None))
+            self.assertEqual(facts.stages["macos-x64"], ("healthy", None))
+            specs["linux-x64"]["vm_image"] = "ubuntu-26.04"
+            # Supported targets are platform/image facts, not public spec IDs.
+            specs["linux-second"] = dict(specs["linux-x64"], spec_id="linux-second")
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["limit"], 1)
+            self.assertEqual(facts.pools[0]["spec_ids"], ["linux-second", "linux-x64", "macos-x64", "windows-x64"])
+            self.assertEqual(facts.stages["linux-second"], ("healthy", None))
+            self.sdk.store["res:held-ineligible"] = {"record_id":"res:held-ineligible", "category":"resource", "data":{
+                "resource_id":"held-ineligible", "spec_id":"windows-x64", "state":"creating", "runner_contract":1,
+            }}
+            facts = await self.provider.fetch_azure_supply(cfg, specs)
+            self.assertEqual(facts.pools[0]["spec_ids"], ["linux-second", "linux-x64", "macos-x64", "windows-x64"])
+            self.assertEqual(facts.stages["windows-x64"], ("healthy", None))
             quota["purchasedHostedLicenseCount"] = 1
             facts = await self.provider.fetch_azure_supply(cfg, specs)
             self.assertEqual(facts.stages["linux-x64"], ("blocked", "azure_free_only_unconfirmed"))
+
+    async def test_submit_three_platforms_with_real_default_ref_and_configured_image(self):
+        from provider_azure_pipelines.hosted_resource import AzureHostedResource
+        from provider_azure_pipelines.state import default_specs
+
+        cfg = dict(default_config(), organization="curioforge", project="runner", pipeline_id="7",
+                   api_token="test-token", default_branch="ignored-old-setting")
+        for spec_id, image, branch in (
+            ("linux-x64", "ubuntu-26.04", "refs/heads/main"),
+            ("windows-x64", "windows-2022", "refs/heads/develop/stable"),
+            ("macos-x64", "macOS-26", "refs/heads/custom"),
+        ):
+            with self.subTest(spec=spec_id):
+                spec = dict(default_specs()[spec_id], spec_id="custom-spec", vm_image=image)
+                store = AsyncMock()
+                store.load_specs.return_value = ({"custom-spec": spec}, True)
+                client = AsyncMock()
+                client.pipeline_source.return_value = (branch, "b" * 40, 3)
+                client.run_pipeline.return_value = {"id": 42}
+                runtime = {"operations":{"start":{"id":"op-start"}}}
+                resource = {"resource_id":"azp-"+"a"*32,"spec_id":"custom-spec","runner_runtime":runtime}
+                hosted = AzureHostedResource(client, store, cfg, resource)
+                await hosted.register({"url":"https://gitea.test"}, "fixture-secret", "op-start")
+                sent = client.run_pipeline.call_args.kwargs
+                preview = client.preview_standard_host.call_args.kwargs
+                self.assertEqual(sent["branch"], branch)
+                self.assertEqual(sent["pipeline_version"], 3)
+                self.assertEqual(sent["template_parameters"]["rmHost"], image)
+                self.assertEqual(sent["template_parameters"]["rmHostPlatform"], spec_id)
+                self.assertEqual({k:v for k,v in sent.items() if k != "variables"}, preview)
+                self.assertNotIn("fixture-secret", str(preview))
+                self.assertEqual(resource["azure_run"]["id"], 42)
+                self.assertEqual(resource["azure_run"]["revision"], "b" * 40)
+
+    async def test_vendor_preview_rejection_is_recorded_without_dispatch(self):
+        from runnermeld_provider_base.lifecycle import IdentityConflict
+        from provider_azure_pipelines.client import AzurePipelinesApiError
+        from provider_azure_pipelines.hosted_resource import AzureHostedResource
+        from provider_azure_pipelines.state import default_specs
+
+        cfg = dict(default_config(), organization="curioforge", project="runner", pipeline_id="7",
+                   api_token="test-token")
+        client, store = AsyncMock(), AsyncMock()
+        store.load_specs.return_value = (default_specs(), True)
+        client.pipeline_source.return_value = ("refs/heads/stable", "b" * 40, 3)
+        client.preview_standard_host.side_effect = AzurePipelinesApiError("Vendor preview rejected", status_code=400)
+        row = {"resource_id":"azp-"+"a"*32,"spec_id":"macos-x64",
+               "runner_runtime":{"operations":{"start":{"id":"op-start"}}}}
+        with self.assertRaises(IdentityConflict):
+            await AzureHostedResource(client, store, cfg, row).register(
+                {"url":"https://gitea.test"}, "fixture-secret", "op-start")
+        self.assertEqual(row["azure_run"]["http_status"], 400)
+        self.assertEqual(row["azure_run"]["submit"], "rejected")
+        client.run_pipeline.assert_not_awaited()
+
+    async def test_bootstrap_migrates_only_incorrect_macos_default(self):
+        from provider_azure_pipelines.state import default_specs
+        legacy = dict(default_specs()["macos-x64"], spec_id="macos-arm64",
+                      arch="arm64", vm_image="macOS-latest", enabled=False, capacity=2)
+        del self.sdk.store["spec:macos-x64"]
+        self.sdk.store["spec:macos-arm64"] = {
+            "record_id": "spec:macos-arm64", "category": "spec", "data": legacy,
+        }
+        await self.provider.bootstrap()
+        self.assertNotIn("spec:macos-arm64", self.sdk.store)
+        new = self.sdk.store["spec:macos-x64"]["data"]
+        self.assertEqual((new["os"], new["arch"], new["enabled"], new["capacity"]), ("macos", "x64", False, 2))
 
     async def test_quota_read_rejects_non_microsoft_origin(self):
         config = dict(default_config(), api_base="https://example.com", organization="curioforge",

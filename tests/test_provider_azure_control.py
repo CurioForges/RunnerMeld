@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from provider_azure_pipelines.client import AzurePipelinesClient, AzurePipelinesApiError
 from provider_azure_pipelines.control import sign, verify
 from provider_azure_pipelines.host_commands import apply_host_command
+from runnermeld_provider_base.host_bundle import host_target
 
 
 class ControlWireTest(TestCase):
@@ -33,8 +34,9 @@ class ControlWireTest(TestCase):
     def test_control_does_not_infer_launch_or_stop(self):
         host = Mock()
         host.control.return_value = "unrecognized result"
-        self.assertEqual(apply_host_command(host, "launch"), "unknown")
-        host.spawn.assert_called_once_with("linux", "x64")
+        with patch("provider_azure_pipelines.host_commands.host_target", return_value=("windows", "x64")):
+            self.assertEqual(apply_host_command(host, "launch"), "unknown")
+        host.spawn.assert_called_once_with("windows", "x64")
         host.control.side_effect = ["graceful acknowledgment", "runner_graceful_requested"]
         self.assertEqual(apply_host_command(host, "graceful"), "stopping")
         host.control.assert_called_with("inspect")
@@ -55,6 +57,16 @@ class AzurePropertyTest(IsolatedAsyncioTestCase):
         client._call.return_value = 7
         with self.assertRaises(AzurePipelinesApiError):
             await client.get_control_property("p", 81, "fact")
+
+    async def test_pipeline_pin_comes_from_bound_repository_not_assumed_main(self):
+        c = AzurePipelinesClient("https://dev.azure.com", "org", "azure-only-pat")
+        c._call = AsyncMock(return_value={"githubRepository": "example/runner", "pipelineVersion": 6})
+        with patch("provider_azure_pipelines.client._github_head",
+                   new_callable=AsyncMock, return_value=("refs/heads/release+stable", "b" * 40)) as read:
+            self.assertEqual(await c.pipeline_source("p", 81), ("refs/heads/release+stable", "b" * 40, 6))
+            read.assert_awaited_once_with("example/runner", 20.0)
+        c._call.return_value = {"branch": "refs/heads/team/other", "commit": "c" * 40, "pipelineVersion": 2}
+        self.assertEqual(await c.pipeline_source("p", 81), ("refs/heads/team/other", "c" * 40, 2))
 
     async def test_sdk_bridge_does_not_replay_or_expose_pat(self):
         client = AzurePipelinesClient("https://dev.azure.com", "org", "test-only-pat")
@@ -132,7 +144,7 @@ class AzureHostedJobTest(IsolatedAsyncioTestCase):
         self.assertEqual(observed, [("registered", 93), ("prepared", None),
                                     ("running", None), ("exited", None)])
         host.register.assert_called_once_with({"name": "runner"}, "registration-secret")
-        host.spawn.assert_called_once_with("linux", "x64")
+        host.spawn.assert_called_once_with(*host_target())
 
     async def test_job_client_reads_command_and_writes_fact_using_bearer(self):
         from provider_azure_pipelines.client import AzureJobClient

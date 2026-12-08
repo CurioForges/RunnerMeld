@@ -94,6 +94,22 @@ async function findAcceptedBuild(build, pipelines, args, types) {
 }
 
 
+function usesStandardHost(definition, image) {
+    // Check the expanded pipeline, not the branch name or a list of image labels.
+    // Any template expansion scheduling another job is not this host contract.
+    if (typeof definition !== "string" || definition.length > 512 * 1024) return false;
+    const yaml = require("yaml").parse(definition, {maxAliasCount: 0});
+    if (!yaml) return false;
+    // Azure materializes an implicit stage in its preview YAML.
+    const jobs = yaml.stages === undefined ? yaml.jobs
+        : !yaml.jobs && Array.isArray(yaml.stages) && yaml.stages.length === 1
+            ? yaml.stages[0]?.jobs : null;
+    if (!Array.isArray(jobs) || jobs.length !== 1) return false;
+    const [job] = jobs;
+    return !!job && typeof job.job === "string" && !job.strategy && !job.container
+        && !job.pool?.demands && job.pool?.name === "Azure Pipelines" && job.pool?.vmImage === image;
+}
+
 async function dispatch(req) {
     let ado, buildTypes, pipelinesTypes;
     try {
@@ -199,6 +215,36 @@ async function dispatch(req) {
             value = await findAcceptedBuild(build, pipelines, args, buildTypes);
             break;
         }
+        case "pipelineSource": {
+            const build = await connection.getBuildApi(orgUrl);
+            const definition = await build.getDefinition(args.project, args.pipelineId);
+            const repo = definition?.repository;
+            if (definition?.id !== args.pipelineId || !Number.isSafeInteger(definition?.revision)
+                    || definition.revision <= 0 || !repo?.id) throw new Error("Invalid Azure pipeline source");
+            const pipelineVersion = definition.revision;
+            if (repo.type === "GitHub") {
+                value = {githubRepository: repo.id, pipelineVersion};
+            } else if (repo.type === "TfsGit") {
+                const git = await connection.getGitApi(orgUrl);
+                const repository = await git.getRepository(repo.id, args.project);
+                const branch = repository?.defaultBranch;
+                if (repository?.id !== repo.id || !branch?.startsWith("refs/heads/"))
+                    throw new Error("Azure repository default branch is unavailable");
+                const refs = await git.getRefs(repo.id, args.project, branch.slice(5));
+                const matches = refs?.filter(ref => ref.name === branch);
+                if (matches?.length !== 1) throw new Error("Azure repository HEAD is unavailable");
+                value = {branch, commit: matches[0].objectId, pipelineVersion};
+            } else {
+                throw new Error("Azure pipeline source provider is unsupported");
+            }
+            break;
+        }
+        case "previewStandardHost": {
+            const pipelines = await connection.getPipelinesApi(orgUrl);
+            const preview = await pipelines.preview(args.body, args.project, args.pipelineId, args.pipelineVersion);
+            value = usesStandardHost(preview?.finalYaml, args.body.templateParameters.rmHost);
+            break;
+        }
         case "listPipelines":
         case "runPipeline":
         case "getRun": {
@@ -207,7 +253,7 @@ async function dispatch(req) {
                 const result = await pipelines.listPipelines(args.project);
                 value = result?.map(({id, name, revision, folder}) => ({id, name, revision, folder}));
             } else if (operation === "runPipeline") {
-                value = runView(await pipelines.runPipeline(args.body, args.project, args.pipelineId), pipelinesTypes);
+                value = runView(await pipelines.runPipeline(args.body, args.project, args.pipelineId, args.pipelineVersion ?? undefined), pipelinesTypes);
             } else {
                 value = runView(await pipelines.getRun(args.project, args.pipelineId, args.runId), pipelinesTypes);
             }
@@ -256,4 +302,4 @@ if (require.main === module) {
     })();
 }
 
-module.exports = {dispatch, propertyValue, findAcceptedBuild};
+module.exports = {dispatch, propertyValue, findAcceptedBuild, usesStandardHost};
