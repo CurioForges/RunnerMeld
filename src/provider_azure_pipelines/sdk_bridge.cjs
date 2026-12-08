@@ -26,6 +26,22 @@ function runView(value, types) {
     };
 }
 
+function propertyValue(properties, key) {
+    // Build SDK returns an Azure collection envelope containing a typed property bag.
+    // A malformed response is unavailable, never an authoritative missing value.
+    const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    if (!record(properties) || !Number.isInteger(properties.count) || properties.count < 0
+            || !record(properties.value) || properties.count !== Object.keys(properties.value).length) {
+        throw new Error("Azure SDK returned malformed Build properties");
+    }
+    if (!Object.hasOwn(properties.value, key)) return null;
+    const item = properties.value[key];
+    if (!record(item) || item.$type !== "System.String" || typeof item.$value !== "string") {
+        throw new Error("Azure SDK returned a non-string hosted control property");
+    }
+    return item.$value;
+}
+
 async function dispatch(req) {
     let ado, buildTypes, pipelinesTypes;
     try {
@@ -155,10 +171,7 @@ async function dispatch(req) {
                 value = timeline?.records?.map(({type}) => ({type}));
             } else if (read) {
                 const properties = await build.getBuildProperties(args.project, args.buildId, [args.key]);
-                if (!properties || typeof properties !== "object" || Array.isArray(properties)) {
-                    throw new Error("Azure SDK returned malformed Build properties");
-                }
-                value = properties[args.key] ?? null;
+                value = propertyValue(properties, args.key);
             } else {
                 await build.updateBuildProperties({}, [{op: "add", path: "/" + args.key, value: args.wire}],
                                                   args.project, args.buildId);
@@ -185,4 +198,4 @@ if (require.main === module) {
     })();
 }
 
-module.exports = {dispatch};
+module.exports = {dispatch, propertyValue};
