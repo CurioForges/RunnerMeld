@@ -83,3 +83,7 @@ P0 锁定基线、定位真实问题和实际 CE API 语义；P1 完成 Cluster 
 - [宿主模板 PR](https://github.com/CurioForges/runner/pull/5)以实际绑定仓库的默认分支为基线。Provider 通过 Azure SDK 查询 Pipeline 定义及绑定仓库，再取仓库 HEAD。按实际分支、提交 SHA 和流水线版本发送统一参数，不按开发分支或镜像名准入。预览确认展开后的单个作业明确使用标准 `Azure Pipelines` 池，不提交计算任务，也不存在按量付费回退。
 - `rmHost` 传配置的 Azure 镜像标签；`rmHostPlatform` 选择统一宿主引导。提交前仍持久化原步骤身份、实际分支、SHA 与目标摘要，释放和丢回执恢复只认原 Build，不追随默认分支移动。
 - Azure 实际预览对 Linux `ubuntu-24.04` / `ubuntu-26.04`、Windows `windows-2025` / `windows-2022`、macOS `macOS-26` 均展开为标准池单作业。预览不是派发或真机证据；macOS x64 已有宿主引导实现，未宣称真机通过。
+
+## 最终审查的 Webhook 自愈回归
+
+隔离 Gitea CE 28.3.0 真链路：错误 PAT 返回真实权限错误，未请求版本接口；首次 POST 未送达、第二次创建成功但回执丢失，恢复后仍只有一个自有 hook。重启会原位修复被停用、订阅和回调被修改的 hook；删掉自有 hook 并保存新回调地址，重复保存仍只有一个替代项，归属标记和 HMAC 密钥保持一致。两个真实签名事件获 202 并各驱动一次 Local 原生 Runner 接单、退出、回收；无关 hook 和同名 Runner 保持不变。

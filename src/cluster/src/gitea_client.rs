@@ -94,8 +94,7 @@ async fn gitea_request_bytes(
     Ok(bytes.to_vec())
 }
 
-/// On the verified Gitea versions below, POST returns the active instance token, initializing
-/// it only if absent. Automatic setup must not assume other versions do this.
+/// Get or initialize the active instance registration token; never request rotation.
 pub(crate) async fn instance_registration_token(url: &str, admin: &str) -> Result<String, &'static str> {
     #[derive(Deserialize)]
     struct Registration { token: String }
@@ -110,8 +109,7 @@ pub(crate) async fn verify_instance_registration_token(
     url: &str, admin_token: &str, candidate: &str,
 ) -> Result<(), &'static str> {
     if candidate.trim().is_empty() { return Err("missing_registration_token"); }
-    let actual = instance_registration_token(url, admin_token).await
-        .map_err(|_| "instance_token_lookup_failed")?;
+    let actual = instance_registration_token(url, admin_token).await?;
     if actual.as_bytes() != candidate.trim().as_bytes() { return Err("instance_token_mismatch"); }
     Ok(())
 }
@@ -127,19 +125,10 @@ async fn setup_request(
         200..=299 => Ok(response),
         401 | 403 => Err("gitea_setup_admin_permission"),
         404 | 405 => Err("gitea_setup_api_unavailable"),
+        400 | 422 => Err("gitea_setup_request_rejected"),
+        429 => Err("gitea_setup_rate_limited"),
         _ => Err("gitea_setup_request_failed"),
     }
-}
-
-pub(crate) async fn supports_automatic_setup(url: &str, admin: &str) -> Result<(), &'static str> {
-    #[derive(Deserialize)]
-    struct Version { version: String }
-    let result = setup_request(url, admin, Method::GET, &["api", "v1", "version"], &[], None)
-        .await?.json::<Version>().await.map_err(|_| "gitea_version_unknown")?;
-    if !matches!(result.version.as_str(), "1.27.3" | "28.3.0" | "28.4.2") {
-        return Err("gitea_setup_version_unverified");
-    }
-    Ok(())
 }
 
 pub(crate) const HOOK_EVENTS: [&str; 2] = ["workflow_job", "workflow_run"];
@@ -152,6 +141,8 @@ pub(crate) struct SystemHook {
     pub kind: String,
     pub active: bool,
     pub events: Vec<String>,
+    #[serde(default)]
+    pub branch_filter: String,
     pub config: std::collections::HashMap<String, String>,
 }
 
@@ -159,16 +150,32 @@ pub(crate) async fn list_system_hooks(url: &str, admin: &str) -> Result<Vec<Syst
     const LIMIT: usize = 50;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut expected_total = None;
     for page in 1..=100 {
         let q = [("page", page.to_string()), ("limit", LIMIT.to_string())];
-        let rows = setup_request(url, admin, Method::GET, HOOK_ROUTE, &q, None).await?
-            .json::<Vec<SystemHook>>().await.map_err(|_| "gitea_hook_list_invalid")?;
+        let response = setup_request(url, admin, Method::GET, HOOK_ROUTE, &q, None).await?;
+        if let Some(raw) = response.headers().get("x-total-count") {
+            let total = raw.to_str().ok().and_then(|v| v.parse::<usize>().ok())
+                .ok_or("gitea_hook_list_invalid")?;
+            if expected_total.is_some_and(|previous| total != previous) {
+                return Err("gitea_hook_list_incomplete");
+            }
+            expected_total = Some(total);
+        }
+        let rows = response.json::<Vec<SystemHook>>().await.map_err(|_| "gitea_hook_list_invalid")?;
         if rows.iter().any(|row| row.id == 0 || !seen.insert(row.id)) {
             return Err("gitea_hook_list_invalid");
         }
-        let complete = rows.len() < LIMIT;
+        let last_page = rows.is_empty();
         out.extend(rows);
-        if complete { return Ok(out); }
+        match expected_total {
+            Some(total) if out.len() > total || (last_page && out.len() != total) => {
+                return Err("gitea_hook_list_incomplete");
+            }
+            Some(total) if out.len() == total => return Ok(out),
+            None if last_page => return Ok(out),
+            _ => {}
+        }
     }
     Err("gitea_hook_list_incomplete")
 }
@@ -181,6 +188,20 @@ pub(crate) async fn create_system_hook(
         "config": {"url": callback, "content_type": "json", "secret": secret, "is_system_webhook": "true"}
     });
     setup_request(url, admin, Method::POST, HOOK_ROUTE, &[], Some(&body)).await?
+        .json::<SystemHook>().await.map_err(|_| "gitea_hook_receipt_unknown")
+}
+
+/// Edit in place only after the caller has confirmed ownership. Gitea's edit
+/// API preserves the existing signing secret; it does not accept a new one.
+pub(crate) async fn repair_system_hook(
+    url: &str, admin: &str, id: u64, callback: &str,
+) -> Result<SystemHook, &'static str> {
+    let id = id.to_string();
+    let body = serde_json::json!({
+        "active": true, "events": HOOK_EVENTS, "branch_filter": "",
+        "config": {"url": callback, "content_type": "json"}
+    });
+    setup_request(url, admin, Method::PATCH, &["api", "v1", "admin", "hooks", &id], &[], Some(&body)).await?
         .json::<SystemHook>().await.map_err(|_| "gitea_hook_receipt_unknown")
 }
 

@@ -41,7 +41,7 @@ options.add_argument("--real-local-provider-src", required=True, type=pathlib.Pa
                      help="Repository src directory; exercises unmodified Local Provider and signed ingress")
 options.add_argument("--supervisor", type=pathlib.Path, required=True)
 options.add_argument("--automatic-gitea-setup", action="store_true",
-                     help="Real System Webhook with one lost create receipt and two unrelated same-name Runners")
+                     help="Real System Webhook create retries, restart repair and callback migration with unrelated hooks")
 options.add_argument("--t23", action="store_true", help="Four native Local runners, three succeeded jobs and one idle withdrawal")
 options.add_argument("--restart-domains", action="store_true",
                      help="Cut Cluster and Local Provider while a real T23 withdrawal is completing")
@@ -182,11 +182,24 @@ class Gate(http.server.BaseHTTPRequestHandler):
     fetch_allowed = 0
     fetch_held_empty = 0
     lost_hook_receipts = 0
+    hook_posts = 0
+    version_reads = 0
+    callback_upstream = None
     """Stage native FetchTask before it reaches only the disposable loopback CE."""
     def log_message(self, *_):
         pass
 
     def proxy(self):
+        if args.automatic_gitea_setup and self.path == "/api/v1/version":
+            Gate.version_reads += 1
+            self.send_error(404)
+            return
+        if args.automatic_gitea_setup and self.command == "POST" and self.path == "/api/v1/admin/hooks":
+            Gate.hook_posts += 1
+            if Gate.hook_posts == 1:
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_error(502)  # request never reached Gitea
+                return
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/jobs"):
             Gate.queue_reads += 1
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/runners"):
@@ -214,7 +227,12 @@ class Gate(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(empty)
                 return
             self.__class__.fetch_allowed += 1
-        target = urllib.request.Request(url+self.path, data=body, headers=headers, method=self.command)
+        destination = url + self.path
+        if self.path.startswith("/api/webhooks/gitea?") and Gate.callback_upstream:
+            destination = Gate.callback_upstream + "?" + urllib.parse.urlsplit(self.path).query
+            headers = {k:v for k,v in self.headers.items() if k.lower().startswith("x-gitea-")
+                       or k.lower() == "content-type"}
+        target = urllib.request.Request(destination, data=body, headers=headers, method=self.command)
         try:
             with urllib.request.urlopen(target, timeout=8) as response:
                 payload, status, ctype = response.read(), response.status, response.headers.get("Content-Type")
@@ -291,10 +309,16 @@ async def test():
                 await call("provider_local.get_config", {})
                 await call("provider_local.set_config", {"values":{"runner_binary": os.environ["RM_RUNNER"],
                     "runner_supervisor": os.environ["RM_SUPERVISOR"], "workspace_root": str(Path("provider-runtime").resolve())}})
+                if automatic and not Path("hook-created").exists():
+                    denied = (await call("cluster.set_config", {"values": {
+                        **cfg, "admin_api_token": "invalid-disposable-pat",
+                    }}))["values"]
+                    assert denied["gitea_setup_error"] == "gitea_setup_admin_permission"
                 view = (await call("cluster.set_config", {"values": cfg}))["values"]
                 if automatic:
-                    assert view["gitea_hook_status"] == "creation_unconfirmed", view["gitea_hook_status"]
-                    Path("hook-create-unconfirmed").touch()
+                    assert view["gitea_hook_status"] == "awaiting_signed_event", view["gitea_hook_status"]
+                    assert not view["gitea_setup_error"]
+                    Path("hook-created").touch()
                     while not Path("hook-cluster-restarted").exists():
                         await asyncio.sleep(.1)
                     for _ in range(40):
@@ -420,6 +444,15 @@ async def test():
         seen = set()
         for ordinal, marker in enumerate(("job-finished", "second-job-finished"), 1):
             if ordinal == 2:
+                if automatic:
+                    while not Path("hook-deleted").exists():
+                        await asyncio.sleep(.1)
+                    cfg["webhook_callback_url"] = os.environ["RM_URL"] + "/api/webhooks/gitea"
+                    for _ in range(2):
+                        view = (await call("cluster.set_config", {"values": cfg}))["values"]
+                        assert not view["gitea_setup_error"]
+                        assert view["gitea_hook_status"] == "awaiting_signed_event"
+                    Path("hook-rebuilt").touch()
                 while not Path("trigger-second").exists():
                     await asyncio.sleep(.1)
             if not automatic and (ordinal == 1 or not int(os.environ["RM_REAL_WEBHOOK"])):
@@ -567,6 +600,7 @@ try:
         if args.automatic_gitea_setup:
             # d() stores this dictionary by reference until the boot JSON is written.
             driver_env["RM_AUTO_CALLBACK"] = web_url
+            Gate.callback_upstream = web_url
         web_domain = d("web", shutil.which("node"), [str(web_src / "domain.mjs")], {})
         web_domain["ports"] = [{"name":"http", "listen":f"127.0.0.1:{web_port}"}]
         domains.append(web_domain)
@@ -682,23 +716,53 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
             raise AssertionError(result.read_text())
         return (root/name).exists()
     if args.automatic_gitea_setup:
-        wait_for(lambda: marker("hook-create-unconfirmed"))
+        def owned_hooks():
+            status, hooks = request("/api/v1/admin/hooks")
+            assert status == 200
+            return [hook for hook in hooks if "rm_hook=" in hook["config"]["url"]]
+        wait_for(lambda: marker("hook-created"))
+        assert Gate.hook_posts == 2 and Gate.lost_hook_receipts == 1 and Gate.version_reads == 0
+        [original] = owned_hooks()
+        original_callback = original["config"]["url"]
+        original_marker = urllib.parse.urlsplit(original_callback).query
+        original_id = original["id"]
+        status, unrelated = request("/api/v1/admin/hooks", "POST", {
+            "type": "gitea", "active": False, "events": ["push"],
+            "config": {"url":web_url, "content_type":"json", "secret":secrets.token_hex(24),
+                       "is_system_webhook":"true"},
+        })
+        assert status == 201
+        status, changed = request(f"/api/v1/admin/hooks/{original_id}", "PATCH", {
+            "active": False, "events": ["push"],
+            "config": {"url": web_url + "/changed?" + original_marker},
+        })
+        assert status == 200 and not changed["active"]
         cluster_pid = root/"cluster.pid"
         previous = int(cluster_pid.read_text())
         os.kill(previous, 15)
         wait_for(lambda: int(cluster_pid.read_text()) != previous)
+        def startup_repaired():
+            [hook] = owned_hooks()
+            return (hook["id"] == original_id and hook["config"]["url"] == original_callback
+                    and hook["active"] and set(hook["events"]) == {"workflow_job", "workflow_run"})
+        wait_for(startup_repaired)
+        assert Gate.hook_posts == 2, "startup repair must edit in place"
         (root/"hook-cluster-restarted").touch()
     wait_for(lambda: marker("cluster-ready"))
     if args.automatic_gitea_setup:
-        try:
-            urllib.request.urlopen(urllib.request.Request(
-                web_url, data=b"{}", headers={"X-Gitea-Event":"workflow_job",
-                                                "X-Gitea-Signature":"bad",
-                                                "X-Gitea-Delivery":"invalid-fixture"}), timeout=5)
-        except urllib.error.HTTPError as error:
-            assert error.code == 401, error.code
-        else:
+        def rejects_unsigned():
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    web_url, data=b"{}", headers={"X-Gitea-Event":"workflow_job",
+                                                  "X-Gitea-Signature":"bad",
+                                                  "X-Gitea-Delivery":"invalid-fixture"}), timeout=5)
+            except urllib.error.HTTPError as error:
+                assert error.code == 401, error.code
+                return True
+            except urllib.error.URLError:
+                return False  # wait for the Web binding, which starts independently
             raise AssertionError("Web accepted an invalid webhook signature")
+        wait_for(rejects_unsigned)
     if args.t23:
         before = Gate.queue_reads
         time.sleep(7)
@@ -968,10 +1032,20 @@ jobs:
     wait_for(lambda: marker("ledger-1-closed"))
     print("First native job finished; exact one-shot allocation and real Local slot released", flush=True)
     if args.automatic_gitea_setup:
-        status, hooks = request("/api/v1/admin/hooks")
-        assert status == 200 and len(hooks) == 1 and Gate.lost_hook_receipts == 1
-        assert hooks[0]["config"]["url"].startswith(web_url+"?rm_hook=")
-        hook_id = hooks[0]["id"]
+        [before_delete] = owned_hooks()
+        assert before_delete["id"] == original_id and before_delete["config"]["url"] == original_callback
+        with closing(sqlite3.connect(root/"cluster-data"/"test.db")) as db:
+            earlier = json.loads(db.execute("select data from store_cluster where record_id='global'").fetchone()[0])
+        assert earlier["managed_hook"]["verified"]
+        assert request(f"/api/v1/admin/hooks/{original_id}", "DELETE")[0] == 204
+        (root/"hook-deleted").touch()
+        wait_for(lambda: marker("hook-rebuilt"))
+        [rebuilt] = owned_hooks()
+        hook_id = rebuilt["id"]
+        new_url = runner_url + "/api/webhooks/gitea?" + original_marker
+        assert hook_id != original_id and rebuilt["config"]["url"] == new_url
+        assert Gate.hook_posts == 3, "repeat save must not duplicate a hook"
+        assert request(f"/api/v1/admin/hooks/{unrelated['id']}")[1] == unrelated
         assert request("/api/v1/admin/actions/runners/registration-token", "POST")[1]["token"] == registration
     elif args.sdk_node:
         status, hook = request("/api/v1/admin/hooks", "POST", {
@@ -1017,7 +1091,9 @@ jobs:
             cfg = json.loads(db.execute("select data from store_cluster where record_id='global'").fetchone()[0])
             assert cfg["managed_hook"]["id"] == hook_id and cfg["managed_hook"]["verified"]
             assert cfg["default_registration_token"] == registration
-        print("Automatic setup: recovered one webhook after lost create receipt and Cluster restart; two unrelated Runners unchanged", flush=True)
+        assert earlier["webhook_secret"] == cfg["webhook_secret"]
+        assert earlier["managed_hook"]["owner"] == cfg["managed_hook"]["owner"]
+        print("Automatic setup: real permission error; version route unused; failed and lost creates recovered; startup repaired in place; deleted hook rebuilt with new callback; unrelated hook and Runners unchanged", flush=True)
     print("Second job used a distinct one-shot Runner, Allocation and real Local slot; both closed", flush=True)
 
 except Exception:

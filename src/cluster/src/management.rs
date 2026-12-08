@@ -6,7 +6,7 @@
 
 use crate::gitea_client::{
     create_system_hook, instance_registration_token, list_system_hooks,
-    normalize_gitea_url, supports_automatic_setup, SystemHook, HOOK_EVENTS,
+    normalize_gitea_url, repair_system_hook, SystemHook, HOOK_EVENTS,
 };
 use crate::reconciler::{redacted_config_json, validate_config_update, ClusterConfig, ManagedHook};
 use crate::service::{extract_rows_strict, fail, ClusterService, OpDedupLookup};
@@ -63,33 +63,75 @@ fn hook_callback(base: &str, owner: &str) -> Result<String, &'static str> {
 
 fn matching_hook(hook: &SystemHook, callback: &str) -> bool {
     hook.id > 0 && hook.kind == "gitea" && hook.active
-        && hook.events.len() == HOOK_EVENTS.len()
+        && hook.branch_filter.is_empty() && hook.events.len() == HOOK_EVENTS.len()
         && HOOK_EVENTS.iter().all(|e| hook.events.iter().any(|got| got == e))
         && hook.config.get("content_type").is_some_and(|content| content == "json")
         && hook.config.get("url").is_some_and(|url| url == callback)
 }
 
-fn select_managed_hook(hooks: &[SystemHook], callback: &str, id: Option<u64>) -> Result<u64, &'static str> {
-    let matching: Vec<_> = hooks.iter().filter(|hook| matching_hook(hook, callback)).collect();
-    match matching.as_slice() {
-        [one] if id.is_none_or(|expected| expected == one.id) => Ok(one.id),
-        _ if id.is_some() => Err("gitea_managed_hook_missing_or_changed"),
-        _ => Err("gitea_hook_creation_unconfirmed"),
+fn marked_hook(hook: &SystemHook, owner: &str) -> bool {
+    if hook.id == 0 || hook.kind != "gitea" {
+        return false;
     }
+    hook.config.get("url").and_then(|raw| url::Url::parse(raw).ok()).is_some_and(|url| {
+        let mut pairs = url.query_pairs().filter_map(|(key, value)| (key == "rm_hook").then_some(value));
+        pairs.next().is_some_and(|value| value == owner) && pairs.next().is_none()
+    })
 }
 
-fn callback_already_used(hooks: &[SystemHook], base: &str) -> bool {
-    hooks.iter().filter_map(|hook| hook.config.get("url"))
-        .filter_map(|raw| url::Url::parse(raw).ok()).any(|mut url| {
-            url.set_query(None);
-            url.set_fragment(None);
-            url.as_str() == base
-        })
+fn select_managed_hook<'a>(
+    hooks: &'a [SystemHook], owner: &str, callback: &str, id: Option<u64>,
+) -> Option<&'a SystemHook> {
+    // Never patch on the strength of a plain callback or an ID alone. A
+    // bounded retry can have left two explicitly marked hooks; prefer the
+    // known ID, then a healthy match, and never delete a hook here.
+    hooks.iter().filter(|hook| {
+        marked_hook(hook, owner)
+            && (Some(hook.id) == id || hook.config.get("url").is_some_and(|url| url == callback))
+    }).min_by_key(|hook| {
+        (Some(hook.id) != id, !matching_hook(hook, callback), hook.id)
+    })
+}
+
+async fn reconcile_managed_hook(
+    base: &str, admin: &str, owner: &str, callback: &str, secret: &str, id: Option<u64>,
+) -> Result<(u64, bool), &'static str> {
+    // Two mutation attempts at most, every attempt preceded by a fresh and
+    // complete list. A final read can recover the second successful write
+    // whose response was lost, without issuing a third write.
+    let mut last_error = "gitea_hook_creation_unconfirmed";
+    let mut wrote = false;
+    for attempt in 0..=2 {
+        let hooks = list_system_hooks(base, admin).await?;
+        let owned = select_managed_hook(&hooks, owner, callback, id);
+        if let Some(hook) = owned.filter(|hook| matching_hook(hook, callback)) {
+            return Ok((hook.id, wrote));
+        }
+        if attempt == 2 {
+            break;
+        }
+        let result = if let Some(hook) = owned {
+            repair_system_hook(base, admin, hook.id, callback).await
+        } else {
+            create_system_hook(base, admin, callback, secret).await
+        };
+        wrote = true;
+        match result {
+            Ok(hook) if matching_hook(&hook, callback)
+                && owned.is_none_or(|original| original.id == hook.id) => return Ok((hook.id, true)),
+            Ok(_) => last_error = "gitea_hook_receipt_unknown",
+            Err(error @ ("gitea_setup_admin_permission" | "gitea_setup_request_rejected"
+                | "gitea_setup_rate_limited")) => return Err(error),
+            Err("gitea_setup_api_unavailable") if owned.is_none() => return Err("gitea_setup_api_unavailable"),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 impl ClusterService {
     /// Caller serializes configuration writes with state_lock. The exact
-    /// marked callback and HMAC key are durable before the sole create attempt.
+    /// marker and HMAC key are durable before any remote mutation.
     async fn provision_gitea_setup(
         &self, cfg: &mut ClusterConfig,
     ) -> Result<Result<(), &'static str>, DomainExecutionFailed> {
@@ -99,9 +141,6 @@ impl ClusterService {
         let base = normalize_gitea_url(&cfg.gitea_url);
         if loopback_url(&cfg.webhook_callback_url) && !loopback_url(&base) {
             return Ok(Err("gitea_callback_loopback_not_reachable"));
-        }
-        if let Err(e) = supports_automatic_setup(&base, &cfg.admin_api_token).await {
-            return Ok(Err(e));
         }
         if cfg.default_registration_token.is_empty() {
             match instance_registration_token(&base, &cfg.admin_api_token).await {
@@ -129,51 +168,31 @@ impl ClusterService {
         if cfg.managed_hook.is_none() && !cfg.webhook_secret.is_empty() {
             return Ok(Err("gitea_manual_webhook_preserved"));
         }
-        let hooks = match list_system_hooks(&base, &cfg.admin_api_token).await {
-            Ok(rows) => rows,
-            Err(e) => return Ok(Err(e)),
-        };
-        let result = if let Some(owned) = &cfg.managed_hook {
-            let callback = match hook_callback(&cfg.webhook_callback_url, &owned.owner) {
-                Ok(url) => url,
-                Err(e) => return Ok(Err(e)),
-            };
-            // Finding none is not proof a previous create failed; retry reads
-            // on save/restart, never reissue POST after an unknown outcome.
-            select_managed_hook(&hooks, &callback, owned.id)
-        } else {
-            if callback_already_used(&hooks, &cfg.webhook_callback_url) {
-                return Ok(Err("gitea_callback_already_in_use"));
-            }
+        if cfg.managed_hook.is_none() {
             let mut secret = [0u8; 32];
             if getrandom::fill(&mut secret).is_err() { return Ok(Err("gitea_hook_key_generation_failed")); }
-            let owner = uuid::Uuid::new_v4().to_string();
-            let callback = match hook_callback(&cfg.webhook_callback_url, &owner) {
-                Ok(url) => url,
-                Err(e) => return Ok(Err(e)),
-            };
             cfg.webhook_secret = hex::encode(secret);
-            cfg.managed_hook = Some(ManagedHook { owner, id: None, verified: false });
+            cfg.managed_hook = Some(ManagedHook {
+                owner: uuid::Uuid::new_v4().to_string(), id: None, verified: false,
+            });
             self.persist_config(cfg).await?;
-            match create_system_hook(&base, &cfg.admin_api_token, &callback, &cfg.webhook_secret).await {
-                Ok(hook) if matching_hook(&hook, &callback) => Ok(hook.id),
-                Ok(_) => Err("gitea_hook_creation_unconfirmed"),
-                Err(e @ ("gitea_setup_admin_permission" | "gitea_setup_api_unavailable")) => {
-                    // An explicit rejection is not an unknown receipt. Allow a
-                    // later save with corrected permissions or endpoint scope.
-                    cfg.managed_hook = None;
-                    cfg.webhook_secret.clear();
-                    Err(e)
-                }
-                Err(e) => Err(e),
-            }
+        }
+        let owned = cfg.managed_hook.as_mut().expect("managed hook intent was saved");
+        let callback = match hook_callback(&cfg.webhook_callback_url, &owned.owner) {
+            Ok(url) => url,
+            Err(error) => return Ok(Err(error)),
         };
-        if let Ok(id) = result {
-            if let Some(hook) = &mut cfg.managed_hook {
-                hook.id = Some(id);
+        let result = reconcile_managed_hook(
+            &base, &cfg.admin_api_token, &owned.owner, &callback, &cfg.webhook_secret, owned.id,
+        ).await;
+        match result {
+            Ok((id, changed)) => {
+                if changed || owned.id != Some(id) {
+                    owned.verified = false;
+                }
+                owned.id = Some(id);
             }
-        } else if let Some(hook) = &mut cfg.managed_hook {
-            hook.verified = false;
+            Err(_) => owned.verified = false,
         }
         Ok(result.map(|_| ()))
     }
@@ -230,7 +249,8 @@ impl ClusterService {
             ));
         }
         if let Some(hook) = &cfg.managed_hook {
-            if data.get("hook_owner").and_then(Value::as_str) != Some(hook.owner.as_str()) {
+            if cfg.webhook_callback_url.is_empty()
+                || data.get("hook_owner").and_then(Value::as_str) != Some(hook.owner.as_str()) {
                 return Err(fail("unauthorized", "Managed Gitea webhook marker mismatch", false));
             }
         }
@@ -243,12 +263,15 @@ impl ClusterService {
             }));
         }
 
-        if let Some(original) = cfg.managed_hook.as_ref().filter(|hook| hook.id.is_some() && !hook.verified) {
+        if let Some(original) = cfg.managed_hook.as_ref().filter(|hook| {
+            cfg.gitea_setup_error.is_none() && hook.id.is_some() && !hook.verified
+        }) {
             let _guard = self.state_lock.lock().await;
             let mut latest = self.load_config().await?;
-            let same_secret = latest.webhook_secret == cfg.webhook_secret;
+            let same_callback = latest.webhook_secret == cfg.webhook_secret
+                && latest.webhook_callback_url == cfg.webhook_callback_url;
             let hook = latest.managed_hook.as_mut()
-                .filter(|hook| same_secret && hook.owner == original.owner && hook.id == original.id)
+                .filter(|hook| same_callback && hook.owner == original.owner && hook.id == original.id)
                 .ok_or_else(|| fail("conflict", "Gitea configuration changed during webhook verification", true))?;
             if !hook.verified {
                 hook.verified = true;
@@ -355,7 +378,7 @@ mod tests {
 
     fn test_hook(id: u64, callback: &str) -> SystemHook {
         SystemHook {
-            id, kind: "gitea".into(), active: true,
+            id, kind: "gitea".into(), active: true, branch_filter: String::new(),
             events: HOOK_EVENTS.iter().map(|e| e.to_string()).collect(),
             config: [("url".into(), callback.into()), ("content_type".into(), "json".into())].into(),
         }
@@ -370,16 +393,22 @@ mod tests {
     }
 
     #[test]
-    fn recover_only_exact_and_unique_marked_callback() {
+    fn callback_repair_and_recovery_use_the_owner_marker_not_the_old_address() {
         let base = "https://hook.example.test/api/webhooks/gitea";
         let marked = hook_callback(base, "a").unwrap();
+        let moved = hook_callback("https://new.example.test/api/webhooks/gitea", "a").unwrap();
         let unrelated = hook_callback(base, "b").unwrap();
-        assert!(callback_already_used(&[test_hook(2, &unrelated)], base));
-        assert_eq!(select_managed_hook(&[test_hook(2, &unrelated)], &marked, None),
-                   Err("gitea_hook_creation_unconfirmed"));
-        assert_eq!(select_managed_hook(&[test_hook(2, &unrelated), test_hook(3, &marked)], &marked, None), Ok(3));
-        assert!(select_managed_hook(&[test_hook(3, &marked), test_hook(4, &marked)], &marked, None).is_err());
-        assert!(select_managed_hook(&[test_hook(3, &marked)], &marked, Some(4)).is_err());
+        let ambiguous = format!("{marked}&rm_hook=b");
+        let mut disabled = test_hook(3, &moved);
+        disabled.active = false;
+        disabled.events.clear();
+        disabled.branch_filter = "main".into();
+        let hooks = [test_hook(2, &unrelated), disabled, test_hook(4, &marked),
+                     test_hook(5, base), test_hook(6, &ambiguous)];
+        assert_eq!(select_managed_hook(&hooks, "a", &marked, Some(3)).map(|hook| hook.id), Some(3));
+        assert_eq!(select_managed_hook(&hooks, "a", &marked, None).map(|hook| hook.id), Some(4));
+        assert_eq!(select_managed_hook(&hooks, "a", &marked, Some(5)).map(|hook| hook.id), Some(4));
+        assert!(select_managed_hook(&hooks, "unknown", &marked, Some(5)).is_none());
     }
 
     #[test]

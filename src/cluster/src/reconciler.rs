@@ -75,6 +75,7 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "webhook_callback_url": cfg.webhook_callback_url,
         "gitea_token_status": if cfg.default_registration_token.is_empty() {"not_configured"} else {"configured"},
         "gitea_hook_status": match &cfg.managed_hook {
+            Some(_) if cfg.webhook_callback_url.is_empty() => "not_configured",
             Some(hook) if hook.verified => "verified",
             Some(hook) if hook.id.is_some() => "awaiting_signed_event",
             Some(_) => "creation_unconfirmed",
@@ -220,8 +221,10 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
             }
             url.to_string()
         };
-        if current.managed_hook.is_some() && current.webhook_callback_url != callback {
-            return Err("managed_hook_callback_change_requires_explicit_migration".into());
+        if current.webhook_callback_url != callback {
+            if let Some(hook) = &mut next.managed_hook {
+                hook.verified = false;
+            }
         }
         next.webhook_callback_url = callback;
     }
@@ -292,6 +295,27 @@ mod tests {
         let kept = validate_config_update(&saved, &json!({ "default_registration_token": "" }))
             .expect("empty update should keep existing token");
         assert_eq!(kept.default_registration_token, "tok_abcd1234");
+    }
+
+    #[test]
+    fn callback_can_move_without_replacing_the_owned_hook_or_its_secret() {
+        let old = ClusterConfig {
+            webhook_callback_url: "https://old.example/api/webhooks/gitea".into(),
+            webhook_secret: "durable-secret".into(),
+            managed_hook: Some(ManagedHook { owner: "opaque-marker".into(), id: Some(7), verified: true }),
+            ..ClusterConfig::default()
+        };
+        let edited = validate_config_update(&old, &json!({
+            "webhook_callback_url": "https://new.example/api/webhooks/gitea"
+        })).unwrap();
+        assert_eq!(edited.webhook_callback_url, "https://new.example/api/webhooks/gitea");
+        assert_eq!(edited.webhook_secret, old.webhook_secret);
+        assert_eq!(edited.managed_hook, Some(ManagedHook {
+            owner: "opaque-marker".into(), id: Some(7), verified: false,
+        }));
+        let dormant = validate_config_update(&edited, &json!({"webhook_callback_url": ""})).unwrap();
+        assert_eq!(redacted_config_json(&dormant)["gitea_hook_status"], "not_configured");
+        assert_eq!(dormant.managed_hook, edited.managed_hook);
     }
 
     #[test]
