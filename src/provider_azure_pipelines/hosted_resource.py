@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
 import hmac
 import json
 
@@ -70,8 +72,11 @@ class AzureHostedResource:
             self.row["azure_run"] = {"scope": self.scope, "start": self.operation, "submit": "rejected"}
             await self.store.save_resource(self.row)
             raise IdentityConflict()
+        encoded_target = base64.b64encode(json.dumps(target).encode()).decode("ascii")
         receipt = {"scope": self.scope, "start": self.operation, "submit": "pending",
-                   "branch": self.branch, "revision": self.revision}
+                   "branch": self.branch, "revision": self.revision,
+                   "attempted_at": datetime.now(timezone.utc).isoformat(),
+                   "target_digest": hashlib.sha256(encoded_target.encode("ascii")).hexdigest()}
         self.row["azure_run"] = receipt
         # Marker lives on the existing resource. No second queue or blind repeat.
         await self.store.save_resource(self.row)
@@ -80,7 +85,7 @@ class AzureHostedResource:
                 self.project, self.pipeline, branch=self.branch, revision=self.revision,
                 template_parameters={
                     "rmResourceId": self.row["resource_id"], "rmOperationId": operation_id,
-                    "rmTarget": base64.b64encode(json.dumps(target).encode()).decode("ascii"),
+                    "rmTarget": encoded_target,
                 }, variables={
                     "RM_CONTROL_KEY": {"isSecret": True, "value": self.key().hex()},
                     "RM_REGISTER_TOKEN": {"isSecret": True, "value": token},
@@ -232,11 +237,38 @@ class AzureHostedResource:
         # Release precedes shared identity cleanup; the hosted filesystem is gone.
         return None
 
+    async def recover_for_release(self, receipt):
+        # Only the stopped lifecycle can claim this Run. Do not send a second
+        # queue request or any registration/launch command on the recovery path.
+        if self.runtime["phase"] != "never_started" or receipt.get("id") is not None:
+            raise AdapterUnavailable()
+        try:
+            attempted = datetime.fromisoformat(receipt["attempted_at"])
+            if attempted.tzinfo is None:
+                raise ValueError("Azure submission timestamp must be timezone-aware")
+            start = attempted - timedelta(seconds=90)
+            end = attempted + timedelta(minutes=5)
+            run_id = await self.client.find_accepted_build(
+                self.project, self.pipeline, branch=receipt["branch"], revision=receipt["revision"],
+                resource_id=self.row["resource_id"], operation_id=self.operation,
+                target_digest=receipt["target_digest"], from_time=start.isoformat(), until=end.isoformat(),
+            )
+        except (AzurePipelinesApiError, KeyError, ValueError, TypeError, OverflowError):
+            # Failed, zero, oversized, or ambiguous observations remain occupied.
+            raise AdapterUnavailable() from None
+        if type(run_id) is not int or not 0 < run_id < 2**31:
+            raise AdapterUnavailable()
+        receipt.update(submit="accepted", id=run_id)
+        await self.store.save_resource(self.row)
+
+
     async def release(self):
         receipt = self.receipt()
         if not receipt or receipt.get("submit") == "rejected":
             self.runtime["cleanup"] = "none"
             return True
+        if receipt.get("submit") == "pending":
+            await self.recover_for_release(receipt)
         run_id, build = await self.build()
         if self.runtime["phase"] == "never_started" and not self.runtime.get("verified_registration_id"):
             _, _, command, fact = await self.mailbox()

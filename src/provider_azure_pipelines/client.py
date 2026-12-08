@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 from typing import Any
 
 from atelier_provider_http import HttpRequestError
@@ -52,6 +53,7 @@ class AzurePipelinesClient:
                 os.environ.get("RUNNERMELD_AZURE_NODE", "node"), str(_BRIDGE),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError:
             raise AzurePipelinesApiError("Azure DevOps SDK runtime is unavailable") from None
@@ -121,6 +123,19 @@ class AzurePipelinesClient:
     async def get_run(self, project: str, pipeline_id: int | str, run_id: int | str) -> dict[str, Any]:
         return await self._call("getRun", project=project, pipelineId=_positive_id(pipeline_id),
                                 runId=_positive_id(run_id))
+
+    async def find_accepted_build(self, project: str, pipeline_id: int | str, *, branch: str,
+                                  revision: str, resource_id: str, operation_id: str,
+                                  target_digest: str, from_time: str, until: str) -> int | None:
+        value = await self._call("findAcceptedBuild", project=project, pipelineId=_positive_id(pipeline_id),
+                                 branch=branch, revision=revision, resourceId=resource_id, operationId=operation_id,
+                                 targetDigest=target_digest, **{"from": from_time, "until": until})
+        if value is None:
+            return None
+        if type(value) is not int or not 0 < value < 2**31:
+            raise AzurePipelinesApiError("invalid recovered Azure Build identity")
+        return value
+
 
     async def get_build(self, project: str, build_id: int | str) -> dict[str, Any]:
         return await self._call("getBuild", project=project, buildId=_positive_id(build_id))

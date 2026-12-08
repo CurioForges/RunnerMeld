@@ -245,6 +245,7 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             "submission response lost", outcome_unknown=True))
         client.cancel_build = AsyncMock()
         client.get_build = AsyncMock()
+        client.find_accepted_build = AsyncMock(return_value=None)
         self.provider._client_factory = lambda *_: client
         self.provider._azure_adapter.revision = "a" * 40
 
@@ -286,6 +287,37 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         client.run_pipeline.assert_awaited_once()
         client.cancel_build.assert_not_called()
         client.get_build.assert_not_called()
+
+
+        # A later complete observation can bind the real Build without a new
+        # start. The binding is durable before the first write (cancel).
+        client.find_accepted_build.return_value = 202
+        status = {"status": "InProgress", "result": None}
+        client.get_build.side_effect = lambda *_: {
+            "id": 202, "definition": {"id": 7}, "sourceBranch": "refs/heads/main",
+            "sourceVersion": "a" * 40, **status,
+        }
+        client.get_control_property = AsyncMock(return_value=None)
+        client.put_host_command = AsyncMock()
+
+        async def cancel(_project, build):
+            self.assertEqual(build, 202)
+            self.assertEqual(self.sdk.store["res:" + base["resource_id"]]["data"]["azure_run"]["id"], 202)
+
+        client.cancel_build.side_effect = cancel
+        with patch.object(restarted, "project", side_effect=healthy):
+            waiting = await restarted.release_resource(release)
+            self.assertNotEqual(waiting["state"], "released")
+            status.update(status="Completed", result="Canceled")
+            done = await restarted.release_resource(release)
+        self.assertEqual(done["state"], "released")
+        self.assertEqual(done["runner_runtime"]["cleanup"], "none")
+        self.assertEqual(client.find_accepted_build.await_count, 2)
+        self.assertEqual(client.find_accepted_build.await_args.kwargs["operation_id"], start["operation_id"])
+        self.assertEqual(client.find_accepted_build.await_args.kwargs["resource_id"], base["resource_id"])
+        client.run_pipeline.assert_awaited_once()
+        client.cancel_build.assert_awaited_once()
+        client.put_host_command.assert_not_called()
 
 
     async def test_common_refresh_replaces_old_quota_and_recovers_read_errors(self):

@@ -2,6 +2,7 @@
 
 // Local stdin/stdout bridge. Endpoint discovery, auth and HTTP all belong to Microsoft's SDK.
 const fs = require("node:fs");
+const {createHash} = require("node:crypto");
 
 function namedEnum(value, values) {
     return typeof value === "number" ? values[value] : value;
@@ -41,6 +42,57 @@ function propertyValue(properties, key) {
     }
     return item.$value;
 }
+
+async function findAcceptedBuild(build, pipelines, args, types) {
+    // The generated Build API discards pagination headers. Inspect its SDK
+    // response; never treat a truncated candidate set as uniquely identified.
+    const start = new Date(args.from), end = new Date(args.until);
+    if (!Number.isFinite(+start) || !Number.isFinite(+end) || end < start
+            || end - start > 390000) throw new Error("Invalid Azure submission time window");
+    let complete = false;
+    const original = build.rest.get;
+    build.rest.get = async function (url, ...rest) {
+        const response = await original.call(this, url, ...rest);
+        if (new URL(url).pathname.toLowerCase().endsWith("/_apis/build/builds")) {
+            const headers = response?.headers;
+            complete = !!headers && !headers["x-ms-continuationtoken"];
+        }
+        return response;
+    };
+    let rows;
+    try {
+        rows = await build.getBuilds(args.project, [args.pipelineId], undefined, undefined,
+            start, end, undefined, undefined, undefined, undefined, undefined, undefined,
+            13, undefined, undefined, undefined, types.BuildQueryOrder.QueueTimeDescending, args.branch);
+    } finally {
+        build.rest.get = original;
+    }
+    if (!complete || !Array.isArray(rows) || rows.length > 12) return null;
+    const ids = new Set();
+    for (const row of rows) {
+        const queued = +new Date(row?.queueTime ?? NaN);
+        if (!Number.isSafeInteger(row?.id) || row.id <= 0 || row.id >= 2 ** 31
+                || ids.has(row.id) || row.definition?.id !== args.pipelineId
+                || row.sourceBranch !== args.branch || !Number.isFinite(queued)
+                || queued < +start || queued > +end || typeof row.sourceVersion !== "string") return null;
+        ids.add(row.id);
+    }
+    const matches = [];
+    for (const row of rows) {
+        if (row.sourceVersion !== args.revision) continue;
+        const run = await pipelines.getRun(args.project, args.pipelineId, row.id);
+        if (run?.id !== row.id || run.pipeline?.id !== args.pipelineId
+                || !run.templateParameters || typeof run.templateParameters !== "object") return null;
+        const params = run.templateParameters;
+        if (params.rmResourceId === args.resourceId && params.rmOperationId === args.operationId
+                && typeof params.rmTarget === "string"
+                && createHash("sha256").update(params.rmTarget).digest("hex") === args.targetDigest) {
+            matches.push(row.id);
+        }
+    }
+    return matches.length === 1 ? matches[0] : null;
+}
+
 
 async function dispatch(req) {
     let ado, buildTypes, pipelinesTypes;
@@ -141,6 +193,12 @@ async function dispatch(req) {
             value = {projectId: project.id, requests};
             break;
         }
+        case "findAcceptedBuild": {
+            const build = await connection.getBuildApi(orgUrl);
+            const pipelines = await connection.getPipelinesApi(orgUrl);
+            value = await findAcceptedBuild(build, pipelines, args, buildTypes);
+            break;
+        }
         case "listPipelines":
         case "runPipeline":
         case "getRun": {
@@ -198,4 +256,4 @@ if (require.main === module) {
     })();
 }
 
-module.exports = {dispatch, propertyValue};
+module.exports = {dispatch, propertyValue, findAcceptedBuild};
