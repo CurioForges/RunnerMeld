@@ -6,6 +6,7 @@ use crate::service::{extract_rows_strict, fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value) -> &'static str {
     let row = resource.unwrap_or(&Value::Null);
@@ -53,11 +54,34 @@ fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value
     gitea_state
 }
 
+fn awaits_recycle_confirmation(a: &AllocationRecord, row: &Value, evidence: &Value) -> bool {
+    a.session_phase == "executing"
+        && a.start_authorized
+        && a.gitea_runner_id.is_some_and(|id| id > 0)
+        && row["lifecycle_mode"] == "ephemeral"
+        && row["state"] == "ready"
+        && a.owns(row)
+        && matches!(runner_state(a, Some(row), evidence), "unknown" | "offline" | "idle")
+}
+
+fn has_finished_job(a: &AllocationRecord, jobs: &[Value]) -> bool {
+    jobs.iter().any(|job| {
+        job["provider_id"].as_str() == Some(a.provider_id.as_str())
+            && job["resource_id"].as_str() == a.resource_id.as_deref()
+            && job["runner_id"].as_u64() == a.gitea_runner_id
+            && job["runner_name"].as_str() == a.gitea_runner_name.as_deref()
+            && job["job_id"].as_u64().is_some_and(|id| id > 0)
+            && job["status"] == "completed"
+            && job["duration_ms"].as_u64().is_some()
+    })
+}
+
 fn project(
     allocations: &[AllocationRecord],
     supply: &LiveSupplySnapshot,
     resources: &HashMap<String, Value>,
     evidence: &Value,
+    finished_jobs: &[Value],
 ) -> Value {
     let mut runners = Vec::new();
     let mut represented = HashSet::new();
@@ -70,7 +94,15 @@ fn project(
         }) {
             continue;
         }
-        let state = runner_state(a, resource, evidence);
+        // This is presentation evidence only; it does not initiate or expedite
+        // teardown. Explicit evidence of a running task still wins.
+        let state = if resource.is_some_and(|row| awaits_recycle_confirmation(a, row, evidence))
+            && has_finished_job(a, finished_jobs)
+        {
+            "releasing"
+        } else {
+            runner_state(a, resource, evidence)
+        };
         represented.insert(key);
         runners.push(json!({
             "runner_id": a.runner_id,
@@ -167,7 +199,26 @@ impl ClusterService {
                 resources.insert(a.allocation_id.clone(), row);
             }
         }
-        Ok(project(&allocations, &supply, &resources, &evidence))
+        let refs: Vec<_> = allocations.iter().filter_map(|a| {
+            let row = resources.get(&a.allocation_id)?;
+            awaits_recycle_confirmation(a, row, &evidence).then(|| json!({
+                "provider_id": a.provider_id, "resource_id": a.resource_id,
+                "allocation_id": a.allocation_id,
+            }))
+        }).take(50).collect();
+        // Share the existing on-demand job history path with resource cards.
+        // If Gitea is slow, keep the existing matrix instead of blocking it.
+        let jobs = if refs.is_empty() {
+            Value::Null
+        } else {
+            match tokio::time::timeout(Duration::from_millis(1400),
+                self.get_resource_jobs(json!({"resources": refs}))).await {
+                Ok(Ok(result)) => result,
+                _ => Value::Null,
+            }
+        };
+        Ok(project(&allocations, &supply, &resources, &evidence,
+            jobs["jobs"].as_array().map_or(&[], Vec::as_slice)))
     }
 }
 
@@ -175,6 +226,48 @@ impl ClusterService {
 mod tests {
     use super::*;
     use crate::reconciler::{SharedPoolSnapshot, SpecSupply};
+
+    #[test]
+    fn confirmed_finished_ephemeral_job_bridges_the_display_gap_only_for_its_own_resource() {
+        let a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"a", "runner_id":"runner-a", "provider_id":"azure", "spec_id":"linux-x64",
+            "resource_id":"res", "gitea_runner_id":7, "gitea_runner_name":"rm-a",
+            "gitea_url":"https://gitea.example", "labels":[], "create_op_id":"create-a",
+            "create_authorized":true, "start_authorized":true, "cleanup_pending":false,
+            "session_phase":"executing", "started_at":"2026-12-08T03:00:00Z",
+        })).unwrap();
+        let resource = json!({
+            "resource_id":"res","spec_id":"linux-x64","client_ref":"a","runner_contract":1,
+            "state":"ready","lifecycle_mode":"ephemeral",
+            "runner_runtime":{"phase":"running","operations":{"create":{"id":"create-a"}}},
+        });
+        let job = json!({"provider_id":"azure","resource_id":"res","runner_id":7,"runner_name":"rm-a",
+                         "job_id":511,"status":"completed","duration_ms":13000});
+        let supply = LiveSupplySnapshot::default();
+        let state = |row: Value, evidence: Value, jobs: &[Value]| {
+            let rows = HashMap::from([("a".into(), row)]);
+            project(std::slice::from_ref(&a), &supply, &rows, &evidence, jobs)
+                ["runners"][0]["matrix_state"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(state(resource.clone(), Value::Null, &[]), "unknown");
+        assert_eq!(state(resource.clone(), Value::Null, std::slice::from_ref(&job)), "releasing");
+        let mut incomplete = job.clone();
+        incomplete["duration_ms"] = Value::Null;
+        assert_eq!(state(resource.clone(), Value::Null, &[incomplete]), "unknown");
+        let mut other = job.clone();
+        other["resource_id"] = json!("another");
+        assert_eq!(state(resource.clone(), Value::Null, &[other]), "unknown");
+        let mut wrong_owner = resource.clone();
+        wrong_owner["runner_runtime"]["operations"]["create"]["id"] = json!("another");
+        assert_eq!(state(wrong_owner, Value::Null, std::slice::from_ref(&job)), "unknown");
+        let mut not_ephemeral = resource.clone();
+        not_ephemeral["lifecycle_mode"] = json!("persistent");
+        assert_eq!(state(not_ephemeral, Value::Null, std::slice::from_ref(&job)), "unknown");
+        let busy = json!({"gitea_url":"https://gitea.example","runners":{
+            "a":{"runner_id":7,"runner_name":"rm-a","state":"busy"}
+        }});
+        assert_eq!(state(resource, busy, &[job]), "busy");
+    }
 
     #[test]
     fn registered_and_provisioning_runners_and_unallocated_slots_share_one_projection() {
@@ -229,7 +322,7 @@ mod tests {
                 "state":"creating","runner_runtime":{"phase":"registering","operations":{"create":{"id":"create-a"}}},
             }),
         )]);
-        let view = project(std::slice::from_ref(&a), &supply, &resources, &Value::Null);
+        let view = project(std::slice::from_ref(&a), &supply, &resources, &Value::Null, &[]);
         assert_eq!(view["runners"].as_array().unwrap().len(), 1);
         assert_eq!(view["runners"][0]["matrix_state"], "creating");
         let slots = view["matrix_slots"].as_array().unwrap();
@@ -242,14 +335,14 @@ mod tests {
         resources.get_mut("a").unwrap()["runner_runtime"]["operations"]["create"]["id"] =
             json!("other");
         assert_eq!(
-            project(std::slice::from_ref(&a), &supply, &resources, &Value::Null)["runners"][0]
+            project(std::slice::from_ref(&a), &supply, &resources, &Value::Null, &[])["runners"][0]
                 ["matrix_state"],
             "unknown"
         );
         a.gitea_runner_id = Some(7);
         let mut evidence = json!({"gitea_url":"https://gitea.example","runners":{"a":{"runner_id":7,"runner_name":"rm-a","state":"busy"}}});
         assert_eq!(
-            project(std::slice::from_ref(&a), &supply, &resources, &evidence)["runners"][0]
+            project(std::slice::from_ref(&a), &supply, &resources, &evidence, &[])["runners"][0]
                 ["matrix_state"],
             "busy"
         );
@@ -260,14 +353,14 @@ mod tests {
         returned["runner_runtime"]["phase"] = json!("exited");
         returned["runner_runtime"]["cleanup"] = json!("pending");
         assert_eq!(
-            project(std::slice::from_ref(&a), &supply, &returning, &evidence)["runners"][0]
+            project(std::slice::from_ref(&a), &supply, &returning, &evidence, &[])["runners"][0]
                 ["matrix_state"],
             "releasing"
         );
         let returned = returning.get_mut("a").unwrap();
         returned["state"] = json!("released");
         returned["runner_runtime"]["cleanup"] = json!("complete");
-        let returned_view = project(std::slice::from_ref(&a), &supply, &returning, &evidence);
+        let returned_view = project(std::slice::from_ref(&a), &supply, &returning, &evidence, &[]);
         assert!(returned_view["runners"].as_array().unwrap().is_empty());
         assert!(returned_view["matrix_slots"]
             .as_array()
@@ -276,7 +369,7 @@ mod tests {
             .all(|r| r["slot_only"] == true));
         evidence["runners"]["a"]["runner_name"] = json!("another");
         assert_eq!(
-            project(std::slice::from_ref(&a), &supply, &resources, &evidence)["runners"][0]
+            project(std::slice::from_ref(&a), &supply, &resources, &evidence, &[])["runners"][0]
                 ["matrix_state"],
             "unknown"
         );
@@ -286,7 +379,7 @@ mod tests {
             .unwrap()
             .reserved = 0;
         a.session_phase = "closed".into();
-        let view = project(&[a], &supply, &resources, &evidence);
+        let view = project(&[a], &supply, &resources, &evidence, &[]);
         assert!(view["runners"].as_array().unwrap().is_empty());
         assert!(view["matrix_slots"]
             .as_array()

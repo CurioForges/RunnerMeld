@@ -127,19 +127,18 @@ impl ClusterService {
         if allocations.is_empty() {
             return Ok(json!({ "jobs": jobs }));
         }
-        let identities: Vec<_> = allocations.iter().map(|a| (&a.allocation_id, a.gitea_runner_id, &a.session_phase)).collect();
         let mut hash = Sha256::new();
         hash.update(config.admin_api_token.as_bytes());
-        hash.update(json!([instance, identities, evidence["observed_at"]]).to_string().as_bytes());
+        // Both read-only views share this snapshot. Ownership and job identity
+        // are still checked against the individual allocations on every read.
+        hash.update(json!([instance, evidence]).to_string().as_bytes());
         let key = hash.finalize().into();
         let mut cache = self.resource_jobs_cache.lock().await;
         if !cache.as_ref().is_some_and(|snapshot| snapshot.key == key && snapshot.at.elapsed() < Duration::from_secs(10)) {
-            let limit = allocations.iter().filter_map(|a| a.gitea_runner_id).collect::<std::collections::HashSet<_>>();
-            let Ok(Ok(mut snapshot)) = tokio::time::timeout(Duration::from_secs(5),
+            let Ok(Ok(snapshot)) = tokio::time::timeout(Duration::from_secs(5),
                 list_gitea_actions_jobs(&instance, &config.admin_api_token, None)).await else {
                 return Ok(json!({ "jobs": jobs, "history_unavailable": true }));
             };
-            snapshot.retain(|job| job.runner_id.is_some_and(|id| limit.contains(&id)));
             *cache = Some(JobSnapshot { key, at: Instant::now(), jobs: snapshot });
         }
         let current = cache.as_ref().expect("job snapshot loaded");
