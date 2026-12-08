@@ -94,3 +94,19 @@ class CnbQuotaTests(unittest.TestCase):
         allowance = {"ci_in_sec": {"free": 250, "total": 10000}}
         self.assertIsNone(remaining_free_core_seconds(allowance, {}, "ci_in_sec"))
         self.assertEqual(remaining_free_core_seconds(allowance, usage, "ci_in_sec"), 130)
+
+
+class CnbWorkspaceSshDescriptorTests(unittest.TestCase):
+    def test_cnb_workspace_authority_and_redacted_repr(self):
+        from provider_cnb.workspace_ssh import parse_workspace_login
+        access = parse_workspace_login("ssh -o 'ProxyCommand=untrusted helper' -p 2222 opaque%25@host.cnb.space")
+        self.assertEqual((access.host, access.port, access.user), ("host.cnb.space", 2222, "opaque%25"))
+        self.assertNotIn("opaque", repr(access))
+
+    def test_untrusted_or_ambiguous_authority_is_rejected(self):
+        from provider_cnb.workspace_ssh import parse_workspace_login
+        for descriptor in ("ssh x@host.cnb.space.example", "ssh -- -x@host.cnb.space",
+                           "ssh a@one.cnb.space b@two.cnb.space", "ssh x@host.cnb.space -p 65536",
+                           "ssh x@host.cnb.space -p 22 -p 23"):
+            with self.subTest(descriptor=descriptor), self.assertRaises(ValueError):
+                parse_workspace_login(descriptor)

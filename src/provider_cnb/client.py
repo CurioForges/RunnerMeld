@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import urllib.parse
 from typing import Any
 
@@ -11,6 +10,8 @@ from cnb import CNBClient
 from cnb.exceptions import CNBAPIError
 from cnb.models import dto
 
+
+from .workspace_ssh import parse_workspace_login
 
 class CnbApiError(Exception):
     """Sanitized status and retry semantics; never expose provider response bodies."""
@@ -36,25 +37,21 @@ def parse_ssh_command(ssh_cmd: str, remote_ssh: str = "", workspace_dir: str = "
     host = ""
     port = 22
 
-    # Match optional `-p <port>`
-    port_match = re.search(r"-p\s+(\d+)", text)
-    if port_match:
-        port = int(port_match.group(1))
-
-    # Match `user@host`
-    target_match = re.search(r"([A-Za-z0-9._+-]+)@([A-Za-z0-9.-]+)", text)
-    if target_match:
-        user = target_match.group(1)
-        host = target_match.group(2)
+    if text:
+        try:
+            endpoint = parse_workspace_login(text)
+            host, port, user = endpoint.host, endpoint.port, endpoint.user
+        except ValueError:
+            raise CnbApiError("CNB workspace SSH descriptor is untrusted", retryable=True) from None
     elif remote_ssh:
-        # Fallback: parse `ssh://user@host:port/...`
-        parsed = urllib.parse.urlparse(remote_ssh if "://" in remote_ssh else f"ssh://{remote_ssh}")
-        if parsed.username:
-            user = parsed.username
-        if parsed.hostname:
-            host = parsed.hostname
-        if parsed.port:
-            port = parsed.port
+        try:
+            parsed = urllib.parse.urlparse(remote_ssh if "://" in remote_ssh else f"ssh://{remote_ssh}")
+            if parsed.scheme != "ssh" or parsed.password or not parsed.hostname or not parsed.username:
+                raise ValueError()
+            endpoint = parse_workspace_login(f"ssh -p {parsed.port or 22} {parsed.username}@{parsed.hostname}")
+            host, port, user = endpoint.host, endpoint.port, endpoint.user
+        except ValueError:
+            raise CnbApiError("CNB workspace SSH descriptor is untrusted", retryable=True) from None
 
     return {
         "protocol": "ssh",
