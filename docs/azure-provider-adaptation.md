@@ -88,3 +88,10 @@
 - 在用于 RunnerMeld 的 Azure 流水线定义中预先声明 `RM_CONTROL_KEY` 和 `RM_REGISTER_TOKEN`，同时标记为秘密变量（`isSecret: true`）并允许排队时覆盖（`allowOverride: true`）。默认值只用无效占位符，实际值由 Provider 按本次启动提交；不要把密钥或注册凭证写进 YAML、普通模板参数或日志。
 - 不需要关闭组织或项目的「限制排队时可设置的变量」策略。Azure 的 `previewRun` 即使能渲染最终 YAML，也不能证明含秘密变量的正式排队已被接受。验收以真实返回的 Run/Build ID 及后续原生 Runner 事实为准。[微软：安全使用变量和参数](https://learn.microsoft.com/en-us/azure/devops/pipelines/security/inputs?view=azure-devops)
 - Azure SDK 的 Build Properties 读端返回 `{count, value}`，字符串属性仍包装为 `{$type, $value}`。控制端与宿主都解包后再校验签名；格式错误是读取失败，不等同于「属性不存在」。使用具备该修复的宿主提交 [290e155](https://github.com/CurioForges/runner/commit/290e155e78a5f7a6bab08200cc7926d188487a0d)。
+
+### 备用 Gitea 真机验收（2026-12-08）
+
+- 真实签名 `workflow_run`、`workflow_job` 唤醒 Cluster；Cluster 分配 Azure 免费 Linux x64 单槽并经公共 Provider Handler 提交固定宿主版本，Azure Build **75** 在 `ubuntu-24.04` 实机执行。
+- Gitea run **1093** / Job **1938** 由一次性 Runner **7** 完成；Gitea API 确认成功，日志含 Linux/x86_64 检查后的 `RUNNERMELD_PR7_NATIVE_JOB_OK`。Azure Build Properties 实测收到 `registered → prepared → running → exited`，最后一条原生退出事实已校验 HMAC。
+- 原生退出后公共生命周期释放宿主：Azure Build 为 `completed/canceled`（预期的宿主回收，不是 Gitea 任务失败），Provider 记录 `released`、`cleanup=complete`，Gitea 查询临时 Runner **7** 返回 404。验证期间未使用付费槽。
+- 这次通过的是 Linux x64 的成功闭环，不把 Windows/macOS、其他厂商或全部异常分支记为真机通过。
