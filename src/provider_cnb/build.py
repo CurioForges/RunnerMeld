@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 
 EVENT = "api_trigger_runnermeld"
+DEFAULT_CPU_CORES = 3
 TAGS = {"x64": ("cnb:arch:amd64", 64), "arm64": ("cnb:arch:arm64:v8", 16)}
 TERMINAL = frozenset({"success", "failed", "failure", "error", "cancel", "canceled", "cancelled", "timeout", "stopped"})
 
 
-def render(branch: str, arch: str, cpus: int) -> str:
+def render(branch: str, arch: str, cpus: int = DEFAULT_CPU_CORES) -> str:
     """Run the caller's explicit bootstrap, never a Workspace or NPC event."""
     if not isinstance(branch, str) or not re.fullmatch(r"(?![./-])[a-zA-Z0-9._/-]{1,180}", branch):
         raise ValueError("CNB build branch is invalid")

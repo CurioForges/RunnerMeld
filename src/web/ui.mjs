@@ -485,7 +485,7 @@ const PROVIDER_STATUS_TEXT = {
   unconfigured:"待配置", blocked:"暂不可用", offline:"离线", error:"异常"
 };
 const QUOTA_NAMES = {azure_hosted_minutes:"每月免费托管额度", circleci_credits:"CircleCI 点数",
-  dev_cpu_core_hours:"CPU 使用额度", dev_gpu_core_hours:"GPU 使用额度"};
+  ci_cpu_core_hours:"普通构建免费额度", dev_cpu_core_hours:"CPU 使用额度", dev_gpu_core_hours:"GPU 使用额度"};
 const QUOTA_UNITS = {minute:"分钟", credit:"点", core_hour:"核时", slot:"个"};
 const GROUP_TEXT = {
   cluster:["Gitea 接入设置", "连接 Gitea 后，系统会配置运行器注册和任务通知。", "任务接入"],
@@ -603,9 +603,17 @@ function renderQuotaDimensions(provider, runners) {
     const specsRow = (poolPill || specPills)
       ? \`<div class="quota-specs">\${poolPill}\${specPills}</div>\`
       : "";
+    const ref = d.runtime_reference;
+    const runtimeRow = ref && Number.isSafeInteger(ref.cpu_cores) && ref.cpu_cores > 0
+      && Number.isSafeInteger(ref.remaining_minutes) && ref.remaining_minutes >= 0
+      && Number.isSafeInteger(ref.limit_minutes) && ref.limit_minutes >= ref.remaining_minutes
+      && Array.isArray(ref.platforms) && ref.platforms.length
+      ? \`<div class="quota-foot"><span>\${esc(ref.platforms.join(" / "))} 共享 · 按 \${fmtNum(ref.cpu_cores)} 核换算</span><span>剩余 \${fmtNum(ref.remaining_minutes)} / \${fmtNum(ref.limit_minutes)} 分钟</span></div>\`
+      : "";
     return \`<div class="quota-row">
       <div class="quota-hdr"><span>\${esc(QUOTA_NAMES[d.name] || d.label || "使用额度")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(QUOTA_UNITS[d.unit] || "")}</strong></div>
       \${specsRow}
+      \${runtimeRow}
       <div class="bar"><div class="bar-fill \${low ? "low" : ""}" style="width:\${pct}%"></div></div>
       <div class="quota-foot"><span>已用 \${fmtNum(used)}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
     </div>\`;

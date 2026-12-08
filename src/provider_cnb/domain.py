@@ -19,7 +19,7 @@ from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from runnermeld_provider_base.peer_link import create_provider_peer_link
 from runnermeld_provider_base.store import ProviderStore, StorageReadError
 
-from .build import EVENT as BUILD_EVENT, render as render_build, terminal as build_ended
+from .build import DEFAULT_CPU_CORES, EVENT as BUILD_EVENT, render as render_build, terminal as build_ended
 from .client import CnbApiError, CnbClient, parse_ssh_command
 from .state import (
     ACTIVE_RESOURCE_STATES,
@@ -367,7 +367,7 @@ class CnbComputeProvider:
             repo = config["workspace_repo"]
             branch = str((config.get("build_branch") or "main") if is_build_mode else (spec.get("branch") or "main"))
             spec_arch = str(spec.get("arch") or "x64").lower()
-            spec_cpus = int((spec.get("hardware") or {}).get("cpu_cores") or 8)
+            spec_cpus = DEFAULT_CPU_CORES if is_build_mode else int((spec.get("hardware") or {}).get("cpu_cores") or 8)
             client = self._make_client(config)
 
             # Reserve slot in authoritative storage before calling CNB API

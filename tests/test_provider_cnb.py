@@ -244,6 +244,7 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(start.await_args.kwargs["sha"], "a" * 40)
             self.assertEqual(created["state"], "creating")
             self.assertIn("cnb:arch:arm64:v8", start.await_args.kwargs["config_yaml"])
+            self.assertIn("cpus: 3", start.await_args.kwargs["config_yaml"])
         self.assertEqual(self.sdk.store[f"res:{created['resource_id']}"]["data"]["mode"], "build")
 
     async def test_missing_workspace_branch_never_calls_start(self):

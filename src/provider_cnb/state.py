@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from .build import render as validate_build_branch
+from .build import DEFAULT_CPU_CORES, render as validate_build_branch
 from datetime import datetime, timezone
 from typing import Any
 
@@ -296,6 +296,31 @@ def build_quota_from_cnb(
                 "reset_at": reset_at,
             }
         )
+
+    # Independent ordinary-build pool. This projection must never participate
+    # in legacy Workspace admission or double-count the two Linux architectures.
+    ci_remaining = remaining_free_core_seconds(quota_resp, volume_resp, "ci_in_sec")
+    if ci_remaining is not None:
+        ci_free = free_core_seconds(quota_resp.get("ci_in_sec"))
+        ci_used = volume_resp["ci_in_sec"]
+        ci_frozen = volume_resp.get("freeze_ci_in_sec") or 0
+        cores = DEFAULT_CPU_CORES
+        dimensions.append({
+            "name": "ci_cpu_core_hours",
+            "scope": "group",
+            "unit": "core_hour",
+            "limit": _sec_to_hours(ci_free),
+            "used": _sec_to_hours(ci_used),
+            "frozen": _sec_to_hours(ci_frozen),
+            "remaining": _sec_to_hours(ci_remaining),
+            "runtime_reference": {
+                "platforms": ["Linux x64", "Linux ARM64"],
+                "cpu_cores": cores,
+                "remaining_minutes": ci_remaining // (cores * 60),
+                "limit_minutes": ci_free // (cores * 60),
+            },
+            "reset_at": reset_at,
+        })
 
     return {
         "status": "authoritative" if dimensions else "unknown",

@@ -105,6 +105,21 @@ class CnbQuotaTests(unittest.TestCase):
         self.assertFalse(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "pending"}}}))
         self.assertTrue(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "success"}}}))
 
+    def test_fixed_core_display_shares_one_build_pool_and_subtracts_frozen_once(self):
+        from provider_cnb.state import build_quota_from_cnb, default_config
+        result = build_quota_from_cnb(
+            {"ci_in_sec": {"free": 576000, "total": 999000}},
+            {"ci_in_sec": 135, "freeze_ci_in_sec": 240},
+            default_config(),
+        )
+        pool, = result["dimensions"]
+        self.assertEqual(pool["name"], "ci_cpu_core_hours")
+        self.assertEqual(pool["runtime_reference"], {
+            "platforms": ["Linux x64", "Linux ARM64"],
+            "cpu_cores": 3, "remaining_minutes": 3197, "limit_minutes": 3200,
+        })
+        self.assertNotIn("spec_ids", pool)
+
     def test_paid_total_and_missing_usage_do_not_count_as_free(self):
         from provider_cnb.state import remaining_free_core_seconds
 
