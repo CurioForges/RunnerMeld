@@ -14,7 +14,7 @@ from .lifecycle import AdapterUnavailable, ManagedError, ManagedRunner, VERSION
 from .publication import SupplyFacts, publish_changed, unknown_supply, utc_now, without_time
 from .reservation import reserve_resource
 from .peer_link import create_provider_peer_link
-from .store import ProviderStore, StorageReadError, extract_rows_strict
+from .store import FULL_QUERY_LIMIT, ProviderStore, StorageReadError, indexed_rows
 
 
 def fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
@@ -367,11 +367,13 @@ class ProviderDomain:
         resources = {}
         for state in ("ready", "creating", "starting"):
             rows = await self.sdk.storage_query(category="resource",
-                filter={"runner_contract": VERSION, "state": state}, limit=2**32-1)
-            for resource in extract_rows_strict(rows, f"{self.store.provider_id} managed observation",
-                                               require_complete=True):
+                filter={"runner_contract": VERSION, "state": state}, limit=FULL_QUERY_LIMIT)
+            observed = indexed_rows(rows, f"{self.store.provider_id} managed observation", "resource_id", "res")
+            for rid, resource in observed.items():
                 if resource.get("runner_contract") == VERSION and resource.get("state") == state:
-                    resources[resource["resource_id"]] = resource
+                    if rid in resources:
+                        raise StorageReadError(f"{self.store.provider_id}: inconsistent managed observation")
+                    resources[rid] = resource
         for rid in resources:
             lock = self._runtime_lock(rid)
             if lock.locked():

@@ -81,16 +81,31 @@ fn parse_shared_pools(
     let mut ids = HashSet::new();
     let mut membership = HashMap::new();
     for pool in &pools {
-        if pool.pool_id.trim().is_empty() || !ids.insert(&pool.pool_id) {
+        if pool.pool_id.trim().is_empty() || pool.pool_id.trim() != pool.pool_id || !ids.insert(&pool.pool_id) {
             return Err("empty or duplicate shared pool ID".into());
         }
+        if pool.limit == 0 || pool.spec_ids.is_empty() || pool.externally_active > pool.active
+            || pool.active.checked_add(pool.reserved).is_none() {
+            return Err(format!("invalid shared-pool facts: {}", pool.pool_id));
+        }
         for spec in &pool.spec_ids {
-            if spec.trim().is_empty() || membership.insert(spec.clone(), pool.pool_id.clone()).is_some() {
+            if spec.trim().is_empty() || spec.trim() != spec || membership.insert(spec.clone(), pool.pool_id.clone()).is_some() {
                 return Err(format!("empty or ambiguous shared pool membership: {spec}"));
             }
         }
     }
     Ok((pools, membership))
+}
+
+fn pool_solver_input(
+    provider_id: &str, pool: &SharedPoolSnapshot, unmatched: impl Fn(&str) -> usize,
+) -> SharedPoolCapacityInput {
+    SharedPoolCapacityInput {
+        provider_id: provider_id.into(), pool_id: pool.pool_id.clone(), limit: pool.limit,
+        external_occupied: pool.spec_ids.iter()
+            .map(|sid| unmatched(sid))
+            .fold(pool.externally_active, usize::saturating_add),
+    }
 }
 
 /// Status-filtered lists are read separately. Reject visible pagination drift rather
@@ -532,14 +547,8 @@ impl ClusterService {
 
                     let pool_inputs: Vec<SharedPoolCapacityInput> = shared_pools
                         .iter()
-                        .map(|((pid, _), p)| SharedPoolCapacityInput {
-                            provider_id: pid.clone(),
-                            pool_id: p.pool_id.clone(),
-                            limit: p.limit,
-                            external_occupied: p.spec_ids.iter().map(|spec_id|
-                                external_by_spec.get(&(pid.clone(), spec_id.clone())).copied().unwrap_or(0)
-                            ).fold(0, usize::saturating_add),
-                        })
+                        .map(|((pid, _), p)| pool_solver_input(pid, p, |sid|
+                            external_by_spec.get(&(pid.clone(), sid.to_string())).copied().unwrap_or(0)))
                         .collect();
 
                     let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs)
@@ -786,4 +795,49 @@ mod tests {
         assert!(validate_gitea_capacity_snapshot(q, &[running], r).is_err());
     }
 
+}
+
+#[cfg(test)]
+mod external_pool_contract {
+    use super::*;
+    use crate::capacity_solver::QueuedJobDemand;
+
+    #[test]
+    fn explicit_external_occupation_validates_and_reaches_the_solver_once() {
+        let pid = "provider_fixture";
+        let spec_key = (pid.to_string(), "a".to_string());
+        let spec = |count| SpecSupply {
+            provider_id: pid.into(), spec_id: "a".into(), provider_display_name: pid.into(),
+            os: "linux".into(), arch: "x64".into(), managed_runner: true, gpu: None,
+            provider_enabled: true, spec_enabled: true, allocatable: true, supply_stage: "healthy".into(),
+            capacity: 2, active_count: count, pool_id: Some("pool".into()),
+        };
+        let jobs = vec![QueuedJobDemand { job_id: 1, labels: vec!["test".into()] },
+                        QueuedJobDemand { job_id: 2, labels: vec!["test".into()] }];
+        for (outside, unmatched_count, want) in [(0, 0, 2), (1, 0, 1), (2, 0, 0), (1, 1, 0)] {
+            let meta = json!({"shared_pools":[{"pool_id":"pool", "limit":2, "active":outside + unmatched_count,
+                "reserved":0, "externally_active":outside, "spec_ids":["a"]}]});
+            let (mut pools, _) = parse_shared_pools(&meta).unwrap();
+            let pool = pools.remove(0);
+            let specs = HashMap::from([(spec_key.clone(), spec(unmatched_count))]);
+            let rows = if unmatched_count == 0 { vec![] } else {
+                vec![json!({"resource_id":"unmatched","client_ref":"other","spec_id":"a","state":"ready"})]
+            };
+            let ledger = OccupiedResource::read(pid, &rows, &specs,
+                &HashMap::from([((pid.into(), "pool".into()), pool.clone())])).unwrap();
+            let unmatched = external_occupancy(pid, &ledger, &[]).unwrap();
+            let candidate = SpecCapacityInput {
+                provider_id: pid.into(), spec_id: "a".into(), labels: vec!["test".into()], enabled: true,
+                allocatable: true, capacity: 2 - unmatched_count, executing: 0, idle: 0, starting: 0,
+                releasing: 0, uncertain: 0, pool_id: Some("pool".into()), quota: None,
+            };
+            let input = pool_solver_input(pid, &pool, |sid| unmatched.get(sid).copied().unwrap_or(0));
+            assert_eq!(solve_capacity(&jobs, &[candidate], &[input]).unwrap().matched_jobs, want);
+        }
+        let legacy = json!({"shared_pools":[{"pool_id":"pool","limit":2,"active":1,"reserved":0,"spec_ids":["a"]}]});
+        let (pools, _) = parse_shared_pools(&legacy).unwrap();
+        assert_eq!(pools[0].externally_active, 0);
+        assert!(OccupiedResource::read(pid, &[], &HashMap::from([(spec_key, spec(0))]),
+            &HashMap::from([((pid.into(), "pool".into()), pools[0].clone())])).is_err());
+    }
 }

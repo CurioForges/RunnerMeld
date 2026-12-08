@@ -9,20 +9,44 @@
 
 import crypto from "node:crypto";
 
-function extractRows(result) {
-  if (!result || typeof result !== "object") return [];
-  const raw = result.records ?? result.rows ?? result.items;
-  if (!Array.isArray(raw)) return [];
-  const rows = [];
-  for (const row of raw) {
-    if (!row || typeof row !== "object") continue;
-    if (row.data && typeof row.data === "object" && !Array.isArray(row.data)) {
-      rows.push(row.data);
-    } else {
-      rows.push(row);
+const FULL_LIMIT = 2 ** 32 - 1;
+const OPEN_ALLOCATIONS = ["requesting", "uncertain", "unresolved_uncertain", "executing", "releasing"];
+const ACTIVE_RESOURCES = ["creating", "starting", "ready", "stopping", "releasing", "uncertain"];
+const RESOURCE_HISTORY = ["released", "stopped", "failed"];
+
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function extractRows(result, { limit, complete, record_id, filter }) {
+  const raw = result?.records ?? result?.rows ?? result?.items;
+  if (!Array.isArray(raw) || raw.length > limit
+    || (result.count !== undefined && result.count !== raw.length)) throw new Error("invalid rows");
+  if (complete && (raw.length >= limit || ["truncated", "has_more"].some(
+    (key) => key in result && result[key] !== false
+  ) || ("total" in result && result.total !== raw.length))) throw new Error("incomplete rows");
+  const seen = new Set();
+  return raw.map((row) => {
+    if (!isObject(row)) throw new Error("invalid record");
+    const data = "data" in row ? row.data : row;
+    if (!isObject(data)) throw new Error("invalid record data");
+    if ("record_id" in row) {
+      if (typeof row.record_id !== "string" || !row.record_id || seen.has(row.record_id)
+        || (record_id && row.record_id !== record_id)) throw new Error("invalid record identity");
+      seen.add(row.record_id);
     }
+    if (filter && Object.entries(filter).some(([key, value]) => data[key] !== value))
+      throw new Error("row does not match authoritative filter");
+    return data;
+  });
+}
+
+function uniqueRows(groups, identity) {
+  const seen = new Map();
+  for (const group of groups) for (const row of group) {
+    const id = row[identity];
+    if (typeof id !== "string" || !id.trim() || seen.has(id)) throw new Error("invalid business identity");
+    seen.set(id, row);
   }
-  return rows;
+  return [...seen.values()];
 }
 
 function extractDomains(runtimePayload) {
@@ -77,7 +101,9 @@ export function projectRunners(allocations, providers, resources = []) {
     const pool = p?.shared_pools?.find((item) => item.spec_ids?.includes(a.spec_id));
     const resource = resources.find((r) => r.provider_id === a.provider_id
       && r.spec_id === a.spec_id && r.resource_id === a.resource_id
-      && r.client_ref === a.allocation_id && r.runner_contract === 1);
+      && r.client_ref === a.allocation_id && r.runner_contract === 1
+      && typeof a.create_op_id === "string" && a.create_op_id.length > 0
+      && r.runner_runtime?.operations?.create?.id === a.create_op_id);
     const phase = resource?.runner_runtime?.phase ?? "unknown";
     result.push({
       runner_id: a.runner_id ?? a.allocation_id,
@@ -141,13 +167,17 @@ export class KernelBridge {
     this.schemaRegistry = schemaRegistry;
   }
 
-  async safeQuery(options) {
-    try {
-      const res = await this.domain.storageQuery({ limit: 500, ...options });
-      return extractRows(res);
-    } catch {
-      return [];
-    }
+  async readView(options, { limit = FULL_LIMIT, complete = true, identity = null } = {}) {
+    const rows = extractRows(await this.domain.storageQuery({ limit, ...options }),
+      { ...options, limit, complete });
+    if (options.record_id && rows.length > 1) throw new Error("duplicate singleton");
+    return identity ? uniqueRows([rows], identity) : rows;
+  }
+
+  async readByState(domain, category, field, states, identity, settings) {
+    const groups = await Promise.all(states.map((state) =>
+      this.readView({ domain, category, filter: { [field]: state } }, settings)));
+    return uniqueRows(groups, identity);
   }
 
   async getRuntimeDomains() {
@@ -160,68 +190,92 @@ export class KernelBridge {
   }
 
   async getOverview() {
-    const runtimeDomains = await this.getRuntimeDomains();
-    const activeDomainSet = new Set(
-      Object.entries(runtimeDomains)
-        .filter(([, rt]) => rt.active)
-        .map(([did]) => did)
-    );
-    const providerIds = [...activeDomainSet]
-      .filter((did) => did.startsWith("provider_"))
-      .sort();
+    const unavailable = [];
+    const read = async (name, operation) => {
+      try { return await operation(); }
+      catch { unavailable.push(name); return null; }
+    };
+    const discovered = await read("runtime", async () => {
+      const payload = await this.domain.queryRuntime();
+      if (!(Array.isArray(payload?.domains) || isObject(payload?.domains))) throw new Error("invalid runtime");
+      return extractDomains(payload);
+    });
+    const runtimeDomains = discovered ?? {};
+    const providerIds = Object.entries(runtimeDomains)
+      .filter(([did, rt]) => did.startsWith("provider_") && rt.active)
+      .map(([did]) => did).sort();
 
     const providers = [];
-    const allResources = [];
+    const activeResources = [];
+    const historyRows = [];
+    const resourceProvider = (pid, rows) => rows.map((row) => {
+      if (row.provider_id !== undefined && row.provider_id !== pid) throw new Error("resource owner mismatch");
+      return { ...row, provider_id: pid };
+    });
 
     for (const pid of providerIds) {
       const rt = runtimeDomains[pid];
-      const [metaRows, specs, resources, quotaRows] = await Promise.all([
-        this.safeQuery({ domain: pid, record_id: "state" }),
-        this.safeQuery({ domain: pid, category: "spec" }),
-        this.safeQuery({ domain: pid, category: "resource" }),
-        this.safeQuery({ domain: pid, record_id: "current" }),
+      const [metaRows, specs, resources, history, quotaRows] = await Promise.all([
+        read(pid + ".meta", () => this.readView({ domain: pid, record_id: "state" }, { limit: 2 })),
+        read(pid + ".specs", () => this.readView({ domain: pid, category: "spec" }, { identity: "spec_id" })),
+        read(pid + ".resources", async () => resourceProvider(pid, await this.readByState(
+          pid, "resource", "state", ACTIVE_RESOURCES, "resource_id"))),
+        read(pid + ".history", async () => resourceProvider(pid, await this.readByState(
+          pid, "resource", "state", RESOURCE_HISTORY, "resource_id", { limit: 50, complete: false }))),
+        read(pid + ".quota", () => this.readView({ domain: pid, record_id: "current" }, { limit: 2 })),
       ]);
-
-      const meta = metaRows[0] || {};
-      const quota = quotaRows[0] || {
-        status: "unknown",
-        dimensions: [],
-        observed_at: null,
-      };
-      specs.sort((a, b) => String(a.spec_id || "").localeCompare(String(b.spec_id || "")));
-
-      for (const r of resources) {
-        allResources.push({ provider_id: pid, ...r });
-      }
+      const meta = metaRows?.[0];
+      if (metaRows && !meta?.status) unavailable.push(pid + ".meta");
+      const quota = quotaRows?.[0] ?? { status: "unknown", dimensions: [], observed_at: null };
+      specs?.sort((a, b) => a.spec_id.localeCompare(b.spec_id));
+      activeResources.push(...(resources ?? []));
+      historyRows.push(...(history ?? []));
 
       providers.push({
         provider_id: pid,
-        display_name: meta.display_name || pid,
+        display_name: meta?.display_name || pid,
         runtime_status: rt.status,
         online: true,
-        enabled: Boolean(meta.enabled),
-        status: meta.status || "ready",
-        status_reason: meta.status_reason ?? null,
-        shared_pools: Array.isArray(meta.shared_pools) ? meta.shared_pools : [],
-        updated_at: meta.updated_at ?? null,
-        specs,
+        enabled: typeof meta?.enabled === "boolean" ? meta.enabled : null,
+        status: meta?.status || "unknown",
+        status_reason: meta?.status_reason ?? null,
+        shared_pools: Array.isArray(meta?.shared_pools) ? meta.shared_pools : [],
+        updated_at: meta?.updated_at ?? null,
+        specs: specs ?? [],
+        specs_status: specs === null ? "unknown" : "complete",
         quota,
         has_settings: this.schemaRegistry.get(pid) !== null,
       });
     }
 
-    const clusterRt = runtimeDomains.cluster || { status: "offline", active: false };
-    let clusterMeta = {};
+    const clusterRt = runtimeDomains.cluster || { status: discovered ? "offline" : "unknown", active: false };
+    let clusterMeta = null;
     let runners = [];
     let allocations = [];
+    let cleanupObligations = [];
     if (clusterRt.active) {
-      const [clusterMetaRows, rawAllocations] = await Promise.all([
-        this.safeQuery({ domain: "cluster", record_id: "state" }),
-        this.safeQuery({ domain: "cluster", category: "allocation" }),
+      const [clusterMetaRows, open, cleanup] = await Promise.all([
+        read("cluster.meta", () => this.readView({ domain: "cluster", record_id: "state" }, { limit: 2 })),
+        read("cluster.allocations", () => this.readByState(
+          "cluster", "allocation", "session_phase", OPEN_ALLOCATIONS, "allocation_id")),
+        read("cluster.cleanup", () => this.readView({
+          domain: "cluster", category: "allocation", filter: { session_phase: "closed", cleanup_pending: true },
+        }, { identity: "allocation_id" })),
       ]);
-      clusterMeta = clusterMetaRows[0] || {};
-      allocations = rawAllocations;
-      runners = projectRunners(allocations, providers, allResources);
+      clusterMeta = clusterMetaRows?.[0];
+      if (clusterMetaRows && !clusterMeta?.cluster_status) unavailable.push("cluster.meta");
+      allocations = open ?? [];
+      cleanupObligations = cleanup ?? [];
+      const linked = [...activeResources];
+      for (const a of [...allocations, ...cleanupObligations]) {
+        if (!a.resource_id || !a.provider_id || linked.some((r) =>
+          r.provider_id === a.provider_id && r.resource_id === a.resource_id)) continue;
+        const exact = await read("cluster.linked_resources", async () => resourceProvider(a.provider_id,
+          await this.readView({ domain: a.provider_id, record_id: "res:" + a.resource_id }, { limit: 2 })));
+        if (exact?.[0]?.resource_id === a.resource_id) linked.push(exact[0]);
+        else if (exact) unavailable.push("cluster.linked_resources");
+      }
+      runners = projectRunners(allocations, providers, linked);
     }
 
     runners.sort((a, b) => {
@@ -230,16 +284,15 @@ export class KernelBridge {
       return ka.localeCompare(kb);
     });
 
-    const activeRank = (st) => (st === "creating" || st === "ready" || st === "uncertain" ? 0 : 1);
-    allResources.sort((a, b) => {
-      const ra = activeRank(String(a.state || "").toLowerCase());
-      const rb = activeRank(String(b.state || "").toLowerCase());
-      if (ra !== rb) return ra - rb;
-      return String(b.updated_at || b.created_at || "").localeCompare(
-        String(a.updated_at || a.created_at || "")
-      );
-    });
-    const visibleResources = allResources.slice(0, 50);
+    const newestFirst = (a, b) => String(b.updated_at || b.created_at || "").localeCompare(
+      String(a.updated_at || a.created_at || ""));
+    // Kernel orders by creation ascending and has no offset/descending option.
+    // This bounded history sample is not used for live counts or ownership.
+    const activeKeys = new Set(activeResources.map((r) => JSON.stringify([r.provider_id, r.resource_id])));
+    const visibleResources = [
+      ...activeResources.sort(newestFirst),
+      ...historyRows.filter((r) => !activeKeys.has(JSON.stringify([r.provider_id, r.resource_id]))).sort(newestFirst),
+    ].slice(0, 50);
 
     let logs = [];
     try {
@@ -267,16 +320,21 @@ export class KernelBridge {
 
     return {
       observed_at: new Date().toISOString(),
-      kernel_connected: Object.keys(runtimeDomains).length > 0,
+      kernel_connected: discovered !== null,
+      view_status: unavailable.length ? "incomplete" : "complete",
+      unavailable_sources: [...new Set(unavailable)].sort(),
+      active_resource_count: discovered !== null && !unavailable.some((name) => name.endsWith(".resources") && name !== "cluster.linked_resources")
+        ? activeResources.length : null,
       cluster: {
         domain_id: "cluster",
         runtime_status: clusterRt.status,
         online: clusterRt.active,
-        cluster_status: clusterRt.active ? clusterMeta.cluster_status || "ready" : "offline",
-        gitea_url: clusterRt.active ? clusterMeta.gitea_url ?? null : null,
-        updated_at: clusterRt.active ? clusterMeta.updated_at ?? null : null,
+        cluster_status: clusterRt.active ? clusterMeta?.cluster_status || "unknown" : clusterRt.status,
+        gitea_url: clusterRt.active ? clusterMeta?.gitea_url ?? null : null,
+        updated_at: clusterRt.active ? clusterMeta?.updated_at ?? null : null,
         runners,
         allocations,
+        cleanup_obligations: cleanupObligations,
       },
       providers,
       resources: visibleResources,

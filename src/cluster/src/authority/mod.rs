@@ -90,11 +90,9 @@ impl OccupiedResource {
             }
         }
         for ((pid, pool_id), pool) in pools.iter().filter(|((pid, _), _)| pid == provider) {
-            if pool_count
-                .get(pool_id.as_str())
-                .copied()
-                .unwrap_or_default()
-                != (pool.active, pool.reserved)
+            let (active, reserved) = pool_count.get(pool_id.as_str()).copied().unwrap_or_default();
+            if active.checked_add(pool.externally_active) != Some(pool.active)
+                || reserved != pool.reserved
             {
                 return Err(format!(
                     "{pid}/{pool_id}: resource list disagrees with shared-pool counts"
@@ -191,6 +189,7 @@ mod tests {
             name: String::new(),
             limit: 3,
             active: 2,
+            externally_active: 0,
             reserved: 1,
             spec_ids: vec!["a".into(), "b".into()],
         };

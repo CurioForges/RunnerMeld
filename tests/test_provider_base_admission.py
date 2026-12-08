@@ -24,13 +24,15 @@ class AdmissionTests(unittest.TestCase):
                 require_capacity(config, spec, {})
             self.assertEqual(denied.exception.code, code)
 
-    def test_every_enclosing_pool(self):
+    def test_single_enclosing_pool(self):
         spec = {"spec_id": "machine", "capacity": 3, "active_count": 1,
                 "allocatable": True, "supply_stage": "healthy"}
         pool = {"pool_id": "shared", "spec_ids": ["machine", "other"],
                 "active": 1, "reserved": 1, "limit": 2}
-        require_capacity({}, spec, {"shared_pools": [{**pool, "limit": 3}]})
+        require_capacity({}, {**spec, "pool_id": "shared"}, {"shared_pools": [{**pool, "limit": 3}]})
         require_capacity({}, spec, {"shared_pools": [{**pool, "spec_ids": ["other"]}]})
         with self.assertRaises(AdmissionDenied) as denied:
+            require_capacity({}, {**spec, "pool_id": "shared"}, {"shared_pools": [pool]})
+        with self.assertRaisesRegex(AdmissionDenied, "duplicate"):
             require_capacity({}, spec, {"shared_pools": [{**pool, "limit": 3}, pool]})
         self.assertEqual(denied.exception.details, {"pool_id": "shared", "limit": 2, "occupied": 2})

@@ -15,12 +15,8 @@ pub struct ClusterConfig {
     pub webhook_secret: String,
     #[serde(default)]
     pub allow_instance_token_lookup: bool,
-    #[serde(default = "default_acquire_timeout")]
-    pub default_acquire_timeout_seconds: u64,
 
 }
-
-fn default_acquire_timeout() -> u64 { 300 }
 
 impl Default for ClusterConfig {
     fn default() -> Self {
@@ -30,7 +26,6 @@ impl Default for ClusterConfig {
             admin_api_token: String::new(),
             webhook_secret: String::new(),
             allow_instance_token_lookup: false,
-            default_acquire_timeout_seconds: 300,
         }
     }
 }
@@ -61,7 +56,6 @@ pub fn redacted_config_json(cfg: &ClusterConfig) -> Value {
         "webhook_secret_configured": !cfg.webhook_secret.is_empty(),
         "webhook_secret_hint": mask_secret_hint(&cfg.webhook_secret),
         "allow_instance_token_lookup": cfg.allow_instance_token_lookup,
-        "default_acquire_timeout_seconds": cfg.default_acquire_timeout_seconds,
 
 
     })
@@ -74,6 +68,8 @@ pub struct SharedPoolSnapshot {
     pub name: String,
     pub limit: usize,
     pub active: usize,
+    #[serde(default)]
+    pub externally_active: usize,
     pub reserved: usize,
     pub spec_ids: Vec<String>,
 }
@@ -118,7 +114,7 @@ pub fn build_settings_schema() -> Value {
             {
                 "section_id": "gitea",
                 "title": "Gitea 接入配置",
-                "description": "配置 Gitea 实例地址与默认 Runner 注册令牌；Cluster 将根据各厂商规格容量自动注册并维护对应数量的逻辑 Runner。",
+                "description": "配置 Gitea 实例与注册凭据。Cluster 按任务需求和厂商供给下达资源指令；原生 Runner 由所属 Provider 注册和管理。",
                 "fields": [
                     {
                         "key": "gitea_url",
@@ -157,23 +153,6 @@ pub fn build_settings_schema() -> Value {
                         "widget": "toggle",
                         "label": "授权检查 Gitea 实例级注册令牌",
                         "description": "通过 Gitea 官方实例级接口核对当前令牌。此接口在没有有效实例令牌时会创建令牌；默认关闭。不开启时不会启动新 Runner。"
-                    }
-                ]
-            },
-            {
-                "section_id": "timeouts",
-                "title": "协调与执行超时参数",
-                "fields": [
-                    {
-                        "key": "default_acquire_timeout_seconds",
-                        "widget": "number",
-                        "label": "默认算力获取超时",
-                        "unit": "s",
-                        "min": 30,
-                        "max": 1800,
-                        "step": 10,
-                        "integer": true,
-                        "required": true
                     }
                 ]
             }
@@ -232,19 +211,6 @@ pub fn validate_config_update(current: &ClusterConfig, incoming: &Value) -> Resu
         next.allow_instance_token_lookup = v.as_bool().ok_or("allow_instance_token_lookup must be boolean")?;
     }
 
-    let check_u64 = |key: &str, lo: u64, hi: u64, target: &mut u64| -> Result<(), String> {
-        if let Some(v) = obj.get(key) {
-            let n = v.as_u64().ok_or_else(|| format!("{key} 必须为整数"))?;
-            if n < lo || n > hi {
-                return Err(format!("{key} 必须在 {lo}–{hi} 之间"));
-            }
-            *target = n;
-        }
-        Ok(())
-    };
-
-    check_u64("default_acquire_timeout_seconds", 30, 1800, &mut next.default_acquire_timeout_seconds)?;
-
     Ok(next)
 }
 
@@ -292,6 +258,8 @@ mod tests {
         let view = redacted_config_json(&new).to_string();
         assert!(!view.contains("old-registration") && !view.contains("old-admin") && !view.contains("old-hook"));
         assert!(new.allow_instance_token_lookup);
+        assert!(!view.contains("default_acquire_timeout_seconds"));
+        assert!(!build_settings_schema().to_string().contains("default_acquire_timeout_seconds"));
     }
 
 }

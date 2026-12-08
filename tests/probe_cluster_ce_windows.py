@@ -6,7 +6,6 @@ Use verified Gitea and act_runner binaries with the debug Cluster under test.
 """
 import argparse
 from contextlib import closing
-import ctypes
 import base64
 import http.cookiejar
 import http.server
@@ -27,6 +26,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+from probe_shutdown import stop_kernel as shutdown_kernel
 
 
 options = argparse.ArgumentParser(description=__doc__)
@@ -402,31 +403,6 @@ asyncio.run(domain.run_async(on_start=on_start))
 
 
 
-def shutdown_kernel(proc):
-    if not is_windows:
-        proc.terminate()
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        return
-    api = ctypes.WinDLL("kernel32", use_last_error=True)
-    api.OpenEventW.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_wchar_p)
-    api.OpenEventW.restype = ctypes.c_void_p
-    api.SetEvent.argtypes = (ctypes.c_void_p,)
-    api.CloseHandle.argtypes = (ctypes.c_void_p,)
-    event = api.OpenEventW(2, 0, rf"Local\AtelierKernelShutdown-{proc.pid}")
-    if event:
-        api.SetEvent(event)
-        api.CloseHandle(event)
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
 
 server = kernel = registration = None
 try:
