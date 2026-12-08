@@ -200,8 +200,11 @@ tbody tr:hover{background:#F6F3EB}
 .resource-lifecycle{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);flex:0 0 clamp(164px,46%,202px);overflow:hidden;min-width:0;border-radius:999px;border:1px solid var(--border);background:var(--warm)}
 .resource-phase{display:flex;align-items:center;justify-content:center;padding:1px 2px;font-size:10px;line-height:15px;white-space:nowrap;font-weight:650}
 .resource-phase+.resource-phase{border-left:1px solid var(--paper)}
-.resource-phase:not([aria-current]){opacity:.58}
-.resource-phase[aria-current]{font-weight:800}
+.resource-phase[data-stage="upcoming"]{filter:saturate(0);opacity:.72}
+.resource-phase[data-stage="past"]{opacity:.8}
+.resource-phase[aria-current]:is(.st-creating,.st-busy,.st-idle,.st-releasing){animation:resource-phase-pulse 2s ease-in-out infinite}
+@keyframes resource-phase-pulse{50%{background-color:color-mix(in srgb,currentColor 30%,var(--paper))}}
+@media (prefers-reduced-motion:reduce){.resource-phase[aria-current]{animation:none}}
 .resource-phase.st-released{background:#E9ECE9;color:#414F48}
 .resource-phase.st-unknown{background:#F1EBDF;color:#5B6068}
 .resource-phase.st-failed{background:#F7E3DE;color:#7D2F1E}
@@ -675,8 +678,9 @@ function resourcePhase(resource, runner) {
 function resourceLifecycle(phase) {
   const labels = { ...MATRIX_LABELS, released: "已释放", failed: "失败" };
   const phases = ["creating", phase === "idle" ? "idle" : "busy", "releasing", "released"];
-  const segments = (phases.includes(phase) ? phases : [phase]).map((step) =>
-    \`<span class="resource-phase st-\${step}"\${step === phase ? ' aria-current="step"' : ''}>\${esc(labels[step])}</span>\`);
+  const currentIndex = phases.indexOf(phase);
+  const segments = (currentIndex >= 0 ? phases : [phase]).map((step) =>
+    \`<span class="resource-phase st-\${step}"\${step === phase ? ' aria-current="step"' : phases.indexOf(step) > currentIndex ? ' data-stage="upcoming"' : ' data-stage="past"'}>\${esc(labels[step])}</span>\`);
   return \`<div class="resource-lifecycle" role="group" aria-label="当前状态：\${esc(labels[phase])}">\${segments.join("")}</div>\`;
 }
 

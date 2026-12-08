@@ -544,7 +544,7 @@ test("resource lifecycle uses the matching matrix allocation, and clocks yield t
   };
   let card = render();
   assert.match(card, /st-creating" aria-current="step">创建中/);
-  assert.match(card, /st-busy[^>]*>执行中/);
+  assert.match(card, /st-busy" data-stage="upcoming">执行中/);
   assert.match(card, /已用时<\/dt><dd data-resource-started="\d+">8 秒/);
   assert.match(card, /任务执行<\/dt><dd>—/);
   const clock = {dataset:{resourceStarted:String(now - 8000)},textContent:""};
@@ -564,12 +564,15 @@ test("resource lifecycle uses the matching matrix allocation, and clocks yield t
   job.duration_ms = 4000;
   card = render();
   assert.match(card, /st-releasing" aria-current="step">回收中/);
+  assert.match(card, /st-busy" data-stage="past">执行中/);
+  assert.match(card, /st-released" data-stage="upcoming">已释放/);
   assert.match(card, /任务执行<\/dt><dd>4 秒/);
   assert.equal((card.match(/data-resource-started/g) || []).length, 1);
 
   resource.state = "released";
   card = render();
   assert.match(card, /st-released" aria-current="step">已释放/);
+  assert.doesNotMatch(card, /data-stage="upcoming"/);
   assert.doesNotMatch(card, /data-resource-started/);
   assert.match(card, /云占用<\/dt><dd>待确认/);
   resource.compute_usage = {duration_ms:102644};
