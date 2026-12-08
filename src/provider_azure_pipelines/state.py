@@ -42,8 +42,8 @@ def default_specs() -> dict[str, dict[str, Any]]:
     return {
         "windows-x64": {
             "spec_id": "windows-x64",
-            "display_name": "Azure Hosted Windows x64 (windows-latest)",
-            "vm_image": "windows-latest",
+            "display_name": "Azure Hosted Windows x64 (windows-2025)",
+            "vm_image": "windows-2025",
             "enabled": True,
             "allocatable": False,
             "supply_stage": "blocked",

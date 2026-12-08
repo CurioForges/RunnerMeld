@@ -1,5 +1,7 @@
 //! Controls exactly one child, with its own private launch evidence.
 mod process;
+#[cfg(windows)]
+mod windows_child;
 use std::path::PathBuf;
 
 #[tokio::main(flavor = "current_thread")]
@@ -11,6 +13,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("launch directory must be absolute".into());
     }
     match action.to_str() {
+        #[cfg(windows)]
+        Some("register") if args.next().is_none() => {
+            windows_child::register(dir.as_os_str())?;
+        }
         Some("run") => {
             let executable = args.next().ok_or("missing native executable")?;
             let config = args.next().ok_or("missing native configuration")?;

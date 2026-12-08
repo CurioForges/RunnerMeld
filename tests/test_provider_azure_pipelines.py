@@ -435,6 +435,27 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             facts = await self.provider.fetch_azure_supply(cfg, specs)
             self.assertEqual(facts.stages["linux-x64"], ("blocked", "azure_free_only_unconfirmed"))
 
+    async def test_multi_host_submit_uses_verified_image_not_public_spec_id(self):
+        from provider_azure_pipelines.hosted_resource import AzureHostedResource
+        from provider_azure_pipelines.state import default_specs
+        from provider_azure_pipelines.targets import MULTI_HOST_BRANCH
+
+        cfg = dict(default_config(), organization="curioforge", project="runner", pipeline_id="7",
+                   api_token="test-token", default_branch=MULTI_HOST_BRANCH)
+        windows = dict(default_specs()["windows-x64"], spec_id="custom-windows", vm_image="windows-2025")
+        store = AsyncMock()
+        store.load_specs.return_value = ({"custom-windows": windows}, None)
+        client = AsyncMock()
+        client.run_pipeline.return_value = {"id": 42}
+        runtime = {"operations":{"start":{"id":"op-start"}}}
+        resource = {"resource_id":"azp-"+"a"*32,"spec_id":"custom-windows","runner_runtime":runtime}
+        hosted = AzureHostedResource(client, store, cfg, resource, "b"*40)
+        await hosted.register({"url":"https://gitea.test"}, "fixture-secret", "op-start")
+        sent = client.run_pipeline.call_args.kwargs
+        self.assertEqual(sent["branch"], MULTI_HOST_BRANCH)
+        self.assertEqual(sent["template_parameters"]["rmHost"], "windows-2025")
+        self.assertEqual(resource["azure_run"]["id"], 42)
+
     async def test_quota_read_rejects_non_microsoft_origin(self):
         config = dict(default_config(), api_base="https://example.com", organization="curioforge",
                       project="runner", api_token="test-token")

@@ -18,42 +18,12 @@ from runnermeld_provider_base.store import StorageReadError
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient, read_organization_hosted_license
 from .hosted_resource import AzureHostedResource, ended, matches_build, scope
+from .targets import hosted_target_issue
 from .state import (
     PROVIDER_ID, build_organization_quota,
     build_settings_schema, default_config, default_quota, default_specs,
     is_configured, mask_secret_hint, validate_config_update,
 )
-
-
-# Verified image/platform pairs for each pinned pipeline template. The provider
-# lifecycle is identical for every matching spec, regardless of its display ID.
-# Extending this inventory requires an actual template, isolated bootstrap and
-# matching common host bundle; an Azure catalog image alone is not sufficient.
-HOST_TEMPLATE_TARGETS = {
-    "refs/heads/dot/azure-host-probe": frozenset({("linux", "x64", "ubuntu-24.04")}),
-}
-
-
-def hosted_target_issue(config, spec, revision):
-    if scope(config)[0] != "https://dev.azure.com" or not re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3]):
-        return "azure_pipeline_target_invalid"
-    os_name, architecture, image = spec.get("os"), spec.get("arch"), spec.get("vm_image")
-    if os_name == "macos" and architecture == "arm64" and isinstance(image, str):
-        # Microsoft-hosted Tahoe's default is Intel. The explicitly named
-        # Apple Silicon Tahoe images use a different, pay-as-you-go pool.
-        if image.casefold() in {"macos-latest", "macos-26"}:
-            return "azure_image_arch_mismatch"
-        if image.casefold() in {"macos-26-arm64", "macos-26-arm64-xl"}:
-            return "azure_paid_pool_required"
-    branch = config.get("default_branch", "")
-    if isinstance(branch, str) and not branch.startswith("refs/"):
-        branch = f"refs/heads/{branch}"
-    if not revision or not isinstance(branch, str) or branch not in HOST_TEMPLATE_TARGETS:
-        return "azure_host_template_unavailable"
-    target = os_name, architecture, image
-    if not all(isinstance(field, str) for field in target) or target not in HOST_TEMPLATE_TARGETS[branch]:
-        return "azure_host_bootstrap_unavailable"
-    return None
 
 
 def occupied(row):

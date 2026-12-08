@@ -12,6 +12,8 @@ from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConfl
 
 from .client import AzurePipelinesApiError
 from .control import read, sign
+from .state import default_specs
+from .targets import MULTI_HOST_BRANCH, hosted_target_issue
 
 
 def scope(config):
@@ -35,6 +37,7 @@ def ended(build):
 
 class AzureHostedResource:
     def __init__(self, client, store, config, resource, revision):
+        self.config = config
         self.client = client
         self.store = store
         self.row = resource
@@ -72,6 +75,13 @@ class AzureHostedResource:
             self.row["azure_run"] = {"scope": self.scope, "start": self.operation, "submit": "rejected"}
             await self.store.save_resource(self.row)
             raise IdentityConflict()
+        host_parameters = {}
+        if self.branch == MULTI_HOST_BRANCH:
+            specs, _ = await self.store.load_specs(default_specs)
+            spec = specs.get(self.row["spec_id"], {})
+            if hosted_target_issue(self.config, spec, self.revision) is not None:
+                raise IdentityConflict()
+            host_parameters["rmHost"] = spec["vm_image"]
         encoded_target = base64.b64encode(json.dumps(target).encode()).decode("ascii")
         receipt = {"scope": self.scope, "start": self.operation, "submit": "pending",
                    "branch": self.branch, "revision": self.revision,
@@ -85,7 +95,7 @@ class AzureHostedResource:
                 self.project, self.pipeline, branch=self.branch, revision=self.revision,
                 template_parameters={
                     "rmResourceId": self.row["resource_id"], "rmOperationId": operation_id,
-                    "rmTarget": encoded_target,
+                    "rmTarget": encoded_target, **host_parameters,
                 }, variables={
                     "RM_CONTROL_KEY": {"isSecret": True, "value": self.key().hex()},
                     "RM_REGISTER_TOKEN": {"isSecret": True, "value": token},

@@ -183,18 +183,16 @@ pub(crate) async fn supervise_local_runner(
         return write_marker(dir, "never_started");
     }
     write_marker(dir, "entered")?;
-    let mut command = Command::new(executable);
-    command
-        .args(["daemon", "-c"])
-        .arg(config)
-        .kill_on_drop(false);
+    let args = ["daemon".into(), "-c".into(), config];
+    let mut command = Command::new(&executable);
+    command.args(&args).kill_on_drop(false);
     let signal_capable = native_signal::prepare(&mut command)
         .map_err(|err| {
             eprintln!("runner graceful signal adapter unavailable: {err}");
             err
         })
         .is_ok();
-    let mut child = match command.spawn() {
+    let mut child = match spawn_runner(&executable, &args, &mut command) {
         Ok(child) => child,
         Err(err) => {
             write_marker(dir, "never_started")?;
@@ -202,31 +200,62 @@ pub(crate) async fn supervise_local_runner(
         }
     };
     if signal_capable {
-        // Marker failure must not abandon the live child or claim support.
         let _ = write_marker(dir, "graceful_capable");
     }
     let mut sent_graceful = false;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
     loop {
-        tokio::select! {
-            status = child.wait() => {
-                status?;
-                // Keep this proof across supervisor exit and Cluster restart.
-                return write_marker(dir, "exited");
-            }
-            _ = tick.tick() => {
-                if witness_exists(dir, "stop_requested") {
-                    let _ = child.start_kill();
-                } else if !sent_graceful && witness_exists(dir, "graceful_requested") {
-                    sent_graceful = true;
-                    // try_wait keeps liveness tied to this Child; a stale PID
-                    // from the ledger is never signaled.
-                    if matches!(child.try_wait(), Ok(None)) {
-                        let sent = signal_capable && child.id().is_some_and(|pid| native_signal::send(pid).is_ok());
-                        let _ = write_marker(dir, if sent { "graceful_signaled" } else { "graceful_signal_failed" });
-                    }
-                }
-            }
+        tick.tick().await;
+        if child.exited()? {
+            // Preserve native process exit proof across supervisor restart.
+            return write_marker(dir, "exited");
+        }
+        if witness_exists(dir, "stop_requested") {
+            let _ = child.stop();
+        } else if !sent_graceful && witness_exists(dir, "graceful_requested") {
+            sent_graceful = true;
+            let sent = signal_capable && child.pid().is_some_and(|pid| native_signal::send(pid).is_ok());
+            let _ = write_marker(dir, if sent { "graceful_signaled" } else { "graceful_signal_failed" });
         }
     }
+}
+
+enum RunnerChild {
+    Native(tokio::process::Child),
+    #[cfg(windows)]
+    AlternateUser(crate::windows_child::Child),
+}
+
+impl RunnerChild {
+    fn exited(&mut self) -> std::io::Result<bool> {
+        match self {
+            Self::Native(child) => Ok(child.try_wait()?.is_some()),
+            #[cfg(windows)]
+            Self::AlternateUser(child) => Ok(child.wait(0)?.is_some()),
+        }
+    }
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Native(child) => child.id(),
+            #[cfg(windows)]
+            Self::AlternateUser(child) => Some(child.pid),
+        }
+    }
+    fn stop(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Native(child) => child.start_kill(),
+            #[cfg(windows)]
+            Self::AlternateUser(child) => child.stop(),
+        }
+    }
+}
+
+fn spawn_runner(_executable: &std::ffi::OsStr, _args: &[std::ffi::OsString],
+                command: &mut Command) -> std::io::Result<RunnerChild> {
+    #[cfg(windows)]
+    if std::env::var_os(crate::windows_child::CREDENTIAL_ENV).is_some() {
+        return crate::windows_child::Child::spawn(_executable, _args, true)
+            .map(RunnerChild::AlternateUser);
+    }
+    command.spawn().map(RunnerChild::Native)
 }

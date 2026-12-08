@@ -49,13 +49,16 @@ class HostRuntime:
             encoding="utf-8",
         )
         # Do not preserve native registration output: it may contain credentials.
-        subprocess.run(
-            [str(self.runner), "register", "--no-interactive", "--ephemeral",
-             "--instance", target["url"], "--token", token, "--name", target["name"],
-             "--labels", ",".join(labels), "-c", str(self.cfg)],
-            cwd=self.work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=60, check=True, creationflags=FLAGS,
-        )
+        args = ["register", "--no-interactive", "--ephemeral",
+                "--instance", target["url"], "--token", token, "--name", target["name"],
+                "--labels", ",".join(labels), "-c", str(self.cfg)]
+        options = dict(cwd=self.work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=60, check=True, creationflags=FLAGS)
+        if os.name == "nt" and os.environ.get("RM_WINDOWS_EXEC_CREDENTIAL_FILE"):
+            subprocess.run([str(self.helper), "register", str(self.runner)],
+                           input=json.dumps(args).encode(), **options)
+        else:
+            subprocess.run([str(self.runner), *args], stdin=subprocess.DEVNULL, **options)
 
     def identity(self, target: dict) -> int | None:
         try:

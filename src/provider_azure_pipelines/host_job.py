@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import asyncio
 import base64
 import json
@@ -145,13 +146,41 @@ def private_runtime(root, archive, archive_sha, binary, binary_sha, account):
     return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename("linux"), launcher)
 
 
+def private_windows_runtime(root, archive, archive_sha, binary, binary_sha):
+    if host_bundle.host_target() != ("windows", "x64"):
+        raise ValueError("Azure host bundle requires Windows x64")
+    root = root.resolve(strict=True)
+    credential = root / "private" / "account"
+    work = root / "work"
+    # These boundaries are provisioned by the Azure Windows bootstrap. Never
+    # accept a writable checkout or a missing account as an ordinary Local run.
+    if not credential.is_file() or not work.is_dir() or not root.name.startswith("RunnerMeldHost-"):
+        raise ValueError("Azure Windows workload boundary was not prepared")
+    bundle = root / "bundle"
+    host_bundle.stage_archive(archive, archive_sha, bundle)
+    witness = root / "private" / "witness"
+    witness.mkdir()
+    pinned = root / "native-runner.exe"
+    copyfile(binary, pinned)
+    verified_runner(pinned, binary_sha)
+    home = work / "home"
+    scratch = work / "tmp"
+    for folder in (home, scratch, home / "AppData" / "Roaming", home / "AppData" / "Local"):
+        folder.mkdir(parents=True, exist_ok=True)
+    os.environ.update(RM_WINDOWS_EXEC_CREDENTIAL_FILE=str(credential), HOME=str(home), USERPROFILE=str(home),
+                      APPDATA=str(home / "AppData" / "Roaming"), LOCALAPPDATA=str(home / "AppData" / "Local"),
+                      TEMP=str(scratch), TMP=str(scratch))
+    return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename("windows"), pinned)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--archive-sha256", required=True)
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--runner-sha256", required=True)
-    parser.add_argument("--account", required=True)
+    parser.add_argument("--account")
+    parser.add_argument("--windows-root", type=Path)
     args = parser.parse_args()
     try:
         if os.environ.get("RM_JOB_ATTEMPT") != "1":
@@ -170,15 +199,31 @@ def main():
         # An allowlist, not subtraction of known variable names. In particular
         # the shared host's inherited environment must not contain job secrets.
         node = os.environ.get("RUNNERMELD_AZURE_NODE")
+        if os.name == "nt":
+            if args.windows_root is None or args.account is not None:
+                raise ValueError("expected a prepared Windows boundary")
+            allow = {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMDATA",
+                     "PROGRAMFILES", "COMSPEC", "PATHEXT"}
+            system = {k: v for k, v in os.environ.items() if k.upper() in allow}
+            directory = nullcontext(args.windows_root)
+        else:
+            if not args.account or args.windows_root is not None:
+                raise ValueError("expected a dedicated Unix account")
+            system = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
+            directory = tempfile.TemporaryDirectory(prefix="runnermeld-azure-", dir="/var/tmp")
         os.environ.clear()
-        os.environ.update(PATH="/usr/local/bin:/usr/bin:/bin", LANG="C.UTF-8", HOME="/root")
+        os.environ.update(system)
         if node:
             os.environ["RUNNERMELD_AZURE_NODE"] = node
         os.umask(0o077)
-        with tempfile.TemporaryDirectory(prefix="runnermeld-azure-", dir="/var/tmp") as directory:
-            host = private_runtime(Path(directory), args.archive, args.archive_sha256, args.runner,
-                                   args.runner_sha256, args.account)
-            # Shared tool preparation must leave its binaries readable by the Runner UID.
+        with directory as root:
+            if os.name == "nt":
+                host = private_windows_runtime(Path(root), args.archive, args.archive_sha256,
+                                               args.runner, args.runner_sha256)
+            else:
+                host = private_runtime(Path(root), args.archive, args.archive_sha256, args.runner,
+                                       args.runner_sha256, args.account)
+            # Shared tool preparation must leave its binaries readable by the workload.
             os.umask(0o022)
             asyncio.run(serve(client, HostedRunner(host, target, token), key, scope))
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):

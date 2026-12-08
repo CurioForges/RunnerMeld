@@ -1,0 +1,22 @@
+# Run only in the dedicated Azure/Gitea acceptance repository.
+name: PR8 Azure Windows native lifecycle
+on:
+  workflow_dispatch:
+jobs:
+  native:
+    runs-on: rm-azure-pr8-windows-native
+    timeout-minutes: 3
+    steps:
+      - shell: pwsh
+        name: Verify the Windows workload survives a native stop
+        run: |
+          $ErrorActionPreference='Stop'
+          if (![System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows) -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') { throw 'unexpected host' }
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Runner workload is unexpectedly elevated' }
+          if ($env:RUNNERMELD_ENVIRONMENT -ne 'runnermeld-base-v2') { throw 'missing shared environment' }
+          if ($env:RM_CONTROL_KEY -or $env:RM_REGISTER_TOKEN -or $env:RM_JOB_TOKEN -or $env:RM_WINDOWS_EXEC_CREDENTIAL_FILE) { throw 'controller environment reached workload' }
+          Write-Output 'AZ07_TASK_STARTED'
+          Start-Sleep -Seconds 95
+          Write-Output 'AZ07_TASK_SURVIVED'
+
