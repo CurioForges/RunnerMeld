@@ -57,3 +57,84 @@ class AzurePropertyTest(IsolatedAsyncioTestCase):
         client._request.return_value = {"runnermeld-host-v1-fact": 7}
         with self.assertRaises(AzurePipelinesApiError):
             await client.get_control_property("p", 81, "fact")
+
+
+class AzureHostedJobTest(IsolatedAsyncioTestCase):
+    async def test_no_replay_and_retries_fact_without_repeating_native_operation(self):
+        import asyncio
+
+        from provider_azure_pipelines.host_job import HostedRunner, serve
+
+        scope = dict(run_id=81, resource_id="azp-" + "b" * 32, operation_id="start-1")
+        key = b"x" * 32
+        status = "unverified"
+        host = Mock()
+        host.identity.return_value = 93
+
+        def control(verb):
+            nonlocal status
+            if verb == "graceful":
+                status = "exited"
+            return status
+
+        def spawn(*_):
+            nonlocal status
+            status = "running"
+
+        host.control.side_effect = control
+        host.spawn.side_effect = spawn
+        runner = HostedRunner(host, {"name": "runner"}, "registration-secret")
+        commands = [
+            sign(key, **scope, lane="command", sequence=i, action=verb)
+            for i, verb in enumerate(("register", "prepare", "launch", "graceful"), 1)
+        ]
+        observed = []
+        done = asyncio.Event()
+
+        async def read_command():
+            # An already applied command remains in the latest-value property
+            # until it is acknowledged and the controller advances.
+            return commands[min(len(observed), len(commands) - 1)]
+
+        async def write_fact(wire):
+            sequence = len(observed) + 1
+            action, rid = verify(wire, key, **scope, lane="fact", sequence=sequence)
+            if sequence == 1 and client.write_fact.await_count == 1:
+                raise AzurePipelinesApiError("transient PATCH failure")
+            observed.append((action, rid))
+            if len(observed) == len(commands):
+                done.set()
+
+        client = Mock(read_command=AsyncMock(side_effect=read_command),
+                      write_fact=AsyncMock(side_effect=write_fact))
+        worker = asyncio.create_task(serve(client, runner, key, scope, interval=0))
+        try:
+            await asyncio.wait_for(done.wait(), timeout=3)
+        finally:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+        self.assertEqual(observed, [("registered", 93), ("prepared", None),
+                                    ("running", None), ("exited", None)])
+        host.register.assert_called_once_with({"name": "runner"}, "registration-secret")
+        host.spawn.assert_called_once_with("linux", "x64")
+
+    async def test_job_client_reads_command_and_writes_fact_using_bearer(self):
+        from provider_azure_pipelines.client import AzureJobClient
+
+        guid = "1b370ba5-cc54-4c3a-878c-5f7841f4b2d5"
+        client = AzureJobClient("https://dev.azure.com/example/", guid, 81, "job-token")
+        self.assertEqual(client._auth_header(), "Bearer job-token")
+        client._request = AsyncMock(return_value={"runnermeld-host-v1-command": "sample"})
+        self.assertEqual(await client.read_command(), "sample")
+        await client.write_fact("fact")
+        client._request.assert_awaited_with(
+            "PATCH", f"/{guid}/_apis/build/builds/81/properties",
+            body=[{"op": "add", "path": "/runnermeld-host-v1-fact", "value": "fact"}],
+            content_type="application/json-patch+json",
+        )
+        for collection in ("http://dev.azure.com/example", "https://dev.azure.com.example.net/example"):
+            with self.assertRaises(ValueError):
+                AzureJobClient(collection, guid, 81, "job-token")

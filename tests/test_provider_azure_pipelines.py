@@ -164,6 +164,87 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(call[0] in {"run_pipeline", "cancel_build"}
                              for c in self.clients for call in c.calls))
 
+    async def test_managed_handlers_drive_one_azure_host_and_confirm_release(self):
+        from provider_azure_pipelines.control import read, sign
+
+        await self.configure()
+        revision = "a" * 40
+        adapter = self.provider.managed.adapter
+        adapter.revision = revision
+        client = self.provider._client_factory("https://dev.azure.com", "curioforge", "test-token")
+        self.provider._client_factory = lambda *_: client
+        build_state = {"status": "notStarted", "result": None}
+        fields = {}
+
+        async def queue(project, pipeline, *, branch, revision, template_parameters, variables):
+            fields.update(run_id=202, resource_id=template_parameters["rmResourceId"],
+                          operation_id=template_parameters["rmOperationId"])
+            self.assertEqual(set(template_parameters), {"rmResourceId", "rmOperationId", "rmTarget"})
+            self.assertTrue(all(row["isSecret"] is True for row in variables.values()))
+            self.assertEqual(variables["RM_REGISTER_TOKEN"]["value"], "fixture-registration")
+            self.assertEqual(branch, "refs/heads/main")
+            self.assertEqual(revision, "a" * 40)
+            fields["key"] = bytes.fromhex(variables["RM_CONTROL_KEY"]["value"])
+            return {"id": 202}
+
+        async def write(project, run, wire):
+            self.assertEqual((project, run), ("runner", 202))
+            bound = {k: fields[k] for k in ("run_id", "resource_id", "operation_id")}
+            key = fields["key"]
+            sequence, action, _ = read(wire, key, **bound, lane="command")
+            fields["command"] = wire
+            state, identity = {"register": ("registered", 17), "prepare": ("prepared", None),
+                               "launch": ("running", None), "graceful": ("exited", None)}[action]
+            fields["fact"] = sign(key, **bound, lane="fact", sequence=sequence,
+                                  action=state, registration_id=identity)
+
+        client.run_pipeline = AsyncMock(side_effect=queue)
+        client.put_host_command = AsyncMock(side_effect=write)
+        client.get_control_property = AsyncMock(side_effect=lambda _p, _r, lane: fields.get(lane))
+        client.get_build = AsyncMock(side_effect=lambda _p, _r: {
+            "id": 202, "definition": {"id": 7}, "sourceBranch": "refs/heads/main",
+            "sourceVersion": revision, **build_state,
+        })
+        adapter.lookup_runner = AsyncMock(return_value={"busy": False, "status": "offline"})
+        adapter.delete_runner = AsyncMock()
+
+        def fixture_projection(config, specs, resources):
+            specs["linux-x64"]["capabilities"]["runner_lifecycle_version"] = 1
+            return SupplyFacts({"status": "authoritative", "dimensions": [], "observed_at": "fixture"},
+                               stages={"linux-x64": ("healthy", None)}).project(
+                config, specs, resources, "provider_azure_pipelines")
+        request = {"client_ref": "lab", "spec_id": "linux-x64", "runner_contract": 1}
+        with patch.object(self.provider, "project", side_effect=fixture_projection):
+            reservation = await self.provider.create_resource({**request, "operation_id": "reserve"})
+            client.run_pipeline.assert_not_called()
+            request.update(resource_id=reservation["resource_id"])
+            start = {**request, "operation_id": "start-1",
+                     "runner": {"url": "https://git.example.test", "labels": ["linux-x64"],
+                                "name": "fixture", "mode": "ephemeral"},
+                     "registration_token": "fixture-registration", "admin_api_token": "fixture-admin"}
+            await self.provider.start_resource(start)
+            # Reconcile advances the original start, not a new Azure Run.
+            build_state["status"] = "inProgress"
+            await self.provider.reconcile({})
+            await self.provider.reconcile({})
+            ready = await self.provider.start_resource(start)
+            self.assertEqual(ready["runner_runtime"]["phase"], "running")
+            await self.provider.stop_resource({**request, "operation_id": "stop-1", "mode": "graceful"})
+            release = {**request, "operation_id": "release-1", "admin_api_token": "fixture-admin"}
+            first = await self.provider.release_resource(release)
+            self.assertEqual(first["runner_runtime"]["phase"], "exited")
+            self.assertNotEqual(first["state"], "released")
+            adapter.delete_runner.assert_not_called()
+            build_state.update(status="completed", result="canceled")
+            final = await self.provider.release_resource(release)
+            self.assertEqual(final["state"], "released")
+            self.assertEqual(final["runner_runtime"]["cleanup"], "complete")
+        client.run_pipeline.assert_awaited_once()
+        adapter.delete_runner.assert_awaited_once()
+        self.assertNotIn("fixture-registration", repr(self.sdk.store))
+        self.assertNotIn("fixture-admin", repr(self.sdk.store))
+        self.assertIn(("cancel_build", "runner", 202), client.calls)
+
     async def test_common_refresh_replaces_old_quota_and_recovers_read_errors(self):
         await self.configure()
         self.sdk.store["current"]["data"]["status"] = "authoritative"

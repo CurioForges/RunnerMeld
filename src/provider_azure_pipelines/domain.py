@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -16,17 +18,12 @@ from runnermeld_provider_base.runner import gitea_runner as instance_runner
 from runnermeld_provider_base.store import StorageReadError
 
 from .client import AzurePipelinesApiError, AzurePipelinesClient
+from .hosted_resource import AzureHostedResource, ended, matches_build, scope
 from .state import (
     PROVIDER_ID, build_quota_from_builds,
     build_settings_schema, default_config, default_quota, default_specs,
     is_configured, mask_secret_hint, validate_config_update,
 )
-
-
-def scope(config):
-    return [str(config.get(k) or "").strip().rstrip("/") for k in (
-        "api_base", "organization", "project", "pipeline_id",
-    )]
 
 
 def occupied(row):
@@ -76,34 +73,34 @@ def reservation_identity(_spec):
     return ReservationIdentity(rid, rid, "creating")
 
 
-def matches_build(build, run_id, pipeline_id):
-    definition = build.get("definition")
-    return (run_id.isdecimal() and pipeline_id.isdecimal()
-            and str(build.get("id")) == run_id and isinstance(definition, dict)
-            and str(definition.get("id")) == pipeline_id)
-
-
-def ended(build):
-    return str(build.get("status") or "").lower() == "completed" and str(
-        build.get("result") or ""
-    ).lower() in {"succeeded", "partiallysucceeded", "failed", "canceled", "cancelled"}
-
-
 class AzureRuntimeAdapter:
-    """Do not claim native control from the legacy Run/Build API."""
+    def __init__(self, client, revision=None):
+        self.client = client
+        self.revision = revision
+        self.store = None
 
-    def open_resource(self, _config, _resource):
-        raise AdapterUnavailable()
+    def open_resource(self, config, resource):
+        current = resource.get("azure_run")
+        if (not self.revision and not current) or not is_configured(config):
+            raise AdapterUnavailable()
+        if (resource.get("spec_id") != "linux-x64" or scope(config)[0] != "https://dev.azure.com"
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", scope(config)[3])):
+            raise AdapterUnavailable()
+        return AzureHostedResource(self.client(config), self.store, config, resource, self.revision)
 
-    async def release_compute(self, _config, resource, _operation_id):
-        runtime = resource["runner_runtime"]
-        # Only a shared, local reservation can reach this path. Existing
-        # Azure builds are released by their original scoped Build API below.
-        return (runtime["phase"] == "never_started"
-                and "start" not in runtime["operations"]
-                and resource.get("provider_instance_ref") == resource["resource_id"]
-                and "azure_run" not in resource
-                and not resource.get("azure_build_scope"))
+    async def release_compute(self, config, resource, _operation_id):
+        if resource.get("azure_build_scope"):
+            return False
+        if resource.get("azure_run") is None:
+            # Submission always saves its intent before contacting Azure.
+            if resource["runner_runtime"]["phase"] != "never_started":
+                return False
+            resource["runner_runtime"]["cleanup"] = "none"
+            return True
+        try:
+            return await self.open_resource(config, resource).release()
+        except IdentityConflict:
+            raise AdapterUnavailable() from None
 
     async def lookup_runner(self, target, admin, identity):
         return await self._instance_call(target, admin, identity, "GET")
@@ -126,14 +123,17 @@ class AzureRuntimeAdapter:
 class AzurePipelinesComputeProvider(ProviderDomain):
     def __init__(self, sdk_domain, client_factory=AzurePipelinesClient):
         self._client_factory = client_factory
+        revision = os.environ.get("RUNNERMELD_AZURE_HOST_COMMIT", "")
+        adapter = AzureRuntimeAdapter(self._client, revision if re.fullmatch(r"[0-9a-f]{40}", revision) else None)
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
             apply_spec_updates=apply_spec_updates, format_config=format_config,
-            runtime_adapter=AzureRuntimeAdapter(),
+            runtime_adapter=adapter,
             allocate_identity=reservation_identity,
             fetch_supply=self.fetch_azure_supply,
         )
+        adapter.store = self.store
 
     def _client(self, config):
         return self._client_factory(config["api_base"], config["organization"], config["api_token"])

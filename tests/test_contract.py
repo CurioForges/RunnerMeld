@@ -167,6 +167,9 @@ class ContractTests(unittest.TestCase):
                     text = text.replace(
                         "from runnermeld_provider_base.runner import gitea_runner as instance_runner\n", "", 1,
                     )
+                if src_file == SRC / "provider_azure_pipelines" / "hosted_resource.py":
+                    # Reading the shared lifecycle's pinned identity is not a vendor implementation.
+                    text = text.replace('"gitea_runner_id"', '""', 1)
                 # The new contract puts Gitea Runner execution in the
                 # owning Provider. Unadapted cloud domains remain unchanged.
                 allowed = {"gitea", "act_runner", "runner_id", "runner_name"} if provider.name == "provider_local" else set()

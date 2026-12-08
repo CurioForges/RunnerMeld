@@ -12,7 +12,7 @@ import hmac
 import json
 import re
 
-COMMANDS = frozenset({"inspect", "prepare", "launch", "fence", "graceful", "force"})
+COMMANDS = frozenset({"register", "inspect", "prepare", "launch", "fence", "graceful", "force"})
 FACTS = frozenset({"ready", "prepared", "registered", "running", "stopping", "exited", "never_started", "unknown"})
 
 
@@ -51,7 +51,7 @@ def sign(key, *, run_id, resource_id, operation_id, lane, sequence, action, regi
     return wire
 
 
-def verify(wire, key, *, run_id, resource_id, operation_id, lane, sequence):
+def read(wire, key, *, run_id, resource_id, operation_id, lane):
     if type(wire) is not str or not 65 < len(wire) <= 1024:
         raise ValueError("invalid hosted control message")
     mac, separator, body = wire.partition(":")
@@ -67,7 +67,16 @@ def verify(wire, key, *, run_id, resource_id, operation_id, lane, sequence):
     if type(action) is not str or type(version) is not int or version != 1:
         raise ValueError("invalid hosted control message")
     _validate(key, actual_run, actual_resource, actual_op, actual_lane, actual_sequence, action, registration_id)
-    if (actual_run, actual_resource, actual_op, actual_lane, actual_sequence) != (
-            run_id, resource_id, operation_id, lane, sequence):
+    if (actual_run, actual_resource, actual_op, actual_lane) != (
+            run_id, resource_id, operation_id, lane):
         raise ValueError("hosted control message belongs to another operation")
+    return actual_sequence, action, registration_id
+
+
+def verify(wire, key, *, run_id, resource_id, operation_id, lane, sequence):
+    actual, action, registration_id = read(
+        wire, key, run_id=run_id, resource_id=resource_id, operation_id=operation_id, lane=lane,
+    )
+    if actual != sequence:
+        raise ValueError("hosted control sequence mismatch")
     return action, registration_id
