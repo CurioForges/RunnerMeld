@@ -85,6 +85,9 @@ class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
                     rows = {"unconfirmed": resource}
                     meta, _ = module.local_supply_facts(cfg, specs, rows).project(
                         cfg, specs, rows, module.PROVIDER_ID)
+                elif module is azure:
+                    provider = AzurePipelinesComputeProvider(FaultyFakeSdk())
+                    meta, _ = provider.project(cfg, specs, {"unconfirmed": resource})
                 else:
                     meta = module.recompute_spec_admission(cfg, module.default_quota(), specs, {"unconfirmed": resource})
                 self.assertEqual(specs[sid]["active_count"], 1)

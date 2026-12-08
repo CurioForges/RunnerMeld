@@ -1,9 +1,4 @@
-"""Pure compute state model, monthly hosted minutes evaluation, and settings schema for provider_azure_pipelines.
-
-Exposes Microsoft-hosted Windows x64, macOS ARM64, and Linux x64 specs sharing the
-monthly free-tier `azure_hosted_minutes` pool (1,800 free minutes/month, 1 parallel
-job, zero credit card required), with zero upper-layer consumer coupling.
-"""
+"""Azure configuration, specification defaults and project usage observations."""
 
 from __future__ import annotations
 
@@ -13,16 +8,6 @@ from typing import Any
 
 
 PROVIDER_ID = "provider_azure_pipelines"
-
-ACTIVE_RESOURCE_STATES = frozenset({"creating", "starting", "ready", "stopping", "releasing", "uncertain"})
-TERMINAL_RESOURCE_STATES = frozenset({"released", "failed"})
-
-STAGE_SEVERITY = {
-    "healthy": 0,
-    "soft_limit": 1,
-    "blocked": 2,
-    "hard_limit": 3,
-}
 
 FREE_HOSTED_MINUTES_PER_MONTH = 1800.0
 PROJECT_BUILD_SAMPLE = "azure_project_build_sample"
@@ -213,7 +198,7 @@ def build_settings_schema() -> dict[str, Any]:
             {
                 "section_id": "connection",
                 "title": "Azure DevOps 接入配置",
-                "description": "填写组织名、项目名与 PAT（需 Build Read & execute 权限）；Pipeline ID 留空将自动识别。",
+                "description": "填写组织名、项目名与 PAT（需 Build Read & execute 权限）；请明确填写目标 Pipeline ID。",
                 "fields": [
                     {
                         "key": "enabled",
@@ -249,8 +234,8 @@ def build_settings_schema() -> dict[str, Any]:
                         "key": "pipeline_id",
                         "widget": "text",
                         "label": "Pipeline ID（可选）",
-                        "description": "留空时自动从 /_apis/pipelines 识别首个流水线 ID。",
-                        "placeholder": "留空自动识别",
+                        "description": "使用 Azure DevOps 中核实的目标流水线数字 ID，不自动选择第一条。",
+                        "placeholder": "例如 7",
                         "max_length": 64,
                         "required": False,
                     },
@@ -421,191 +406,3 @@ def validate_config_update(
         spec_updates = parsed_specs
 
     return next_cfg, spec_updates
-
-
-def evaluate_dimension_stage(dim: dict[str, Any]) -> tuple[str, str | None]:
-    remaining = float(dim.get("remaining", 0))
-    hard = float(dim.get("hard_limit_remaining", 0))
-    soft = float(dim.get("soft_limit_remaining", 0))
-    name = str(dim.get("name") or "quota")
-
-    if remaining <= hard:
-        return "hard_limit", f"{name} 触及硬止损红线 (剩余 {remaining:g})"
-    if remaining <= soft:
-        return "soft_limit", f"{name} 进入软限预警区间 (剩余 {remaining:g})"
-    return "healthy", None
-
-
-def compute_shared_pools(
-    cfg: dict[str, Any],
-    specs: dict[str, dict[str, Any]],
-    resources: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    spec_ids = sorted(specs.keys())
-    if not spec_ids:
-        return []
-    reserved = 0
-    active = 0
-    for res in resources.values():
-        if res.get("spec_id") not in specs:
-            continue
-        st = res.get("state")
-        if st in ("creating", "starting"):
-            reserved += 1
-        elif st in ("ready", "stopping", "releasing", "uncertain"):
-            active += 1
-    limit = max(1, int(cfg.get("shared_concurrency_limit", 1)))
-    return [
-        {
-            "pool_id": "azure-hosted-free",
-            "name": "Microsoft-hosted 共享并发",
-            "limit": limit,
-            "active": active,
-            "reserved": reserved,
-            "spec_ids": spec_ids,
-        }
-    ]
-
-
-def _parse_iso_dt(ts: Any) -> datetime | None:
-    if not isinstance(ts, str) or not ts.strip():
-        return None
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def compute_active_minutes(
-    resources: dict[str, dict[str, Any]],
-    now_dt: datetime | None = None,
-) -> float:
-    """Compute real-time Azure Pipelines hosted minutes of currently active builds."""
-    dt_now = now_dt or datetime.now(timezone.utc)
-    total = 0.0
-    for res in resources.values():
-        if str(res.get("state") or "").lower() not in ACTIVE_RESOURCE_STATES:
-            continue
-        created = _parse_iso_dt(res.get("created_at"))
-        if not created:
-            continue
-        secs = min(7200.0, max(0.0, (dt_now - created).total_seconds()))
-        if secs > 0.0:
-            total += secs / 60.0
-    return round(total, 2)
-
-
-def recompute_spec_admission(
-    cfg: dict[str, Any],
-    quota: dict[str, Any],
-    specs: dict[str, dict[str, Any]],
-    resources: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    now = utc_now()
-    # Old records labelled "authoritative" were built from project samples.
-    # No verified organization quota source exists in this Azure adapter yet.
-    # Only estimates written by this version for the current cycle survive.
-    dimensions = quota.get("dimensions")
-    if (
-        quota.get("status") != "estimated"
-        or quota.get("usage_source") != PROJECT_BUILD_SAMPLE
-        or not isinstance(dimensions, list)
-        or len(dimensions) != 1
-        or not isinstance(dimensions[0], dict)
-        or dimensions[0].get("name") != "azure_hosted_minutes"
-        or dimensions[0].get("reset_at") != next_month_reset_iso()
-    ):
-        quota.clear()
-        quota.update(default_quota())
-    quota["organization_quota_status"] = "unknown"
-
-    active_by_spec: dict[str, int] = {sid: 0 for sid in specs}
-    for res in resources.values():
-        if res.get("state") in ACTIVE_RESOURCE_STATES:
-            sid = res.get("spec_id")
-            if sid in active_by_spec:
-                active_by_spec[sid] += 1
-
-    shared_pools = compute_shared_pools(cfg, specs, resources)
-    pool_id = shared_pools[0]["pool_id"] if shared_pools else None
-
-    configured = is_configured(cfg)
-    quota_status = str(quota.get("status") or "unknown")
-    dimensions = quota.get("dimensions") if isinstance(quota.get("dimensions"), list) else []
-
-    active_mins = compute_active_minutes(resources)
-    for dim in dimensions:
-        if dim.get("name") == "azure_hosted_minutes":
-            api_used = float(dim.get("api_used", dim.get("used", 0.0)))
-            dim["api_used"] = round(api_used, 2)
-            dim["active_local_used"] = active_mins
-            eff_used = round(api_used + active_mins, 2)
-            limit_val = float(dim.get("limit", 0.0))
-            dim["used"] = eff_used
-            dim["remaining"] = round(max(0.0, limit_val - eff_used), 2)
-
-    any_allocatable = False
-    for sid, spec in specs.items():
-        spec["active_count"] = active_by_spec.get(sid, 0)
-        spec["pool_id"] = pool_id
-        spec["updated_at"] = now
-
-        if not cfg.get("enabled", True):
-            spec["supply_stage"] = "blocked"
-            spec["allocatable"] = False
-            spec["allocatable_reason"] = "provider_disabled"
-            continue
-        if not configured:
-            spec["supply_stage"] = "blocked"
-            spec["allocatable"] = False
-            spec["allocatable_reason"] = "unconfigured"
-            continue
-        if not spec.get("enabled", True):
-            spec["supply_stage"] = "blocked"
-            spec["allocatable"] = False
-            spec["allocatable_reason"] = "spec_disabled"
-            continue
-        if quota_status == "unknown" or (
-            quota_status == "estimated" and cfg.get("quota_policy") == "strict_free"
-        ):
-            spec["supply_stage"] = "blocked"
-            spec["allocatable"] = False
-            spec["allocatable_reason"] = "quota_unavailable"
-            continue
-
-        worst_stage = "healthy"
-        worst_reason: str | None = None
-        for dim in dimensions:
-            stage, reason = evaluate_dimension_stage(dim)
-            if STAGE_SEVERITY[stage] > STAGE_SEVERITY[worst_stage]:
-                worst_stage = stage
-                worst_reason = reason
-
-        spec["supply_stage"] = worst_stage
-        spec["allocatable"] = worst_stage == "healthy"
-        spec["allocatable_reason"] = worst_reason
-        if spec["allocatable"]:
-            any_allocatable = True
-
-    if not cfg.get("enabled", True):
-        provider_status = "disabled"
-        status_reason = "厂商供给开关已关闭"
-    elif not configured:
-        provider_status = "degraded"
-        status_reason = "请先在设置中配置 Azure DevOps 组织名、项目名与 PAT"
-    elif any_allocatable:
-        provider_status = "ready"
-        status_reason = None
-    else:
-        provider_status = "degraded"
-        status_reason = "所有规格当前均不可分配（请检查托管分钟余量或开关）"
-
-    return {
-        "provider_id": PROVIDER_ID,
-        "display_name": cfg["display_name"],
-        "enabled": bool(cfg["enabled"]),
-        "status": provider_status,
-        "status_reason": status_reason,
-        "shared_pools": shared_pools,
-        "updated_at": now,
-    }

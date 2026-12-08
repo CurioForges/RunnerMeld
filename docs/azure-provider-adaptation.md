@@ -104,3 +104,10 @@ PYTHONPATH=src python3 tests/probe_azure_linux_host.py \
 ```
 
 探针调用既有公共制品校验和 Linux 原生 supervisor，验证未启动的进程可被阻止；对自己启动的合成子进程，验证收到优雅停止后仍能做完短任务，并最终读到退出证据。探针不联网、不注册 Gitea Runner、不接管任何已有进程。Azure run/job ID（如有）仅用于报告关联，不是鉴权或证据来源。**本地通过只验证宿主侧机制**：仍需在 Azure 真机实测远端控制、真实 Runner 退出与计算槽归还；不能据此勾选 P0/P3 或打开云端可分配能力。
+
+
+### P2 第一批：公共域装配和旧资源收尾
+
+Azure 域现在直接装配公共 ProviderDomain / register_handlers。配置写入、权威发布、公共准入、逻辑预留、操作去重及受管生命周期入口只走基础包；不再允许旧 create 直接排队 Azure 或通过普通模板参数传 Runner 注册令牌。配置显式指定流水线，不自动认领项目内第一条。保留既有非受管资源的专用收尾，不新建这类资源：只有匹配项目作用域、Build ID、Pipeline ID 且 Azure 已提供终态时才关闭；取消受理不能关账，重复请求不重发取消。未知的旧记录继续占用并可核查。
+
+[Azure Run Pipeline API](https://learn.microsoft.com/en-us/rest/api/azure/devops/pipelines/runs/run-pipeline?view=azure-devops-rest-7.1) 将普通模板参数和可标记为秘密的运行变量分开。[微软托管作业](https://learn.microsoft.com/en-us/azure/devops/pipelines/process/runs?view=azure-devops) 的 VM 随 job 结束而销毁，但 [Build Timeline](https://learn.microsoft.com/en-us/rest/api/azure/devops/build/timeline/get?view=azure-devops-rest-7.1) 只提供 Azure 作业记录，不证明原生 Runner 收到了优雅停止。Azure RuntimeAdapter 目前不接受宿主控制操作，发布不携带受管能力或未经核实的组织池；即使显式允许估算也不会误开放。下一批才接入可验证的异步提交关联、宿主命令和退出证据，不把旧模板当秘密通路，不以 Build cancel 冒充普通 stop。

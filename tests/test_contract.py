@@ -59,10 +59,12 @@ def find_domain_entrypoint(domain_dir: Path) -> Path:
 
 
 def registered_handlers(path: Path) -> set[str]:
-    if path == SRC / "provider_local/domain.py":
-        # Inspect the real SDK registration now that Local imports the library.
+    if path in (SRC / "provider_local/domain.py", SRC / "provider_azure_pipelines/domain.py"):
+        # Migrated entries register the same handlers through the public library.
+        from importlib import import_module
+
         with patch.object(sys, "path", [str(SRC), *sys.path]):
-            from provider_local.domain import domain
+            domain = import_module(f"{path.parent.name}.domain").domain
 
         return set(domain._handlers)
     text = path.read_text(encoding="utf-8")
