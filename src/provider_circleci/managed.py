@@ -237,12 +237,13 @@ class CircleCiResource:
         body = await self.get(self.client.get_host_log, host["id"], STEP)
         facts = {}
         for line in body.splitlines():
-            # CircleCI can prefix an otherwise exact frame with a terminal color reset.
-            line = COLOR.sub("", line)
-            if not line.startswith(FACT_PREFIX):
+            # Native stdout can coalesce terminal markers and the signed frame.
+            # Accept only the exact authenticated suffix from the bound job step.
+            _, marker, wire = COLOR.sub("", line).partition(FACT_PREFIX)
+            if not marker:
                 continue
             try:
-                seq, phase, rid = read(line.removeprefix(FACT_PREFIX), key, **identity.scope(), lane="fact")
+                seq, phase, rid = read(wire, key, **identity.scope(), lane="fact")
             except ValueError:
                 continue
             if (seq, phase) not in {(1, "registered"), (2, "running"), (3, "exited")}:

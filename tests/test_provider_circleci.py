@@ -186,7 +186,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertEqual(resource.runtime["cleanup"], "complete")
         resource.adapter.lookup_runner.assert_awaited_once_with(TARGET, "admin-test", 91)
 
-    async def test_log_terminal_colors_do_not_hide_exact_registration(self):
+    async def test_log_terminal_controls_do_not_hide_exact_registration(self):
         from provider_circleci.native_host import FACT_PREFIX
         from provider_circleci.session import derive_key
         from runnermeld_provider_base.host_control import sign
@@ -196,6 +196,6 @@ class ProviderTests(IsolatedAsyncioTestCase):
         identity = resource.binding(receipt, WF)
         key = derive_key(CONFIG["api_token"], identity, b"control")
         wire = sign(key, **identity.scope(), lane="fact", sequence=1, action="registered", registration_id=432)
-        client.get_host_log.return_value = "\x1b[0m" + FACT_PREFIX + wire
+        client.get_host_log.return_value = "^@^@\x1b[0m" + FACT_PREFIX + wire
         await resource.observe_facts(receipt, {"id": WF}, {"id": PROJECT})
         self.assertEqual(resource.runtime["gitea_runner_id"], 432)
