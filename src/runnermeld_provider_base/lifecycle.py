@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 from .runner import parameters
 from .store import fingerprint_payload
 
+IDENTITY_ABSENT = object()  # Optional recovery hook proved authoritative absence.
 VERSION = 1
 TERMINAL = frozenset({"exited", "never_started"})
 PRE_LAUNCH = frozenset({"reserved", "registering", "registration_unknown"})
@@ -334,6 +335,15 @@ class ManagedRunner:
             resource = self.adapter.open_resource(cfg, res)
             rid = runtime.get("gitea_runner_id", runtime.get("verified_registration_id"))
             exact = await resource.identity(target)
+            recover_identity = getattr(self.adapter, "recover_identity", None)
+            if rid is None and exact is None and recover_identity is not None:
+                exact = await recover_identity(cfg, res, target, admin)
+                if exact is IDENTITY_ABSENT:
+                    await resource.finish_identity_cleanup()
+                    runtime["cleanup"] = "complete"
+                    runtime.pop("diagnostic", None)
+                    await self.store.save_resource(res)
+                    return result(res)
             if any(value is not None and (type(value) is not int or value <= 0)
                    for value in (rid, exact)):
                 raise IdentityConflict()

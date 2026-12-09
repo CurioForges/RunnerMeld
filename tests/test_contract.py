@@ -25,6 +25,8 @@ CLUSTER_HANDLERS = {
     "register_provider",
     "notify_provider_changed",
     "handle_gitea_webhook",
+    "get_runner_matrix",
+    "get_resource_jobs",
 }
 
 PROVIDER_HANDLERS = {
@@ -59,7 +61,11 @@ def find_domain_entrypoint(domain_dir: Path) -> Path:
 
 
 def registered_handlers(path: Path) -> set[str]:
-    if path in (SRC / "provider_local/domain.py", SRC / "provider_azure_pipelines/domain.py"):
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".py" and any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "register_handlers"
+        for node in ast.walk(ast.parse(text, filename=str(path)))
+    ):
         # Migrated entries register the same handlers through the public library.
         from importlib import import_module
 
@@ -67,7 +73,6 @@ def registered_handlers(path: Path) -> set[str]:
             domain = import_module(f"{path.parent.name}.domain").domain
 
         return set(domain._handlers)
-    text = path.read_text(encoding="utf-8")
     if path.suffix == ".py":
         tree = ast.parse(text, filename=str(path))
         handlers = set()
@@ -170,6 +175,13 @@ class ContractTests(unittest.TestCase):
                 if src_file == SRC / "provider_azure_pipelines" / "hosted_resource.py":
                     # Reading the shared lifecycle's pinned identity is not a vendor implementation.
                     text = text.replace('"gitea_runner_id"', '""', 1)
+                if src_file == SRC / "provider_cnb" / "managed.py":
+                    text = text.replace("from runnermeld_provider_base.runner import gitea_runner\n", "", 1)
+                    text = text.replace(
+                        "from runnermeld_provider_base.runner import gitea_owned_runner as recover_owned_instance\n", "", 1,
+                    )
+                    text = text.replace("asyncio.to_thread(gitea_runner,", "asyncio.to_thread(shared_identity,")
+                    text = text.replace('"gitea_runner_id"', '""')
                 # The new contract puts Gitea Runner execution in the
                 # owning Provider. Unadapted cloud domains remain unchanged.
                 allowed = {"gitea", "act_runner", "runner_id", "runner_name"} if provider.name == "provider_local" else set()

@@ -2,10 +2,10 @@ name: Provider HTTP
 on:
   pull_request:
     branches: [master]
-    paths: ['src/provider_*/client.py', 'tests/test_provider_http.py', 'pyproject.toml', '.gitea/workflows/provider-http.yml']
+    paths: ['src/provider_*/client.py', 'tests/test_provider_http.py', 'tests/test_provider_cnb_sdk.py', 'pyproject.toml', '.gitea/workflows/provider-http.yml']
   push:
     branches: [master]
-    paths: ['src/provider_*/client.py', 'tests/test_provider_http.py', 'pyproject.toml', '.gitea/workflows/provider-http.yml']
+    paths: ['src/provider_*/client.py', 'tests/test_provider_http.py', 'tests/test_provider_cnb_sdk.py', 'pyproject.toml', '.gitea/workflows/provider-http.yml']
 
 permissions:
   contents: read
@@ -26,6 +26,12 @@ jobs:
             curl --config - --fail --silent --show-error --max-time 20 --output "$wheel" "https://git.curioforge.top/api/packages/Atelier/pypi/files/atelier-provider-http/0.1.0/$wheel"
           printf '%s  %s\n' d25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf "$wheel" | sha256sum -c -
           printf 'PROVIDER_HTTP_WHEEL=%s\n' "$wheel" >> "$GITHUB_ENV"
-      - name: Exercise network faults through all providers
+      - name: Exercise CircleCI HTTP faults
         # The dependency is a pure-Python wheel and can be imported directly.
         run: PYTHONPATH="$PROVIDER_HTTP_WHEEL" python3 -m unittest discover -s tests -p test_provider_http.py -v
+      - name: Exercise official CNB SDK
+        run: |
+          set -eu
+          python3 -m venv "$RUNNER_TEMP/cnb-sdk"
+          "$RUNNER_TEMP/cnb-sdk/bin/python" -m pip install 'python-cnb==1.29.15'
+          "$RUNNER_TEMP/cnb-sdk/bin/python" -m unittest discover -s tests -p test_provider_cnb_sdk.py -v

@@ -216,6 +216,15 @@ pub struct GiteaActionJob {
     pub status: String,
     pub runner_name: Option<String>,
     pub runner_id: Option<u64>,
+    pub display: Option<GiteaJobDisplay>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GiteaJobDisplay {
+    pub html_url: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub conclusion: Option<String>,
 }
 
 impl GiteaActionJob {
@@ -379,6 +388,12 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             labels,
             status,
             runner_name,
+            display: Some(GiteaJobDisplay {
+                html_url: item.get("html_url").and_then(serde_json::Value::as_str).map(str::to_owned),
+                started_at: item.get("started_at").and_then(serde_json::Value::as_str).map(str::to_owned),
+                completed_at: item.get("completed_at").and_then(serde_json::Value::as_str).map(str::to_owned),
+                conclusion: item.get("conclusion").and_then(serde_json::Value::as_str).map(str::to_owned),
+            }),
             runner_id: item.get("runner_id").and_then(serde_json::Value::as_u64).filter(|id| *id > 0),
         });
     }

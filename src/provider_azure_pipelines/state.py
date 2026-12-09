@@ -116,7 +116,13 @@ def is_configured(cfg: dict[str, Any]) -> bool:
     )
 
 
-def build_organization_quota(document, cfg, specs) -> dict[str, Any]:
+def hosted_reset_date(now: datetime) -> str:
+    # Microsoft documents the calendar day, not a reset timestamp:
+    # https://azure.microsoft.com/en-us/pricing/details/devops/azure-devops-services/#faq
+    return now.date().replace(year=now.year + (now.month == 12), month=now.month % 12 + 1, day=1).isoformat()
+
+
+def build_organization_quota(document, cfg, specs, *, now=None) -> dict[str, Any]:
     fields = (
         "hostedAgentMinutesFreeCount", "hostedAgentMinutesUsedCount",
         "freeHostedLicenseCount", "purchasedHostedLicenseCount",
@@ -127,6 +133,7 @@ def build_organization_quota(document, cfg, specs) -> dict[str, Any]:
             or any(type(document.get(key)) is not int or document[key] < 0 for key in fields)):
         raise ValueError("incomplete Azure hosted license details")
     limit, used, free_slots, paid_slots = (document[key] for key in fields)
+    now = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
     return {
         "status": "authoritative",
         "organization_quota_status": "authoritative",
@@ -140,9 +147,10 @@ def build_organization_quota(document, cfg, specs) -> dict[str, Any]:
             "remaining": max(0, limit - used),
             "soft_limit_remaining": int(cfg.get("minutes_soft_remaining", 120)),
             "hard_limit_remaining": int(cfg.get("minutes_hard_remaining", 30)),
-            "reset_at": None,
+            "label": "每月免费托管额度",
+            "reset_date": hosted_reset_date(now),
         }],
-        "observed_at": utc_now(),
+        "observed_at": now.isoformat().replace("+00:00", "Z"),
     }
 
 

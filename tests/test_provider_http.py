@@ -10,18 +10,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from provider_circleci.client import CircleCiApiError, CircleCiClient
-from provider_cnb.client import CnbApiError, CnbClient
 
 
 class ProviderHttpTests(unittest.IsolatedAsyncioTestCase):
-    async def test_vendor_reads_retry_and_writes_are_not_replayed(self):
+    async def test_circleci_reads_retry_and_writes_are_not_replayed(self):
         circleci = CircleCiClient("https://circleci.example.invalid", "fixture-token")
-        cnb = CnbClient("https://cnb.example.invalid", "fixture-token")
         cases = [
             (CircleCiApiError, circleci.list_collaborations,
              lambda: circleci.trigger_pipeline("gh/org/runner"), b"[]"),
-            (CnbApiError, lambda: cnb.get_charge_quota("org"),
-             lambda: cnb.start_workspace("org/runner"), b'{"quota":[]}'),
         ]
         for error_type, read, write, payload in cases:
             with self.subTest(provider=error_type.__name__):

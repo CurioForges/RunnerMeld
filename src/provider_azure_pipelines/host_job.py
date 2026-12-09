@@ -9,180 +9,42 @@ import base64
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
-import sys
 import tempfile
 from time import monotonic
 from shutil import copyfile
 
 from runnermeld_provider_base import host_bundle
-from runnermeld_provider_base.host_runtime import HostRuntime, native_fact, verified_runner
+from runnermeld_provider_base.host_runtime import HostRuntime, verified_runner
 from runnermeld_provider_base.runner import parameters
 
 from .client import AzureJobClient, AzurePipelinesApiError
 from .control import read, sign
-from .host_commands import apply_host_command
+from runnermeld_provider_base.hosted_runtime import HostedRunner, private_unix_runtime, serve_hosted_runner
 
 
 def _windows_startup_timing(phase, started):
     if os.name == "nt":
-        print(f"RunnerMeld startup phase={phase} elapsed_ms={round((monotonic() - started) * 1000)}",
-              flush=True)
+        try:
+            print(f"RunnerMeld startup phase={phase} elapsed_ms={round((monotonic() - started) * 1000)}",
+                  flush=True)
+        except OSError:
+            pass  # Diagnostics must not change native lifecycle outcomes.
 
 
-class HostedRunner:
-    """An Azure job owns one native runner. The launch witness stays private."""
-
-    def __init__(self, host, target, registration_token):
-        self.host = host
-        self.target = target
-        self._token = registration_token
-        self._registration_id = None
-
-    def apply(self, action):
-        if action == "register":
-            if self._registration_id is not None:
-                return "registered", self._registration_id
-            if self._token is None:
-                return "unknown", None
-            token, self._token = self._token, None
-            started = monotonic()
-            self.host.register(self.target, token)
-            _windows_startup_timing("runner_registration", started)
-            started = monotonic()
-            self._registration_id = self.host.identity(self.target)
-            _windows_startup_timing("runner_identity", started)
-            if self._registration_id is None:
-                return "unknown", None
-            return "registered", self._registration_id
-        if action in {"prepare", "launch"} and self._registration_id is None:
-            return "unknown", None
-        started = monotonic()
-        fact = apply_host_command(self.host, action)
-        if action in {"prepare", "launch"}:
-            _windows_startup_timing("host_prepare" if action == "prepare" else "runner_launch", started)
-        return fact, None
-
-    def inspect(self):
-        return native_fact(self.host.control("inspect"))[0], None
-
-
-async def serve(client, runner, key, scope, *, interval=2):
-    """Process each accepted command once within this hosted job.
-
-    A transient write failure retries the fact only. The entry point is not
-    restartable on the same job: the native and registration effects might
-    already have happened. A new job attempt must not consume those commands.
-    """
-    entered = monotonic()
-    sequence = 0
-    action = None
-    fact = None
-    published = None
-    while True:
-        # Until the exact receipt is written, do not move to a newer command.
-        if fact is None or published == fact:
-            try:
-                wire = await client.read_command()
-            except AzurePipelinesApiError:
-                wire = None
-            if wire is not None:
-                try:
-                    incoming, verb, _ = read(wire, key, **scope, lane="command")
-                except (ValueError, TypeError, RecursionError):
-                    pass
-                else:
-                    if incoming == sequence + 1:
-                        sequence, action = incoming, verb
-                        if action == "register":
-                            _windows_startup_timing("wait_for_register", entered)
-                        try:
-                            result, identity = await asyncio.to_thread(runner.apply, action)
-                        except (OSError, ValueError, subprocess.SubprocessError):
-                            result, identity = "unknown", None
-                        fact = sign(key, **scope, lane="fact", sequence=sequence,
-                                    action=result, registration_id=identity)
-            if action in {"launch", "graceful", "force", "inspect", "fence"} and fact == published:
-                try:
-                    result, identity = await asyncio.to_thread(runner.inspect)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    result, identity = "unknown", None
-                fact = sign(key, **scope, lane="fact", sequence=sequence,
-                            action=result, registration_id=identity)
-        if fact is not None and fact != published:
-            try:
-                await client.write_fact(fact)
-            except AzurePipelinesApiError:
-                pass
-            else:
-                published = fact
-        await asyncio.sleep(interval)
+async def serve(client, runner, key, scope, *, interval=2, report_phase=None):
+    return await serve_hosted_runner(
+        client, runner, interval=interval, api_error=AzurePipelinesApiError, report_phase=report_phase,
+        decode=lambda wire: read(wire, key, **scope, lane="command"),
+        encode=lambda sequence, action, identity: sign(
+            key, **scope, lane="fact", sequence=sequence, action=action, registration_id=identity),
+    )
 
 
 def private_runtime(root, archive, archive_sha, binary, binary_sha, account):
-    """Keep control and its process entirely outside the workload's user/group."""
-    import pwd
-
-    user = pwd.getpwnam(account)
-    os_name, arch = host_bundle.host_target()
-    minimum_uid = 1000 if os_name == "linux" else 500
-    if os.geteuid() != 0 or user.pw_uid < minimum_uid or user.pw_gid < 500:
-        raise ValueError("expected root controller and a dedicated unprivileged Runner user")
-    if os_name == "linux" and os.getgrouplist(account, user.pw_gid) != [user.pw_gid]:
-        raise ValueError("Runner user has unexpected supplementary groups")
-    if os_name not in {"macos", "linux"} or arch != "x64":
-        raise ValueError("Azure Unix bootstrap does not match its host")
-    # The job must prepare a fresh locked filesystem before launching any Runner.
-    root.chmod(0o755)
-    bundle = root / "bundle"
-    host_bundle.stage_archive(archive, archive_sha, bundle)
-    private = root / "private"
-    private.mkdir(mode=0o700)
-    witness = private / "witness"
-    witness.mkdir(mode=0o700)
-
-    # Do not invoke a binary from an agent checkout or job-writable directory.
-    pinned = root / "native-runner"
-    copyfile(binary, pinned)
-    pinned.chmod(0o755)
-    verified_runner(pinned, binary_sha)
-    work = root / "work"
-    work.mkdir(mode=0o770)
-    os.chown(work, 0, user.pw_gid)
-    work.chmod(0o770)
-    home = root / "home"
-    home.mkdir(mode=0o700)
-    os.chown(home, user.pw_uid, user.pw_gid)
-    launcher = root / "run-as-workload-user"
-    if os_name == "linux":
-        # setpriv execs in place: the shared supervisor owns the exact child PID.
-        launcher.write_text(
-            "#!/bin/sh\n"
-            f"export HOME={shlex.quote(str(home))}\n"
-            f"umask 077\nexec /usr/bin/setpriv --reuid={user.pw_uid} --regid={user.pw_gid} "
-            "--clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all "
-            f"{shlex.quote(str(pinned))} \"$@\"\n", encoding="ascii",
-        )
-    else:
-        # macOS has no setpriv. The root-owned launcher relinquishes all
-        # controller credentials and execs the exact child without a sudo parent.
-        launcher.write_text(
-            "#!/bin/sh\n"
-            f"exec {shlex.quote(sys.executable)} -I -c "
-            + shlex.quote(
-                "import os,sys; uid=int(sys.argv[1]); gid=int(sys.argv[2]); "
-                "os.setgroups([]); os.setgid(gid); os.setuid(uid); "
-                "(os.getuid() == os.geteuid() == uid and os.getgid() == os.getegid() == gid) or sys.exit(1); "
-                "os.environ['HOME']=sys.argv[3]; os.umask(0o077); "
-                "os.execv(sys.argv[4],sys.argv[4:])"
-            )
-            + f" {user.pw_uid} {user.pw_gid} {shlex.quote(str(home))} {shlex.quote(str(pinned))} \"$@\"\n",
-            encoding="utf-8",
-        )
-    launcher.chmod(0o755)
-    (work / "daemon.log").touch(mode=0o600, exist_ok=False)
-    return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename(os_name), launcher)
+    os_name, _ = host_bundle.host_target()
+    return private_unix_runtime(root, archive, archive_sha, binary, binary_sha, account,
+                                target=(os_name, "x64"))
 
 
 def private_windows_runtime(root, archive, archive_sha, binary, binary_sha):
@@ -269,7 +131,9 @@ def main():
                                        args.runner_sha256, args.account)
             # Shared tool preparation must leave its binaries readable by the workload.
             os.umask(0o022)
-            asyncio.run(serve(client, HostedRunner(host, target, token), key, scope))
+            report = _windows_startup_timing if os.name == "nt" else None
+            runner = HostedRunner(host, target, token, report_phase=report)
+            asyncio.run(serve(client, runner, key, scope, report_phase=report))
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
         # Secret values must not end up in Azure task logs, even on errors.
         parser.exit(1, "RunnerMeld Azure host could not start\n")
