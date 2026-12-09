@@ -14,12 +14,11 @@ from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConfl
 
 
 CONFIG = {
-    "display_name": "CircleCI", "api_token": "test-personal-token", "mailbox_token": "a" * 40,
+    "display_name": "CircleCI", "api_token": "a" * 40,
     "project_slug": "circleci/org/repo", "org_slug": "circleci/org",
     "host_repository": "example/runner", "host_branch": "circleci/managed",
     "definition_id": "6a190aa9-d42b-47b6-bdb4-672e9364d064",
-    "host_revision": "c" * 40, "mailbox_origin": "https://git.example.test",
-    "mailbox_repo": "owner/test", "mailbox_branch": "main", "enabled": True,
+    "host_revision": "c" * 40, "enabled": True,
 }
 PROJECT = "a7d0bd7c-810e-48a2-96a0-b065c351e5e8"
 PIPELINE = "dc357641-c2da-4ffa-82d4-7ac2eaa70098"
@@ -50,7 +49,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertEqual(specs["macos-arm64"]["hardware"]["cpu_cores"], 6)
         self.assertFalse(specs["macos-arm64"]["allocatable"])
         self.assertIn("linux-arm64", specs)
-        self.assertEqual(provider.format_config(CONFIG, specs)["values"]["mailbox_token"], "")
+        self.assertEqual(provider.format_config(CONFIG, specs)["values"]["api_token"], "")
         with self.assertRaises(IdentityConflict):
             await provider.admit(CONFIG, "macos-arm64")
         client.trigger_bound_pipeline.assert_not_awaited()
@@ -70,7 +69,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
             "pipeline.config.file_path": ".circleci/config.yml"}
         client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running"}]
         adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=(binding, 200)),
-                                  mailbox=lambda *_: SimpleNamespace(preflight=AsyncMock()))
+                                  channel=lambda *_: None)
         return adapter.open_resource(CONFIG, record()), client
 
     async def test_no_secret_in_submission_and_cancel_is_not_terminal(self):
@@ -132,7 +131,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
             async def delete(self, lane):
                 lanes.pop(lane, None)
 
-        resource.adapter.mailbox = TestMailbox
+        resource.adapter.channel = TestMailbox
         host = Mock()
         host.identity.return_value = 91
         native = "never_started"
@@ -154,7 +153,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
         receipt = resource.receipt()
         mailbox = await resource.mailbox_for(receipt, client.list_pipeline_workflows.return_value)
         async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-            tasks.create_task(serve(mailbox, host, CONFIG["mailbox_token"], interval=.001))
+            tasks.create_task(serve(mailbox, host, CONFIG["api_token"], interval=.001))
             while (await resource.observe_registration(TARGET, "start-test")).runner_id is None:
                 await asyncio.sleep(.002)
             resource.runtime["verified_registration_id"] = 91
@@ -176,3 +175,16 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertTrue(await resource.release())
         self.assertEqual(await resource.identity(TARGET), 91)
         self.assertEqual(lanes, {})
+
+
+    async def test_newly_accepted_pipeline_not_yet_visible_is_not_released_or_resubmitted(self):
+        resource, client = self.set_up_resource()
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        client.list_pipeline_workflows.side_effect = CircleCiApiError("not indexed", status_code=404)
+        fact = await resource.observe_registration(TARGET, "start-test")
+        self.assertTrue(fact.accepted)
+        self.assertIsNone(fact.runner_id)
+        with self.assertRaises(AdapterUnavailable):
+            await resource.release()
+        client.trigger_bound_pipeline.assert_awaited_once()
+        client.cancel_workflow.assert_not_awaited()

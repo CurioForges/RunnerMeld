@@ -16,7 +16,7 @@ from runnermeld_provider_base.runner import gitea_owned_runner, gitea_runner
 from .client import CircleCiApiError, _uuid
 from .host_job import ownership_label
 from .quota import FREE_JOB_MINUTES, iso_time
-from .mailbox import GiteaMailbox, HostIdentity, MailboxError, derive_key, open_bootstrap, seal_bootstrap
+from .session import HostIdentity, HostChannelUnavailable, derive_key, open_bootstrap, seal_bootstrap
 
 BOOTSTRAP_STAGING = "00000000-0000-0000-0000-000000000000"
 WORKFLOW = "runnermeld-hosted"
@@ -26,8 +26,8 @@ TERMINAL_WORKFLOW = {"success", "failed", "error", "canceled", "unauthorized", "
 
 
 class CircleCiAdapter:
-    def __init__(self, domain, client, admit, mailbox=GiteaMailbox):
-        self.domain, self.client, self.admit, self.mailbox = domain, client, admit, mailbox
+    def __init__(self, domain, client, admit, channel=None):
+        self.domain, self.client, self.admit, self.channel = domain, client, admit, channel
 
     def open_resource(self, config, row):
         return CircleCiResource(self, self.client(config), config, row)
@@ -78,7 +78,7 @@ class CircleCiResource:
     async def get(self, method, *args, **kwargs):
         try:
             return await method(*args, **kwargs)
-        except (CircleCiApiError, MailboxError):
+        except (CircleCiApiError, HostChannelUnavailable):
             raise AdapterUnavailable() from None
 
     async def register(self, target, token, operation_id):
@@ -95,10 +95,9 @@ class CircleCiResource:
                   "rm_source_revision": revision}
         staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, revision, self.resource, self.operation)
         try:
-            encrypted = seal_bootstrap(self.config.get("mailbox_token"), staging, target, token)
-            mailbox = self.adapter.mailbox(self.config["mailbox_origin"], self.config["mailbox_repo"],
-                                           self.config["mailbox_branch"], self.config["mailbox_token"], staging)
-            await self.get(mailbox.preflight)
+            encrypted = seal_bootstrap(self.config.get("api_token"), staging, target, token)
+            if self.adapter.channel is None:
+                raise IdentityConflict("circleci_host_channel_unavailable")
         except ValueError:
             raise IdentityConflict("invalid_circleci_bootstrap") from None
         receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,
@@ -160,11 +159,12 @@ class CircleCiResource:
             await self.store.save_resource(self.row)
         identity = HostIdentity(receipt["pipeline"], receipt["workflow"], receipt["job"], receipt["revision"],
                                 self.resource, self.operation)
-        return self.adapter.mailbox(self.config["mailbox_origin"], self.config["mailbox_repo"],
-                                    self.config["mailbox_branch"], self.config["mailbox_token"], identity)
+        if self.adapter.channel is None:
+            raise AdapterUnavailable()
+        return self.adapter.channel(identity)
 
     async def snapshot(self, mailbox):
-        key = derive_key(self.config["mailbox_token"], mailbox.identity, b"control")
+        key = derive_key(self.config["api_token"], mailbox.identity, b"control")
         (command, sha), fact = await asyncio.gather(self.get(mailbox.load, "command"),
                                                    self.get(mailbox.read, "fact"))
         try:
@@ -206,14 +206,14 @@ class CircleCiResource:
                 if current is None:
                     staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, receipt["revision"],
                                            self.resource, self.operation)
-                    secret = self.config["mailbox_token"]
+                    secret = self.config["api_token"]
                     saved_target, token = open_bootstrap(secret, staging, staged)
                     if saved_target != target:
                         raise IdentityConflict()
                     wire = seal_bootstrap(secret, mailbox.identity, target, token)
                     await self.get(mailbox.write, "bootstrap", wire, sha)
                 else:
-                    saved_target, _ = open_bootstrap(self.config["mailbox_token"], mailbox.identity, current)
+                    saved_target, _ = open_bootstrap(self.config["api_token"], mailbox.identity, current)
                     if saved_target != target:
                         raise IdentityConflict()
                 receipt.pop("bootstrap_staging", None)

@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import Mock, patch
 
 from provider_circleci.host_job import host_identity, serve
-from provider_circleci.mailbox import (GiteaMailbox, HostIdentity, MailboxError, derive_key,
+from provider_circleci.session import (HostIdentity, HostChannelUnavailable, derive_key,
                                        open_bootstrap, seal_bootstrap)
 from runnermeld_provider_base.host_control import read, sign
 
@@ -35,7 +35,7 @@ class MemoryMailbox:
     async def write_fact(self, wire):
         if self.fail_fact:
             self.fail_fact = False
-            raise MailboxError()
+            raise HostChannelUnavailable()
         self.fact = wire
 
 
@@ -107,16 +107,3 @@ class HostTests(IsolatedAsyncioTestCase):
         self.assertEqual(host.register.call_args.args[1], NATIVE_TOKEN)
         self.assertEqual(host.register.call_args.args[0]["labels"][-1], "runnermeld-" + IDENTITY.resource)
         self.assertEqual((calls["prepare"], calls["spawn"], calls["graceful"]), (1, 1, 1))
-
-    async def test_gitea_mailbox_uses_compare_and_swap_for_updates(self):
-        mailbox = GiteaMailbox("https://git.example.test", "owner/private-mailbox", "main", SECRET, IDENTITY)
-        with patch.object(mailbox, "_query", side_effect=[
-            {"path": IDENTITY.path("fact"), "type": "file", "encoding": "base64",
-             "content": "YWJj", "sha": "d" * 40},
-            None,
-        ]) as transport:
-            await mailbox.write_fact("changed")
-            method, lane, data = transport.call_args.args
-            self.assertEqual((method, lane, data["sha"]), ("PUT", "fact", "d" * 40))
-        with self.assertRaises(ValueError):
-            GiteaMailbox("http://git.example.test", "owner/private-mailbox", "main", SECRET, IDENTITY)

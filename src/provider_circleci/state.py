@@ -18,15 +18,13 @@ FIELDS = {
     "display_name": "显示名称", "org_slug": "CircleCI 组织路径", "project_slug": "CircleCI 项目路径",
     "definition_id": "流水线定义 ID", "host_repository": "宿主 GitHub 仓库",
     "host_branch": "受保护的宿主分支", "host_revision": "宿主版本（提交 SHA）",
-    "api_token": "CircleCI 个人令牌", "mailbox_origin": "Gitea 信箱服务地址",
-    "mailbox_repo": "独立私有信箱仓库", "mailbox_branch": "信箱分支",
-    "mailbox_token": "专用信箱令牌",
+    "api_token": "CircleCI 个人令牌",
 }
-SECRETS = {"api_token", "mailbox_token"}
+SECRETS = {"api_token"}
 
 
 def default_config():
-    return {**dict.fromkeys(FIELDS, ""), "display_name": "CircleCI", "enabled": False, "free_plan_confirmed": False, "mailbox_branch": "main"}
+    return {**dict.fromkeys(FIELDS, ""), "display_name": "CircleCI", "enabled": False, "free_plan_confirmed": False}
 
 
 def default_specs():
@@ -71,7 +69,7 @@ def validate_config_update(current, incoming):
             value = value.strip()
             if key in SECRETS and not value:
                 continue
-            if key in {"display_name", "mailbox_branch"} and not value:
+            if key == "display_name" and not value:
                 raise ValueError(f"Missing {key}")
             if key == "definition_id" and value:
                 value = str(UUID(value))

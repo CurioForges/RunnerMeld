@@ -107,8 +107,7 @@ class CircleCiComputeProvider(ProviderDomain):
 
     async def admit(self, config, spec_id):
         if (not config.get("enabled") or spec_id != "macos-arm64"
-                or not all(config.get(key) for key in ("host_revision", "mailbox_origin", "mailbox_repo",
-                                                       "mailbox_branch", "mailbox_token"))
+                or not config.get("host_revision") or self.managed.adapter.channel is None
                 or config.get("free_plan_confirmed") is not True):
             raise IdentityConflict("circleci_free_admission_unverified")
         try:
@@ -156,8 +155,8 @@ class CircleCiComputeProvider(ProviderDomain):
                     org_id = p.get("organization_id")
                     if isinstance(org_id, str) and org_id:
                         snapshot = await self.billing.update(client, org_id)
-            if snapshot and config.get("free_plan_confirmed") and all(config.get(k) for k in (
-                    "host_revision", "mailbox_origin", "mailbox_repo", "mailbox_token", "mailbox_branch")):
+            if (snapshot and config.get("free_plan_confirmed") and config.get("host_revision")
+                    and self.managed.adapter.channel is not None):
                 await self.bound_pipeline(config, client)
                 host_ready = True
         except (CircleCiApiError, StorageReadError):

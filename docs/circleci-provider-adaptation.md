@@ -38,11 +38,12 @@
 - [Pipeline / Workflow API](https://circleci.com/docs/api/v2/) 可提交、观察和取消 CircleCI workflow。取消请求成功不等于算力已释放；需读取完整分页并确认同一 pipeline 的终态。Workflow 取消也不是 Runner 的原生优雅退出。宿主控制仍须使用公共签名帧，单独确认主机能安全收发控制和事实，不向流水线参数下发明文凭证。
 - 此次只接入目录和显式流水线绑定客户端，未替换旧域生命周期或启动云资源。正式接入仍需证明目标组织只消费免费额度、实现复用公共宿主的 template 与事实通道，并完成真实端到端回收。
 
-## 公共宿主试验进展
+## 原生 API 验证与部署边界
 
-- 旧生命周期及手写额度投影已由公共 ProviderDomain 替换。CircleCI 只保留流水线提交/观察/取消和宿主传输。Mac ARM64 模板由官方编译接口实际验证：默认参数不产生工作流；明确的三项标记才生成 `m4pro.medium` 作业。此项不是云端执行。
-- CircleCI 没有采用 Azure Build Properties 或 CNB Commit Annotation 作为通用接口。候选方案用已有 Gitea 的私有仓库存放加密引导与公共签名帧，不新开公网服务、不使用实例管理员令牌、不把令牌放进构建参数。模板放入受保护的宿主仓库分支后，将 `runnermeld-circleci-host` Context 锁定在该项目及该分支，排除 SSH rerun；Context 保存仅能写独立私有信箱仓的专用令牌。圈定后才做真机验收。
-- 8796 已独立挂载 CircleCI 并验证真实目录，Cluster、Web、CNB、Azure 进程未重启。CircleCI 保持禁止调度，额度显示未知。尚未核实目标组织的 Free 套餐/实账余额，未消耗 CircleCI 算力。后续验证还需确认私有信箱与 CircleCI Context、模板保护分支，并跑完一次性 Runner 的真实注册、接单、停止、释放与清理。
+- 原始计划要求优先使用厂商原生宿主接口，并未要求信箱仓库。已删除私有仓库中转、附加令牌和 CircleCI Context 配置，不再将它们作为部署前置条件。厂商 PAT 和准入状态留在控制端内核，不把 PAT、Runner 注册凭证传给流水线参数。
+- 使用现有 CircleCI 项目、原有 PAT 和 [官方 Pipeline / Workflow APIs](https://circleci.com/docs/api/v2/) 进行真实测试。Build #188 在排队时取消，作业未启动即到取消终态。Build #189 的 Job #177 运行在 `m4pro.medium`，实机证据 `Darwin/arm64`；从开始到停止约 41.4 秒。原生 API 取消正在运行的 workflow 后，读回 job、workflow 和 run 的取消终态。两次都未注入任何凭证，也未创建仓库。首次提交后观察接口可短暂 404，不能将其解释为未受理或自动重提。
+- Job #177 能访问既有 Gitea HTTPS 地址。匿名请求版本 API 收到 403；同一入口从 HUR 匿名复测返回“只允许登录用户调用 API”，不是链路不通。这项测试不证明原生 Runner 已注册。8796 对外可达的控制入口也未验证，现有 webhook 地址是局域网地址。
+- 正式路径复用公共一次性 Runner 生命周期；原生 CircleCI API 负责算力提交、观察和取消，不把“取消工作流”冒充 Runner 优雅退出。注册凭证按次从内核交给宿主的受认证通道尚未部署；没有可信通道时 CircleCI 不发布可调度规格。本次未开启 8796 自动调度、未启动原生 Gitea Runner。
 
 ## 免费额度对账（不依赖余额 API）
 

@@ -186,11 +186,10 @@ class ContractTests(unittest.TestCase):
                     # Trusted mailbox is not Runner administration; identity access still delegates
                     # to the shared audited instance helpers, never an admin endpoint here.
                     self.assertNotIn("/admin/actions/runners", text)
-                    text = text.replace("giteamailbox", "mailbox")
                     text = text.replace("gitea_owned_runner", "shared_owned_identity")
                     text = text.replace('"gitea_runner_id"', '""')
                     text = text.replace("gitea_runner", "shared_identity")
-                    if src_file.name in {"host_job.py", "mailbox.py", "managed.py", "state.py"}:
+                    if src_file.name in {"host_job.py", "managed.py", "session.py"}:
                         text = text.replace("gitea", "configured git server")
                 # The new contract puts Gitea Runner execution in the
                 # owning Provider. Unadapted cloud domains remain unchanged.
