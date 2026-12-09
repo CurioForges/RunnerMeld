@@ -101,6 +101,15 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(not self.sdk.store["spec:linux-" + arch]["data"]["allocatable"]
                             for arch in ("x64", "arm64")))
 
+    async def test_published_shape_uses_fixed_cnb_hardware_and_retains_enablement(self):
+        row = self.sdk.store["spec:linux-x64"]["data"]
+        row.update(hardware={"cpu_cores": 8, "memory_mb": 16384}, capacity=2, enabled=False)
+        await self.provider.reconcile({})
+        saved = self.sdk.store["spec:linux-x64"]["data"]
+        self.assertEqual(saved["hardware"], {"cpu_cores": 3, "memory_mb": 6144})
+        self.assertEqual(saved["capacity"], 1)
+        self.assertFalse(saved["enabled"])
+
     async def test_no_legacy_open_release_or_ssh(self):
         await self.configure()
         for verb in ("create_resource", "release_resource"):

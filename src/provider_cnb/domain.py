@@ -53,11 +53,15 @@ class CnbComputeProvider(ProviderDomain):
         return self._client_factory(API_BASE, config["api_token"])
 
     def project(self, config, specs, resources):
-        for spec in specs.values():
-            if spec.get("arch") in self._artifacts:
+        # CNB defines the two fixed shapes. Persisted rows supply operator
+        # enablement, not the authoritative hardware or per-shape capacity.
+        builtins = default_specs()
+        for sid, spec in builtins.items():
+            spec["enabled"] = specs.get(sid, {}).get("enabled", True)
+            if spec["arch"] in self._artifacts:
                 spec["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
-            else:
-                spec["capabilities"] = {}
+        specs.clear()
+        specs.update(builtins)
         return super().project(config, specs, resources)
 
     async def fetch_cnb_supply(self, config, specs):
@@ -73,7 +77,8 @@ class CnbComputeProvider(ProviderDomain):
         reason = ("cnb_quota_unavailable" if projection["status"] != "authoritative"
                   else "cnb_free_only_quota_unconfirmed" if not free_build_allowed(quota, volume)
                   else None)
-        eligible = sorted(sid for sid, spec in specs.items() if spec.get("arch") in self._artifacts)
+        specs = default_specs()
+        eligible = sorted(sid for sid, spec in specs.items() if spec["arch"] in self._artifacts)
         stages = {sid: ("healthy", None) if sid in eligible and not reason
                   else ("blocked", reason if sid in eligible else "cnb_managed_host_unavailable")
                   for sid in specs}
