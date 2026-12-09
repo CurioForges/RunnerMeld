@@ -50,7 +50,8 @@ try {
   & $py -I -c 'import sys; sys.exit(sys.version_info < (3,11))'
   Assert-Native
   $version = if (Get-Command rustc.exe -ErrorAction SilentlyContinue) { & rustc.exe --version }
-  if ($version -notmatch '^rustc (\d+\.\d+\.\d+)' -or [version]$Matches[1] -lt [version]'1.89.0' -or
+  $rustInfo = if ($version) { & rustc.exe -vV }
+  if (($rustInfo -notcontains 'host: x86_64-pc-windows-msvc') -or $version -notmatch '^rustc (\d+\.\d+\.\d+)' -or [version]$Matches[1] -lt [version]'1.89.0' -or
       !(Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
     $rustup = Join-Path $private 'rustup-init.exe'
     Invoke-WebRequest -Uri 'https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $rustup -TimeoutSec 90
@@ -60,6 +61,9 @@ try {
     & $rustup -y --no-modify-path --profile minimal --default-host x86_64-pc-windows-msvc --default-toolchain 1.89.0
     Assert-Native
     $env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
+  }
+  if ((& rustc.exe -vV) -notcontains 'host: x86_64-pc-windows-msvc') {
+    throw 'Expected the native MSVC Rust toolchain'
   }
   $phase = 'build-supervisor'
   $output = Join-Path $private 'archive'
