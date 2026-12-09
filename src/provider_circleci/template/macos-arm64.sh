@@ -2,6 +2,14 @@
 # The host template supplied by the protected CircleCI configuration branch.
 set -euo pipefail
 umask 077
+phase=preflight
+trap 'status=$?; printf "RunnerMeld host phase=%s status=%s\n" "$phase" "$status" >&2' ERR
+native_args=()
+job_env=RM_CONTROL_URL,CIRCLE_OIDC_TOKEN_V3
+if test "${1:-}" = --native-context; then
+    native_args=(--native-context)
+    job_env=RM_HOST_BOOTSTRAP,CIRCLE_JOB
+fi
 test "$(uname -s):$(uname -m)" = "Darwin:arm64"
 test "$(git rev-parse HEAD)" = "${RM_SOURCE_REVISION:?}"
 test "$CIRCLE_SHA1" = "$RM_SOURCE_REVISION"
@@ -9,20 +17,25 @@ root="$(git rev-parse --show-toplevel)"
 chmod go-rwx "$HOME" "$root"
 py="$(command -v python3)"
 "$py" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+phase=rust-toolchain
+export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null
 command -v rustc >/dev/null
 scratch="$(mktemp -d "$HOME/runnermeld-circleci.XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 # Build the already-versioned native supervisor from the pinned source and lockfile.
-env -u CIRCLE_OIDC_TOKEN -u CIRCLE_OIDC_TOKEN_V2 -u CIRCLE_OIDC_TOKEN_V3 "$py" -I \
+phase=build-supervisor
+env -u RM_HOST_BOOTSTRAP -u CIRCLE_OIDC_TOKEN -u CIRCLE_OIDC_TOKEN_V2 -u CIRCLE_OIDC_TOKEN_V3 "$py" -I \
     packages/provider-base/build_host.py "$scratch/archive" --target-dir "$scratch/rust"
 archive="$(find "$scratch/archive" -name '*-macos-arm64.zip' -type f)"
 test -f "$archive"
 read -r archive_sha _ < "$archive.sha256"
+phase=runner-download
 runner="$scratch/native"
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     --connect-timeout 10 --max-time 60 -o "$runner" \
     https://dl.gitea.com/gitea-runner/0.2.13/act_runner-0.2.13-darwin-arm64
+phase=workload-account
 account=rm-gitea
 test -z "$(sudo -n /usr/bin/dscl . -search /Users RecordName "$account")"
 test -z "$(sudo -n /usr/bin/dscl . -search /Groups RecordName "$account")"
@@ -51,9 +64,10 @@ if id -Gn "$account" | grep -Eq '(^|[[:space:]])(admin|wheel|sudo|docker)([[:spa
     echo "The Runner account can access the CI controller" >&2
     exit 1
 fi
-sudo -n --preserve-env=RM_PIPELINE_ID,RM_RESOURCE_ID,RM_OPERATION_ID,RM_SOURCE_REVISION,CIRCLE_SHA1,CIRCLE_WORKFLOW_ID,CIRCLE_BUILD_NUM,RM_CONTROL_URL,CIRCLE_OIDC_TOKEN_V3 \
+phase=managed-runner
+sudo -n --preserve-env="RM_PIPELINE_ID,RM_RESOURCE_ID,RM_OPERATION_ID,RM_SOURCE_REVISION,CIRCLE_SHA1,CIRCLE_WORKFLOW_ID,CIRCLE_BUILD_NUM,$job_env" \
     "$py" -I -c \
     'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("provider_circleci.host_job",run_name="__main__",alter_sys=True)' \
     "$root/src" --archive "$archive" --archive-sha256 "$archive_sha" \
     --runner "$runner" --runner-sha256 19be6225f888c264021b77006eec9b7ee434158cef1f5f0614c9ec612efcf512 \
-    --account "$account"
+    --account "$account" "${native_args[@]}"

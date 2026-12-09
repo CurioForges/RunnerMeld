@@ -30,6 +30,11 @@ class CircleCiAdapter:
         self.domain, self.client, self.admit, self.channel = domain, client, admit, channel
 
     def open_resource(self, config, row):
+        receipt = row.get("circleci_run")
+        if ((receipt and receipt.get("transport") == "native_context")
+                or (not receipt and config.get("native_context"))):
+            from .native_managed import NativeCircleCiResource
+            return NativeCircleCiResource(self, self.client(config), config, row)
         return CircleCiResource(self, self.client(config), config, row)
 
     async def release_compute(self, config, row, _operation):
@@ -355,6 +360,10 @@ class CircleCiResource:
             if jobs is not None:
                 if len(jobs) == 1 and jobs[0].get("name") == JOB:
                     job = jobs[0]
+                    if (job.get("status") in {"canceled", "unauthorized", "not_run"}
+                            and job.get("started_at") is None and job.get("stopped_at")
+                            and (not receipt.get("job_uuid") or receipt["job_uuid"] == job["id"])):
+                        receipt.update(job_uuid=job["id"], estimated_credits=0)
                     try:
                         started, stopped = iso_time(job["started_at"]), iso_time(job["stopped_at"])
                         seconds = ceil((stopped - started).total_seconds())

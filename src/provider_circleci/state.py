@@ -25,7 +25,7 @@ SECRETS = {"api_token"}
 
 
 def default_config():
-    return {**dict.fromkeys(FIELDS, ""), "display_name": "CircleCI", "enabled": False, "free_plan_confirmed": False}
+    return {**dict.fromkeys(FIELDS, ""), "display_name": "CircleCI", "enabled": False, "free_plan_confirmed": False, "native_context": False}
 
 
 def default_specs():
@@ -49,7 +49,8 @@ def build_settings_schema():
     return {
         "group_title": "CircleCI", "group_description": "CircleCI 免费托管运行器", "order": 30,
         "sections": [{"section_id": "connection", "title": "CircleCI 连接",
-                      "fields": [{"key": "enabled", "widget": "toggle", "label": "启用 CircleCI"},
+                      "fields": [{"key": "native_context", "widget": "toggle", "label": "使用 CircleCI 原生 Context（不需要回调）"},
+                                 {"key": "enabled", "widget": "toggle", "label": "启用 CircleCI"},
                                  {"key": "free_plan_confirmed", "widget": "toggle", "label": "已确认此组织使用 Free 套餐"},
                                  *({"key": key, "widget": "secret" if key in SECRETS else "text",
                                     "label": title, "max_length": 256} for key, title in FIELDS.items())]}],
@@ -61,7 +62,7 @@ def validate_config_update(current, incoming):
     if set(incoming) - cfg.keys():
         raise ValueError("Unknown CircleCI setting")
     for key, value in incoming.items():
-        if key in {"enabled", "free_plan_confirmed"}:
+        if key in {"enabled", "free_plan_confirmed", "native_context"}:
             if type(value) is not bool:
                 raise ValueError("Expected a boolean")
         else:

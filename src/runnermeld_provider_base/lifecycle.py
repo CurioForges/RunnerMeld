@@ -209,6 +209,15 @@ class ManagedRunner:
         runtime = res["runner_runtime"]
         op = runtime["operations"]["start"]["id"]
         try:
+            prepare = getattr(resource, "prepare_gated_launch", None)
+            if prepare is not None and spec is not None:
+                if await prepare(runtime["target"], op):
+                    await self._launch(res, resource, spec, None)
+                else:
+                    pending = await observe_registration(runtime["target"], op)
+                    if pending.accepted:
+                        runtime["registration_accepted"] = True
+                return
             fact = await observe_registration(runtime["target"], op)
             if not isinstance(fact, RegistrationFact) or fact.accepted is not True:
                 self._registration_unknown(runtime)
@@ -240,7 +249,9 @@ class ManagedRunner:
 
     async def _launch(self, res, resource, spec, rid):
         runtime = res["runner_runtime"]
-        runtime.update({"gitea_runner_id": rid, "phase": "start_authorized"})
+        runtime["phase"] = "start_authorized"
+        if rid is not None:
+            runtime["gitea_runner_id"] = rid
         runtime.pop("verified_registration_id", None)
         runtime.pop("registration_accepted", None)
         runtime.pop("diagnostic", None)

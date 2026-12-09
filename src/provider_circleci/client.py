@@ -7,12 +7,16 @@ header authentication.
 from __future__ import annotations
 
 import re
+import asyncio
 import urllib.parse
 from dataclasses import dataclass
 from uuid import UUID
 from typing import Any
 
 from atelier_provider_http import HttpRequestError, request_json
+from urllib.error import URLError
+from urllib.request import Request, build_opener
+from runnermeld_provider_base.runner import NoRedirect
 
 
 class CircleCiApiError(HttpRequestError):
@@ -321,3 +325,34 @@ class CircleCiClient:
                 raise
         if await self.find_host_context(org_id, name) is not None:
             raise CircleCiApiError("CircleCI host Context still exists")
+
+
+    async def get_host_log(self, job_id: str, step_name: str) -> str:
+        job_id = _uuid(job_id)
+        api = "https://circleci.com/api/v3"
+        row = await self._request("GET", f"/jobs/{job_id}", api_base=api)
+        data = row.get("data", {})
+        if data.get("id") != job_id:
+            raise CircleCiApiError("Unverifiable CircleCI host job")
+        executions = data.get("attributes", {}).get("parallel_executions")
+        if not executions:
+            return ""
+        if len(executions) != 1:
+            raise CircleCiApiError("Expected one CircleCI host execution")
+        steps = [x for x in executions[0].get("steps", []) if x.get("name") == step_name and x.get("type") == "run"]
+        if not steps:
+            return ""
+        if len(steps) != 1 or type(steps[0].get("num")) is not int:
+            raise CircleCiApiError("Unverifiable CircleCI host step")
+        query = urllib.parse.urlencode({"filter[step_num]": steps[0]["num"], "filter[execution]": 0})
+        req = Request(f"{api}/jobs/{job_id}/stdout?{query}", headers={"Authorization": "Bearer " + self.api_token})
+        def fetch():
+            try:
+                with build_opener(NoRedirect()).open(req, timeout=self.timeout) as stream:
+                    payload = stream.read(131073)
+            except (OSError, URLError):
+                raise CircleCiApiError("CircleCI host stdout unavailable") from None
+            if len(payload) > 131072:
+                raise CircleCiApiError("CircleCI host stdout exceeded the bounded transfer")
+            return payload.decode("utf-8", errors="replace")
+        return await asyncio.to_thread(fetch)

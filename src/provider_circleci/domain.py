@@ -10,13 +10,13 @@ from uuid import uuid4
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from runnermeld_provider_base.domain import ProviderDomain, fail
 from runnermeld_provider_base.handlers import register_handlers
-from runnermeld_provider_base.lifecycle import IdentityConflict, VERSION
+from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, VERSION
 from runnermeld_provider_base.store import StorageReadError
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts
 from runnermeld_provider_base.reservation import ReservationIdentity
 
 from .client import CircleCiApiError, CircleCiClient
-from .managed import CircleCiAdapter
+from .managed import CircleCiAdapter, WORKFLOW, JOB
 from .quota import BillingBaseline, projection
 from .state import (
     API_BASE, PROVIDER_ID, SHAPES, build_settings_schema, default_config,
@@ -135,12 +135,14 @@ class CircleCiComputeProvider(ProviderDomain):
 
     async def admit(self, config, spec_id):
         if (not config.get("enabled") or spec_id != "macos-arm64"
-                or not config.get("host_revision") or not config.get("host_callback_url")
-                or self.managed.adapter.channel is None
+                or not config.get("host_revision")
+                or not (config.get("native_context") or (
+                    config.get("host_callback_url") and self.managed.adapter.channel is not None))
                 or config.get("free_plan_confirmed") is not True):
             raise IdentityConflict("circleci_free_admission_unverified")
         try:
-            validate_callback_url(config['host_callback_url'])
+            if not config.get("native_context"):
+                validate_callback_url(config['host_callback_url'])
             client = self._client(config)
             binding = await self.bound_pipeline(config, client)
             project = await client.get_project(binding.project_slug)
@@ -155,6 +157,44 @@ class CircleCiComputeProvider(ProviderDomain):
             return binding, rate, project['organization_id']
         except (CircleCiApiError, StorageReadError, ValueError, KeyError):
             raise IdentityConflict("circleci_host_binding_unverified") from None
+
+    async def verify_unstarted_releases(self, config):
+        """Repair unsettled reservations only from exact terminal native evidence."""
+        if not hasattr(self.store.sdk, "storage_query"):
+            return
+        rows = await self.store.load_resources()
+        now = datetime.now(timezone.utc)
+        candidates = [r["resource_id"] for r in rows.values() if (
+            r.get("state") == "released"
+            and r.get("circleci_run", {}).get("pipeline")
+            and r["circleci_run"].get("estimated_credits") is None
+            and r["circleci_run"].get("billing_ended_at", "").startswith(now.strftime("%Y-%m")))]
+        for rid in candidates[:3]:
+            async with self._runtime_lock(rid):
+                row = await self.store.load_resource(rid)
+                if not row or row.get("state") != "released":
+                    continue
+                receipt = row.get("circleci_run", {})
+                if receipt.get("estimated_credits") is not None:
+                    continue
+                resource = self.managed.adapter.open_resource(config, row)
+                try:
+                    workflows, ended, exact = await resource.inventory(receipt)
+                    if not ended or not exact or len(workflows) != 1 or workflows[0].get("name") != WORKFLOW:
+                        continue
+                    jobs = await resource.get(resource.client.list_workflow_jobs, workflows[0]["id"], receipt["slug"])
+                    hosts = [j for j in jobs if j.get("name") == JOB and j.get("type") == "build"]
+                    if len(hosts) != 1:
+                        continue
+                    host = hosts[0]
+                    if (host.get("status") not in {"canceled", "unauthorized", "not_run"}
+                            or host.get("started_at") is not None or not host.get("stopped_at")
+                            or receipt.get("job_uuid", host["id"]) != host["id"]):
+                        continue
+                    receipt.update(job_uuid=host["id"], estimated_credits=0)
+                    await self.store.save_resource(row)
+                except (AdapterUnavailable, IdentityConflict, KeyError, TypeError, ValueError):
+                    continue
 
     async def fetch_circleci_supply(self, config, _specs):
         if not config.get("api_token"):
@@ -185,9 +225,11 @@ class CircleCiComputeProvider(ProviderDomain):
                     org_id = p.get("organization_id")
                     if isinstance(org_id, str) and org_id:
                         snapshot = await self.billing.update(client, org_id)
+                        if snapshot:
+                            await self.verify_unstarted_releases(config)
             if (snapshot and config.get("free_plan_confirmed") and config.get("host_revision")
-                    and config.get("host_callback_url")
-                    and self.managed.adapter.channel is not None):
+                    and (config.get("native_context") or (
+                        config.get("host_callback_url") and self.managed.adapter.channel is not None))):
                 await self.bound_pipeline(config, client)
                 host_ready = True
         except (CircleCiApiError, StorageReadError):

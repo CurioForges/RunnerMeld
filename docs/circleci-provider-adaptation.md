@@ -66,3 +66,6 @@
 - 真机模拟：同一项目和同一个模板分支，Job #183 通过假凭据断言；Job #185 使用同一 Context 名但不同 run ID，被 CircleCI 判为 unauthorized，started_at 为空。测试只用虚拟值，不打印 Secret。删除后使用按组织和准确名称过滤的 Context 清单确认不存在。
 - Context 只在作业启动时交付。运行中的任务仍靠一次性 Runner 自然收尾。取消 CircleCI workflow 不等同于 Runner 优雅退出；未核实空闲或未启动时不能用它替代优雅退出。不得绕过公共 ManagedRunner 的持久化启动许可或凭 CircleCI 作业 running 宣告 Runner 就绪。
 - 当前是已验证的交付原语，尚未切换 8796，尚未使用真实注册凭据。旧回调部署不是新路径的前置条件。
+
+- 原生审批路径：公共 ManagedRunner 先持久化 start_authorized，然后厂商适配器向仅匹配该运行的 Context 交付封装的启动参数，最后批准原生作业。固定模板宿主校验 run/workflow/commit 后复用 HostedRunner，事实走 CircleCI 已绑定原生作业的步骤输出及现有签名帧。厂商作业 running 不等于原生 Runner ready。生效的 Context 在确认注册时删除，终态再执行保底清理。首轮受控切换前无默认自动开启。
+- 原生宿主模板：现有 CurioForges/runner 的 dot/circleci-native-context-host 分支，首个验证版本 c5789c2。仅正常一次性运行路径，执行中优雅退出依赖该单完成，不把取消执行当作优雅退出。
