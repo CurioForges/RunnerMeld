@@ -228,6 +228,15 @@ class AzurePipelinesComputeProvider(ProviderDomain):
                 block = "azure_hosted_occupancy_unknown"
         for sid in eligible:
             stages[sid] = ("blocked", block) if block else ("healthy", None)
+        if pools and len(pools[0]["spec_ids"]) > 1:
+            platforms = {"macos": "macOS", "windows": "Windows", "linux": "Linux"}
+            labels = []
+            for sid in pools[0]["spec_ids"]:
+                spec = specs[sid]
+                os_name, arch = spec.get("os"), spec.get("arch")
+                labels.append(f"{platforms[os_name]} {'ARM64' if arch == 'arm64' else arch}"
+                              if os_name in platforms and arch else sid)
+            quota["dimensions"][0]["display"] = {"note": " / ".join(labels) + " 共享"}
         return SupplyFacts(quota, pools=pools, stages=stages, status_reasons={"degraded": block})
 
     def project(self, config, specs, resources):

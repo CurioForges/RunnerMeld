@@ -12,6 +12,7 @@ PROVIDER_ID = "provider_cnb"
 API_BASE = "https://api.cnb.cool"
 CI_METRIC = "ci_in_sec"
 CI_DIMENSION = "ci_cpu_core_hours"
+CI_QUOTA_LABEL = "普通构建免费额度"
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*")
 
 
@@ -33,7 +34,7 @@ def default_specs():
 
 
 def default_quota():
-    return {"status": "unknown", "dimensions": [], "observed_at": utc_now()}
+    return {"status": "unknown", "label": CI_QUOTA_LABEL, "dimensions": [], "observed_at": utc_now()}
 
 
 def is_configured(config):
@@ -65,17 +66,25 @@ def build_quota_from_cnb(quota, volume):
     used, frozen = volume[CI_METRIC], volume.get("freeze_" + CI_METRIC, 0)
     now = datetime.now(timezone.utc)
     reset = datetime(now.year + (now.month == 12), now.month % 12 + 1, 1, tzinfo=timezone.utc)
+    platforms = ["Linux x64", "Linux ARM64"]
+    remaining_minutes, limit_minutes = (v // (DEFAULT_CPU_CORES * 60) for v in (remaining, free))
     return {
-        "status": "authoritative", "observed_at": utc_now(),
+        "status": "authoritative", "label": CI_QUOTA_LABEL, "observed_at": utc_now(),
         "dimensions": [{
-            "name": CI_DIMENSION, "scope": "group", "unit": "core_hour",
+            "name": CI_DIMENSION, "label": CI_QUOTA_LABEL, "scope": "group", "unit": "core_hour",
             **{k: round(v / 3600, 2) for k, v in
                (("limit", free), ("used", used), ("frozen", frozen), ("remaining", remaining))},
             "runtime_reference": {
-                "platforms": ["Linux x64", "Linux ARM64"],
+                "platforms": platforms,
                 "cpu_cores": DEFAULT_CPU_CORES,
-                "remaining_minutes": remaining // (DEFAULT_CPU_CORES * 60),
-                "limit_minutes": free // (DEFAULT_CPU_CORES * 60),
+                "remaining_minutes": remaining_minutes,
+                "limit_minutes": limit_minutes,
+            },
+            "display": {
+                "unit": "minute", "remaining": remaining_minutes, "limit": limit_minutes,
+                "spec_ids": list(default_specs()),
+                "note": " / ".join(platforms) + f" 共享 · 按 {DEFAULT_CPU_CORES} 核换算",
+                "occupied_percent": (free - remaining) / free * 100 if free else 0,
             },
             "reset_at": reset.isoformat().replace("+00:00", "Z"),
         }],

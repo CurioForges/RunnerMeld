@@ -94,3 +94,15 @@ Local 继续通过现有 `runner_supervisor` 配置引用解压后的 helper；�
 python -I /path/to/verified/host_runtime.py --help
 python -I /path/to/verified/host_runtime.py --work /path/to/work --witness /path/to/control inspect
 ```
+
+## Quota-card projection
+
+A provider publishes its current quota using the existing quota snapshot. Web renders the
+published dimensions; it does not register a separate card or select quota rows by vendor.
+Each dimension can supply a user-facing label and an optional display object (converted
+limit, remaining and unit; note; occupied_percent; or display-only spec_ids). The quota
+record can also supply a fallback label for an empty snapshot. Presentation fields do not
+replace the raw quota values used for scheduling.
+
+Use reset_at for an existing timestamp, or reset_date (YYYY-MM-DD) when the provider
+knows only a calendar date. Web formats the date as received; it does not infer a reset.
