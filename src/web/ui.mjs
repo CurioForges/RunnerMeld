@@ -559,7 +559,9 @@ function operationCopy(log, level, providerMap) {
 
 function renderQuotaDimensions(provider, runners) {
   const quota = provider?.quota;
-  const dims = quota?.dimensions || [];
+  const cnbBuildOnly = provider?.provider_id === "provider_cnb";
+  const dimensions = Array.isArray(quota?.dimensions) ? quota.dimensions : [];
+  const dims = cnbBuildOnly ? dimensions.filter(d => d.name === "ci_cpu_core_hours") : dimensions;
   const pools = Array.isArray(provider?.shared_pools) ? provider.shared_pools : [];
   const primaryPool = pools[0] || null;
   const poolOccupied = primaryPool ? Number(primaryPool.active || 0) + Number(primaryPool.reserved || 0) : 0;
@@ -577,6 +579,9 @@ function renderQuotaDimensions(provider, runners) {
     return "offline";
   };
 
+  if (cnbBuildOnly && !dims.length) {
+    return \`<div class="quota-block"><div class="quota-hdr"><span>普通构建免费额度</span><strong>暂未获取</strong></div></div>\`;
+  }
   if (!dims.length) {
     return \`<div class="quota-block"><div class="quota-hdr"><span>配额状态</span><strong>\${esc(({authoritative:"已获取", unavailable:"暂不可用", unconfigured:"待配置"})[quota?.status] || "待确认")}</strong></div></div>\`;
   }
@@ -604,16 +609,27 @@ function renderQuotaDimensions(provider, runners) {
       ? \`<div class="quota-specs">\${poolPill}\${specPills}</div>\`
       : "";
     const ref = d.runtime_reference;
-    const runtimeRow = ref && Number.isSafeInteger(ref.cpu_cores) && ref.cpu_cores > 0
+    const hasRuntimeReference = ref && Number.isSafeInteger(ref.cpu_cores) && ref.cpu_cores > 0
       && Number.isSafeInteger(ref.remaining_minutes) && ref.remaining_minutes >= 0
       && Number.isSafeInteger(ref.limit_minutes) && ref.limit_minutes >= ref.remaining_minutes
-      && Array.isArray(ref.platforms) && ref.platforms.length
-      ? \`<div class="quota-foot"><span>\${esc(ref.platforms.join(" / "))} 共享 · 按 \${fmtNum(ref.cpu_cores)} 核换算</span><span>剩余 \${fmtNum(ref.remaining_minutes)} / \${fmtNum(ref.limit_minutes)} 分钟</span></div>\`
-      : "";
+      && Array.isArray(ref.platforms) && ref.platforms.length;
+    if (cnbBuildOnly) {
+      const balance = hasRuntimeReference
+        ? \`剩余 \${fmtNum(ref.remaining_minutes)} / \${fmtNum(ref.limit_minutes)} 分钟\`
+        : "暂未获取";
+      const note = hasRuntimeReference
+        ? \`\${esc(ref.platforms.join(" / "))} 共享 · 按 \${fmtNum(ref.cpu_cores)} 核换算\`
+        : "运行分钟暂不可用";
+      const occupiedPct = limit > 0 ? Math.min(100, Math.max(0, (limit - Number(d.remaining)) / limit * 100)) : 0;
+      return \`<div class="quota-row">
+        <div class="quota-hdr"><span>普通构建免费额度</span><strong>\${balance}</strong></div>
+        <div class="bar"><div class="bar-fill" style="width:\${occupiedPct}%"></div></div>
+        <div class="quota-foot"><span>\${note}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
+      </div>\`;
+    }
     return \`<div class="quota-row">
       <div class="quota-hdr"><span>\${esc(QUOTA_NAMES[d.name] || d.label || "使用额度")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(QUOTA_UNITS[d.unit] || "")}</strong></div>
       \${specsRow}
-      \${runtimeRow}
       <div class="bar"><div class="bar-fill \${low ? "low" : ""}" style="width:\${pct}%"></div></div>
       <div class="quota-foot"><span>已用 \${fmtNum(used)}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
     </div>\`;
