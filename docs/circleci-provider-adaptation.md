@@ -72,7 +72,7 @@
 | Windows x64 | `windows.medium` | Windows Server 2022 x64 |
 | macOS ARM64 | `m4pro.medium` | Xcode 16.4 / Apple Silicon |
 
-- 以上是 PR 计划列出的四个系统/架构组合，不枚举同架构的性能档位。准入从 CircleCI 官方目录读本规格费率，共享一份 Free 账本；RunnerMeld 的一个共享槽不等于只有一个可选规格，也不宣称是 CircleCI Free 套餐的并发上限。
+- 以上是 PR 计划列出的四个系统/架构组合，不枚举同架构的性能档位。准入从 CircleCI 官方目录读本规格费率，共享一份 Free 账本；按 [CircleCI Free 公开上限](https://circleci.com/pricing/) 上报组织共享 30 个并发，macOS 仍只允许 1 个。组织如需要更低的值，可在厂商设置中下调共享上限；活动数来自本域已管理及已预留资源，不冒充 CircleCI 全组织实时在用数。
 - 一条原生审批与短期 Context 路径，按规格选择一个真实 VM。旧 HTTP/OIDC 回调、监听器、开关、旧宿主入口和依赖已经移除。无额外仓库、网关或长效凭证。
 - 使用公共 Unix/Windows 运行时及同一个原生 Runner 事实格式。CircleCI 原始 VM Job 开止时间提供计算实例实际占用时长，与 Gitea 工作流执行时间及最终账单区分。
 - 正常路径由一次性 Runner 执行完自行退出，再回收原生资源。审批前取消与明确硬限制另行处理，不把业务运行中主动停止列作正常交付前提。

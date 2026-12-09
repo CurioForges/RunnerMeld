@@ -19,8 +19,8 @@ from .managed import CircleCiAdapter, WORKFLOW
 from .quota import BillingBaseline, projection
 from .shapes import SHAPES, job_name
 from .state import (
-    API_BASE, PROVIDER_ID, build_settings_schema, default_config,
-    default_quota, default_specs, format_config, validate_config_update,
+    API_BASE, FREE_MACOS_JOB_LIMIT, PROVIDER_ID, build_settings_schema, default_config,
+    default_quota, default_specs, format_config, free_job_limit, validate_config_update,
 )
 
 
@@ -30,7 +30,7 @@ def reservation_identity(_spec):
 
 
 def apply_spec_updates(config, next_config, _specs, resources, _updates):
-    if (any(config.get(key) != next_config.get(key) for key in default_config() if key not in {"enabled", "display_name"})
+    if (any(config.get(key) != next_config.get(key) for key in default_config() if key not in {"enabled", "display_name", "max_concurrent_jobs"})
             and any(row.get("state") in ACTIVE_RESOURCE_STATES
                     or row.get("runner_runtime", {}).get("cleanup") == "pending" for row in resources.values())):
         fail("conflict", "Cannot change CircleCI host binding while resources or cleanup are outstanding")
@@ -62,15 +62,17 @@ class CircleCiSupply(SupplyFacts):
         budget = next(x for x in budgets.values() if x is not None)
         ready = [sid for sid in builtins if self.host_ready and budgets.get(sid) is not None]
         stages = {}
+        limit = free_job_limit(config)
         for sid, spec in builtins.items():
             if sid in ready:
+                spec["capacity"] = min(limit, FREE_MACOS_JOB_LIMIT) if spec["os"] == "macos" else limit
                 spec["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
                 stages[sid] = (("healthy", None) if budgets[sid]["can_start"]
                                else ("blocked", "circleci_free_budget_insufficient"))
             else:
                 stages[sid] = ("blocked", "circleci_host_not_configured" if not self.host_ready
                                else "circleci_catalog_unavailable")
-        pool = ({"pool_id": "circleci-free", "name": "CircleCI Free", "limit": 1,
+        pool = ({"pool_id": "circleci-free", "name": "CircleCI Free · 组织共享并发上限", "limit": limit,
                  "spec_ids": ready},) if ready else ()
         return SupplyFacts(budget, pools=pool, stages=stages, status_reasons={
             "degraded": "circleci_free_admission_unverified",

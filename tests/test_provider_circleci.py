@@ -143,7 +143,17 @@ class ProviderTests(IsolatedAsyncioTestCase):
             meta, _ = supply.project(CONFIG, specs, {}, "provider_circleci")
         self.assertFalse(specs["macos-arm64"]["allocatable"])
         self.assertEqual({sid for sid, spec in specs.items() if spec["allocatable"]}, set(SHAPES) - {"macos-arm64"})
-        self.assertEqual(meta["shared_pools"][0]["limit"], 1)
+        self.assertEqual(meta["shared_pools"][0]["limit"], 30)
+        self.assertEqual({sid: spec["capacity"] for sid, spec in specs.items()},
+                         {"macos-arm64": 1, "linux-x64": 30, "linux-arm64": 30, "windows-x64": 30})
+        resources = {"a": {"spec_id": "linux-x64", "state": "ready"},
+                     "b": {"spec_id": "windows-x64", "state": "creating"}}
+        with patch("provider_circleci.domain.datetime") as clock:
+            clock.now.return_value = now
+            meta, _ = supply.project({**CONFIG, "max_concurrent_jobs": 5}, specs, resources, "provider_circleci")
+        self.assertEqual((meta["shared_pools"][0]["limit"], meta["shared_pools"][0]["active"],
+                          meta["shared_pools"][0]["reserved"]), (5, 1, 1))
+        self.assertEqual((specs["linux-x64"]["capacity"], specs["macos-arm64"]["capacity"]), (5, 1))
         self.assertEqual(set(meta["shared_pools"][0]["spec_ids"]), set(SHAPES))
 
     async def test_each_resource_submits_only_its_requested_shape(self):
@@ -199,3 +209,37 @@ class ProviderTests(IsolatedAsyncioTestCase):
         client.get_host_log.return_value = "^@^@\x1b[0m" + FACT_PREFIX + wire
         await resource.observe_facts(receipt, {"id": WF}, {"id": PROJECT})
         self.assertEqual(resource.runtime["gitea_runner_id"], 432)
+
+    async def test_credit_approval_and_persistence_are_serialized_between_allocations(self):
+        import asyncio
+        resource, client = self.set_up_resource()
+        second = record()
+        second.update(resource_id="cci-" + "f"*32, spec_id="linux-x64")
+        peer = resource.adapter.open_resource(CONFIG, second)
+        saved = {}
+        async def admit(_, sid):
+            await asyncio.sleep(0)
+            if sid == "linux-x64" and saved:
+                raise IdentityConflict("circleci_free_budget_insufficient")
+            return SimpleNamespace(project_id=PROJECT, project_slug=CONFIG["project_slug"],
+                                   definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"]), 200, PROJECT
+        async def save(row):
+            await asyncio.sleep(0)
+            saved[row["resource_id"]] = row["circleci_run"]["submission"]
+        resource.adapter.admit = admit
+        resource.store.save_resource.side_effect = save
+        operations = await asyncio.gather(resource.register(TARGET, "test-registration", "start-test"),
+                                         peer.register(TARGET, "test-registration", "start-test"),
+                                         return_exceptions=True)
+        self.assertIsNone(operations[0])
+        self.assertIsInstance(operations[1], IdentityConflict)
+        client.trigger_bound_pipeline.assert_awaited_once()
+
+    def test_user_concurrency_override_can_only_reduce_the_free_ceiling(self):
+        from provider_circleci.state import default_config, free_job_limit, validate_config_update
+        config = default_config()
+        self.assertEqual(free_job_limit(config), 30)
+        self.assertEqual(free_job_limit(validate_config_update(config, {"max_concurrent_jobs": 5})[0]), 5)
+        for invalid in (-1, 31, True, "5"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_config_update(config, {"max_concurrent_jobs": invalid})
