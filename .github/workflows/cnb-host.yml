@@ -63,7 +63,21 @@ jobs:
               break
             fi
           done
-          "$downloaded"
+          # The exact upstream binary is also available in the first pinned
+          # deployment bundle if the Gitea release CDN is unavailable.
+          if ! "$downloaded"; then
+            case "$CNB_ARCH" in
+              x64) bundle_sha=3b152f34fdd25a49b6960003c6683b92091a6bdbb4688c4d5f795434fc52f4de ;;
+              arm64) bundle_sha=f2ab18570753934d7efd5c9b1aa0e07dc4ba1630629392586bfbebc066d8dec7 ;;
+              *) exit 1 ;;
+            esac
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 \
+              "https://github.com/CurioForges/RunnerMeld/releases/download/cnb-host-ad74653/cnb-host-$CNB_ARCH.zip" \
+              -o "$work/previous.zip"
+            printf '%s  %s\n' "$bundle_sha" "$work/previous.zip" | sha256sum --check
+            unzip -p "$work/previous.zip" native-runner > "$work/runner"
+            printf '%s  %s\n' "$RUNNER_SHA256" "$work/runner" | sha256sum --check
+          fi
           chmod 755 "$work/runner"
           python -m pip install --no-index --find-links inputs/wheels --only-binary=:all: --target "$work/deps" -r packages/provider-base/cnb-host-requirements.txt
           mkdir -p dist

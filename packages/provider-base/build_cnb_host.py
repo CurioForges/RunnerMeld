@@ -18,7 +18,8 @@ from runnermeld_provider_base import host_bundle
 from runnermeld_provider_base.host_runtime import verified_runner
 
 SOURCES = ("provider_cnb", "runnermeld_provider_base")
-CORE_FILES = ("host.zip", "native-runner", "manifest.json")
+RUNNER_LICENSE = "lib/act_runner-LICENSE.txt"
+CORE_FILES = ("host.zip", "native-runner", "manifest.json", RUNNER_LICENSE)
 
 
 def build(bundle: Path, runner: Path, runner_hash: str, deps: Path, output: Path):
@@ -36,6 +37,7 @@ def build(bundle: Path, runner: Path, runner_hash: str, deps: Path, output: Path
         with ZipFile(staged, "w", ZIP_DEFLATED) as artifact:
             artifact.write(bundle, "host.zip")
             artifact.write(runner, "native-runner")
+            artifact.write(Path(__file__).with_name("act-runner-LICENSE.txt"), RUNNER_LICENSE)
             artifact.writestr("manifest.json", json.dumps(manifest))
             for root, packages in ((deps, None), (ROOT / "src", SOURCES)):
                 paths = (root,) if packages is None else [root / name for name in packages]
