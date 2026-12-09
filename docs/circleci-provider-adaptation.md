@@ -93,3 +93,7 @@
 8796 只滚动 CircleCI 域，其他域进程未重启。测试时暂时暂停竞争厂商接单，测试后恢复，CircleCI 自动接单恢复测试前的关闭状态。四个模板已通过厂商官方编译，Python 回归 143 通过、1 跳过，另 533 个子用例通过。
 
 CircleCI 配额卡统一按 Linux VM Medium（10 点/分钟）展示等效分钟数，向下取整。官方点数、未入账扣减、每个规格的准入和实际扣点口径不变。
+
+### 8796 启用后的三并发实测
+
+[Gitea #356](https://git.curioforge.top/Atelier/RunnerMeld/actions/runs/356) 验证了 linux-x64（CircleCI #205 / Runner #436）、linux-arm64（CircleCI #207 / Runner #437）、macos-arm64（CircleCI #209 / Runner #438）。Gitea 三任务执行重叠 43.0 秒，CircleCI 三个 VM 重叠 75.6 秒。三个任务和三个原生 Job 均成功，自然退出后 Runner 按 ID 查询为 404，Context 精确列表为空，厂商资源全部释放。测试结束后 CircleCI 保持启用，共享上限 3；CNB 恢复原接单与额度状态。
