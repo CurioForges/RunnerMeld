@@ -127,6 +127,23 @@ class CnbQuotaTests(unittest.TestCase):
         self.assertFalse(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "pending"}}}))
         self.assertTrue(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "success"}}}))
 
+    def test_cloud_usage_is_terminal_pipeline_metric_only(self):
+        from provider_cnb.build import compute_usage
+
+        def build(metric, *, status="success", peers=False):
+            pipes = {"host": {"status": "success", "duration": 160378, "metricDuration": metric}}
+            if peers:
+                pipes["foreign"] = {"status": "success", "metricDuration": 900000}
+            return {"status": status, "pipelinesStatus": pipes}
+
+        self.assertEqual(compute_usage(build(128936, peers=True), "host")["duration_ms"], 128936)
+        self.assertEqual(compute_usage(build(0), None)["duration_ms"], 0)
+        self.assertIsNone(compute_usage(build(8000, peers=True), None))
+        self.assertIsNone(compute_usage(build(8000), "missing"))
+        self.assertIsNone(compute_usage(build(8000, status="pending"), "host"))
+        for invalid in (None, True, -1, "54", float("inf"), float("nan"), 2**53):
+            self.assertIsNone(compute_usage(build(invalid), "host"))
+
     def test_managed_bootstrap_pins_arch_cpu_and_requires_one_completed_key_stage(self):
         from provider_cnb.build import key_stage, render_managed
 

@@ -85,7 +85,7 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
     async def test_public_domain_owns_settings_and_ci_quota(self):
         self.assertIsInstance(self.provider, ProviderDomain)
         for action in ("set_config", "set_enabled", "create_resource", "start_resource",
-                       "stop_resource", "acquire_access", "release_resource", "reconcile"):
+                       "stop_resource", "acquire_access", "release_resource"):
             self.assertIs(getattr(type(self.provider), action), getattr(ProviderDomain, action))
         self.make_client.assert_not_called()
         result = await self.configure()

@@ -58,6 +58,24 @@ def terminal(build: dict) -> bool:
                     and row["status"] in TERMINAL | {"skipped"} for row in pipelines.values()))
 
 
+def compute_usage(build: dict, pipeline_id: str | None) -> dict | None:
+    """CNB OpenAPI PipelineStatus.metricDuration is billing duration in milliseconds."""
+    if not terminal(build):
+        return None
+    pipelines = build["pipelinesStatus"]
+    if pipeline_id is None:
+        if len(pipelines) != 1:
+            return None
+        pipeline_id = next(iter(pipelines))
+    pipeline = pipelines.get(pipeline_id)
+    if pipeline is None:
+        return None
+    value = pipeline.get("metricDuration")
+    if type(value) not in (int, float) or not 0 <= value <= 2**53 - 1:
+        return None
+    return {"source": "cnb_pipeline_metric_duration", "duration_ms": round(value)}
+
+
 KEY_STAGE = "publish-key"
 _KEY = re.compile(r"(?:^|\s)RM_EPHEMERAL_KEY=([A-Za-z0-9+/]{392})$")
 
