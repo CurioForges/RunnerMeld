@@ -160,3 +160,16 @@ class ProviderTests(IsolatedAsyncioTestCase):
             client.list_workflow_jobs.return_value[0]["name"] += "-wrong-spec"
             with self.assertRaises(IdentityConflict):
                 await resource.held_or_host(resource.receipt())
+
+    async def test_terminal_vendor_job_publishes_actual_compute_occupation(self):
+        from provider_circleci.shapes import job_name
+        resource, client = self.set_up_resource()
+        resource.row["spec_id"] = "windows-x64"
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        client.get_run.return_value["attributes"]["phase"] = "ended"
+        client.list_pipeline_workflows.return_value[0]["status"] = "success"
+        client.list_workflow_jobs.return_value = [
+            {"name": job_name("windows-x64"), "type": "build", "id": PROJECT, "status": "success",
+             "started_at": "2026-12-09T13:00:00Z", "stopped_at": "2026-12-09T13:00:42.123Z"}]
+        self.assertTrue(await resource.release())
+        self.assertEqual(resource.row["compute_usage"], {"source": "circleci_job_execution_timestamps", "duration_ms": 42123})

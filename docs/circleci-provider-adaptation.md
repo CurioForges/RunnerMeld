@@ -26,10 +26,6 @@
 - [ ] 启动前取消、正常原生优雅退出、释放确认、提交回执丢失与身份清理使用已有机制；针对厂商差异验证，不重复所有公共层和跨项目极端测试。
 - [ ] 公共机制与既有厂商相关测试通过，独立滚动部署与验收记录入 PR，确认无残留资源。
  
-## 当前状态
-
-仅建立迁移计划，未修改业务代码、未启动云资源、未验证 CircleCI 当前真实免费规格或账单接口。接口和计费语义以官方资料及实测为准，不把旧代码的常量当作已核实事实。
-
 ## 只读实测与接入边界
 
 - 使用开发实例已有的 PAT 实测：身份、组织列表、项目、pipeline definitions、V3 资源目录均返回 200。项目属于配置的组织；现有 definition 的 config 与 checkout 都指向 `CurioForges/runner`。`circleci-project-setup` 只运行 `uname`，不是 Runner 宿主；默认分支也不能视为托管模板。托管提交应使用明确绑定的 definition 与分支，参数错误直接返回，不降级成不带参数的触发。
@@ -51,15 +47,6 @@
 - [V3 Usage API](https://circleci.com/docs/api/v3/usage.md) 以本月起始到当前 UTC 时间申请整组织导出，每个 UTC 日最多一次，先持久化请求意图；重启或轮询继续同一导出。成功且全部分片解析后原子替换账单汇总。精确按 CircleCI Job UUID 对齐已入账任务，不使用滚动 Insights。真实 PAT 成功下载 8 个 CSV 并解析出 `TOTAL_CREDITS`。
 - 启动前按规格费率乘 [Free 的一小时作业上限](https://circleci.com/docs/reference/configuration-reference/#jobs) 预留；已结束且有 CircleCI 宿主起止时间时按秒估算，未入账就保留。报告包含终态同一 Job UUID 后用厂商账单替换本地估算。异常/无效/缺失账单不按零处理，过期即暂停新分配；避免月末最后一小时新分配。额度按“官方账单 + 未入账估算 + 运行预留”计算，标为估算，不能覆盖组织中其他项目尚未入账的即时消耗。Cloud 侧 Free 套餐本身是最终不产生付费的保障。
 
-## 宿主回连实现
-
-- 优先复用 CircleCI 官方案例和 REST/OpenAPI，经现有 Atelier HTTP 客户端调用；官方 CLI 不替代各所需 REST 操作。不再自行选第一个 pipeline、向触发参数写明文注册令牌，或租用中转仓库。
-- CircleCI 宿主用厂商签发的 OIDC V3 身份回连。PyJWT 验证固定的厂商发行者、受众及有效期；组织、项目、配置与检出来源、definition/run/workflow/job ID 必须同时匹配 Kernel 已记录的原始作业。运行器本身继续复用公共 HostedRunner/HostRuntime，控制帧沿用原签名序列。
-- `circleci-host` 是可选安装项：仅控制端使用 aiohttp 与 PyJWT，不在 macOS 宿主安装此额外包。显式设置 `RUNNERMELD_CIRCLECI_HOST_LISTEN_PORT` 时在回环地址启动单一路由；部署方可用现有 HTTPS 网关只转发 `/runnermeld/circleci/host`，不得代理内核或整个 8796。用这个 HTTPS 地址配置 `host_callback_url`。不配置时不监听、不发布可调度能力。完全不需要额外 Git 仓库、额外持久授权令牌或秘密管理服务。
-- `src/provider_circleci/template/host.yml` 是正式宿主模板，需以 `.circleci/config.yml` 安装到同一个已绑定宿主项目的保护分支上；已有 `config.yml` 仍是无凭证的探针。真实验收前须确认保护分支、回调入口及完整任务。不要把模拟签名或模板编译当成真实接单。
-
-- 真实 CircleCI macOS ARM64 Job #179 实测：没有 Context 或注入任何外部凭证仍获得 OIDC V3，job/workflow 与环境一致，受众为所属组织，全部绑定字段存在。探针取消后原生 API 确认终态；探针未试领 Gitea 凭证。HTTP 本地回归另外验证了签名、错误作业/分支、过期、SSH rerun、授权命令顺序和资源释放后的拒绝。正式模板用官方配置编译器验证有参数/无参数两种情况。
-
 ## 不依赖公网回调的 Context 验证
 
 - 首选改为已绑定 CircleCI 项目的临时 Context，不新建仓库，不增加长期 PAT。流水线参数仅带 Context 名和资源指纹。原生 approval 作业先阻止计算启动；按实际 run ID、项目、分支和禁止 SSH 重跑安装策略，回读策略后才写 Secret，再批准宿主作业。
@@ -75,3 +62,17 @@
 8796 仅滚动 CircleCI 厂商域，未部署回调监听；旧网关路径已撤除，Gitea 主页仍正常。使用现有宿主仓库模板 eaeeb6295b1ec14eea4811b9544650ca2f0a1e3e，已确认的 Free 额度内，Gitea [测试 #350](https://git.curioforge.top/Atelier/RunnerMeld/actions/runs/350) 的 Job #576 由原生 Runner #431 成功完成。CircleCI 原生 job #193：2026-12-09 13:01:01.868 UTC 至 13:01:35.452 UTC（33.584 秒宿主占用，112 credits 本地估算，正式账单待日对账），workflow/run 均成功终态。Runner 以准确 ID 查询已为 404；临时 Context 按组织和名称查询确认为空；资源 released / cleanup complete；测试后自动接单恢复关闭。
 
 前两次 Mac #187、#191 分别暴露 Xcode 镜像缺 Rust、旧工具链早于标准库文件锁的 1.89 最低版本，均未注册 Runner，已回收。验证范围是注册、正常接单、自然退出和释放；不宣称已验证执行中主动优雅停止或其他架构。
+
+### Free 规格矩阵与部署边界
+
+| RunnerMeld 规格 | CircleCI VM | 执行环境 |
+| --- | --- | --- |
+| Linux x64 | `medium` | Ubuntu 24.04 x64 |
+| Linux ARM64 | `arm.medium` | Ubuntu 24.04 ARM64 |
+| Windows x64 | `windows.medium` | Windows Server 2022 x64 |
+| macOS ARM64 | `m4pro.medium` | Xcode 16.4 / Apple Silicon |
+
+- 以上是 PR 计划列出的四个系统/架构组合，不枚举同架构的性能档位。准入从 CircleCI 官方目录读本规格费率，共享一份 Free 账本；RunnerMeld 的一个共享槽不等于只有一个可选规格，也不宣称是 CircleCI Free 套餐的并发上限。
+- 一条原生审批与短期 Context 路径，按规格选择一个真实 VM。旧 HTTP/OIDC 回调、监听器、开关、旧宿主入口和依赖已经移除。无额外仓库、网关或长效凭证。
+- 使用公共 Unix/Windows 运行时及同一个原生 Runner 事实格式。CircleCI 原始 VM Job 开止时间提供计算实例实际占用时长，与 Gitea 工作流执行时间及最终账单区分。
+- 正常路径由一次性 Runner 执行完自行退出，再回收原生资源。审批前取消与明确硬限制另行处理，不把业务运行中主动停止列作正常交付前提。
