@@ -1,12 +1,14 @@
 """CircleCI's shared-domain publication and asynchronous acceptance boundary."""
+import asyncio
 from unittest import IsolatedAsyncioTestCase
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from atelier_sdk import DomainExecutionFailed
 from provider_circleci.client import CircleCiApiError
 from provider_circleci.domain import CircleCiComputeProvider
-from provider_circleci.managed import CircleCiAdapter
+from provider_circleci.host_job import serve
+from provider_circleci.managed import CircleCiAdapter, WORKFLOW, JOB
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict
 
 
@@ -67,7 +69,8 @@ class ProviderTests(IsolatedAsyncioTestCase):
             "pipeline.git.revision": CONFIG["host_revision"], "pipeline.config.sha": CONFIG["host_revision"],
             "pipeline.config.file_path": ".circleci/config.yml"}
         client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running"}]
-        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=binding))
+        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=binding),
+                                  mailbox=lambda *_: SimpleNamespace(preflight=AsyncMock()))
         return adapter.open_resource(CONFIG, record()), client
 
     async def test_no_secret_in_submission_and_cancel_is_not_terminal(self):
@@ -95,3 +98,81 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertFalse(await resource.release())
         client.trigger_bound_pipeline.assert_awaited_once()
         client.cancel_workflow.assert_awaited_once_with(WF)
+
+
+    async def test_vendor_adapter_drives_the_shared_host_and_cleans_mailbox(self):
+        resource, client = self.set_up_resource()
+        client.list_pipeline_workflows.return_value[0]["name"] = WORKFLOW
+        client.list_workflow_jobs.return_value = [{"name": JOB, "type": "build", "status": "running", "job_number": 84}]
+        lanes = {}
+
+        class TestMailbox:
+            def __init__(self, *args):
+                self.identity = args[-1]
+
+            async def preflight(self):
+                return None
+
+            async def read(self, lane):
+                return lanes.get(lane)
+
+            async def load(self, lane):
+                return lanes.get(lane), "sha" if lane in lanes else None
+
+            async def write(self, lane, wire, previous):
+                assert (lane in lanes) == (previous == "sha")
+                lanes[lane] = wire
+
+            async def read_command(self):
+                return lanes.get("command")
+
+            async def write_fact(self, wire):
+                lanes["fact"] = wire
+
+            async def delete(self, lane):
+                lanes.pop(lane, None)
+
+        resource.adapter.mailbox = TestMailbox
+        host = Mock()
+        host.identity.return_value = 91
+        native = "never_started"
+
+        def control(action):
+            nonlocal native
+            if action == "graceful":
+                native = "exited"
+            return native
+
+        def spawn(*_):
+            nonlocal native
+            native = "running"
+
+        host.control.side_effect = control
+        host.spawn.side_effect = spawn
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        self.assertTrue((await resource.observe_registration(TARGET, "start-test")).accepted)
+        receipt = resource.receipt()
+        mailbox = await resource.mailbox_for(receipt, client.list_pipeline_workflows.return_value)
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            tasks.create_task(serve(mailbox, host, CONFIG["mailbox_token"], interval=.001))
+            while (await resource.observe_registration(TARGET, "start-test")).runner_id is None:
+                await asyncio.sleep(.002)
+            resource.runtime["verified_registration_id"] = 91
+            while True:
+                try:
+                    await resource.prepare_launch()
+                    break
+                except AdapterUnavailable:
+                    await asyncio.sleep(.002)
+            await resource.launch({}, "start-test")
+            while (await resource.inspect()).phase != "running":
+                await asyncio.sleep(.002)
+            await resource.request_stop("graceful", "stop-test")
+        self.assertEqual((await resource.inspect()).phase, "exited")
+        host.register.assert_called_once()
+        host.spawn.assert_called_once()
+        client.get_run.return_value["attributes"]["phase"] = "ended"
+        client.list_pipeline_workflows.return_value[0]["status"] = "success"
+        self.assertTrue(await resource.release())
+        self.assertEqual(await resource.identity(TARGET), 91)
+        self.assertEqual(lanes, {})

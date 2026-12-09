@@ -1,0 +1,34 @@
+version: 2.1
+
+parameters:
+  rm_resource_id: {type: string, default: ""}
+  rm_operation_id: {type: string, default: ""}
+  rm_source_revision: {type: string, default: ""}
+
+jobs:
+  runnermeld-macos-arm64:
+    macos:
+      xcode: "16.4.0"
+    resource_class: m4pro.medium
+    environment:
+      RM_PIPELINE_ID: << pipeline.id >>
+      RM_RESOURCE_ID: << pipeline.parameters.rm_resource_id >>
+      RM_OPERATION_ID: << pipeline.parameters.rm_operation_id >>
+      RM_SOURCE_REVISION: << pipeline.parameters.rm_source_revision >>
+    steps:
+      - checkout
+      - run:
+          name: Run supervised ephemeral Runner
+          no_output_timeout: 15m
+          command: /bin/bash src/provider_circleci/template/macos-arm64.sh
+
+workflows:
+  runnermeld-hosted:
+    when:
+      and:
+        - not: {equal: ["", << pipeline.parameters.rm_resource_id >>]}
+        - not: {equal: ["", << pipeline.parameters.rm_operation_id >>]}
+        - not: {equal: ["", << pipeline.parameters.rm_source_revision >>]}
+    jobs:
+      - runnermeld-macos-arm64:
+          context: runnermeld-circleci-host

@@ -93,6 +93,9 @@ class CircleCiResource:
         staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, revision, self.resource, self.operation)
         try:
             encrypted = seal_bootstrap(self.config.get("mailbox_token"), staging, target, token)
+            mailbox = self.adapter.mailbox(self.config["mailbox_origin"], self.config["mailbox_repo"],
+                                           self.config["mailbox_branch"], self.config["mailbox_token"], staging)
+            await self.get(mailbox.preflight)
         except ValueError:
             raise IdentityConflict("invalid_circleci_bootstrap") from None
         receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,

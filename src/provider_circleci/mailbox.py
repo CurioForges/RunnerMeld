@@ -122,17 +122,19 @@ class GiteaMailbox:
                 or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", branch)
                 or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token)):
             raise ValueError("Invalid private Gitea mailbox configuration")
-        self.base = f"{origin.rstrip('/')}/api/v1/repos/{repository}/contents/"
+        self.repo_url = f"{origin.rstrip('/')}/api/v1/repos/{repository}"
+        self.base = self.repo_url + "/contents/"
         self.branch = branch
         self._token = token
         self.identity = identity
         self._opener = build_opener(NoRedirect())
 
     def _query(self, method, lane, body=None):
-        url = self.base + quote(self.identity.path(lane), safe="/")
+        url = self.repo_url if lane is None else self.base + quote(self.identity.path(lane), safe="/")
         payload = None
         if body is None:
-            url += "?" + urlencode({"ref": self.branch})
+            if lane is not None:
+                url += "?" + urlencode({"ref": self.branch})
         else:
             payload = json.dumps({**body, "branch": self.branch}, separators=(",", ":")).encode("ascii")
         request = Request(url, data=payload, method=method, headers={
@@ -154,6 +156,14 @@ class GiteaMailbox:
             raise MailboxError(f"Gitea mailbox HTTP {err.code}") from None
         except (OSError, URLError, ValueError, RecursionError):
             raise MailboxError("Gitea mailbox request unavailable") from None
+
+    async def preflight(self):
+        row = await asyncio.to_thread(self._query, "GET", None)
+        if (not isinstance(row, dict) or row.get("private") is not True
+                or row.get("archived") is not False
+                or not isinstance(row.get("permissions"), dict)
+                or row["permissions"].get("push") is not True):
+            raise MailboxError("Mailbox repository must be private and writable")
 
     async def load(self, lane):
         row = await asyncio.to_thread(self._query, "GET", lane)

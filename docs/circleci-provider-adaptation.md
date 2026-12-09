@@ -37,3 +37,9 @@
 - [Free 计划与价格](https://circleci.com/pricing/) 及 [macOS 免费档默认规格公告](https://circleci.com/changelog/free-plan-default-macos-resource-class-changes-to-m4pro-medium-on-november/) 证明了产品支持，不证明目标组织的现行 plan 或余额。[官方 Insights API](https://circleci.com/docs/api/v2/) 明确说它不是账务报告。实测组织 Insights 能返回近 30 天消耗；V3 org / settings 不返回 plan、当前账期或剩余额度。[Usage API](https://circleci.com/docs/api/v3/usage.md) 提供指定日期范围的账务明细导出，不能在未验证账期和计划的情况下拿它反推余额。
 - [Pipeline / Workflow API](https://circleci.com/docs/api/v2/) 可提交、观察和取消 CircleCI workflow。取消请求成功不等于算力已释放；需读取完整分页并确认同一 pipeline 的终态。Workflow 取消也不是 Runner 的原生优雅退出。宿主控制仍须使用公共签名帧，单独确认主机能安全收发控制和事实，不向流水线参数下发明文凭证。
 - 此次只接入目录和显式流水线绑定客户端，未替换旧域生命周期或启动云资源。正式接入仍需证明目标组织只消费免费额度、实现复用公共宿主的 template 与事实通道，并完成真实端到端回收。
+
+## 公共宿主试验进展
+
+- 旧生命周期及手写额度投影已由公共 ProviderDomain 替换。CircleCI 只保留流水线提交/观察/取消和宿主传输。Mac ARM64 模板由官方编译接口实际验证：默认参数不产生工作流；明确的三项标记才生成 `m4pro.medium` 作业。此项不是云端执行。
+- CircleCI 没有采用 Azure Build Properties 或 CNB Commit Annotation 作为通用接口。候选方案用已有 Gitea 的私有仓库存放加密引导与公共签名帧，不新开公网服务、不使用实例管理员令牌、不把令牌放进构建参数。模板放入受保护的宿主仓库分支后，将 `runnermeld-circleci-host` Context 锁定在该项目及该分支，排除 SSH rerun；Context 保存仅能写独立私有信箱仓的专用令牌。圈定后才做真机验收。
+- 8796 已独立挂载 CircleCI 并验证真实目录，Cluster、Web、CNB、Azure 进程未重启。CircleCI 保持禁止调度，额度显示未知。尚未核实目标组织的 Free 套餐/实账余额，未消耗 CircleCI 算力。后续验证还需确认私有信箱与 CircleCI Context、模板保护分支，并跑完一次性 Runner 的真实注册、接单、停止、释放与清理。

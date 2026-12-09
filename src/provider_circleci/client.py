@@ -92,10 +92,6 @@ class CircleCiClient:
         items = resp.get("items")
         return items if isinstance(items, list) else []
 
-    async def get_org_summary(self, org_slug: str, *, window: str = "last-30-days") -> dict[str, Any]:
-        slug = org_slug.strip("/")
-        return await self._request("GET", f"/insights/{slug}/summary", params={"reporting-window": window})
-
     async def get_project(self, project_slug: str) -> dict[str, Any]:
         slug = project_slug.strip("/")
         return await self._request("GET", f"/project/{slug}")
@@ -162,37 +158,6 @@ class CircleCiClient:
                 raise CircleCiApiError("Invalid CircleCI resource catalog")
             classes[executor] = items
         return classes
-
-    async def trigger_pipeline(
-        self,
-        project_slug: str,
-        *,
-        branch: str = "main",
-        parameters: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        slug = project_slug.strip("/")
-        if slug.startswith("circleci/"):
-            proj = await self.get_project(slug)
-            project_id = str(proj.get("id") or "").strip()
-            if not project_id:
-                raise CircleCiApiError(f"CircleCI project '{slug}' did not return a project UUID")
-            defs = await self.list_pipeline_definitions(project_id)
-            if not defs or not defs[0].get("id"):
-                raise CircleCiApiError(f"CircleCI project '{slug}' has no pipeline definitions configured")
-            def_id = str(defs[0]["id"]).strip()
-            run_body: dict[str, Any] = {
-                "definition_id": def_id,
-                "config": {"branch": branch},
-                "checkout": {"branch": branch},
-            }
-            if parameters:
-                run_body["parameters"] = parameters
-            return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
-
-        body: dict[str, Any] = {"branch": branch}
-        if parameters:
-            body["parameters"] = parameters
-        return await self._request("POST", f"/project/{slug}/pipeline", body=body)
 
     async def get_pipeline_values(self, pipeline_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/pipeline/{_uuid(pipeline_id)}/values")
