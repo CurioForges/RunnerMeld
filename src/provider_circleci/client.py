@@ -159,6 +159,22 @@ class CircleCiClient:
             classes[executor] = items
         return classes
 
+    async def create_usage_export(self, org_id, start, end):
+        org_id = _uuid(org_id)
+        result = await self._request("POST", "/usage/exports", api_base="https://circleci.com/api/v3",
+                                     body={"data": {"attributes": {"from": start.isoformat(), "to": end.isoformat()},
+                                                    "references": {"parent_org": {"id": org_id}}}})
+        row = result.get("data")
+        return _uuid(row.get("id") if isinstance(row, dict) else None)
+
+    async def get_usage_export(self, org_id, export_id):
+        result = await self._request("GET", f"/usage/exports/{_uuid(export_id)}",
+                                     params={"filter[org_id]": _uuid(org_id)}, api_base="https://circleci.com/api/v3")
+        row = result.get("data")
+        if not isinstance(row, dict) or row.get("id") != export_id or not isinstance(row.get("attributes"), dict):
+            raise CircleCiApiError("Invalid CircleCI usage export response")
+        return row["attributes"]
+
     async def get_pipeline_values(self, pipeline_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/pipeline/{_uuid(pipeline_id)}/values")
 

@@ -69,7 +69,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
             "pipeline.git.revision": CONFIG["host_revision"], "pipeline.config.sha": CONFIG["host_revision"],
             "pipeline.config.file_path": ".circleci/config.yml"}
         client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running"}]
-        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=binding),
+        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=(binding, 200)),
                                   mailbox=lambda *_: SimpleNamespace(preflight=AsyncMock()))
         return adapter.open_resource(CONFIG, record()), client
 

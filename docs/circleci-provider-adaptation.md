@@ -43,3 +43,9 @@
 - 旧生命周期及手写额度投影已由公共 ProviderDomain 替换。CircleCI 只保留流水线提交/观察/取消和宿主传输。Mac ARM64 模板由官方编译接口实际验证：默认参数不产生工作流；明确的三项标记才生成 `m4pro.medium` 作业。此项不是云端执行。
 - CircleCI 没有采用 Azure Build Properties 或 CNB Commit Annotation 作为通用接口。候选方案用已有 Gitea 的私有仓库存放加密引导与公共签名帧，不新开公网服务、不使用实例管理员令牌、不把令牌放进构建参数。模板放入受保护的宿主仓库分支后，将 `runnermeld-circleci-host` Context 锁定在该项目及该分支，排除 SSH rerun；Context 保存仅能写独立私有信箱仓的专用令牌。圈定后才做真机验收。
 - 8796 已独立挂载 CircleCI 并验证真实目录，Cluster、Web、CNB、Azure 进程未重启。CircleCI 保持禁止调度，额度显示未知。尚未核实目标组织的 Free 套餐/实账余额，未消耗 CircleCI 算力。后续验证还需确认私有信箱与 CircleCI Context、模板保护分支，并跑完一次性 Runner 的真实注册、接单、停止、释放与清理。
+
+## 免费额度对账（不依赖余额 API）
+
+- [CircleCI Free 文档](https://circleci.com/docs/guides/plans-pricing/credits/) 给出常规月度 30,000 credits。管理员明确确认所绑定组织使用 Free 套餐后才参与调度；单独的开源额度不叠加、不触发付费池。组织账单汇总以保守口径扣除整组织消费，未尝试把混合消费猜分到不同的额度池。
+- [V3 Usage API](https://circleci.com/docs/api/v3/usage.md) 以本月起始到当前 UTC 时间申请整组织导出，每个 UTC 日最多一次，先持久化请求意图；重启或轮询继续同一导出。成功且全部分片解析后原子替换账单汇总。精确按 CircleCI Job UUID 对齐已入账任务，不使用滚动 Insights。真实 PAT 成功下载 8 个 CSV 并解析出 `TOTAL_CREDITS`。
+- 启动前按规格费率乘 [Free 的一小时作业上限](https://circleci.com/docs/reference/configuration-reference/#jobs) 预留；已结束且有 CircleCI 宿主起止时间时按秒估算，未入账就保留。报告包含终态同一 Job UUID 后用厂商账单替换本地估算。异常/无效/缺失账单不按零处理，过期即暂停新分配；避免月末最后一小时新分配。额度按“官方账单 + 未入账估算 + 运行预留”计算，标为估算，不能覆盖组织中其他项目尚未入账的即时消耗。Cloud 侧 Free 套餐本身是最终不产生付费的保障。

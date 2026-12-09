@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from uuid import uuid4
 
-from atelier_sdk import AtelierDomain
+from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from runnermeld_provider_base.domain import ProviderDomain, fail
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.lifecycle import IdentityConflict, VERSION
+from runnermeld_provider_base.store import StorageReadError
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts
 from runnermeld_provider_base.reservation import ReservationIdentity
 
 from .client import CircleCiApiError, CircleCiClient
 from .managed import CircleCiAdapter
+from .quota import BillingBaseline, projection
 from .state import (
     API_BASE, PROVIDER_ID, SHAPES, build_settings_schema, default_config,
     default_quota, default_specs, format_config, validate_config_update,
@@ -33,20 +36,12 @@ def apply_spec_updates(config, next_config, _specs, resources, _updates):
     return []
 
 
-async def unverified_free_entitlement(_config):
-    # Only an authoritative organization free-cap check may replace this.
-    # Neither catalog availability nor rolling Insights spend proves the plan.
-    return None
-
-
-def verified_free(quota):
-    return (isinstance(quota, dict) and quota.get("status") == "authoritative"
-            and quota.get("free_only") is True)
-
-
 @dataclass(frozen=True)
 class CircleCiSupply(SupplyFacts):
     catalog: dict | None = None
+    baseline: dict | None = None
+    org_id: str | None = None
+    host_ready: bool = False
 
     def project(self, config, specs, resources, provider_id):
         builtins = default_specs()
@@ -56,14 +51,26 @@ class CircleCiSupply(SupplyFacts):
                 spec.update(self.catalog[sid])
         specs.clear()
         specs.update(builtins)
+        rate = builtins["macos-arm64"].get("credits_per_min")
+        budget = projection(self.baseline, resources, datetime.now(timezone.utc), self.org_id, rate,
+                            free_plan=config.get("free_plan_confirmed"))
+        if budget:
+            available = self.host_ready and budget["can_start"]
+            if self.host_ready:
+                builtins["macos-arm64"]["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
+            pool = ({"pool_id": "circleci-free", "name": "CircleCI Free",
+                     "limit": 1, "spec_ids": ["macos-arm64"]},) if self.host_ready else ()
+            stages = {"macos-arm64": ("healthy", None) if available else
+                      ("blocked", "circleci_host_not_configured" if not self.host_ready else "circleci_free_budget_insufficient")}
+            return SupplyFacts(budget, pools=pool, stages=stages, status_reasons={
+                "degraded": stages["macos-arm64"][1],
+            }).project(config, specs, resources, provider_id)
         return super().project(config, specs, resources, provider_id)
 
 
 class CircleCiComputeProvider(ProviderDomain):
-    def __init__(self, sdk_domain, client_factory=CircleCiClient, *,
-                 free_entitlement=unverified_free_entitlement):
+    def __init__(self, sdk_domain, client_factory=CircleCiClient):
         self._client_factory = client_factory
-        self.free_entitlement = free_entitlement
         adapter = CircleCiAdapter(self, self._client, self.admit)
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
@@ -72,6 +79,21 @@ class CircleCiComputeProvider(ProviderDomain):
             runtime_adapter=adapter, allocate_identity=reservation_identity, fetch_supply=self.fetch_circleci_supply,
         )
         self._supply = CircleCiSupply(default_quota())
+        self.billing = BillingBaseline(self.store)
+
+    async def start_domain(self, *background):
+        await super().start_domain(self.refresh_billing, *background)
+
+    async def refresh_billing(self):
+        # Reuse the common supply reconciliation; only the export receipt is polled.
+        while True:
+            try:
+                state = await self.store.read_one("circleci-billing") or {}
+                request = state.get("request") or {}
+                await asyncio.sleep(45 if request.get("job") else 300)
+                await self.reconcile({"quota_only": True})
+            except (DomainExecutionFailed, StorageReadError):
+                await asyncio.sleep(60)
 
     def _client(self, config):
         return self._client_factory(API_BASE, config.get("api_token", ""))
@@ -87,11 +109,22 @@ class CircleCiComputeProvider(ProviderDomain):
         if (not config.get("enabled") or spec_id != "macos-arm64"
                 or not all(config.get(key) for key in ("host_revision", "mailbox_origin", "mailbox_repo",
                                                        "mailbox_branch", "mailbox_token"))
-                or not verified_free(await self.free_entitlement(config))):
+                or config.get("free_plan_confirmed") is not True):
             raise IdentityConflict("circleci_free_admission_unverified")
         try:
-            return await self.bound_pipeline(config, self._client(config))
-        except CircleCiApiError:
+            client = self._client(config)
+            binding = await self.bound_pipeline(config, client)
+            project = await client.get_project(binding.project_slug)
+            catalog = await client.get_resource_classes()
+            rate = catalog.get("macos", {}).get("m4pro.medium", {}).get("credits_per_min")
+            record = await self.store.read_one("circleci-billing") or {}
+            rows = await self.store.load_resources()
+            budget = projection(record.get("snapshot"), rows, datetime.now(timezone.utc),
+                                project.get("organization_id"), rate, free_plan=True)
+            if not budget or not budget["can_start"]:
+                raise IdentityConflict("circleci_free_budget_insufficient")
+            return binding, rate
+        except (CircleCiApiError, StorageReadError):
             raise IdentityConflict("circleci_host_binding_unverified") from None
 
     async def fetch_circleci_supply(self, config, _specs):
@@ -113,19 +146,30 @@ class CircleCiComputeProvider(ProviderDomain):
                              "memory_mb": ram if type(ram) is int and ram > 0 else None},
                 "credits_per_min": credits if type(credits) is int and credits > 0 else None,
             }
+        org_id = snapshot = None
+        host_ready = False
         try:
-            quota = await self.free_entitlement(config)
-            eligible = "macos-arm64" in observed and observed["macos-arm64"]["credits_per_min"] is not None
-            if eligible and verified_free(quota):
-                await self.admit(config, "macos-arm64")
-                observed["macos-arm64"]["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
-                return CircleCiSupply(quota, pools=({"pool_id": "circleci-free", "name": "CircleCI Free",
-                                                     "limit": 1, "spec_ids": ["macos-arm64"]},),
-                                      stages={"macos-arm64": ("healthy", None)}, catalog=observed)
-        except IdentityConflict:
+            if config.get("project_slug") and config.get("org_slug"):
+                p = await client.get_project(config["project_slug"])
+                if (isinstance(p, dict) and p.get("slug") == config["project_slug"]
+                        and config["project_slug"].rsplit("/", 1)[0] == config["org_slug"]):
+                    org_id = p.get("organization_id")
+                    if isinstance(org_id, str) and org_id:
+                        snapshot = await self.billing.update(client, org_id)
+            if snapshot and config.get("free_plan_confirmed") and all(config.get(k) for k in (
+                    "host_revision", "mailbox_origin", "mailbox_repo", "mailbox_token", "mailbox_branch")):
+                await self.bound_pipeline(config, client)
+                host_ready = True
+        except (CircleCiApiError, StorageReadError):
             pass
-        return CircleCiSupply(default_quota(), catalog=observed,
-                              status_reasons={"degraded": "circleci_free_admission_unverified"})
+        quota = default_quota()
+        if snapshot is not None:
+            quota["dimensions"] = [{"name": "circleci_billed_credits", "label": "CircleCI 已入账用量",
+                                    "scope": "provider", "unit": "credit",
+                                    "used": snapshot["used"], "display": {"used": snapshot["used"], "unit": "credit"}}]
+            quota["observed_at"] = snapshot["through"]
+        return CircleCiSupply(quota, catalog=observed, baseline=snapshot, org_id=org_id,
+                              host_ready=host_ready, status_reasons={"degraded": "circleci_free_admission_unverified"})
 
 
 domain = AtelierDomain("provider_circleci")

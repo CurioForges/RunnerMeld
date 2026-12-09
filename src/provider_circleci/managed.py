@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+from math import ceil
 from http.client import HTTPException
 import re
 
@@ -13,6 +15,7 @@ from runnermeld_provider_base.runner import gitea_owned_runner, gitea_runner
 
 from .client import CircleCiApiError, _uuid
 from .host_job import ownership_label
+from .quota import FREE_JOB_MINUTES, iso_time
 from .mailbox import GiteaMailbox, HostIdentity, MailboxError, derive_key, open_bootstrap, seal_bootstrap
 
 BOOTSTRAP_STAGING = "00000000-0000-0000-0000-000000000000"
@@ -83,7 +86,7 @@ class CircleCiResource:
             raise IdentityConflict()
         # Chart/Insights totals are not permission to submit. Recheck immediately
         # before the side effect; the experimental catalog alone never admits.
-        binding = await self.adapter.admit(self.config, self.row["spec_id"])
+        binding, rate = await self.adapter.admit(self.config, self.row["spec_id"])
         revision = self.config.get("host_revision", "")
         if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
                 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", operation_id)):
@@ -100,7 +103,8 @@ class CircleCiResource:
             raise IdentityConflict("invalid_circleci_bootstrap") from None
         receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,
                    "branch": binding.branch, "revision": revision, "parameters": params,
-                   "submission": "pending", "bootstrap_staging": encrypted}
+                   "submission": "pending", "bootstrap_staging": encrypted,
+                   "credits_rate": rate, "credits_reserved": rate * FREE_JOB_MINUTES}
         self.row["circleci_run"] = receipt
         await self.store.save_resource(self.row)
         try:
@@ -152,7 +156,7 @@ class CircleCiResource:
                 return None
             if type(job.get("job_number")) is not int or job["job_number"] < 1:
                 return None
-            receipt.update(workflow=workflow, job=job["job_number"])
+            receipt.update(workflow=workflow, job=job["job_number"], job_uuid=job.get("id"))
             await self.store.save_resource(self.row)
         identity = HostIdentity(receipt["pipeline"], receipt["workflow"], receipt["job"], receipt["revision"],
                                 self.resource, self.operation)
@@ -334,6 +338,29 @@ class CircleCiResource:
                 if row.get("status") not in TERMINAL_WORKFLOW:
                     await self.get(self.client.cancel_workflow, row["id"])
             return False  # A cancellation acknowledgment is not release evidence.
+        if "billing_ended_at" not in receipt:
+            receipt["billing_ended_at"] = datetime.now(timezone.utc).isoformat()
+            # Measure only the vendor VM job, not native Runner execution time.
+            jobs = None
+            if not workflows:
+                receipt["estimated_credits"] = 0  # The completed run never produced a workflow.
+            elif len(workflows) == 1:
+                try:
+                    jobs = await self.get(self.client.list_workflow_jobs, workflows[0]["id"], receipt["slug"])
+                except AdapterUnavailable:
+                    pass  # Accounting uncertainty must not block confirmed compute release.
+            if jobs is not None:
+                if len(jobs) == 1 and jobs[0].get("name") == JOB:
+                    job = jobs[0]
+                    try:
+                        started, stopped = iso_time(job["started_at"]), iso_time(job["stopped_at"])
+                        seconds = ceil((stopped - started).total_seconds())
+                        if seconds >= 0 and (not receipt.get("job_uuid") or receipt["job_uuid"] == job["id"]):
+                            receipt.update(job_uuid=job["id"], billing_ended_at=stopped.isoformat(),
+                                           estimated_credits=ceil(seconds * receipt["credits_rate"] / 60))
+                    except (KeyError, TypeError, ValueError):
+                        pass  # Keep the original full reservation when duration is missing.
+            await self.store.save_resource(self.row)
         if not receipt.get("mailbox_cleaned"):
             mailbox = await self.mailbox_for(receipt, workflows)
             if mailbox is not None:

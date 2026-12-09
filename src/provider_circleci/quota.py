@@ -1,0 +1,187 @@
+"""Daily CircleCI billing baseline and deduplicated local credit accounting."""
+from __future__ import annotations
+
+import asyncio
+import csv
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
+import gzip
+import io
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener
+
+from runnermeld_provider_base.runner import NoRedirect
+from runnermeld_provider_base.store import StorageReadError
+
+from .client import CircleCiApiError, _uuid
+
+FREE_CREDITS = 30_000  # CircleCI Free, ordinary monthly pool, not OSS add-ons.
+FREE_JOB_MINUTES = 60
+MAX_REPORT = 100_000_000
+MAX_AGE = timedelta(hours=36)
+STATE_ID = "circleci-billing"
+
+
+def calendar_month(now):
+    start = now.astimezone(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = (start + timedelta(days=32)).replace(day=1)
+    return start, end
+
+
+def iso_time(value):
+    time = datetime.fromisoformat(value)
+    if time.tzinfo is None:
+        raise ValueError("CircleCI timestamp has no offset")
+    return time.astimezone(timezone.utc)
+
+
+def download_report(url):
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None
+            or not (parsed.hostname.endswith(".amazonaws.com") or
+                    parsed.hostname.endswith(".storage.googleapis.com") or parsed.hostname == "storage.googleapis.com")):
+        raise ValueError("Unexpected CircleCI report download origin")
+    # The returned URLs are already signed. Never send the API PAT to storage.
+    with build_opener(NoRedirect()).open(Request(url), timeout=20) as response:
+        data = response.read(MAX_REPORT + 1)
+    if data.startswith(b"\x1f\x8b"):
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+            data = stream.read(MAX_REPORT + 1)
+    if len(data) > MAX_REPORT:
+        raise ValueError("CircleCI report exceeded its transfer budget")
+    return data
+
+
+def parse_parts(parts, org_id, local_jobs):
+    seen = {}
+    billed = set()
+    for data in parts:
+        rows = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
+        # The exported column labels are uppercase on live CircleCI.
+        fields = {"ORGANIZATION_ID", "JOB_ID", "JOB_RUN_STOPPED_AT", "TOTAL_CREDITS"}
+        if not fields <= set(rows.fieldnames or []):
+            raise ValueError("Incomplete CircleCI usage report schema")
+        for row in rows:
+            if (row.get("ORGANIZATION_ID") != org_id or None in row
+                    or not all(row.get(key) for key in ("JOB_ID", "TOTAL_CREDITS"))):
+                raise ValueError("Unverifiable CircleCI billable job")
+            uid = _uuid(row["JOB_ID"])
+            amount = Decimal(row["TOTAL_CREDITS"])
+            if not amount.is_finite() or not 0 <= amount <= MAX_REPORT:
+                raise ValueError("Invalid CircleCI credit amount")
+            stopped = row.get("JOB_RUN_STOPPED_AT")
+            if uid in seen and seen[uid] != (amount, stopped):
+                raise ValueError("Conflicting CircleCI job charge rows")
+            seen[uid] = amount, stopped
+            if uid in local_jobs and stopped:
+                billed.add(uid)
+    total = sum((amount for amount, _ in seen.values()), Decimal(0))
+    return int(total.to_integral_value(rounding=ROUND_CEILING)), sorted(billed)
+
+
+def projection(snapshot, resources, now, org_id, rate, *, free_plan):
+    """Subtract all organization charges (conservative if OSS is a separate pool)."""
+    if type(rate) is not int or rate <= 0 or free_plan is not True or not snapshot:
+        return None
+    start, reset = calendar_month(now)
+    charge = snapshot.get("used")
+    try:
+        through = iso_time(snapshot["through"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    if (snapshot.get("org_id") != org_id or snapshot.get("cycle") != start.isoformat()
+            or type(charge) is not int or charge < 0 or not start <= through <= now or now - through > MAX_AGE):
+        return None
+    billed = set(snapshot.get("billed_jobs", []))
+    pending = reserved = 0
+    for row in resources.values():
+        receipt = row.get("circleci_run")
+        if not receipt or receipt.get("submission") == "rejected":
+            continue
+        ended = receipt.get("billing_ended_at")
+        if ended and iso_time(ended) < start:
+            continue
+        key = receipt.get("job_uuid")
+        if key in billed and ended:
+            continue
+        maximum = receipt.get("credits_reserved")
+        if type(maximum) is not int or maximum <= 0:
+            maximum = rate * FREE_JOB_MINUTES
+        if ended:
+            measured = receipt.get("estimated_credits")
+            pending += measured if type(measured) is int and measured >= 0 else maximum
+        else:
+            # Active or ambiguous submissions keep a full host-hour reserve.
+            reserved += maximum
+    remaining = max(0, FREE_CREDITS - charge - pending - reserved)
+    return {"status": "estimated", "free_only": True, "observed_at": snapshot["through"],
+            "can_start": remaining >= rate * FREE_JOB_MINUTES and now + timedelta(hours=1) < reset,
+            "dimensions": [{"name": "circleci_credits", "label": "CircleCI 免费额度",
+                            "scope": "provider", "spec_ids": ["macos-arm64"], "unit": "credit",
+                            "limit": FREE_CREDITS, "used": charge + pending, "remaining": remaining,
+                            "reset_at": reset.isoformat(),
+                            "billed_credits": charge, "pending_credits": pending, "reserved_credits": reserved,
+                            "display": {"limit": FREE_CREDITS, "remaining": remaining, "unit": "credit",
+                                        "note": "按官方账单及未入账预留估算"}}]}
+
+
+class BillingBaseline:
+    def __init__(self, store, download=download_report, now=lambda: datetime.now(timezone.utc)):
+        self.store, self.download, self.now = store, download, now
+        self.lock = asyncio.Lock()
+
+    async def save(self, state):
+        await self.store.sdk.storage_insert(STATE_ID, "billing_baseline", state, upsert=True)
+
+    async def update(self, client, org_id):
+        async with self.lock:
+            now = self.now().replace(microsecond=0)
+            cycle, _ = calendar_month(now)
+            day = now.date().isoformat()
+            data = await self.store.read_one(STATE_ID) or {}
+            if data.get("org") != org_id or data.get("cycle") != cycle.isoformat():
+                data = {"org": org_id, "cycle": cycle.isoformat()}
+            request = data.get("request")
+            if request and request.get("job"):
+                # Resume the original report after an application restart.
+                try:
+                    current = await client.get_usage_export(org_id, request["job"])
+                    if current.get("phase") == "ended":
+                        if current.get("outcome") == "succeeded":
+                            resources = await self.store.load_resources()
+                            local = {row.get("circleci_run", {}).get("job_uuid") for row in resources.values()}
+                            urls = current.get("download_urls")
+                            if not isinstance(urls, list) or not all(isinstance(u, str) for u in urls):
+                                raise ValueError("Invalid CircleCI export file list")
+                            if not urls:
+                                raise ValueError("CircleCI usage report has no data files")
+                            # Download every CSV before replacing the baseline.
+                            parts, bytes_read = [], 0
+                            for url in urls:
+                                part = await asyncio.to_thread(self.download, url)
+                                bytes_read += len(part)
+                                if bytes_read > MAX_REPORT:
+                                    raise ValueError("Combined CircleCI report exceeds size bound")
+                                parts.append(part)
+                            used, matched = parse_parts(parts, org_id, local)
+                            data["snapshot"] = {"org_id": org_id, "cycle": cycle.isoformat(), "through": request["through"],
+                                                "used": used, "billed_jobs": matched}
+                        request.pop("job", None)
+                        await self.save(data)
+                except (CircleCiApiError, InvalidOperation, TypeError, ValueError, OSError, StorageReadError):
+                    # Keep the prior accepted baseline. Unknown data never replenishes supply.
+                    if request.get("day") != day:
+                        request.pop("job", None)
+                        await self.save(data)
+                if request.get("job"):
+                    return data.get("snapshot")
+            if not request or request.get("day") != day:
+                request = {"day": day, "through": now.isoformat()}
+                data["request"] = request
+                await self.save(data)  # One export request per UTC day, including lost acknowledgments.
+                try:
+                    request["job"] = await client.create_usage_export(org_id, cycle, now)
+                    await self.save(data)
+                except CircleCiApiError:
+                    pass
+            return data.get("snapshot")
