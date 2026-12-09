@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
-from provider_cnb.client import CnbApiError, parse_ssh_command  # noqa: E402
+from provider_cnb.client import CnbApiError  # noqa: E402
 from provider_cnb.domain import CnbComputeProvider  # noqa: E402
 
 
@@ -83,31 +83,9 @@ class FakeCnbClient:
         self.calls.append(("get_charge_volume", org_slug))
         return self.volume_resp
 
-    async def list_workspaces(self, *, slug=None, status=None, page_size=100):
-        self.calls.append(("list_workspaces", slug))
-        return [{"sn": self.started_sn, "status": "running", "slug": slug}]
-
-    async def workspace_inventory(self, repo_slug: str, branch: str):
-        return []
-
     async def get_branch(self, repo_slug: str, branch: str):
         self.calls.append(("get_branch", repo_slug, branch))
         return {"name": f"refs/heads/{branch}", "commit": {"sha": "a" * 40}}
-
-    async def start_workspace(self, repo_slug: str, branch: str = "main"):
-        self.calls.append(("start_workspace", repo_slug, branch))
-        return {"sn": self.started_sn, "buildLogUrl": "https://cnb.cool/logs/9988"}
-
-    async def get_workspace_detail(self, repo_slug: str, sn: str):
-        self.calls.append(("get_workspace_detail", repo_slug, sn))
-        return {
-            "ssh": "ssh cnb.9988@ssh.cnb.cool -p 2222",
-            "remoteSsh": "ssh://cnb.9988@ssh.cnb.cool:2222/workspace",
-        }
-
-    async def stop_workspace(self, sn: str):
-        self.calls.append(("stop_workspace", sn))
-        return {"sn": sn, "message": "stopped"}
 
     async def release_workspace(self, repo_slug, branch, sn):
         await self.delete_workspace(sn)
@@ -130,13 +108,6 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
 
         self.provider = CnbComputeProvider(self.sdk, client_factory=factory)
         await self.provider.bootstrap()
-
-    def test_parse_ssh_command(self):
-        acc = parse_ssh_command("ssh cnb.abc123@ssh.cnb.cool -p 2222")
-        self.assertEqual(acc["protocol"], "ssh")
-        self.assertEqual(acc["user"], "cnb.abc123")
-        self.assertEqual(acc["host"], "ssh.cnb.cool")
-        self.assertEqual(acc["port"], 2222)
 
     async def test_unconfigured_blocks_allocation_then_config_reconciles_authoritative_quota(self):
         # Unconfigured provider starts degraded with no specs until real free quotas are discovered
@@ -182,10 +153,10 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         })
         req = {"runner_contract": 1, "operation_id": "create-guard",
                "client_ref": "allocation-guard", "spec_id": "linux-x64"}
-        with patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
-            with self.assertRaises(DomainExecutionFailed) as error:
-                await self.provider.create_resource(req)
-            start.assert_not_awaited()
+        calls_before = [call for client in self.clients for call in client.calls]
+        with self.assertRaises(DomainExecutionFailed) as error:
+            await self.provider.create_resource(req)
+        self.assertEqual([call for client in self.clients for call in client.calls], calls_before)
         self.assertEqual(error.exception.payload["error"]["code"], "not_supported")
         self.assertFalse(any(key.startswith("res:") for key in self.sdk.store))
 
@@ -194,10 +165,10 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
             "operation_id": "cfg-drain",
             "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
         })
-        with patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
-            with self.assertRaises(DomainExecutionFailed) as error:
-                await self.provider.create_resource({"operation_id": "new", "client_ref": "new", "spec_id": "linux-x64"})
-            start.assert_not_awaited()
+        calls_before = [call for client in self.clients for call in client.calls]
+        with self.assertRaises(DomainExecutionFailed) as error:
+            await self.provider.create_resource({"operation_id": "new", "client_ref": "new", "spec_id": "linux-x64"})
+        self.assertEqual([call for client in self.clients for call in client.calls], calls_before)
         self.assertEqual(error.exception.payload["error"]["code"], "not_supported")
         await self.sdk.storage_insert("res:legacy", "resource", {
             "resource_id": "legacy", "spec_id": "linux-x64", "state": "ready",

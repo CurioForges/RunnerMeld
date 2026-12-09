@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from provider_azure_pipelines.client import AzurePipelinesClient, AzurePipelinesApiError
 from provider_azure_pipelines.control import sign, verify
-from provider_azure_pipelines.host_commands import apply_host_command
+from runnermeld_provider_base.hosted_runtime import apply_host_command
 from runnermeld_provider_base.host_bundle import host_target
 
 
@@ -34,7 +34,7 @@ class ControlWireTest(TestCase):
     def test_control_does_not_infer_launch_or_stop(self):
         host = Mock()
         host.control.return_value = "unrecognized result"
-        with patch("provider_azure_pipelines.host_commands.host_target", return_value=("windows", "x64")):
+        with patch("runnermeld_provider_base.hosted_runtime.host_bundle.host_target", return_value=("windows", "x64")):
             self.assertEqual(apply_host_command(host, "launch"), "unknown")
         host.spawn.assert_called_once_with("windows", "x64")
         host.control.side_effect = ["graceful acknowledgment", "runner_graceful_requested"]

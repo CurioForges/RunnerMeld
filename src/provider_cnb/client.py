@@ -11,8 +11,8 @@ from cnb import CNBClient
 from cnb.exceptions import CNBAPIError
 from cnb.models import dto, openapi
 
+from .build import public_key
 
-from .workspace_ssh import parse_workspace_login
 
 class CnbApiError(Exception):
     """Sanitized status and retry semantics; never expose provider response bodies."""
@@ -29,40 +29,6 @@ def _reject_redirect(response, *args, **kwargs):
     if 300 <= response.status_code < 400:
         raise CNBAPIError(status_code=response.status_code)
     return response
-
-
-def parse_ssh_command(ssh_cmd: str, remote_ssh: str = "", workspace_dir: str = "/workspace") -> dict[str, Any]:
-    """Parse CNB's `ssh` login string (e.g. `ssh user@host -p 2222`) into structured access fields."""
-    text = (ssh_cmd or "").strip()
-    user = "root"
-    host = ""
-    port = 22
-
-    if text:
-        try:
-            endpoint = parse_workspace_login(text)
-            host, port, user = endpoint.host, endpoint.port, endpoint.user
-        except ValueError:
-            raise CnbApiError("CNB workspace SSH descriptor is untrusted", retryable=True) from None
-    elif remote_ssh:
-        try:
-            parsed = urllib.parse.urlparse(remote_ssh if "://" in remote_ssh else f"ssh://{remote_ssh}")
-            if parsed.scheme != "ssh" or parsed.password or not parsed.hostname or not parsed.username:
-                raise ValueError()
-            endpoint = parse_workspace_login(f"ssh -p {parsed.port or 22} {parsed.username}@{parsed.hostname}")
-            host, port, user = endpoint.host, endpoint.port, endpoint.user
-        except ValueError:
-            raise CnbApiError("CNB workspace SSH descriptor is untrusted", retryable=True) from None
-
-    return {
-        "protocol": "ssh",
-        "host": host,
-        "port": port,
-        "user": user,
-        "workspace_dir": workspace_dir or "/workspace",
-        "ssh_command": text,
-    }
-
 
 
 class CnbClient:
@@ -123,26 +89,11 @@ class CnbClient:
     async def get_charge_volume(self, org_slug: str, month: str | None = None) -> dict[str, Any]:
         return await self._call("charge", "get_volume", self._slug(org_slug), month=month)
 
-    async def list_workspaces(self, *, slug=None, status=None, page_size=100) -> list[dict[str, Any]]:
-        resp = await self._call("workspace", "list_workspaces", slug=slug, status=status, page=1, page_size=page_size)
-        return resp.get("list") or []
-
     async def get_branch(self, repo_slug: str, branch: str) -> dict[str, Any]:
         return await self._call("git", "get_branch", self._slug(repo_slug), urllib.parse.quote(branch, safe=""))
 
-    async def start_workspace(self, repo_slug: str, branch: str = "main") -> dict[str, Any]:
-        return await self._call("workspace", "start_workspace", self._slug(repo_slug),
-                                dto.StartWorkspaceReq(branch=branch, ref=f"refs/heads/{branch}"), write=True)
-
-    async def get_workspace_detail(self, repo_slug: str, sn: str) -> dict[str, Any]:
-        return await self._call("workspace", "get_workspace_detail", self._slug(repo_slug),
-                                urllib.parse.quote(sn, safe=""))
-
     async def stop_workspace(self, sn: str) -> dict[str, Any]:
         return await self._call("workspace", "workspace_stop", dto.WorkspaceStopReq(sn=sn), write=True)
-
-    async def delete_workspace(self, sn: str) -> dict[str, Any]:
-        return await self._call("workspace", "delete_workspace", dto.WorkspaceDeleteReq(sn=sn), write=True)
 
     async def workspace_inventory(self, repo_slug: str, branch: str) -> list[dict[str, Any]]:
         rows = []
@@ -192,6 +143,14 @@ class CnbClient:
 
     async def get_build_status(self, repo_slug: str, sn: str) -> dict[str, Any]:
         return await self._call("build", "get_build_status", self._slug(repo_slug), urllib.parse.quote(sn, safe=""))
+
+    async def get_build_public_key(self, repo_slug: str, sn: str, pipeline_id: str, stage_id: str) -> bytes:
+        parts = (sn, pipeline_id, stage_id)
+        if any(not isinstance(x, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", x) for x in parts):
+            raise ValueError("invalid CNB build stage identity")
+        result = await self._call("build", "get_build_stage", self._slug(repo_slug), *parts)
+        lines = result.get("content")
+        return public_key(lines)
 
     async def stop_build(self, repo_slug: str, sn: str) -> dict[str, Any]:
         return await self._call("build", "stop_build", self._slug(repo_slug), urllib.parse.quote(sn, safe=""), write=True)

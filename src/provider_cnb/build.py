@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 
 EVENT = "api_trigger_runnermeld"
@@ -44,3 +45,66 @@ def terminal(build: dict) -> bool:
             and isinstance(pipelines, dict) and bool(pipelines)
             and all(isinstance(row, dict) and isinstance(row.get("status"), str)
                     and row["status"] in TERMINAL | {"skipped"} for row in pipelines.values()))
+
+
+KEY_STAGE = "publish-key"
+_KEY = re.compile(r"(?:^|\s)RM_EPHEMERAL_KEY=([A-Za-z0-9+/]{392})$")
+
+
+def render_managed(branch: str, arch: str) -> str:
+    """Use a completed key stage; CNB may buffer output of a running stage."""
+    return render(branch, arch).replace("        - name: bootstrap", """        - name: publish-key
+          script: |
+            set -eu
+            umask 077
+            mkdir -- .runnermeld-bootstrap
+            openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out .runnermeld-bootstrap/key.pem 2>/dev/null
+            public_key=$(openssl pkey -in .runnermeld-bootstrap/key.pem -pubout -outform DER | base64 -w0)
+            test -n "$public_key"
+            printf 'RM_EPHEMERAL_KEY=%s\\n' "$public_key"
+        - name: bootstrap""", 1)
+
+
+def key_stage(build: dict) -> tuple[str, str] | None:
+    """Select only a single completed key stage from the accepted build."""
+    if terminal(build):
+        return None
+    pipelines = build.get("pipelinesStatus")
+    if not isinstance(pipelines, dict):
+        return None
+    candidates = []
+    for pipeline_id, row in pipelines.items():
+        stages = row.get("stages") if isinstance(row, dict) else None
+        if not isinstance(stages, list):
+            continue
+        for stage in stages:
+            if isinstance(stage, dict) and stage.get("name") == KEY_STAGE:
+                candidates.append((pipeline_id, stage.get("id"), stage.get("status")))
+    if len(candidates) != 1:
+        return None
+    pipeline, stage, status = candidates[0]
+    if status != "success" or not all(isinstance(x, str) and x for x in (pipeline, stage)):
+        return None
+    return pipeline, stage
+
+
+def public_key(lines: list[str]) -> bytes:
+    """Accept one well-formed public-key marker, never arbitrary log text."""
+    if not isinstance(lines, list) or len(lines) > 256 or any(
+            not isinstance(line, str) or len(line) > 2048 for line in lines):
+        raise ValueError("invalid CNB key-stage log")
+    keys = []
+    for line in lines:
+        # CNB may prefix transport metadata, but the marker must end the line.
+        match = _KEY.search(line.rstrip("\r\n"))
+        if match:
+            keys.append(match[1])
+    if len(keys) != 1:
+        raise ValueError("CNB key stage did not emit exactly one key")
+    try:
+        der = base64.b64decode(keys[0], validate=True)
+    except ValueError:
+        raise ValueError("invalid CNB public key encoding") from None
+    if len(der) != 294:
+        raise ValueError("invalid CNB public key size")
+    return der

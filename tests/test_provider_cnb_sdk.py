@@ -33,21 +33,19 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
             with patch("provider_cnb.client.asyncio.sleep", new_callable=AsyncMock) as sleep:
                 self.assertEqual(await self.client.get_charge_quota("org"), {"dev_in_sec": {"free": 100, "total": 200}})
                 with self.assertRaises(CnbApiError) as context:
-                    await self.client.start_workspace("org/project/runner", "test")
+                    await self.client.start_build("org/project/runner", branch="test")
         self.assertTrue(context.exception.outcome_unknown)
         self.assertNotIn("fixture-token", str(context.exception))
         sleep.assert_awaited_once_with(0.5)
         first, _, write = [c.args[0] for c in send.call_args_list]
         self.assertEqual((first.method, first.path_url), ("GET", "/org/-/charge/quota"))
-        self.assertEqual((write.method, write.path_url), ("POST", "/org/project/runner/-/workspace/start"))
-        self.assertEqual(json.loads(write.body), {"branch": "test", "ref": "refs/heads/test"})
+        self.assertEqual((write.method, write.path_url), ("POST", "/org/project/runner/-/build/start"))
+        self.assertEqual(json.loads(write.body)["branch"], "test")
         self.assertEqual(first.headers["Authorization"], "Bearer fixture-token")
 
-    async def test_workspace_aliases_and_build_payload_use_sdk_model(self):
-        workspace = response({"list": [{"sn": "test-sn", "status": "closed"}]})
+    async def test_build_payload_uses_sdk_model(self):
         built = response({"sn": "run-sn", "success": True})
-        with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=[workspace, built]) as send:
-            self.assertEqual(await self.client.list_workspaces(slug="org/repo"), [{"sn": "test-sn", "status": "closed"}])
+        with patch.object(requests.adapters.HTTPAdapter, "send", return_value=built) as send:
             self.assertEqual(await self.client.start_build("org/repo", config_yaml="test-yaml"), {"sn": "run-sn", "success": True})
         body = json.loads(send.call_args.args[0].body)
         self.assertEqual(body["config"], "test-yaml")
@@ -79,6 +77,19 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.call_args.args[0].path_url, "/org/repo/-/build/status/test-sn")
 
 
+    async def test_key_log_uses_exact_accepted_stage_and_rejects_unsafe_paths(self):
+        import base64
+        encoded = base64.b64encode(b"x" * 294).decode()
+        with patch.object(requests.adapters.HTTPAdapter, "send",
+                          return_value=response({"content": ["RM_EPHEMERAL_KEY=" + encoded]})) as send:
+            self.assertEqual(await self.client.get_build_public_key("org/repo", "sn-1", "pipe_1", "key-1"),
+                             b"x" * 294)
+            with self.assertRaises(ValueError):
+                await self.client.get_build_public_key("org/repo", "sn-1", "../pipe_1", "key-1")
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.args[0].path_url,
+                         "/org/repo/-/build/logs/stage/sn-1/pipe_1/key-1")
+
     async def test_mailbox_sdk_round_trip_uses_only_exact_commit_and_key(self):
         sha = "a" * 40
         key = "rm-" + "1" * 32 + "-command"
@@ -97,9 +108,9 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
         rejected = response({"errmsg": "bad key fixture-token"}, 403)
         with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=[redirect, rejected]) as send:
             with self.assertRaises(CnbApiError) as ambiguous:
-                await self.client.delete_workspace("test-sn")
+                await self.client.stop_build("org/repo", "test-sn")
             with self.assertRaises(CnbApiError) as denied:
-                await self.client.delete_workspace("test-sn")
+                await self.client.stop_build("org/repo", "test-sn")
         self.assertTrue(ambiguous.exception.outcome_unknown)
         self.assertFalse(denied.exception.outcome_unknown)
         self.assertEqual(denied.exception.status_code, 403)
@@ -117,6 +128,31 @@ class CnbQuotaTests(unittest.TestCase):
         self.assertFalse(terminal({"status": "error", "pipelinesStatus": {}}))
         self.assertFalse(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "pending"}}}))
         self.assertTrue(terminal({"status": "success", "pipelinesStatus": {"p": {"status": "success"}}}))
+
+    def test_managed_bootstrap_pins_arch_cpu_and_requires_one_completed_key_stage(self):
+        from provider_cnb.build import key_stage, render_managed
+
+        for arch, tag in (("arm64", "cnb:arch:arm64:v8"), ("x64", "cnb:arch:amd64")):
+            yaml = render_managed("main", arch)
+            self.assertIn(tag, yaml)
+            self.assertIn("cpus: 3", yaml)
+            self.assertLess(yaml.index("name: publish-key"), yaml.index("name: bootstrap"))
+        stage = {"id": "stage", "name": "publish-key", "status": "running"}
+        build = {"status": "running", "pipelinesStatus": {"p1": {"status": "running", "stages": [stage]}}}
+        self.assertIsNone(key_stage(build))
+        stage["status"] = "success"
+        self.assertEqual(key_stage(build), ("p1", "stage"))
+        build["pipelinesStatus"]["p2"] = build["pipelinesStatus"]["p1"]
+        self.assertIsNone(key_stage(build))
+
+    def test_key_parser_rejects_ambiguous_or_extra_data(self):
+        from provider_cnb.build import public_key
+
+        line = "RM_EPHEMERAL_KEY=" + "A" * 392
+        self.assertEqual(public_key(["prefix " + line + "\r\n"]), bytes(294))
+        for lines in ([line, line], [line + "x"], ["prefix" + line], ["A" * 3000]):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                public_key(lines)
 
     def test_fixed_core_display_shares_one_build_pool_and_subtracts_frozen_once(self):
         from provider_cnb.state import build_quota_from_cnb, default_config
@@ -141,19 +177,3 @@ class CnbQuotaTests(unittest.TestCase):
         allowance = {"ci_in_sec": {"free": 250, "total": 10000}}
         self.assertIsNone(remaining_free_core_seconds(allowance, {}, "ci_in_sec"))
         self.assertEqual(remaining_free_core_seconds(allowance, usage, "ci_in_sec"), 130)
-
-
-class CnbWorkspaceSshDescriptorTests(unittest.TestCase):
-    def test_cnb_workspace_authority_and_redacted_repr(self):
-        from provider_cnb.workspace_ssh import parse_workspace_login
-        access = parse_workspace_login("ssh -o 'ProxyCommand=untrusted helper' -p 2222 opaque%25@host.cnb.space")
-        self.assertEqual((access.host, access.port, access.user), ("host.cnb.space", 2222, "opaque%25"))
-        self.assertNotIn("opaque", repr(access))
-
-    def test_untrusted_or_ambiguous_authority_is_rejected(self):
-        from provider_cnb.workspace_ssh import parse_workspace_login
-        for descriptor in ("ssh x@host.cnb.space.example", "ssh -- -x@host.cnb.space",
-                           "ssh a@one.cnb.space b@two.cnb.space", "ssh x@host.cnb.space -p 65536",
-                           "ssh x@host.cnb.space -p 22 -p 23"):
-            with self.subTest(descriptor=descriptor), self.assertRaises(ValueError):
-                parse_workspace_login(descriptor)

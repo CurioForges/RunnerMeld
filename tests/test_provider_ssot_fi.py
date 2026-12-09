@@ -77,7 +77,7 @@ class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(provider=module.PROVIDER_ID):
                 specs = module.default_specs()
                 if module is cnb:
-                    cnb.sync_specs_from_cnb_quota(specs, {"dev_in_sec": 3600})
+                    cnb.sync_specs_from_cnb_quota(specs, {"dev_in_sec": {"free": 3600}})
                 sid = next(iter(specs))
                 cfg = module.default_config()
                 resource = {"resource_id": "unconfirmed", "spec_id": sid, "state": "uncertain"}
