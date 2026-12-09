@@ -557,7 +557,13 @@ function operationCopy(log, level, providerMap) {
   return {source, severity, message};
 }
 
-function renderQuotaDimensions(provider, runners) {
+// Microsoft publishes the day, not a timestamp for this quota:
+// https://azure.microsoft.com/en-us/pricing/details/devops/azure-devops-services/#faq
+function azureHostedResetDate(now) {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString().slice(0, 10);
+}
+
+function renderQuotaDimensions(provider, runners, now = new Date()) {
   const quota = provider?.quota;
   const cnbBuildOnly = provider?.provider_id === "provider_cnb";
   const dimensions = Array.isArray(quota?.dimensions) ? quota.dimensions : [];
@@ -639,6 +645,8 @@ function renderQuotaDimensions(provider, runners) {
         return label && spec?.arch ? label + " " + (spec.arch === "arm64" ? "ARM64" : spec.arch) : id;
       })
       : [];
+    const reset = d.reset_at ? "重置 " + d.reset_at.slice(0, 10)
+      : azureHosted ? "重置 " + azureHostedResetDate(now) : "重置 —";
     const usageNote = platforms.length ? platforms.join(" / ") + " 共享" : "已用 " + fmtNum(used);
     const balance = azureHosted && !(Number.isFinite(d.remaining) && Number.isFinite(d.limit))
       ? "尚未获取"
@@ -648,7 +656,7 @@ function renderQuotaDimensions(provider, runners) {
       <div class="quota-hdr"><span>\${esc(QUOTA_NAMES[d.name] || d.label || "使用额度")}</span><strong>\${esc(balance)}</strong></div>
       \${specsRow}
       <div class="bar"><div class="bar-fill \${low ? "low" : ""}" style="width:\${pct}%"></div></div>
-      <div class="quota-foot"><span>\${esc(usageNote)}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
+      <div class="quota-foot"><span>\${esc(usageNote)}</span><span>\${esc(reset)}</span></div>
     </div>\`;
   }).join("")}</div>\`;
 }

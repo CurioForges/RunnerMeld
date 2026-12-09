@@ -647,7 +647,7 @@ test("CNB shows only shared build minutes; other providers keep their quota unit
   assert.match(azure,/剩余 1,750 \/ 1,800 分钟/);
 });
 
-test("Azure free minutes follow the CNB card layout without inventing a reset date", () => {
+test("Azure free minutes follow the CNB card layout and show the next monthly reset date", () => {
   const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
   const az = {
     provider_id: "provider_azure_pipelines",
@@ -657,11 +657,20 @@ test("Azure free minutes follow the CNB card layout without inventing a reset da
                          spec_ids:["macos-x64","windows-x64"],reset_at:null}]},
   };
   const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},az});
-  const html = vm.runInContext(script + "\n;renderQuotaDimensions(az, []);",ctx);
+  vm.runInContext(script, ctx);
+  const renderAt = (time) => vm.runInContext(
+    'renderQuotaDimensions(az, [], new Date(' + JSON.stringify(time) + '))', ctx);
+  const html = renderAt("2026-12-31T23:59:59Z");
   assert.match(html,/剩余 1,447 \/ 1,800 分钟/);
   assert.match(html,/共享并发 0\/1/);
   assert.match(html,/macOS x64 \/ Windows x64 共享/);
-  assert.match(html,/重置 —/);
+  assert.match(html,/重置 2027-01-01/);
+  assert.match(renderAt("2027-01-01T00:00:00Z"),/重置 2027-02-01/);
+  assert.match(renderAt("2028-02-29T23:59:59Z"),/重置 2028-03-01/);
+  az.quota.dimensions[0].reset_at = "2027-01-03T11:00:00Z";
+  const reported = renderAt("2026-12-31T23:59:59Z");
+  assert.match(reported,/>重置 2027-01-03</);
+  assert.doesNotMatch(reported,/2027-01-01/);
   assert.doesNotMatch(html,/已用 353|按 3 核/);
   az.quota.dimensions[0].remaining=null;
   assert.match(vm.runInContext("renderQuotaDimensions(az, [])",ctx),/尚未获取/);
