@@ -18,6 +18,8 @@ from .client import CircleCiApiError, _uuid
 
 FREE_CREDITS = 30_000  # CircleCI Free, ordinary monthly pool, not OSS add-ons.
 FREE_JOB_MINUTES = 60
+# Fixed display reference (Linux VM Medium); never used for admission.
+LINUX_EQUIVALENT_CREDITS_PER_MINUTE = 10
 MAX_REPORT = 100_000_000
 MAX_AGE = timedelta(hours=36)
 STATE_ID = "circleci-billing"
@@ -115,6 +117,9 @@ def projection(snapshot, resources, now, org_id, rate, *, free_plan):
             # Active or ambiguous submissions keep a full host-hour reserve.
             reserved += maximum
     remaining = max(0, FREE_CREDITS - charge - pending - reserved)
+    display = {"limit": FREE_CREDITS // LINUX_EQUIVALENT_CREDITS_PER_MINUTE,
+               "remaining": remaining // LINUX_EQUIVALENT_CREDITS_PER_MINUTE,
+               "unit": "minute", "note": "Linux 等效 · 10 点/分钟 · 已扣除预留"}
     return {"status": "estimated", "free_only": True, "observed_at": snapshot["through"],
             "can_start": remaining >= rate * FREE_JOB_MINUTES and now + timedelta(hours=1) < reset,
             "dimensions": [{"name": "circleci_credits", "label": "CircleCI 免费额度",
@@ -122,8 +127,7 @@ def projection(snapshot, resources, now, org_id, rate, *, free_plan):
                             "limit": FREE_CREDITS, "used": charge + pending, "remaining": remaining,
                             "reset_at": reset.isoformat(),
                             "billed_credits": charge, "pending_credits": pending, "reserved_credits": reserved,
-                            "display": {"limit": FREE_CREDITS, "remaining": remaining, "unit": "credit",
-                                        "note": "按官方账单及未入账预留估算"}}]}
+                            "display": display}]}
 
 
 class BillingBaseline:

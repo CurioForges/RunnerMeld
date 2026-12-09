@@ -39,6 +39,22 @@ class QuotaTests(TestCase):
                        free_plan=True)["dimensions"][0]
         self.assertEqual((d["pending_credits"], d["remaining"]), (0, 28520))
 
+    def test_linux_equivalent_display_is_independent_of_actual_spec_rate(self):
+        data = {"org_id": ORG, "cycle": CYCLE, "through": NOW.isoformat(),
+                "used": 7599, "billed_jobs": []}
+        for rate in (10, 40, 200):
+            with self.subTest(actual_spec_rate=rate):
+                q = projection(data, {}, NOW, ORG, rate, free_plan=True)
+                d = q["dimensions"][0]
+                self.assertEqual((d["remaining"], d["limit"], d["unit"]), (22401, 30000, "credit"))
+                self.assertEqual((d["display"]["remaining"], d["display"]["limit"], d["display"]["unit"]),
+                                 (2240, 3000, "minute"))
+                self.assertIn("Linux", d["display"]["note"])
+        row = {"circleci_run": {"submission": "accepted", "credits_reserved": 12000}}
+        out = projection(data, {"one": row}, NOW, ORG, 200, free_plan=True)
+        self.assertFalse(out["can_start"])
+        self.assertEqual(out["dimensions"][0]["display"]["remaining"], 1040)
+
     def test_no_admission_on_unverified_tier_old_snapshot_or_low_balance(self):
         data = {"org_id": ORG, "cycle": CYCLE, "through": NOW.isoformat(), "used": 18500, "billed_jobs": []}
         self.assertIsNone(projection(data, {}, NOW, ORG, 200, free_plan=False))
