@@ -76,3 +76,18 @@
 - 一条原生审批与短期 Context 路径，按规格选择一个真实 VM。旧 HTTP/OIDC 回调、监听器、开关、旧宿主入口和依赖已经移除。无额外仓库、网关或长效凭证。
 - 使用公共 Unix/Windows 运行时及同一个原生 Runner 事实格式。CircleCI 原始 VM Job 开止时间提供计算实例实际占用时长，与 Gitea 工作流执行时间及最终账单区分。
 - 正常路径由一次性 Runner 执行完自行退出，再回收原生资源。审批前取消与明确硬限制另行处理，不把业务运行中主动停止列作正常交付前提。
+
+### 四规格真实复验（2026-12-09）
+
+| 规格 | Gitea 工作流 | CircleCI Job | 原生 Runner | VM 实际占用 |
+| --- | --- | ---: | ---: | ---: |
+| linux-x64 | [#351](https://git.curioforge.top/Atelier/RunnerMeld/actions/runs/351) | #195 | #432 | 45.525 秒 |
+| linux-arm64 | [#352](https://git.curioforge.top/Atelier/RunnerMeld/actions/runs/352) | #197 | #433 | 38.946 秒 |
+| windows-x64 | [#354](https://git.curioforge.top/Atelier/RunnerMeld/actions/runs/354) | #201 | #434 | 146.347 秒 |
+| macos-arm64 | [#355](https://git.curioforge.top/Atelier/RunnerMeld/actions/runs/355) | #203 | #435 | 35.168 秒 |
+
+四次均由真实 Gitea Webhook 驱动 Cluster，使用独立 CircleCI VM 和公共一次性 Runner。Gitea 与 CircleCI 成功终态、签名注册/运行/退出事实、按 Runner ID 查询 404、临时 Context 精确列表为空，以及资源释放与清理完成均已核对。这里的耗时是 CircleCI VM Job 占用时间，不是 Gitea 步骤耗时或最终账单。
+
+前一次 Windows #199 因镜像默认 Rust GNU 工具链缺少 dlltool 失败，未注册 Runner。切换有校验的官方 MSVC 编译器后重验，不把首次失败记作通过。Linux 首轮暴露了 CircleCI stdout 可能把终端控制前缀与注册帧拼在同一行：现只解释来自准确原生 Job 步骤且验签成功的帧，补齐了公共清理收尾。两个历史 Linux Runner 均经签名核出 ID 并查到 404。未人工删除测试 Runner。
+
+8796 只滚动 CircleCI 域，其他域进程未重启。测试时暂时暂停竞争厂商接单，测试后恢复，CircleCI 自动接单恢复测试前的关闭状态。四个模板已通过厂商官方编译，Python 回归 143 通过、1 跳过，另 533 个子用例通过。
