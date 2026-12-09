@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
+from copy import deepcopy
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
 from provider_cnb.client import CnbApiError  # noqa: E402
 from provider_cnb.domain import CnbComputeProvider  # noqa: E402
+from runnermeld_provider_base.domain import ProviderDomain  # noqa: E402
 
 
 class FakeLogger:
@@ -34,7 +35,7 @@ class FakeSdk:
         self.notifications: list[dict] = []
 
     async def storage_insert(self, record_id, category, data, upsert=True):
-        self.store[record_id] = {"record_id": record_id, "category": category, "data": data}
+        self.store[record_id] = {"record_id": record_id, "category": category, "data": deepcopy(data)}
         return {"ok": True}
 
     async def storage_query(self, domain=None, record_id=None, category=None, filter=None, limit=500):
@@ -43,7 +44,7 @@ class FakeSdk:
             rows = [r for r in rows if r["record_id"] == record_id]
         if category is not None:
             rows = [r for r in rows if r["category"] == category]
-        return {"records": rows[:limit]}
+        return {"records": deepcopy(rows[:limit])}
 
     async def storage_delete(self, record_id=None, category=None):
         if record_id is not None:
@@ -58,215 +59,84 @@ class FakeSdk:
         return {"status": "completed", "data": {"registered": True}}
 
 
-class FakeCnbClient:
-    def __init__(self, api_base: str, api_token: str) -> None:
-        self.api_base = api_base
-        self.api_token = api_token
-        self.calls: list[tuple] = []
-        self.quota_resp = {
-            "dev_in_sec": {"free": 1600 * 3600, "total": 1600 * 3600},
-            "dev_gpu_in_sec": {"free": 1600 * 3600, "total": 1600 * 3600},
-        }
-        self.volume_resp = {
-            "dev_in_sec": 200 * 3600,
-            "freeze_dev_in_sec": 10 * 3600,
-            "dev_gpu_in_sec": 1580 * 3600,
-            "freeze_dev_gpu_in_sec": 0,
-        }
-        self.started_sn = "cnb-sn-9988"
-
-    async def get_charge_quota(self, org_slug: str):
-        self.calls.append(("get_charge_quota", org_slug))
-        return self.quota_resp
-
-    async def get_charge_volume(self, org_slug: str, month: str | None = None):
-        self.calls.append(("get_charge_volume", org_slug))
-        return self.volume_resp
-
-    async def get_branch(self, repo_slug: str, branch: str):
-        self.calls.append(("get_branch", repo_slug, branch))
-        return {"name": f"refs/heads/{branch}", "commit": {"sha": "a" * 40}}
-
-    async def release_workspace(self, repo_slug, branch, sn):
-        await self.delete_workspace(sn)
-        return True
-
-    async def delete_workspace(self, sn: str):
-        self.calls.append(("delete_workspace", sn))
-        return {"code": 0, "message": "deleted"}
-
 
 class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.sdk = FakeSdk()
-        self.clients: list[FakeCnbClient] = []
-
-        def factory(api_base: str, api_token: str) -> FakeCnbClient:
-            c = FakeCnbClient(api_base, api_token)
-            self.clients.append(c)
-            return c
-
-        self.provider = CnbComputeProvider(self.sdk, client_factory=factory)
+        self.client = unittest.mock.Mock(
+            get_charge_quota=AsyncMock(return_value={
+                "ci_in_sec": {"free": 576000, "total": 999999},
+                "dev_in_sec": {"free": 5760000},
+                "dev_gpu_in_sec": {"free": 5760000},
+            }),
+            get_charge_volume=AsyncMock(return_value={"ci_in_sec": 100, "freeze_ci_in_sec": 100}),
+            start_build=AsyncMock(),
+        )
+        self.make_client = unittest.mock.Mock(return_value=self.client)
+        self.provider = CnbComputeProvider(self.sdk, client_factory=self.make_client)
         await self.provider.bootstrap()
 
-    async def test_unconfigured_blocks_allocation_then_config_reconciles_authoritative_quota(self):
-        # Unconfigured provider starts degraded with no specs until real free quotas are discovered
-        specs_before = {k: v for k, v in self.sdk.store.items() if k.startswith("spec:")}
-        self.assertEqual(specs_before, {})
-        self.assertEqual(self.sdk.store["state"]["data"]["status"], "degraded")
-
-        res = await self.provider.set_config(
-            {
-                "operation_id": "op-cnb-cfg-1",
-                "values": {
-                    "org_slug": "curioforge",
-                    "workspace_repo": "curioforge/runner-env",
-                    "api_token": "cnb_tok_secret9876",
-                },
-            }
-        )
-        # Token redacted on read-back
-        self.assertEqual(res["values"]["api_token"], "")
-        self.assertTrue(res["values"]["api_token_configured"])
-        self.assertEqual(res["values"]["api_token_hint"], "••••9876")
-
-        # Authoritative quota reconciled from CNB (1600 - 210 = 1390 core_hour remaining)
-        quota = self.sdk.store["current"]["data"]
-        self.assertEqual(quota["status"], "authoritative")
-        cpu_dim = next(d for d in quota["dimensions"] if d["name"] == "dev_cpu_core_hours")
-        self.assertEqual(cpu_dim["limit"], 1600.0)
-        self.assertEqual(cpu_dim["used"], 210.0)
-        self.assertEqual(cpu_dim["remaining"], 1390.0)
-        self.assertEqual(cpu_dim["spec_ids"], ["linux-arm64", "linux-x64"])
-        self.assertTrue(self.sdk.store["spec:linux-x64"]["data"]["allocatable"])
-        self.assertTrue(self.sdk.store["spec:linux-arm64"]["data"]["allocatable"])
-        self.assertEqual(self.sdk.store["state"]["data"]["status"], "ready")
-
-        # Leaving api_token blank preserves existing secret
-        await self.provider.set_config({"operation_id": "op-cnb-cfg-2", "values": {"api_token": ""}})
-        self.assertEqual(self.sdk.store["global"]["data"]["api_token"], "cnb_tok_secret9876")
-
-    async def test_managed_reservation_does_not_fall_back_to_workspace(self):
-        await self.provider.set_config({
-            "operation_id": "cfg-guard",
-            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+    async def configure(self):
+        return await self.provider.set_config({
+            "operation_id": "setup",
+            "values": {"org_slug": "org", "build_repo": "org/runner", "api_token": "test-secret"},
         })
-        req = {"runner_contract": 1, "operation_id": "create-guard",
-               "client_ref": "allocation-guard", "spec_id": "linux-x64"}
-        calls_before = [call for client in self.clients for call in client.calls]
-        with self.assertRaises(DomainExecutionFailed) as error:
-            await self.provider.create_resource(req)
-        self.assertEqual([call for client in self.clients for call in client.calls], calls_before)
-        self.assertEqual(error.exception.payload["error"]["code"], "not_supported")
+
+    async def test_public_domain_owns_settings_and_ci_quota(self):
+        self.assertIsInstance(self.provider, ProviderDomain)
+        for action in ("set_config", "set_enabled", "create_resource", "start_resource",
+                       "stop_resource", "acquire_access", "release_resource", "reconcile"):
+            self.assertIs(getattr(type(self.provider), action), getattr(ProviderDomain, action))
+        self.make_client.assert_not_called()
+        result = await self.configure()
+        self.assertEqual(result["values"]["api_token"], "")
+        self.assertTrue(result["values"]["api_token_configured"])
+        await self.provider.reconcile({"quota_only": True})
+        self.make_client.assert_called_once_with("https://api.cnb.cool", "test-secret")
+        quota, = self.sdk.store["current"]["data"]["dimensions"]
+        self.assertEqual(quota["name"], "ci_cpu_core_hours")
+        self.assertEqual(quota["runtime_reference"]["remaining_minutes"], 3198)
+        self.assertEqual({key for key in self.sdk.store if key.startswith("spec:")},
+                         {"spec:linux-x64", "spec:linux-arm64"})
+        self.assertTrue(all(not self.sdk.store["spec:linux-" + arch]["data"]["allocatable"]
+                            for arch in ("x64", "arm64")))
+
+    async def test_no_legacy_open_release_or_ssh(self):
+        await self.configure()
+        for verb in ("create_resource", "release_resource"):
+            with self.subTest(verb=verb), self.assertRaises(DomainExecutionFailed) as error:
+                await getattr(self.provider, verb)({
+                    "operation_id": "legacy", "resource_id": "old", "spec_id": "linux-x64",
+                    "client_ref": "legacy", "startup_script": "fixture",
+                })
+            self.assertEqual(error.exception.payload["error"]["code"], "not_supported")
+        self.client.start_build.assert_not_awaited()
         self.assertFalse(any(key.startswith("res:") for key in self.sdk.store))
 
-    async def test_no_new_workspace_or_ssh_but_old_owned_resource_can_release(self):
-        await self.provider.set_config({
-            "operation_id": "cfg-drain",
-            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
-        })
-        calls_before = [call for client in self.clients for call in client.calls]
+    async def test_managed_allocation_is_blocked_until_runtime_is_verified(self):
+        await self.configure()
+        await self.provider.reconcile({})
         with self.assertRaises(DomainExecutionFailed) as error:
-            await self.provider.create_resource({"operation_id": "new", "client_ref": "new", "spec_id": "linux-x64"})
-        self.assertEqual([call for client in self.clients for call in client.calls], calls_before)
+            await self.provider.create_resource({
+                "runner_contract": 1, "operation_id": "new", "client_ref": "alloc", "spec_id": "linux-x64",
+            })
         self.assertEqual(error.exception.payload["error"]["code"], "not_supported")
-        await self.sdk.storage_insert("res:legacy", "resource", {
-            "resource_id": "legacy", "spec_id": "linux-x64", "state": "ready",
-            "mode": "workspace", "branch": "main", "provider_instance_ref": "owned-sn",
-        })
-        with self.assertRaises(DomainExecutionFailed):
-            await self.provider.acquire_access({"resource_id": "legacy"})
-        with patch.object(FakeCnbClient, "release_workspace", new=AsyncMock(return_value=True)) as release:
-            self.assertEqual((await self.provider.release_resource({
-                "operation_id": "rel-legacy", "resource_id": "legacy",
-            }))["state"], "released")
-            release.assert_awaited_once_with("org/runner", "main", "owned-sn")
+        self.client.start_build.assert_not_awaited()
 
-    async def test_build_requires_its_own_free_allowance_and_keeps_its_branch(self):
-        await self.provider.set_config({
-            "operation_id": "op-config-buckets",
-            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
-        })
-        req = {"operation_id": "op-build-bucket", "client_ref": "alloc-build-bucket",
-               "spec_id": "linux-arm64", "startup_script": "true"}
+    async def test_untrusted_api_base_and_old_settings_are_not_supported(self):
+        for values in ({"api_base": "https://example.invalid"}, {"workspace_repo": "org/old"},
+                       {"build_repo": "other/project", "org_slug": "org"},
+                       {"gpu_hard_remaining_hours": 12}):
+            with self.subTest(values=values), self.assertRaises(DomainExecutionFailed):
+                await self.provider.set_config({"operation_id": "reject", "values": values})
+        self.make_client.assert_not_called()
 
-        with patch.object(FakeCnbClient, "start_build", new=AsyncMock(), create=True) as start:
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.create_resource(req)
-            start.assert_not_awaited()
-
-        quota = {**self.clients[-1].quota_resp, "ci_in_sec": {"free": 576000, "total": 576000}}
-        usage = {**self.clients[-1].volume_resp, "ci_in_sec": 0}
-        req = {**req, "operation_id": "op-build-valid", "client_ref": "alloc-build-valid"}
-        with patch.object(FakeCnbClient, "get_charge_quota", new=AsyncMock(return_value=quota)), \
-             patch.object(FakeCnbClient, "get_charge_volume", new=AsyncMock(return_value=usage)), \
-             patch.object(FakeCnbClient, "start_build", new=AsyncMock(return_value={"sn": "build-1"}), create=True) as start:
-            created = await self.provider.create_resource(req)
-            self.assertEqual(start.await_args.kwargs["branch"], "main")
-            self.assertEqual(start.await_args.kwargs["sha"], "a" * 40)
-            self.assertEqual(created["state"], "creating")
-            self.assertIn("cnb:arch:arm64:v8", start.await_args.kwargs["config_yaml"])
-            self.assertIn("cpus: 3", start.await_args.kwargs["config_yaml"])
-        self.assertEqual(self.sdk.store[f"res:{created['resource_id']}"]["data"]["mode"], "build")
-
-    async def test_build_missing_source_never_submits(self):
-        await self.provider.set_config({
-            "operation_id": "cfg-source",
-            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
-        })
-        req = {"operation_id": "no-branch", "client_ref": "no-branch", "spec_id": "linux-arm64",
-               "startup_script": "true"}
-        with patch.object(FakeCnbClient, "get_branch", new=AsyncMock(side_effect=CnbApiError("not found", status_code=404))), \
-             patch.object(FakeCnbClient, "start_build", new=AsyncMock(), create=True) as start:
-            with self.assertRaises(DomainExecutionFailed) as error:
-                await self.provider.create_resource(req)
-            self.assertFalse(error.exception.payload["error"]["details"]["outcome_unknown"])
-            start.assert_not_awaited()
-
-    async def test_build_without_receipt_never_resubmits(self):
-        await self.provider.set_config({
-            "operation_id": "cfg-ambiguous",
-            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
-        })
-        quota = {**self.clients[-1].quota_resp, "ci_in_sec": {"free": 576000, "total": 576000}}
-        usage = {**self.clients[-1].volume_resp, "ci_in_sec": 0}
-        req = {"operation_id": "no-sn", "client_ref": "no-sn", "spec_id": "linux-x64",
-               "startup_script": "true"}
-        with patch.object(FakeCnbClient, "get_charge_quota", new=AsyncMock(return_value=quota)), \
-             patch.object(FakeCnbClient, "get_charge_volume", new=AsyncMock(return_value=usage)), \
-             patch.object(FakeCnbClient, "start_build", new=AsyncMock(return_value={}), create=True) as start:
-            with self.assertRaises(DomainExecutionFailed) as error:
-                await self.provider.create_resource(req)
-            self.assertTrue(error.exception.payload["error"]["details"]["outcome_unknown"])
-            self.assertEqual((await self.provider.create_resource(req))["state"], "uncertain")
-            start.assert_awaited_once()
-
-    async def test_release_build_already_ended_checks_authoritative_status(self):
-        await self.provider.set_config({
-            "operation_id": "op-cnb-build-config",
-            "values": {"org_slug": "curioforge", "workspace_repo": "curioforge/runner-env",
-                       "api_token": "fixture_token"},
-        })
-        await self.sdk.storage_insert(
-            "res:build",
-            "resource",
-            {
-                "resource_id": "build", "spec_id": "linux-x64", "state": "ready",
-                "mode": "build", "provider_instance_ref": "fixture-sn",
-            },
-            upsert=True,
-        )
-        request = {"operation_id": "op-cnb-build-release", "resource_id": "build"}
-        wrong_status = CnbApiError("STOP_FAIL_WRONG_STATUS", status_code=422)
-        with patch.object(FakeCnbClient, "stop_build", create=True, side_effect=wrong_status):
-            with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "running"}), create=True):
-                with self.assertRaises(DomainExecutionFailed):
-                    await self.provider.release_resource(request)
-            self.assertEqual(self.sdk.store["res:build"]["data"]["state"], "releasing")
-            with patch.object(FakeCnbClient, "get_build_status", new=AsyncMock(return_value={"status": "success", "pipelinesStatus": {"p": {"status": "success"}}}), create=True):
-                result = await self.provider.release_resource(request)
-        self.assertEqual(result["state"], "released")
-
-
-if __name__ == "__main__":
-    unittest.main()
+    async def test_missing_ci_and_provider_error_do_not_use_dev_quota(self):
+        await self.configure()
+        self.client.get_charge_quota.return_value = {"dev_in_sec": {"free": 5760000}}
+        await self.provider.reconcile({})
+        self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
+        self.client.get_charge_quota.side_effect = CnbApiError("unavailable")
+        await self.provider.reconcile({})
+        self.assertEqual(self.sdk.store["current"]["data"]["status"], "unknown")
+        self.client.start_build.assert_not_awaited()

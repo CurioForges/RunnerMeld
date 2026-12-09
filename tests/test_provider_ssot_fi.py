@@ -76,8 +76,6 @@ class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
         for module in (azure, circle, cnb, local):
             with self.subTest(provider=module.PROVIDER_ID):
                 specs = module.default_specs()
-                if module is cnb:
-                    cnb.sync_specs_from_cnb_quota(specs, {"dev_in_sec": {"free": 3600}})
                 sid = next(iter(specs))
                 cfg = module.default_config()
                 resource = {"resource_id": "unconfirmed", "spec_id": sid, "state": "uncertain"}
@@ -85,6 +83,9 @@ class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
                     rows = {"unconfirmed": resource}
                     meta, _ = module.local_supply_facts(cfg, specs, rows).project(
                         cfg, specs, rows, module.PROVIDER_ID)
+                elif module is cnb:
+                    provider = CnbComputeProvider(FaultyFakeSdk())
+                    meta, _ = provider.project(cfg, specs, {"unconfirmed": resource})
                 elif module is azure:
                     provider = AzurePipelinesComputeProvider(FaultyFakeSdk())
                     meta, _ = provider.project(cfg, specs, {"unconfirmed": resource})

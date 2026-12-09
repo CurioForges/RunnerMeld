@@ -92,48 +92,6 @@ class CnbClient:
     async def get_branch(self, repo_slug: str, branch: str) -> dict[str, Any]:
         return await self._call("git", "get_branch", self._slug(repo_slug), urllib.parse.quote(branch, safe=""))
 
-    async def stop_workspace(self, sn: str) -> dict[str, Any]:
-        return await self._call("workspace", "workspace_stop", dto.WorkspaceStopReq(sn=sn), write=True)
-
-    async def workspace_inventory(self, repo_slug: str, branch: str) -> list[dict[str, Any]]:
-        rows = []
-        for page in range(1, 21):
-            response = await self._call("workspace", "list_workspaces", slug=repo_slug, branch=branch,
-                                        page=page, page_size=100)
-            items = response.get("list")
-            more = response.get("hasMore")
-            if not isinstance(items, list) or type(more) is not bool:
-                break
-            rows.extend(items)
-            if not more:
-                return rows
-        raise CnbApiError("CNB workspace inventory incomplete", retryable=True)
-
-    async def release_workspace(self, repo_slug: str, branch: str, sn: str) -> bool:
-        """Apply stop/delete only to the owned CNB receipt; true requires observed removal."""
-        def match(rows):
-            exact = [r for r in rows if r.get("sn") == sn]
-            if len(exact) > 1 or (exact and
-                                 (exact[0].get("branch") != branch or exact[0].get("slug") != repo_slug.strip("/"))):
-                raise CnbApiError("CNB workspace ownership could not be confirmed")
-            return exact[0] if exact else None
-
-        row = match(await self.workspace_inventory(repo_slug, branch))
-        if row is None:
-            info = await self.get_build_status(repo_slug, sn)
-            return info.get("status") in {"success", "failed", "error", "cancel", "canceled", "timeout"}
-        if row.get("status") == "running":
-            await self.stop_workspace(sn)
-            return False
-        pipeline_id = row.get("pipeline_id")
-        if row.get("status") != "closed" or not isinstance(pipeline_id, str) or not pipeline_id:
-            return False
-        result = await self._call("workspace", "delete_workspace",
-                                  dto.WorkspaceDeleteReq(pipelineId=pipeline_id), write=True)
-        if result.get("code") != 0:
-            raise CnbApiError("CNB did not acknowledge workspace deletion", retryable=True)
-        return match(await self.workspace_inventory(repo_slug, branch)) is None
-
     async def start_build(self, repo_slug: str, *, branch="main", event="api_trigger_runnermeld",
                           title="Ephemeral compute", config_yaml="", env=None, sha=None) -> dict[str, Any]:
         body = dto.StartBuildReq(branch=branch, sha=sha, event=event, title=title, sync="false",

@@ -11,10 +11,16 @@ TAGS = {"x64": ("cnb:arch:amd64", 64), "arm64": ("cnb:arch:arm64:v8", 16)}
 TERMINAL = frozenset({"success", "failed", "failure", "error", "cancel", "canceled", "cancelled", "timeout", "stopped"})
 
 
-def render(branch: str, arch: str, cpus: int = DEFAULT_CPU_CORES) -> str:
-    """Run the caller's explicit bootstrap, never a Workspace or NPC event."""
+def validate_branch(branch: str) -> None:
     if not isinstance(branch, str) or not re.fullmatch(r"(?![./-])[a-zA-Z0-9._/-]{1,180}", branch):
         raise ValueError("CNB build branch is invalid")
+    if any(not part or part in {".", ".."} or part.endswith(".lock") for part in branch.split("/")):
+        raise ValueError("CNB build branch is invalid")
+
+
+def render(branch: str, arch: str, cpus: int = DEFAULT_CPU_CORES) -> str:
+    """Render an ordinary Build; the controller supplies the pinned bootstrap."""
+    validate_branch(branch)
     if arch not in TAGS or type(cpus) is not int or not 1 <= cpus <= TAGS[arch][1]:
         raise ValueError("CNB build architecture or CPU count is invalid")
     tag, _ = TAGS[arch]
