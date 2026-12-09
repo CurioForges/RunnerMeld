@@ -32,7 +32,7 @@ if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
     chmod 700 "$rustup"
     export RUSTUP_HOME="$scratch/rustup" CARGO_HOME="$scratch/cargo"
     env -u RM_HOST_BOOTSTRAP -u CIRCLE_OIDC_TOKEN -u CIRCLE_OIDC_TOKEN_V2 -u CIRCLE_OIDC_TOKEN_V3 \
-        "$rustup" -y --no-modify-path --profile minimal --default-host aarch64-apple-darwin --default-toolchain 1.86.0
+        "$rustup" -y --no-modify-path --profile minimal --default-host aarch64-apple-darwin --default-toolchain 1.89.0
     export PATH="$CARGO_HOME/bin:$PATH"
 fi
 command -v cargo >/dev/null
