@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -19,7 +20,7 @@ from .managed import CircleCiAdapter
 from .quota import BillingBaseline, projection
 from .state import (
     API_BASE, PROVIDER_ID, SHAPES, build_settings_schema, default_config,
-    default_quota, default_specs, format_config, validate_config_update,
+    default_quota, default_specs, format_config, validate_callback_url, validate_config_update,
 )
 
 
@@ -80,9 +81,36 @@ class CircleCiComputeProvider(ProviderDomain):
         )
         self._supply = CircleCiSupply(default_quota())
         self.billing = BillingBaseline(self.store)
+        self._callback_runner = None
 
     async def start_domain(self, *background):
-        await super().start_domain(self.refresh_billing, *background)
+        port = os.environ.get("RUNNERMELD_CIRCLECI_HOST_LISTEN_PORT")
+        if port:
+            from aiohttp import web
+            from .callback import Callback
+
+            callback = Callback(self)
+            runner = web.AppRunner(callback.app(), access_log=None)
+            await runner.setup()
+            try:
+                await web.TCPSite(runner, "127.0.0.1", int(port)).start()
+            except (OSError, ValueError):
+                await runner.cleanup()
+                raise
+            self._callback_runner = runner
+            self.managed.adapter.channel = callback.channel
+        try:
+            await super().start_domain(self.refresh_billing, *background)
+        except BaseException:
+            await self.close_domain()
+            raise
+
+    async def close_domain(self):
+        await super().close_domain()
+        if self._callback_runner:
+            await self._callback_runner.cleanup()
+            self._callback_runner = None
+            self.managed.adapter.channel = None
 
     async def refresh_billing(self):
         # Reuse the common supply reconciliation; only the export receipt is polled.
@@ -107,10 +135,12 @@ class CircleCiComputeProvider(ProviderDomain):
 
     async def admit(self, config, spec_id):
         if (not config.get("enabled") or spec_id != "macos-arm64"
-                or not config.get("host_revision") or self.managed.adapter.channel is None
+                or not config.get("host_revision") or not config.get("host_callback_url")
+                or self.managed.adapter.channel is None
                 or config.get("free_plan_confirmed") is not True):
             raise IdentityConflict("circleci_free_admission_unverified")
         try:
+            validate_callback_url(config['host_callback_url'])
             client = self._client(config)
             binding = await self.bound_pipeline(config, client)
             project = await client.get_project(binding.project_slug)
@@ -122,8 +152,8 @@ class CircleCiComputeProvider(ProviderDomain):
                                 project.get("organization_id"), rate, free_plan=True)
             if not budget or not budget["can_start"]:
                 raise IdentityConflict("circleci_free_budget_insufficient")
-            return binding, rate
-        except (CircleCiApiError, StorageReadError):
+            return binding, rate, project['organization_id']
+        except (CircleCiApiError, StorageReadError, ValueError, KeyError):
             raise IdentityConflict("circleci_host_binding_unverified") from None
 
     async def fetch_circleci_supply(self, config, _specs):
@@ -156,6 +186,7 @@ class CircleCiComputeProvider(ProviderDomain):
                     if isinstance(org_id, str) and org_id:
                         snapshot = await self.billing.update(client, org_id)
             if (snapshot and config.get("free_plan_confirmed") and config.get("host_revision")
+                    and config.get("host_callback_url")
                     and self.managed.adapter.channel is not None):
                 await self.bound_pipeline(config, client)
                 host_ready = True

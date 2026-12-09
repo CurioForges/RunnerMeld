@@ -9,8 +9,6 @@ import re
 from dataclasses import dataclass
 from uuid import UUID
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from runnermeld_provider_base.runner import parameters
 
 WIRE_LIMIT = 4096
@@ -55,12 +53,14 @@ def derive_key(secret, identity, purpose):
     if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_.~-]{32,256}", secret):
         raise ValueError("Expected a valid CircleCI credential")
     if purpose not in {b"bootstrap", b"control"}:
-        raise ValueError("Unknown mailbox key purpose")
+        raise ValueError("Unknown host key purpose")
     return hmac.digest(secret.encode("ascii"), b"RunnerMeld CircleCI v1\0" + purpose + b"\0"
                        + identity.context(), "sha256")
 
 
 def seal_bootstrap(secret, identity, target, registration_token):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
     target = _target(target)
     token = _registration_token(registration_token)
     clear = json.dumps([target, token], ensure_ascii=True, separators=(",", ":")).encode("ascii")
@@ -73,6 +73,9 @@ def seal_bootstrap(secret, identity, target, registration_token):
 
 
 def open_bootstrap(secret, identity, wire):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
     if not isinstance(wire, str) or not 0 < len(wire) <= WIRE_LIMIT:
         raise ValueError("Invalid CircleCI bootstrap")
     try:

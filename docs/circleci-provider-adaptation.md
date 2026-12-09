@@ -50,3 +50,12 @@
 - [CircleCI Free 文档](https://circleci.com/docs/guides/plans-pricing/credits/) 给出常规月度 30,000 credits。管理员明确确认所绑定组织使用 Free 套餐后才参与调度；单独的开源额度不叠加、不触发付费池。组织账单汇总以保守口径扣除整组织消费，未尝试把混合消费猜分到不同的额度池。
 - [V3 Usage API](https://circleci.com/docs/api/v3/usage.md) 以本月起始到当前 UTC 时间申请整组织导出，每个 UTC 日最多一次，先持久化请求意图；重启或轮询继续同一导出。成功且全部分片解析后原子替换账单汇总。精确按 CircleCI Job UUID 对齐已入账任务，不使用滚动 Insights。真实 PAT 成功下载 8 个 CSV 并解析出 `TOTAL_CREDITS`。
 - 启动前按规格费率乘 [Free 的一小时作业上限](https://circleci.com/docs/reference/configuration-reference/#jobs) 预留；已结束且有 CircleCI 宿主起止时间时按秒估算，未入账就保留。报告包含终态同一 Job UUID 后用厂商账单替换本地估算。异常/无效/缺失账单不按零处理，过期即暂停新分配；避免月末最后一小时新分配。额度按“官方账单 + 未入账估算 + 运行预留”计算，标为估算，不能覆盖组织中其他项目尚未入账的即时消耗。Cloud 侧 Free 套餐本身是最终不产生付费的保障。
+
+## 宿主回连实现
+
+- 优先复用 CircleCI 官方案例和 REST/OpenAPI，经现有 Atelier HTTP 客户端调用；官方 CLI 不替代各所需 REST 操作。不再自行选第一个 pipeline、向触发参数写明文注册令牌，或租用中转仓库。
+- CircleCI 宿主用厂商签发的 OIDC V3 身份回连。PyJWT 验证固定的厂商发行者、受众及有效期；组织、项目、配置与检出来源、definition/run/workflow/job ID 必须同时匹配 Kernel 已记录的原始作业。运行器本身继续复用公共 HostedRunner/HostRuntime，控制帧沿用原签名序列。
+- `circleci-host` 是可选安装项：仅控制端使用 aiohttp 与 PyJWT，不在 macOS 宿主安装此额外包。显式设置 `RUNNERMELD_CIRCLECI_HOST_LISTEN_PORT` 时在回环地址启动单一路由；部署方可用现有 HTTPS 网关只转发 `/runnermeld/circleci/host`，不得代理内核或整个 8796。用这个 HTTPS 地址配置 `host_callback_url`。不配置时不监听、不发布可调度能力。完全不需要额外 Git 仓库、额外持久授权令牌或秘密管理服务。
+- `src/provider_circleci/template/host.yml` 是正式宿主模板，需以 `.circleci/config.yml` 安装到同一个已绑定宿主项目的保护分支上；已有 `config.yml` 仍是无凭证的探针。真实验收前须确认保护分支、回调入口及完整任务。不要把模拟签名或模板编译当成真实接单。
+
+- 真实 CircleCI macOS ARM64 Job #179 实测：没有 Context 或注入任何外部凭证仍获得 OIDC V3，job/workflow 与环境一致，受众为所属组织，全部绑定字段存在。探针取消后原生 API 确认终态；探针未试领 Gitea 凭证。HTTP 本地回归另外验证了签名、错误作业/分支、过期、SSH rerun、授权命令顺序和资源释放后的拒绝。正式模板用官方配置编译器验证有参数/无参数两种情况。

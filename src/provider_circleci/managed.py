@@ -1,4 +1,4 @@
-"""CircleCI's run receipts and host mailbox adapter for the common lifecycle."""
+"""CircleCI's run receipts and host channel adapter for the common lifecycle."""
 from __future__ import annotations
 
 import asyncio
@@ -86,7 +86,7 @@ class CircleCiResource:
             raise IdentityConflict()
         # Chart/Insights totals are not permission to submit. Recheck immediately
         # before the side effect; the experimental catalog alone never admits.
-        binding, rate = await self.adapter.admit(self.config, self.row["spec_id"])
+        binding, rate, org = await self.adapter.admit(self.config, self.row["spec_id"])
         revision = self.config.get("host_revision", "")
         if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
                 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", operation_id)):
@@ -102,12 +102,15 @@ class CircleCiResource:
             raise IdentityConflict("invalid_circleci_bootstrap") from None
         receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,
                    "branch": binding.branch, "revision": revision, "parameters": params,
+                   "org": org, "repository": binding.repository,
                    "submission": "pending", "bootstrap_staging": encrypted,
                    "credits_rate": rate, "credits_reserved": rate * FREE_JOB_MINUTES}
         self.row["circleci_run"] = receipt
         await self.store.save_resource(self.row)
         try:
-            response = await self.client.trigger_bound_pipeline(binding, parameters=params)
+            response = await self.client.trigger_bound_pipeline(binding, parameters={
+                **params, "rm_control_url": self.config["host_callback_url"],
+            })
             run_id = _uuid(response.get("id"))
         except CircleCiApiError as error:
             if not error.outcome_unknown and error.status_code in {400, 401, 403, 404, 422, 429}:
@@ -138,7 +141,7 @@ class CircleCiResource:
                  and all(w.get("status") in TERMINAL_WORKFLOW for w in workflows))
         return workflows, ended, exact
 
-    async def mailbox_for(self, receipt, workflows, *, discover=False):
+    async def channel_for(self, receipt, workflows, *, discover=False):
         if "job" not in receipt:
             if not discover or not workflows:
                 return None
@@ -153,7 +156,7 @@ class CircleCiResource:
                 raise IdentityConflict()
             if job.get("status") not in ACTIVE_JOB:
                 return None
-            if type(job.get("job_number")) is not int or job["job_number"] < 1:
+            if type(job.get("job_number")) is not int or job["job_number"] < 1 or not job.get("id"):
                 return None
             receipt.update(workflow=workflow, job=job["job_number"], job_uuid=job.get("id"))
             await self.store.save_resource(self.row)
@@ -163,12 +166,12 @@ class CircleCiResource:
             raise AdapterUnavailable()
         return self.adapter.channel(identity)
 
-    async def snapshot(self, mailbox):
-        key = derive_key(self.config["api_token"], mailbox.identity, b"control")
-        (command, sha), fact = await asyncio.gather(self.get(mailbox.load, "command"),
-                                                   self.get(mailbox.read, "fact"))
+    async def snapshot(self, channel):
+        key = derive_key(self.config["api_token"], channel.identity, b"control")
+        (command, sha), fact = await asyncio.gather(self.get(channel.load, "command"),
+                                                   self.get(channel.read, "fact"))
         try:
-            frames = [read(wire, key, **mailbox.identity.scope(), lane=lane) if wire else None
+            frames = [read(wire, key, **channel.identity.scope(), lane=lane) if wire else None
                       for wire, lane in ((command, "command"), (fact, "fact"))]
         except (ValueError, TypeError, RecursionError):
             raise IdentityConflict() from None
@@ -176,16 +179,16 @@ class CircleCiResource:
             raise IdentityConflict()
         return (*frames, sha, key)
 
-    async def send(self, mailbox, action, snapshot):
+    async def send(self, channel, action, snapshot):
         command, fact, sha, key = snapshot
         if command:
             if command[1] == action:
                 return
             if not fact or fact[0] != command[0]:
                 raise AdapterUnavailable()
-        wire = sign(key, **mailbox.identity.scope(), lane="command",
+        wire = sign(key, **channel.identity.scope(), lane="command",
                     sequence=command[0] + 1 if command else 1, action=action)
-        await self.get(mailbox.write, "command", wire, sha)
+        await self.get(channel.write, "command", wire, sha)
 
     async def observe_registration(self, target, operation_id):
         if operation_id != self.operation or target != self.runtime["target"]:
@@ -197,12 +200,12 @@ class CircleCiResource:
             workflows, ended, exact = await self.inventory(receipt)
             if ended or not exact:
                 return RegistrationFact(False)
-            mailbox = await self.mailbox_for(receipt, workflows, discover=True)
-            if mailbox is None:
+            channel = await self.channel_for(receipt, workflows, discover=True)
+            if channel is None:
                 return RegistrationFact(True)
             staged = receipt.get("bootstrap_staging")
             if staged is not None:
-                current, sha = await self.get(mailbox.load, "bootstrap")
+                current, sha = await self.get(channel.load, "bootstrap")
                 if current is None:
                     staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, receipt["revision"],
                                            self.resource, self.operation)
@@ -210,20 +213,20 @@ class CircleCiResource:
                     saved_target, token = open_bootstrap(secret, staging, staged)
                     if saved_target != target:
                         raise IdentityConflict()
-                    wire = seal_bootstrap(secret, mailbox.identity, target, token)
-                    await self.get(mailbox.write, "bootstrap", wire, sha)
+                    wire = seal_bootstrap(secret, channel.identity, target, token)
+                    await self.get(channel.write, "bootstrap", wire, sha)
                 else:
-                    saved_target, _ = open_bootstrap(self.config["api_token"], mailbox.identity, current)
+                    saved_target, _ = open_bootstrap(self.config["api_token"], channel.identity, current)
                     if saved_target != target:
                         raise IdentityConflict()
                 receipt.pop("bootstrap_staging", None)
                 await self.store.save_resource(self.row)
-            snap = await self.snapshot(mailbox)
+            snap = await self.snapshot(channel)
             command, fact = snap[:2]
             if command is None:
                 receipt["registration_sent"] = True
                 await self.store.save_resource(self.row)
-                await self.send(mailbox, "register", snap)
+                await self.send(channel, "register", snap)
             elif command[1] not in {"register", "prepare"}:
                 raise IdentityConflict()
         except AdapterUnavailable:
@@ -240,29 +243,29 @@ class CircleCiResource:
         workflows, ended, exact = await self.inventory(receipt)
         if not exact:
             raise IdentityConflict()
-        mailbox = await self.mailbox_for(receipt, workflows)
-        if not mailbox:
+        channel = await self.channel_for(receipt, workflows)
+        if not channel:
             raise AdapterUnavailable()
-        return mailbox, ended, await self.snapshot(mailbox)
+        return channel, ended, await self.snapshot(channel)
 
     async def prepare_launch(self):
-        mailbox, ended, snap = await self.current()
+        channel, ended, snap = await self.current()
         command, fact = snap[:2]
         if not ended and command and fact == (command[0], "prepared", None):
             return
         if not ended and command and fact == (command[0], "registered", self.runtime.get("verified_registration_id")):
-            await self.send(mailbox, "prepare", snap)
+            await self.send(channel, "prepare", snap)
         raise AdapterUnavailable()
 
     async def launch(self, _spec, operation_id):
         if operation_id != self.operation:
             raise IdentityConflict()
         try:
-            mailbox, ended, snap = await self.current()
+            channel, ended, snap = await self.current()
             command, fact = snap[:2]
             if ended or not command or command[1] != "prepare" or fact != (command[0], "prepared", None):
                 raise AdapterUnavailable()
-            await self.send(mailbox, "launch", snap)
+            await self.send(channel, "launch", snap)
         except IdentityConflict:
             raise AdapterUnavailable() from None
 
@@ -287,21 +290,21 @@ class CircleCiResource:
 
     async def fence_launch(self):
         try:
-            mailbox, ended, snap = await self.current()
+            channel, ended, snap = await self.current()
             command, fact = snap[:2]
             if ended or (command and fact == (command[0], "never_started", None)):
                 return True
             if command and command[1] != "launch" and fact == (command[0], "prepared", None):
-                await self.send(mailbox, "fence", snap)
+                await self.send(channel, "fence", snap)
         except (AdapterUnavailable, IdentityConflict):
             pass
         return False
 
     async def request_stop(self, mode, _operation_id):
         try:
-            mailbox, ended, snap = await self.current()
+            channel, ended, snap = await self.current()
             if not ended:
-                await self.send(mailbox, "force" if mode == "hard_limit" else "graceful", snap)
+                await self.send(channel, "force" if mode == "hard_limit" else "graceful", snap)
         except IdentityConflict:
             raise AdapterUnavailable() from None
 
@@ -361,20 +364,20 @@ class CircleCiResource:
                     except (KeyError, TypeError, ValueError):
                         pass  # Keep the original full reservation when duration is missing.
             await self.store.save_resource(self.row)
-        if not receipt.get("mailbox_cleaned"):
-            mailbox = await self.mailbox_for(receipt, workflows)
-            if mailbox is not None:
+        if not receipt.get("host_session_cleared"):
+            channel = await self.channel_for(receipt, workflows)
+            if channel is not None:
                 if receipt.get("registration_sent") and not self.runtime.get("gitea_runner_id"):
                     try:
-                        snap = await self.snapshot(mailbox)
+                        snap = await self.snapshot(channel)
                         if snap[1] and snap[1][1] == "registered":
                             self.runtime["verified_registration_id"] = snap[1][2]
                             await self.store.save_resource(self.row)
                     except (AdapterUnavailable, IdentityConflict):
                         pass  # Exact ownership can still be recovered from the Gitea Runner inventory.
                 for lane in ("bootstrap", "command", "fact"):
-                    await self.get(mailbox.delete, lane)
-            receipt["mailbox_cleaned"] = True
+                    await self.get(channel.delete, lane)
+            receipt["host_session_cleared"] = True
             receipt.pop("bootstrap_staging", None)
             await self.store.save_resource(self.row)
         if not receipt.get("registration_sent"):

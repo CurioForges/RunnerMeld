@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from uuid import UUID
+from urllib.parse import urlsplit
 
 from runnermeld_provider_base.publication import utc_now
 
@@ -18,7 +19,7 @@ FIELDS = {
     "display_name": "显示名称", "org_slug": "CircleCI 组织路径", "project_slug": "CircleCI 项目路径",
     "definition_id": "流水线定义 ID", "host_repository": "宿主 GitHub 仓库",
     "host_branch": "受保护的宿主分支", "host_revision": "宿主版本（提交 SHA）",
-    "api_token": "CircleCI 个人令牌",
+    "api_token": "CircleCI 个人令牌", "host_callback_url": "CircleCI 宿主 HTTPS 回调地址",
 }
 SECRETS = {"api_token"}
 
@@ -73,10 +74,21 @@ def validate_config_update(current, incoming):
                 raise ValueError(f"Missing {key}")
             if key == "definition_id" and value:
                 value = str(UUID(value))
+            if key == "host_callback_url" and value:
+                validate_callback_url(value)
             if key == "host_revision" and value and not re.fullmatch(r"[0-9a-f]{40}", value):
                 raise ValueError("Invalid CircleCI host revision")
         cfg[key] = value
     return cfg, None
+
+
+def validate_callback_url(url):
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+            or parts.password is not None or parts.query or parts.fragment
+            or parts.path != "/runnermeld/circleci/host"):
+        raise ValueError("Expected a dedicated CircleCI HTTPS host endpoint")
+    return url
 
 
 def format_config(config, _specs):

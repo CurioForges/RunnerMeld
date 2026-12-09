@@ -25,9 +25,8 @@ class MemoryMailbox:
         self.fact = None
         self.fail_fact = True
 
-    async def read(self, lane):
-        assert lane == "bootstrap"
-        return seal_bootstrap(SECRET, IDENTITY, TARGET, NATIVE_TOKEN)
+    async def bootstrap(self):
+        return dict(TARGET), NATIVE_TOKEN, derive_key(SECRET, IDENTITY, b"control")
 
     async def read_command(self):
         return self.wire
@@ -97,7 +96,7 @@ class HostTests(IsolatedAsyncioTestCase):
         with patch("provider_circleci.host_job.serve_hosted_runner",
                    wraps=__import__("provider_circleci.host_job", fromlist=["serve_hosted_runner"]).serve_hosted_runner) as shared:
             async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-                tasks.create_task(serve(mailbox, host, SECRET, interval=0.001))
+                tasks.create_task(serve(mailbox, host, interval=0.001))
                 await command(1, "register", "registered", 91)
                 await command(2, "prepare", "prepared")
                 await command(3, "launch", "running")

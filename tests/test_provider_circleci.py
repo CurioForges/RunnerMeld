@@ -8,6 +8,7 @@ from atelier_sdk import DomainExecutionFailed
 from provider_circleci.client import CircleCiApiError
 from provider_circleci.domain import CircleCiComputeProvider
 from provider_circleci.host_job import serve
+from provider_circleci.session import derive_key, open_bootstrap
 from provider_circleci.managed import CircleCiAdapter, WORKFLOW, JOB
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict
 
@@ -19,6 +20,7 @@ CONFIG = {
     "host_repository": "example/runner", "host_branch": "circleci/managed",
     "definition_id": "6a190aa9-d42b-47b6-bdb4-672e9364d064",
     "host_revision": "c" * 40, "enabled": True,
+    "host_callback_url": "https://host.example.test/runnermeld/circleci/host",
 }
 PROJECT = "a7d0bd7c-810e-48a2-96a0-b065c351e5e8"
 PIPELINE = "dc357641-c2da-4ffa-82d4-7ac2eaa70098"
@@ -56,7 +58,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
 
     def set_up_resource(self):
         binding = SimpleNamespace(project_id=PROJECT, project_slug=CONFIG["project_slug"],
-                                  definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"])
+                                  definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"], repository=CONFIG["host_repository"])
         store = SimpleNamespace(save_resource=AsyncMock())
         client = AsyncMock()
         client.trigger_bound_pipeline.return_value = {"id": PIPELINE}
@@ -68,7 +70,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
             "pipeline.git.revision": CONFIG["host_revision"], "pipeline.config.sha": CONFIG["host_revision"],
             "pipeline.config.file_path": ".circleci/config.yml"}
         client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running"}]
-        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=(binding, 200)),
+        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=(binding, 200, PROJECT)),
                                   channel=lambda *_: None)
         return adapter.open_resource(CONFIG, record()), client
 
@@ -76,7 +78,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
         resource, client = self.set_up_resource()
         await resource.register(TARGET, "native-registration-secret", "start-test")
         params = client.trigger_bound_pipeline.await_args.kwargs["parameters"]
-        self.assertEqual(set(params), {"rm_operation_id", "rm_source_revision", "rm_resource_id"})
+        self.assertEqual(set(params), {"rm_operation_id", "rm_source_revision", "rm_resource_id", "rm_control_url"})
         self.assertNotIn("native-registration-secret", repr(resource.row))
         self.assertFalse(await resource.release())
         client.cancel_workflow.assert_awaited_once_with(WF)
@@ -99,10 +101,10 @@ class ProviderTests(IsolatedAsyncioTestCase):
         client.cancel_workflow.assert_awaited_once_with(WF)
 
 
-    async def test_vendor_adapter_drives_the_shared_host_and_cleans_mailbox(self):
+    async def test_vendor_adapter_drives_the_shared_host_and_clears_host_frames(self):
         resource, client = self.set_up_resource()
         client.list_pipeline_workflows.return_value[0]["name"] = WORKFLOW
-        client.list_workflow_jobs.return_value = [{"name": JOB, "type": "build", "status": "running", "job_number": 84}]
+        client.list_workflow_jobs.return_value = [{"name": JOB, "type": "build", "status": "running", "job_number": 84, "id": PROJECT}]
         lanes = {}
 
         class TestMailbox:
@@ -121,6 +123,11 @@ class ProviderTests(IsolatedAsyncioTestCase):
             async def write(self, lane, wire, previous):
                 assert (lane in lanes) == (previous == "sha")
                 lanes[lane] = wire
+
+            async def bootstrap(self):
+                secret = CONFIG["api_token"]
+                target, token = open_bootstrap(secret, self.identity, lanes["bootstrap"])
+                return target, token, derive_key(secret, self.identity, b"control")
 
             async def read_command(self):
                 return lanes.get("command")
@@ -151,9 +158,9 @@ class ProviderTests(IsolatedAsyncioTestCase):
         await resource.register(TARGET, "native-registration-secret", "start-test")
         self.assertTrue((await resource.observe_registration(TARGET, "start-test")).accepted)
         receipt = resource.receipt()
-        mailbox = await resource.mailbox_for(receipt, client.list_pipeline_workflows.return_value)
+        channel = await resource.channel_for(receipt, client.list_pipeline_workflows.return_value)
         async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-            tasks.create_task(serve(mailbox, host, CONFIG["api_token"], interval=.001))
+            tasks.create_task(serve(channel, host, interval=.001))
             while (await resource.observe_registration(TARGET, "start-test")).runner_id is None:
                 await asyncio.sleep(.002)
             resource.runtime["verified_registration_id"] = 91
@@ -187,4 +194,14 @@ class ProviderTests(IsolatedAsyncioTestCase):
         with self.assertRaises(AdapterUnavailable):
             await resource.release()
         client.trigger_bound_pipeline.assert_awaited_once()
+        client.cancel_workflow.assert_not_awaited()
+
+
+    async def test_ended_config_error_with_no_workflow_is_released_without_charge(self):
+        resource, client = self.set_up_resource()
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        client.list_pipeline_workflows.return_value = []
+        client.get_run.return_value["attributes"].update(phase="ended", current_outcome="not_run")
+        self.assertTrue(await resource.release())
+        self.assertEqual(resource.receipt()["estimated_credits"], 0)
         client.cancel_workflow.assert_not_awaited()
