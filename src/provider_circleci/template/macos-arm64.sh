@@ -17,12 +17,26 @@ root="$(git rev-parse --show-toplevel)"
 chmod go-rwx "$HOME" "$root"
 py="$(command -v python3)"
 "$py" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'
-phase=rust-toolchain
-export PATH="$HOME/.cargo/bin:$PATH"
-command -v cargo >/dev/null
-command -v rustc >/dev/null
 scratch="$(mktemp -d "$HOME/runnermeld-circleci.XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
+phase=rust-toolchain
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+    # The Xcode executor is not guaranteed to have Rust. Pin the official
+    # installer and compiler, and keep their files inside this throwaway host.
+    rustup="$scratch/rustup-init"
+    curl --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 90 \
+        -o "$rustup" https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init
+    printf "%s  %s\n" 20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5 "$rustup" \
+        | /usr/bin/shasum -a 256 -c -
+    chmod 700 "$rustup"
+    export RUSTUP_HOME="$scratch/rustup" CARGO_HOME="$scratch/cargo"
+    env -u RM_HOST_BOOTSTRAP -u CIRCLE_OIDC_TOKEN -u CIRCLE_OIDC_TOKEN_V2 -u CIRCLE_OIDC_TOKEN_V3 \
+        "$rustup" -y --no-modify-path --profile minimal --default-host aarch64-apple-darwin --default-toolchain 1.86.0
+    export PATH="$CARGO_HOME/bin:$PATH"
+fi
+command -v cargo >/dev/null
+command -v rustc >/dev/null
 # Build the already-versioned native supervisor from the pinned source and lockfile.
 phase=build-supervisor
 env -u RM_HOST_BOOTSTRAP -u CIRCLE_OIDC_TOKEN -u CIRCLE_OIDC_TOKEN_V2 -u CIRCLE_OIDC_TOKEN_V3 "$py" -I \
