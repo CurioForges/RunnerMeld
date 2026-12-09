@@ -14,11 +14,12 @@ API_BASE = "https://circleci.com/api/v2"
 # https://circleci.com/pricing/#compare-plans
 FREE_ORGANIZATION_JOB_LIMIT = 30
 FREE_MACOS_JOB_LIMIT = 1
+DEFAULT_SHARED_JOB_LIMIT = 3
 
 
 def free_job_limit(config):
     override = config.get("max_concurrent_jobs", 0)
-    return override or FREE_ORGANIZATION_JOB_LIMIT
+    return override or DEFAULT_SHARED_JOB_LIMIT
 
 FIELDS = {
     "display_name": "显示名称", "org_slug": "CircleCI 组织路径", "project_slug": "CircleCI 项目路径",
@@ -57,7 +58,7 @@ def build_settings_schema():
                       "fields": [{"key": "enabled", "widget": "toggle", "label": "启用 CircleCI"},
                                  {"key": "free_plan_confirmed", "widget": "toggle", "label": "已确认此组织使用 Free 套餐"},
                                  {"key": "max_concurrent_jobs", "widget": "number", "label": "共享并发上限",
-                                  "description": "0 使用 Free 套餐公开上限；可按组织实际情况下调。macOS 仍受单独上限限制。",
+                                  "description": "0 使用默认 3，可按组织实际情况调整；macOS 最多 1。",
                                   "min": 0, "max": FREE_ORGANIZATION_JOB_LIMIT, "step": 1, "integer": True},
                                  *({"key": key, "widget": "secret" if key in SECRETS else "text",
                                     "label": title, "max_length": 256} for key, title in FIELDS.items())]}],

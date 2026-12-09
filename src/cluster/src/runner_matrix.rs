@@ -5,7 +5,7 @@ use crate::reconcile_service::LiveSupplySnapshot;
 use crate::service::{extract_rows_strict, fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value) -> &'static str {
@@ -84,7 +84,6 @@ fn project(
     finished_jobs: &[Value],
 ) -> Value {
     let mut runners = Vec::new();
-    let mut represented = HashSet::new();
     for a in allocations.iter().filter(|a| a.session_phase != "closed") {
         let key = (a.provider_id.clone(), a.spec_id.clone());
         let spec = supply.supply_map.get(&key);
@@ -103,7 +102,6 @@ fn project(
         } else {
             runner_state(a, resource, evidence)
         };
-        represented.insert(key);
         runners.push(json!({
             "runner_id": a.runner_id,
             "provider_id": a.provider_id,
@@ -127,36 +125,57 @@ fn project(
             .map(|key| row[key].as_str().unwrap_or("").to_owned())
     };
     runners.sort_by_cached_key(order);
+    let mut represented = HashMap::new();
+    for runner in &mut runners {
+        let key = (
+            runner["provider_id"].as_str().unwrap_or_default().to_owned(),
+            runner["spec_id"].as_str().unwrap_or_default().to_owned(),
+        );
+        let index = represented.entry(key).or_insert(0usize);
+        *index += 1;
+        runner["index"] = json!(*index);
+    }
+
     let mut matrix_slots = runners.clone();
     for (key, spec) in &supply.supply_map {
-        if represented.contains(key) {
-            continue;
-        }
+        let represented_count = represented.get(key).copied().unwrap_or(0);
         let pool = spec
             .pool_id
             .as_ref()
             .and_then(|pool_id| supply.shared_pools.get(&(key.0.clone(), pool_id.clone())));
-        let full = pool.is_some_and(|pool| pool.active.saturating_add(pool.reserved) >= pool.limit);
-        let state = if !spec.provider_enabled || !spec.spec_enabled {
-            "offline"
-        } else if full {
-            "constrained"
-        } else if spec.allocatable {
-            "idle"
-        } else {
-            "offline"
-        };
-        matrix_slots.push(json!({
-            "runner_id": format!("slot:{}", json!([key.0, key.1])),
-            "slot_only": true,
-            "provider_id": key.0,
-            "spec_id": key.1,
-            "os": spec.os,
-            "arch": spec.arch,
-            "pool_id": spec.pool_id,
-            "matrix_state": state,
-            "constrained_reason": (state == "constrained").then_some("共享并发已满"),
-        }));
+        let pool_remaining = pool.map_or(usize::MAX, |pool| {
+            pool.limit.saturating_sub(pool.active.saturating_add(pool.reserved))
+        });
+        let spec_remaining = spec.capacity.saturating_sub(spec.active_count.max(represented_count));
+        // Alternatives in the same pool are visible by specification, but each
+        // sees the same remaining shared headroom; tiles are not additive.
+        let display_capacity = pool.map_or(spec.capacity, |pool| spec.capacity.min(pool.limit));
+        for index in represented_count + 1..=display_capacity.max(1) {
+            let offset = index - represented_count;
+            let (state, reason) = if !spec.provider_enabled || !spec.spec_enabled {
+                ("offline", None)
+            } else if offset > pool_remaining {
+                ("constrained", Some("共享并发已满"))
+            } else if !spec.allocatable {
+                ("offline", None)
+            } else if offset > spec_remaining {
+                ("constrained", Some("规格并发已满"))
+            } else {
+                ("idle", None)
+            };
+            matrix_slots.push(json!({
+                "runner_id": format!("slot:{}", json!([key.0, key.1, index])),
+                "slot_only": true,
+                "index": index,
+                "provider_id": key.0,
+                "spec_id": key.1,
+                "os": spec.os,
+                "arch": spec.arch,
+                "pool_id": spec.pool_id,
+                "matrix_state": state,
+                "constrained_reason": reason,
+            }));
+        }
     }
     matrix_slots.sort_by_cached_key(order);
     json!({"runners": runners, "matrix_slots": matrix_slots})
@@ -386,5 +405,23 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| r["matrix_state"] == "idle"));
+        // A live increase is reflected without inventing any new native Runners.
+        for spec in supply.supply_map.values_mut().filter(|spec| spec.os != "macos") {
+            spec.capacity = 3;
+        }
+        let pool = supply.shared_pools.get_mut(&("azure".into(), "free".into())).unwrap();
+        pool.limit = 3;
+        pool.reserved = 2;
+        let view = project(&[], &supply, &resources, &evidence, &[]);
+        let slots = view["matrix_slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 7);
+        assert_eq!(slots.iter().filter(|r| r["matrix_state"] == "idle").count(), 3);
+        assert_eq!(slots.iter().filter(|r| r["matrix_state"] == "constrained").count(), 4);
+        let linux: Vec<_> = slots.iter().filter(|r| r["os"] == "linux").collect();
+        assert_eq!(linux.iter().map(|r| r["index"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+        let ids: std::collections::HashSet<_> = slots.iter().map(|r| r["runner_id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 7);
+        assert!(view["runners"].as_array().unwrap().is_empty());
+
     }
 }

@@ -143,9 +143,9 @@ class ProviderTests(IsolatedAsyncioTestCase):
             meta, _ = supply.project(CONFIG, specs, {}, "provider_circleci")
         self.assertFalse(specs["macos-arm64"]["allocatable"])
         self.assertEqual({sid for sid, spec in specs.items() if spec["allocatable"]}, set(SHAPES) - {"macos-arm64"})
-        self.assertEqual(meta["shared_pools"][0]["limit"], 30)
+        self.assertEqual(meta["shared_pools"][0]["limit"], 3)
         self.assertEqual({sid: spec["capacity"] for sid, spec in specs.items()},
-                         {"macos-arm64": 1, "linux-x64": 30, "linux-arm64": 30, "windows-x64": 30})
+                         {"macos-arm64": 1, "linux-x64": 3, "linux-arm64": 3, "windows-x64": 3})
         resources = {"a": {"spec_id": "linux-x64", "state": "ready"},
                      "b": {"spec_id": "windows-x64", "state": "creating"}}
         with patch("provider_circleci.domain.datetime") as clock:
@@ -235,10 +235,10 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertIsInstance(operations[1], IdentityConflict)
         client.trigger_bound_pipeline.assert_awaited_once()
 
-    def test_user_concurrency_override_can_only_reduce_the_free_ceiling(self):
+    def test_user_concurrency_override_is_bounded_by_the_free_ceiling(self):
         from provider_circleci.state import default_config, free_job_limit, validate_config_update
         config = default_config()
-        self.assertEqual(free_job_limit(config), 30)
+        self.assertEqual(free_job_limit(config), 3)
         self.assertEqual(free_job_limit(validate_config_update(config, {"max_concurrent_jobs": 5})[0]), 5)
         for invalid in (-1, 31, True, "5"):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
