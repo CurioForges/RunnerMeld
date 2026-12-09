@@ -270,7 +270,7 @@ class CircleCiClient:
             raise CircleCiApiError("Unverifiable CircleCI Context name")
         return _uuid(rows[0].get("id"))
 
-    async def bind_host_context(self, context_id: str, project_id: str, run_id: str, branch: str):
+    async def bind_host_context(self, context_id: str, project_id: str, run_id: str, branch: str, *, org_id: str | None = None):
         """Install and read back exact project/run restrictions before accepting a secret."""
         base = f"/context/{_uuid(context_id)}/restrictions"
         desired = {
@@ -285,8 +285,11 @@ class CircleCiClient:
                 raise CircleCiApiError("Incomplete CircleCI Context restrictions")
             return {(r.get("restriction_type"), r.get("restriction_value")) for r in rows}
 
+        # CircleCI creates a default org-wide "All members" group on new Contexts.
+        # It may restrict who triggers a workflow, never replace the two required policies.
+        default_group = {("group", _uuid(org_id))} if org_id else set()
         saved = await inventory()
-        if saved - desired:
+        if saved - desired - default_group:
             raise CircleCiApiError("CircleCI Context contains unexpected restrictions")
         for kind, value in sorted(desired - saved):
             try:
@@ -294,7 +297,8 @@ class CircleCiClient:
             except CircleCiApiError as e:
                 if e.status_code != 409:
                     raise
-        if await inventory() != desired:
+        verified = await inventory()
+        if not desired <= verified or verified - desired - default_group:
             raise CircleCiApiError("CircleCI Context restrictions were not verified")
 
     async def set_host_context_secret(self, context_id: str, bootstrap: str):

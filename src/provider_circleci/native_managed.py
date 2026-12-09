@@ -121,7 +121,7 @@ class NativeCircleCiResource(CircleCiResource):
             raise IdentityConflict()
         receipt["context_id"] = ctx
         await self.store.save_resource(self.row)
-        await self.get(self.client.bind_host_context, ctx, receipt["project"], receipt["pipeline"], receipt["branch"])
+        await self.get(self.client.bind_host_context, ctx, receipt["project"], receipt["pipeline"], receipt["branch"], org_id=org)
         if not receipt.get("registration_sent"):
             staging = self.binding({**receipt, "pipeline": BOOTSTRAP_STAGING}, BOOTSTRAP_STAGING)
             target, token = open_bootstrap(self.config["api_token"], staging, receipt["bootstrap_staging"])

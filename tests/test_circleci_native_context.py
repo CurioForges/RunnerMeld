@@ -26,6 +26,15 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in calls], ["GET", "POST", "POST", "GET"])
         self.assertTrue(all(call.args[1] == f"/context/{CTX}/restrictions" for call in calls))
 
+    async def test_native_default_group_does_not_replace_exact_restrictions(self):
+        group = {"restriction_type": "group", "restriction_value": ORG}
+        expression = {"restriction_type": "expression", "restriction_value":
+                      f'pipeline.id == "{RUN}" and pipeline.git.branch == "{BRANCH}" and not job.ssh.enabled'}
+        self.client._request.side_effect = [{"items": [group]}, {}, {}, {"items": [
+            group, expression, {"restriction_type": "project", "restriction_value": PROJECT}
+        ]}]
+        await self.client.bind_host_context(CTX, PROJECT, RUN, BRANCH, org_id=ORG)
+
     async def test_unexpected_policy_fails_closed_without_write(self):
         self.client._request.return_value = {"items": [
             {"restriction_type": "expression", "restriction_value": "true"}]}
