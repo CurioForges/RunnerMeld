@@ -590,11 +590,13 @@ function renderQuotaDimensions(provider, runners) {
     const used = Number(d.used || 0);
     const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
     const low = d.remaining !== undefined && d.soft_limit_remaining !== undefined && Number(d.remaining) <= Number(d.soft_limit_remaining);
-    const boundSpecs = Array.isArray(d.spec_ids) && d.spec_ids.length
-      ? d.spec_ids
-      : d.scope === "spec" && d.spec_id
-        ? [d.spec_id]
-        : [];
+    const boundSpecs = cnbBuildOnly
+      ? (provider.specs || []).filter(s => s.spec_id === "linux-x64" || s.spec_id === "linux-arm64").map(s => s.spec_id)
+      : Array.isArray(d.spec_ids) && d.spec_ids.length
+        ? d.spec_ids
+        : d.scope === "spec" && d.spec_id
+          ? [d.spec_id]
+          : [];
     const poolPill = idx === 0 && primaryPool
       ? \`<span class="pool-badge" title="\${esc(primaryPool.name || primaryPool.pool_id)}">共享并发 \${poolOccupied}/\${poolLimit}</span>\`
       : "";
@@ -623,6 +625,7 @@ function renderQuotaDimensions(provider, runners) {
       const occupiedPct = limit > 0 ? Math.min(100, Math.max(0, (limit - Number(d.remaining)) / limit * 100)) : 0;
       return \`<div class="quota-row">
         <div class="quota-hdr"><span>普通构建免费额度</span><strong>\${balance}</strong></div>
+        \${specsRow}
         <div class="bar"><div class="bar-fill" style="width:\${occupiedPct}%"></div></div>
         <div class="quota-foot"><span>\${note}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
       </div>\`;
