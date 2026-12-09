@@ -6,9 +6,11 @@ import base64
 import json
 import re
 import time
+from http.client import HTTPException
 
 from runnermeld_provider_base.host_control import read, sign
-from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, RegistrationFact, RunnerFact
+from runnermeld_provider_base.lifecycle import (IDENTITY_ABSENT, AdapterUnavailable, IdentityConflict,
+                                               RegistrationFact, RunnerFact)
 from runnermeld_provider_base.runner import gitea_runner
 from runnermeld_provider_base.runner import gitea_owned_runner as recover_owned_instance
 
@@ -80,10 +82,11 @@ class CnbRuntimeAdapter:
         if not receipt or not receipt.get("registration_sent") or target != resource.target:
             return None
         try:
-            return await asyncio.to_thread(recover_owned_instance, target, admin, ownership_label(resource.resource))
+            found = await asyncio.to_thread(recover_owned_instance, target, admin, ownership_label(resource.resource))
+            return IDENTITY_ABSENT if found is None else found
         except ValueError:
             raise IdentityConflict() from None
-        except OSError:
+        except (OSError, HTTPException):
             raise AdapterUnavailable() from None
 
     @staticmethod

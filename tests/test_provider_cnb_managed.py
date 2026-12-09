@@ -209,6 +209,32 @@ class ManagedCnbFlowTest(IsolatedAsyncioTestCase):
         self.cloud.start_build.assert_not_awaited()
         self.cloud.find_build_receipt.assert_not_awaited()
 
+    async def test_confirmed_absence_completes_cleanup_without_deleting_any_runner(self):
+        from unittest.mock import patch
+
+        self.cloud.get_build_public_key = AsyncMock(return_value=rsa.generate_private_key(
+            public_exponent=65537, key_size=2048).public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+        await self.provider.start_resource({**self.claim, "operation_id": "start",
+                    "registration_token": TOKEN, "admin_api_token": "fixture-admin", "runner": TARGET})
+        await asyncio.wait_for(self.tasks[0], 2)
+        self.assertTrue(self.keys)
+        await self.provider.stop_resource({**self.claim, "operation_id": "stop", "mode": "graceful"})
+        self.cloud.get_build_status.return_value = {
+            "status": "cancelled", "pipelinesStatus": {"pipe": {"status": "cancelled"}}}
+        release = {**self.claim, "operation_id": "release", "admin_api_token": "fixture-admin"}
+        adapter = self.provider.managed.adapter
+        adapter.lookup_runner = AsyncMock()
+        adapter.delete_runner = AsyncMock()
+        with patch("provider_cnb.managed.recover_owned_instance", return_value=None):
+            done = await self.provider.release_resource(release)
+        self.assertEqual(done["state"], "released")
+        self.assertEqual(done["runner_runtime"]["cleanup"], "complete")
+        self.assertNotIn("gitea_runner_id", done["runner_runtime"])
+        self.assertFalse(self.keys)
+        adapter.lookup_runner.assert_not_awaited()
+        adapter.delete_runner.assert_not_awaited()
+
     async def test_registration_fact_lost_recovers_exact_runner_after_compute_end(self):
         from unittest.mock import patch
         from provider_cnb.build import ownership_label
@@ -227,7 +253,7 @@ class ManagedCnbFlowTest(IsolatedAsyncioTestCase):
         release = {**self.claim, "operation_id": "release", "admin_api_token": "fixture-admin"}
         adapter.lookup_runner = AsyncMock(return_value={"busy": False, "status": "offline"})
         adapter.delete_runner = AsyncMock()
-        with patch("provider_cnb.managed.recover_owned_instance", side_effect=[None, 51]) as recover:
+        with patch("provider_cnb.managed.recover_owned_instance", side_effect=[OSError("inventory incomplete"), 51]) as recover:
             pending = await self.provider.release_resource(release)
             self.assertEqual(pending["state"], "released")
             self.assertEqual(pending["runner_runtime"]["cleanup"], "pending")
