@@ -334,6 +334,9 @@ class ManagedRunner:
             resource = self.adapter.open_resource(cfg, res)
             rid = runtime.get("gitea_runner_id", runtime.get("verified_registration_id"))
             exact = await resource.identity(target)
+            recover_identity = getattr(self.adapter, "recover_identity", None)
+            if rid is None and exact is None and recover_identity is not None:
+                exact = await recover_identity(cfg, res, target, admin)
             if any(value is not None and (type(value) is not int or value <= 0)
                    for value in (rid, exact)):
                 raise IdentityConflict()

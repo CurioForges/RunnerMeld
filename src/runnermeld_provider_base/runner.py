@@ -58,3 +58,37 @@ def gitea_runner(target: dict, admin: str, rid: int, method: str = "GET") -> dic
     if not isinstance(row.get("busy"), bool) or not isinstance(row.get("status"), str):
         raise ValueError("unverifiable Gitea Runner state")
     return row
+
+
+def gitea_owned_runner(target: dict, admin: str, marker: str) -> int | None:
+    """Recover only a specific ephemeral instance Runner with the allocation marker."""
+    req = Request(f"{target['url']}/api/v1/admin/actions/runners",
+                  headers={"Authorization": f"token {admin}", "Accept": "application/json"})
+    with build_opener(NoRedirect()).open(req, timeout=10) as reply:
+        body = json.loads(reply.read(4 * 1024 * 1024 + 1))
+        if "Link" in reply.headers:
+            raise ValueError("Runner list is not a complete identity observation")
+    rows = body.get("runners") if isinstance(body, dict) else None
+    total = body.get("total_count") if isinstance(body, dict) else None
+    if not isinstance(rows, list) or type(total) is not int or total != len(rows):
+        raise ValueError("Runner list is not a complete identity observation")
+    if any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows):
+        raise ValueError("Malformed Runner list")
+    matches = [row for row in rows if row["name"] == target["name"]]
+    if not matches:
+        return None  # Not positive proof of an absent registration.
+    if len(matches) != 1:
+        raise ValueError("Gitea Runner name is ambiguous")
+    candidate = matches[0]
+    rid = candidate.get("id")
+    if type(rid) is not int or rid <= 0:
+        raise ValueError("Invalid Gitea Runner identity")
+    exact = gitea_runner(target, admin, rid)
+    if exact is None:
+        return None
+    labels = exact.get("labels")
+    if not isinstance(labels, list) or marker not in {
+        label.get("name") for label in labels if isinstance(label, dict) and isinstance(label.get("name"), str)
+    }:
+        raise ValueError("Gitea Runner has no allocation marker")
+    return rid

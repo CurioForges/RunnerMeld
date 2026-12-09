@@ -17,7 +17,7 @@ from runnermeld_provider_base.hosted_runtime import HostedRunner, private_unix_r
 from runnermeld_provider_base.runner import parameters
 
 from .bootstrap import Binding, unseal
-from .build import EVENT
+from .build import EVENT, ownership_label
 from .client import CnbClient, CnbApiError
 from .state import API_BASE
 
@@ -95,8 +95,9 @@ async def run(args):
         host = private_unix_runtime(Path(root), args.archive, args.archive_sha256, args.runner, args.runner_sha256,
                                     args.account, target=("linux", args.arch), clean_env=True)
         os.umask(0o022)
+        native_target = {**target, "labels": [*target["labels"], ownership_label(binding.resource)]}
         await serve_hosted_runner(
-            mailbox, HostedRunner(host, target, token), api_error=CnbApiError,
+            mailbox, HostedRunner(host, native_target, token), api_error=CnbApiError,
             decode=lambda wire: read(wire, key, **context, lane="command"),
             encode=lambda seq, value, rid: sign(key, **context, lane="fact", sequence=seq,
                                                  action=value, registration_id=rid),

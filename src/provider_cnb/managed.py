@@ -10,23 +10,39 @@ import time
 from runnermeld_provider_base.host_control import read, sign
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, RegistrationFact, RunnerFact
 from runnermeld_provider_base.runner import gitea_runner
+from runnermeld_provider_base.runner import gitea_owned_runner as recover_owned_instance
 
 from .bootstrap import Binding, controller_key, seal, session_key, validate_token
-from .build import EVENT, key_stage, render_managed, terminal
+from .build import (DEFAULT_CPU_CORES, EVENT, KEY_TIMEOUT_SECONDS, MAX_JOB_SECONDS,
+                    key_stage, ownership_label, render_managed, terminal)
 from .client import CnbApiError
 from .deployment import bootstrap_script
 from .host_job import Mailbox
 from .state import CI_METRIC, free_core_seconds, remaining_free_core_seconds
 
-# At most 30 minutes in the host stage, plus key preparation and teardown.
-MIN_FREE_CORE_SECONDS = 3 * 35 * 60
+# CNB freezes Events-CPU five minutes at a time. Budget one quantum
+# for managed build overhead outside the configured host and key jobs.
+FREEZE_SECONDS = 5 * 60
+
+
+def free_build_window(quota, volume):
+    """Return a conservative job timeout in seconds, or zero on unknown/unsafe facts."""
+    if not isinstance(quota, dict) or not isinstance(volume, dict):
+        return 0
+    item = quota.get(CI_METRIC)
+    remaining = remaining_free_core_seconds(quota, volume, CI_METRIC)
+    # StartBuild has no atomic per-build free-only flag. Where total exceeds
+    # free, another organisation pipeline can consume the same free balance
+    # after this read; counting local seconds cannot prevent paid spillover.
+    if (remaining is None or type(item.get("total")) is not int
+            or free_core_seconds(item) != item["total"]):
+        return 0
+    observed_seconds = (remaining // (DEFAULT_CPU_CORES * FREEZE_SECONDS)) * FREEZE_SECONDS
+    return max(0, min(MAX_JOB_SECONDS, observed_seconds - FREEZE_SECONDS - KEY_TIMEOUT_SECONDS))
 
 
 def free_build_allowed(quota, volume):
-    item = quota.get(CI_METRIC)
-    remaining = remaining_free_core_seconds(quota, volume, CI_METRIC)
-    return (remaining is not None and remaining >= MIN_FREE_CORE_SECONDS
-            and type(item.get("total")) is int and free_core_seconds(item) == item["total"])
+    return free_build_window(quota, volume) > 0
 
 
 class CnbRuntimeAdapter:
@@ -56,6 +72,19 @@ class CnbRuntimeAdapter:
 
     async def delete_runner(self, target, admin, identity):
         await self._identity_call(target, admin, identity, "DELETE")
+
+    async def recover_identity(self, config, row, target, admin):
+        # Called by the shared lifecycle only after confirmed compute release.
+        resource = self.open_resource(config, row)
+        receipt = resource.receipt()
+        if not receipt or not receipt.get("registration_sent") or target != resource.target:
+            return None
+        try:
+            return await asyncio.to_thread(recover_owned_instance, target, admin, ownership_label(resource.resource))
+        except ValueError:
+            raise IdentityConflict() from None
+        except OSError:
+            raise AdapterUnavailable() from None
 
     @staticmethod
     async def _identity_call(target, admin, identity, method):
@@ -94,7 +123,7 @@ class CnbResource:
             raise IdentityConflict()
         arch = self.row["spec_id"].removeprefix("linux-")
         artifact = self.adapter.artifacts.get(arch)
-        if not artifact or not target["url"].startswith("https://"):
+        if not artifact or not target["url"].startswith("https://") or len(target["labels"]) >= 32:
             raise IdentityConflict("CNB host artifact or HTTPS target unavailable")
         try:
             validate_token(token)
@@ -102,29 +131,34 @@ class CnbResource:
                 self.client.get_charge_quota(self.cfg["org_slug"]),
                 self.client.get_charge_volume(self.cfg["org_slug"]),
             )
-            if not free_build_allowed(quota, volume):
+            host_seconds = free_build_window(quota, volume)
+            if not host_seconds:
                 raise ValueError("Insufficient confirmed free-only build quota")
             branch = await self.client.get_branch(self.repo, self.branch)
             revision = branch["commit"]["sha"]
             _validate_revision(revision)
             signer = controller_key(self.cfg["api_token"], self.resource, self.operation)
             script = bootstrap_script(artifact)
-            yaml = render_managed(self.branch, arch)
+            yaml = render_managed(self.branch, arch, host_seconds=host_seconds)
         except (CnbApiError, ValueError, KeyError, TypeError):
             raise IdentityConflict("CNB build preflight did not pass") from None
 
         title = "RunnerMeld " + self.resource
+        env = {"RM_BOOTSTRAP_B64": base64.b64encode(script.encode()).decode("ascii"),
+               "RM_TARGET": base64.b64encode(json.dumps(target).encode()).decode("ascii"),
+               "RM_RESOURCE_ID": self.resource, "RM_OPERATION_ID": self.operation,
+               "RM_CONTROLLER_PUBLIC": signer.public_key().public_bytes_raw().hex()}
         receipt = {"repo": self.repo, "branch": self.branch, "operation": self.operation,
-                   "revision": revision, "title": title, "submission": "pending"}
+                   "revision": revision, "title": title, "submission": "prepared"}
         self.row["cnb_run"] = receipt
+        await self.store.save_resource(self.row)
+        # A crash before this dispatch fence is provably side-effect free.
+        # A crash after it must be treated as ambiguous even before HTTP starts.
+        receipt["submission"] = "pending"
         await self.store.save_resource(self.row)
         try:
             ack = await self.client.start_build(
-                self.repo, branch=self.branch, event=EVENT, title=title, sha=revision, config_yaml=yaml,
-                env={"RM_BOOTSTRAP_B64": base64.b64encode(script.encode()).decode("ascii"),
-                     "RM_TARGET": base64.b64encode(json.dumps(target).encode()).decode("ascii"),
-                     "RM_RESOURCE_ID": self.resource, "RM_OPERATION_ID": self.operation,
-                     "RM_CONTROLLER_PUBLIC": signer.public_key().public_bytes_raw().hex()},
+                self.repo, branch=self.branch, event=EVENT, title=title, sha=revision, config_yaml=yaml, env=env,
             )
         except CnbApiError as error:
             if not error.outcome_unknown and error.status_code in {400, 401, 403, 404, 422, 429}:
@@ -314,11 +348,20 @@ class CnbResource:
         return fact[2] if fact and fact[1] == "registered" else None
 
     async def finish_identity_cleanup(self):
-        return None
+        receipt = self.receipt()
+        if not receipt or not receipt.get("pipeline"):
+            return
+        box, _ = self.mailbox(receipt)
+        try:
+            for lane in ("bootstrap", "command", "fact"):
+                if await box.read(lane) is not None:
+                    await self.client.delete_mailbox(self.repo, receipt["revision"], box.binding.annotation(lane))
+        except CnbApiError:
+            raise AdapterUnavailable() from None
 
     async def release(self):
         receipt = self.receipt()
-        if receipt.get("submission") == "rejected":
+        if receipt.get("submission") in {"prepared", "rejected"}:
             self.runtime["cleanup"] = "none"
             return True
         if receipt.get("submission") == "pending" and self.runtime["phase"] == "never_started":
@@ -328,8 +371,12 @@ class CnbResource:
             except CnbApiError:
                 raise AdapterUnavailable() from None
             if not run:
+                self.runtime["diagnostic"] = "cnb_submission_outcome_unknown"
+                await self.store.save_resource(self.row)
                 return False
             receipt.update(submission="accepted", sn=run)
+            if self.runtime.get("diagnostic") == "cnb_submission_outcome_unknown":
+                self.runtime.pop("diagnostic")
             await self.store.save_resource(self.row)
         receipt, build = await self.build()
         if not terminal(build):
@@ -351,13 +398,7 @@ class CnbResource:
                     self.runtime.get("gitea_runner_id") or self.runtime.get("verified_registration_id")):
                 return True
             await self.store.save_resource(self.row)
-            box, _ = self.mailbox(receipt)
-            try:
-                for lane in ("bootstrap", "command", "fact"):
-                    if await box.read(lane) is not None:
-                        await self.client.delete_mailbox(self.repo, receipt["revision"], box.binding.annotation(lane))
-            except CnbApiError:
-                raise AdapterUnavailable() from None
+            await self.finish_identity_cleanup()
         return True
 
 

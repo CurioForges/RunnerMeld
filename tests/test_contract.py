@@ -177,6 +177,9 @@ class ContractTests(unittest.TestCase):
                     text = text.replace('"gitea_runner_id"', '""', 1)
                 if src_file == SRC / "provider_cnb" / "managed.py":
                     text = text.replace("from runnermeld_provider_base.runner import gitea_runner\n", "", 1)
+                    text = text.replace(
+                        "from runnermeld_provider_base.runner import gitea_owned_runner as recover_owned_instance\n", "", 1,
+                    )
                     text = text.replace("asyncio.to_thread(gitea_runner,", "asyncio.to_thread(shared_identity,")
                     text = text.replace('"gitea_runner_id"', '""')
                 # The new contract puts Gitea Runner execution in the

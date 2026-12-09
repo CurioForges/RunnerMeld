@@ -12,7 +12,7 @@ from provider_cnb.bootstrap import Binding, controller_key, seal, session_key, u
 from provider_cnb.client import CnbApiError
 from provider_cnb.deployment import HostArtifact
 from provider_cnb.domain import CnbComputeProvider
-from provider_cnb.managed import MIN_FREE_CORE_SECONDS, free_build_allowed
+from provider_cnb.managed import free_build_allowed, free_build_window
 from runnermeld_provider_base.host_control import read, sign
 from runnermeld_provider_base.hosted_runtime import HostedRunner, serve_hosted_runner
 from test_provider_cnb import FakeSdk
@@ -51,13 +51,29 @@ class SealedBootstrapTest(TestCase):
 
     def test_paid_unknown_or_short_quota_does_not_admit_new_host(self):
         volume = {"ci_in_sec": 100, "freeze_ci_in_sec": 100}
-        free = MIN_FREE_CORE_SECONDS + 200
+        free = 3 * 20 * 60 + 200
         quota = {"ci_in_sec": {"free": free, "total": free}}
-        self.assertTrue(free_build_allowed(quota, volume))
-        self.assertFalse(free_build_allowed(quota, {**volume, "freeze_ci_in_sec": 101}))
+        self.assertEqual(free_build_window(quota, volume), 780)
+        self.assertEqual(free_build_window(quota, {**volume, "freeze_ci_in_sec": 101}), 480)
+        self.assertFalse(free_build_allowed(quota, {"ci_in_sec": free}))
+        self.assertFalse(free_build_allowed(quota, {"ci_in_sec": 100, "freeze_ci_in_sec": None}))
         self.assertFalse(free_build_allowed({"ci_in_sec": {"free": free, "total": free+1}}, volume))
         self.assertFalse(free_build_allowed({"ci_in_sec": {"free": free}}, volume))
         self.assertFalse(free_build_allowed({"dev_in_sec": {"free": free, "total": free}}, volume))
+        self.assertEqual(free_build_window({"ci_in_sec": {"free": 999999, "total": 999999}}, volume), 43200)
+
+    def test_vendor_timeout_uses_observed_short_and_long_windows(self):
+        from provider_cnb.build import render_managed
+
+        def window(minutes):
+            quota = {"ci_in_sec": {"free": minutes*180, "total": minutes*180}}
+            return free_build_window(quota, {"ci_in_sec": 0})
+
+        for arch in ("x64", "arm64"):
+            self.assertIn("timeout: 780s", render_managed("main", arch, host_seconds=window(20)))
+            self.assertIn("timeout: 3180s", render_managed("main", arch, host_seconds=window(60)))
+            with self.assertRaises(ValueError):
+                render_managed("main", arch, host_seconds=43201)
 
 
 class ManagedCnbFlowTest(IsolatedAsyncioTestCase):
@@ -153,8 +169,12 @@ class ManagedCnbFlowTest(IsolatedAsyncioTestCase):
         await self.provider.start_resource(request)
         self.cloud.start_build.assert_awaited_once()
         await self.provider.stop_resource({**self.claim, "mode": "graceful", "operation_id": "stop"})
-        self.cloud.find_build_receipt.return_value = "build"
         release = {**self.claim, "operation_id": "release", "admin_api_token": "fixture-admin"}
+        self.cloud.find_build_receipt.return_value = None
+        unknown = await self.provider.release_resource(release)
+        self.assertNotEqual(unknown["state"], "released")
+        self.cloud.stop_build.assert_not_awaited()
+        self.cloud.find_build_receipt.return_value = "build"
         first = await self.provider.release_resource(release)
         self.assertNotEqual(first["state"], "released")
         self.cloud.stop_build.assert_awaited_once_with("org/runner", "build")
@@ -163,5 +183,58 @@ class ManagedCnbFlowTest(IsolatedAsyncioTestCase):
         final = await self.provider.release_resource(release)
         self.assertEqual(final["state"], "released")
         self.assertEqual(final["runner_runtime"]["cleanup"], "none")
-        self.cloud.find_build_receipt.assert_awaited_once()
+        self.assertEqual(self.cloud.find_build_receipt.await_count, 2)
         self.cloud.write_mailbox.assert_not_awaited()
+
+    async def test_crash_before_dispatch_fence_reclaims_without_search_or_submit(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+
+        store = self.provider.store
+        save = store.save_resource
+
+        async def crash_at_fence(row):
+            if row.get("cnb_run", {}).get("submission") == "pending":
+                raise RuntimeError("controller stopped before dispatch fence")
+            return await save(deepcopy(row))
+
+        with patch.object(store, "save_resource", side_effect=crash_at_fence):
+            with self.assertRaisesRegex(RuntimeError, "before dispatch fence"):
+                await self.provider.start_resource({**self.claim, "operation_id": "start",
+                    "registration_token": TOKEN, "admin_api_token": "fixture-admin", "runner": TARGET})
+        await self.provider.stop_resource({**self.claim, "operation_id": "stop", "mode": "graceful"})
+        result = await self.provider.release_resource({**self.claim, "operation_id": "release"})
+        self.assertEqual(result["state"], "released")
+        self.assertEqual(result["runner_runtime"]["cleanup"], "none")
+        self.cloud.start_build.assert_not_awaited()
+        self.cloud.find_build_receipt.assert_not_awaited()
+
+    async def test_registration_fact_lost_recovers_exact_runner_after_compute_end(self):
+        from unittest.mock import patch
+        from provider_cnb.build import ownership_label
+
+        adapter = self.provider.managed.adapter
+        self.cloud.get_build_public_key = AsyncMock(return_value=rsa.generate_private_key(
+            public_exponent=65537, key_size=2048).public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
+        await self.provider.start_resource({**self.claim, "operation_id": "start",
+                    "registration_token": TOKEN, "admin_api_token": "fixture-admin", "runner": TARGET})
+        await asyncio.wait_for(self.tasks[0], 2)
+        self.assertTrue(self.keys)
+        await self.provider.stop_resource({**self.claim, "operation_id": "stop", "mode": "graceful"})
+        self.cloud.get_build_status.return_value = {
+            "status": "cancelled", "pipelinesStatus": {"pipe": {"status": "cancelled"}}}
+        release = {**self.claim, "operation_id": "release", "admin_api_token": "fixture-admin"}
+        adapter.lookup_runner = AsyncMock(return_value={"busy": False, "status": "offline"})
+        adapter.delete_runner = AsyncMock()
+        with patch("provider_cnb.managed.recover_owned_instance", side_effect=[None, 51]) as recover:
+            pending = await self.provider.release_resource(release)
+            self.assertEqual(pending["state"], "released")
+            self.assertEqual(pending["runner_runtime"]["cleanup"], "pending")
+            self.assertTrue(self.keys)
+            adapter.delete_runner.assert_not_awaited()
+            done = await self.provider.release_resource(release)
+            self.assertEqual(done["runner_runtime"]["cleanup"], "complete")
+            recover.assert_called_with(TARGET, "fixture-admin", ownership_label(self.rid))
+        adapter.delete_runner.assert_awaited_once_with(TARGET, "fixture-admin", 51)
+        self.assertFalse(self.keys)

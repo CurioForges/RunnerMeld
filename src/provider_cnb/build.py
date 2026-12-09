@@ -7,6 +7,8 @@ import re
 
 EVENT = "api_trigger_runnermeld"
 DEFAULT_CPU_CORES = 3
+KEY_TIMEOUT_SECONDS = 120
+MAX_JOB_SECONDS = 12 * 60 * 60
 TAGS = {"x64": ("cnb:arch:amd64", 64), "arm64": ("cnb:arch:arm64:v8", 16)}
 TERMINAL = frozenset({"success", "failed", "failure", "error", "cancel", "canceled", "cancelled", "timeout", "stopped"})
 
@@ -18,11 +20,13 @@ def validate_branch(branch: str) -> None:
         raise ValueError("CNB build branch is invalid")
 
 
-def render(branch: str, arch: str, cpus: int = DEFAULT_CPU_CORES) -> str:
+def render(branch: str, arch: str, cpus: int = DEFAULT_CPU_CORES, *, host_seconds: int = MAX_JOB_SECONDS) -> str:
     """Render an ordinary Build; the controller supplies the pinned bootstrap."""
     validate_branch(branch)
     if arch not in TAGS or type(cpus) is not int or not 1 <= cpus <= TAGS[arch][1]:
         raise ValueError("CNB build architecture or CPU count is invalid")
+    if type(host_seconds) is not int or not 1 <= host_seconds <= MAX_JOB_SECONDS:
+        raise ValueError("Invalid CNB host job timeout")
     tag, _ = TAGS[arch]
     return f"""'{branch}':
   {EVENT}:
@@ -33,7 +37,7 @@ def render(branch: str, arch: str, cpus: int = DEFAULT_CPU_CORES) -> str:
         image: python:3.12-trixie
       stages:
         - name: bootstrap
-          timeout: 30m
+          timeout: {host_seconds}s
           script: |
             set -eu
             umask 077
@@ -58,10 +62,10 @@ KEY_STAGE = "publish-key"
 _KEY = re.compile(r"(?:^|\s)RM_EPHEMERAL_KEY=([A-Za-z0-9+/]{392})$")
 
 
-def render_managed(branch: str, arch: str) -> str:
+def render_managed(branch: str, arch: str, *, host_seconds: int = MAX_JOB_SECONDS) -> str:
     """Use a completed key stage; CNB may buffer output of a running stage."""
-    return render(branch, arch).replace("        - name: bootstrap", """        - name: publish-key
-          timeout: 2m
+    return render(branch, arch, host_seconds=host_seconds).replace("        - name: bootstrap", f"""        - name: publish-key
+          timeout: {KEY_TIMEOUT_SECONDS}s
           script: |
             set -eu
             umask 077
@@ -116,3 +120,9 @@ def public_key(lines: list[str]) -> bytes:
     if len(der) != 294:
         raise ValueError("invalid CNB public key size")
     return der
+
+
+def ownership_label(resource: str) -> str:
+    if not re.fullmatch(r"cnb-[0-9a-f]{32}", resource):
+        raise ValueError("Invalid CNB allocation identity")
+    return "runnermeld-owner-" + resource[4:]
