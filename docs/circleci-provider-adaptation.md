@@ -59,3 +59,10 @@
 - `src/provider_circleci/template/host.yml` 是正式宿主模板，需以 `.circleci/config.yml` 安装到同一个已绑定宿主项目的保护分支上；已有 `config.yml` 仍是无凭证的探针。真实验收前须确认保护分支、回调入口及完整任务。不要把模拟签名或模板编译当成真实接单。
 
 - 真实 CircleCI macOS ARM64 Job #179 实测：没有 Context 或注入任何外部凭证仍获得 OIDC V3，job/workflow 与环境一致，受众为所属组织，全部绑定字段存在。探针取消后原生 API 确认终态；探针未试领 Gitea 凭证。HTTP 本地回归另外验证了签名、错误作业/分支、过期、SSH rerun、授权命令顺序和资源释放后的拒绝。正式模板用官方配置编译器验证有参数/无参数两种情况。
+
+## 不依赖公网回调的 Context 验证
+
+- 首选改为已绑定 CircleCI 项目的临时 Context，不新建仓库，不增加长期 PAT。流水线参数仅带 Context 名和资源指纹。原生 approval 作业先阻止计算启动；按实际 run ID、项目、分支和禁止 SSH 重跑安装策略，回读策略后才写 Secret，再批准宿主作业。
+- 真机模拟：同一项目和同一个模板分支，Job #183 通过假凭据断言；Job #185 使用同一 Context 名但不同 run ID，被 CircleCI 判为 unauthorized，started_at 为空。测试只用虚拟值，不打印 Secret。删除后使用按组织和准确名称过滤的 Context 清单确认不存在。
+- Context 只在作业启动时交付。运行中的任务仍靠一次性 Runner 自然收尾。取消 CircleCI workflow 不等同于 Runner 优雅退出；未核实空闲或未启动时不能用它替代优雅退出。不得绕过公共 ManagedRunner 的持久化启动许可或凭 CircleCI 作业 running 宣告 Runner 就绪。
+- 当前是已验证的交付原语，尚未切换 8796，尚未使用真实注册凭据。旧回调部署不是新路径的前置条件。

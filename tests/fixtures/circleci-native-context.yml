@@ -1,0 +1,27 @@
+version: 2.1
+parameters:
+  rm_ctx:
+    type: string
+    default: rm-probe-unused
+  rm_ctx_probe:
+    type: boolean
+    default: false
+jobs:
+  context-check:
+    docker:
+      - image: cimg/base:stable
+    steps:
+      - run:
+          name: Verify dummy Context arrived without printing it
+          command: |
+            test "${RM_CONTEXT_PROBE:-}" = runnermeld-context-probe-not-a-secret
+            echo CONTEXT_DELIVERED
+workflows:
+  rm-context-verification:
+    when: << pipeline.parameters.rm_ctx_probe >>
+    jobs:
+      - rm-allow-host:
+          type: approval
+      - context-check:
+          requires: [rm-allow-host]
+          context: [<< pipeline.parameters.rm_ctx >>]

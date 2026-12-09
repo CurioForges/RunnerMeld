@@ -240,3 +240,84 @@ class CircleCiClient:
     async def cancel_workflow(self, workflow_id: str) -> dict[str, Any]:
         wid = urllib.parse.quote(workflow_id.strip(), safe="")
         return await self._request("POST", f"/workflow/{wid}/cancel")
+
+
+    async def create_host_context(self, org_id: str, name: str) -> str:
+        if not re.fullmatch(r"runnermeld-ci-[0-9a-f]{32}", name):
+            raise CircleCiApiError("Invalid CircleCI host Context name")
+        result = await self._request("POST", "/context", body={
+            "name": name, "owner": {"id": _uuid(org_id), "type": "organization"},
+        })
+        if result.get("name") != name:
+            raise CircleCiApiError("Unverifiable CircleCI Context creation")
+        return _uuid(result.get("id"))
+
+    async def find_host_context(self, org_id: str, name: str) -> str | None:
+        if not re.fullmatch(r"runnermeld-ci-[0-9a-f]{32}", name):
+            raise CircleCiApiError("Invalid CircleCI host Context name")
+        result = await self._request("GET", "/contexts", api_base="https://circleci.com/api/v3",
+                                     params={"filter[org_id]": _uuid(org_id), "filter[name]": name})
+        rows = result.get("data")
+        if not isinstance(rows, list) or len(rows) > 1 or result.get("page") not in (None, {}):
+            raise CircleCiApiError("Incomplete CircleCI Context inventory")
+        if not rows:
+            return None
+        if rows[0].get("attributes", {}).get("name") != name:
+            raise CircleCiApiError("Unverifiable CircleCI Context name")
+        return _uuid(rows[0].get("id"))
+
+    async def bind_host_context(self, context_id: str, project_id: str, run_id: str, branch: str):
+        """Install and read back exact project/run restrictions before accepting a secret."""
+        base = f"/context/{_uuid(context_id)}/restrictions"
+        desired = {
+            ("project", _uuid(project_id)),
+            ("expression", f'pipeline.id == "{_uuid(run_id)}" and pipeline.git.branch == "{_branch(branch)}" and not job.ssh.enabled'),
+        }
+
+        async def inventory():
+            snapshot = await self._request("GET", base)
+            rows = snapshot.get("items")
+            if not isinstance(rows, list) or snapshot.get("next_page_token") is not None:
+                raise CircleCiApiError("Incomplete CircleCI Context restrictions")
+            return {(r.get("restriction_type"), r.get("restriction_value")) for r in rows}
+
+        saved = await inventory()
+        if saved - desired:
+            raise CircleCiApiError("CircleCI Context contains unexpected restrictions")
+        for kind, value in sorted(desired - saved):
+            try:
+                await self._request("POST", base, body={"restriction_type": kind, "restriction_value": value})
+            except CircleCiApiError as e:
+                if e.status_code != 409:
+                    raise
+        if await inventory() != desired:
+            raise CircleCiApiError("CircleCI Context restrictions were not verified")
+
+    async def set_host_context_secret(self, context_id: str, bootstrap: str):
+        if not isinstance(bootstrap, str) or not 0 < len(bootstrap) <= 8192:
+            raise CircleCiApiError("Invalid CircleCI host bootstrap length")
+        try:
+            await self._request("PUT", f"/context/{_uuid(context_id)}/environment-variable/RM_HOST_BOOTSTRAP",
+                                body={"value": bootstrap})
+        except CircleCiApiError as exc:
+            # The vendor error may echo request content. Do not propagate its body.
+            raise CircleCiApiError("CircleCI Context secret write failed",
+                                   status_code=exc.status_code, outcome_unknown=exc.outcome_unknown) from None
+
+    async def approve_host_job(self, workflow_id: str, approval_request_id: str):
+        await self._request("POST", f"/workflow/{_uuid(workflow_id)}/approve/{_uuid(approval_request_id)}")
+
+    async def remove_host_context(self, org_id: str, name: str, context_id: str):
+        context_id = _uuid(context_id)
+        found = await self.find_host_context(org_id, name)
+        if found is None:
+            return
+        if found != context_id:
+            raise CircleCiApiError("Refusing to delete a different CircleCI Context")
+        try:
+            await self._request("DELETE", f"/context/{context_id}")
+        except CircleCiApiError as exc:
+            if exc.status_code not in (403, 404):
+                raise
+        if await self.find_host_context(org_id, name) is not None:
+            raise CircleCiApiError("CircleCI host Context still exists")
