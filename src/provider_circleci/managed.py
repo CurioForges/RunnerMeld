@@ -23,6 +23,7 @@ BOOTSTRAP_STAGING = "00000000-0000-0000-0000-000000000000"
 WORKFLOW = "runnermeld-hosted"
 GATE = "allow-runner"
 STEP = "Run native ephemeral Runner"
+COLOR = re.compile(r"\x1b\[[0-9;]*m")
 TERMINAL_WORKFLOW = {"success", "failed", "error", "canceled", "unauthorized", "not_run"}
 
 
@@ -236,6 +237,8 @@ class CircleCiResource:
         body = await self.get(self.client.get_host_log, host["id"], STEP)
         facts = {}
         for line in body.splitlines():
+            # CircleCI can prefix an otherwise exact frame with a terminal color reset.
+            line = COLOR.sub("", line)
             if not line.startswith(FACT_PREFIX):
                 continue
             try:
@@ -293,13 +296,27 @@ class CircleCiResource:
     async def identity(self, target):
         if target != self.runtime.get("target"):
             raise IdentityConflict()
-        return self.runtime.get("gitea_runner_id")
+        rid = self.runtime.get("gitea_runner_id")
+        receipt = self.receipt()
+        if rid is None and receipt and receipt.get("registration_sent") and self.row["state"] == "released":
+            try:
+                workflow, _, host, ended = await self.held_or_host(receipt)
+                if ended and host:
+                    await self.observe_facts(receipt, workflow, host)
+                    rid = self.runtime.get("gitea_runner_id")
+            except AdapterUnavailable:
+                pass  # Exact Gitea ownership lookup is still available.
+        return rid
 
     async def remove_context(self, receipt):
         if receipt.get("context_id") and not receipt.get("context_removed"):
             await self.get(self.client.remove_host_context, receipt["org"], receipt["context_name"], receipt["context_id"])
             receipt["context_removed"] = True
             await self.store.save_resource(self.row)
+
+    async def finish_identity_cleanup(self):
+        # Context deletion is verified with the compute terminal receipt in release().
+        return None
 
     async def release(self):
         receipt = self.receipt()

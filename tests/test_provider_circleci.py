@@ -173,3 +173,29 @@ class ProviderTests(IsolatedAsyncioTestCase):
              "started_at": "2026-12-09T13:00:00Z", "stopped_at": "2026-12-09T13:00:42.123Z"}]
         self.assertTrue(await resource.release())
         self.assertEqual(resource.row["compute_usage"], {"source": "circleci_job_execution_timestamps", "duration_ms": 42123})
+
+    async def test_shared_release_finishes_native_identity_cleanup(self):
+        from runnermeld_provider_base.lifecycle import ManagedRunner
+        resource, client = self.set_up_resource()
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        resource.row.update(state="released", client_ref="owner", runner_contract=1)
+        resource.runtime.update(phase="exited", gitea_runner_id=91)
+        resource.adapter.lookup_runner = AsyncMock(return_value=None)
+        await ManagedRunner(resource.store, resource.adapter).release(
+            {"operation_id": "release-test", "admin_api_token": "admin-test", "client_ref": "owner", "runner_contract": 1}, resource.row, CONFIG)
+        self.assertEqual(resource.runtime["cleanup"], "complete")
+        resource.adapter.lookup_runner.assert_awaited_once_with(TARGET, "admin-test", 91)
+
+    async def test_log_terminal_colors_do_not_hide_exact_registration(self):
+        from provider_circleci.native_host import FACT_PREFIX
+        from provider_circleci.session import derive_key
+        from runnermeld_provider_base.host_control import sign
+        resource, client = self.set_up_resource()
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        receipt = resource.receipt()
+        identity = resource.binding(receipt, WF)
+        key = derive_key(CONFIG["api_token"], identity, b"control")
+        wire = sign(key, **identity.scope(), lane="fact", sequence=1, action="registered", registration_id=432)
+        client.get_host_log.return_value = "\x1b[0m" + FACT_PREFIX + wire
+        await resource.observe_facts(receipt, {"id": WF}, {"id": PROJECT})
+        self.assertEqual(resource.runtime["gitea_runner_id"], 432)
