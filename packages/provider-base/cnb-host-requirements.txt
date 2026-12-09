@@ -1,0 +1,15 @@
+annotated-types==0.8.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cryptography==49.0.0
+idna==3.21
+pycparser==3.12
+pydantic==2.14.4
+pydantic_core==2.50.5
+python-cnb==1.29.15
+python-dotenv==1.2.4
+requests==2.34.2
+typing_extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.0

@@ -1,0 +1,94 @@
+name: Build CNB host bundles
+on:
+  push:
+    paths:
+      - '.github/workflows/cnb-host.yml'
+      - 'packages/provider-base/**'
+      - 'src/provider_cnb/**'
+      - 'src/runnermeld_provider_base/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+            runner: amd64
+            sha: 3acac8b506ac8cadc88a55155b5d6378f0fab0b8f62d1e0c0450f4ccd69733e2
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            runner: arm64
+            sha: 0b79090cd6e06adbe4f10dac500b16abae9504b70948ea94b7f888e84fae12f9
+    runs-on: ${{ matrix.os }}
+    env:
+      CNB_ARCH: ${{ matrix.arch }}
+      RUNNER_ARCH: ${{ matrix.runner }}
+      RUNNER_SHA256: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Build native host and lock wheel inputs
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p inputs/wheels
+          python -m pip download --only-binary=:all: -r packages/provider-base/cnb-host-requirements.txt -d inputs/wheels/
+          python packages/provider-base/build_host.py inputs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cnb-host-inputs-${{ matrix.arch }}
+          path: inputs/
+          if-no-files-found: error
+          retention-days: 5
+      - name: Assemble native bundle
+        shell: bash
+        run: |
+          set -eu
+          work="$(mktemp -d)"
+          asset="act_runner-0.2.13-linux-$RUNNER_ARCH"
+          downloaded=false
+          for root in https://gitea.com/gitea/runner/releases/download/v0.2.13 https://dl.gitea.com/runner/0.2.13; do
+            if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 45 \
+              "$root/$asset" -o "$work/runner" && printf '%s  %s\n' "$RUNNER_SHA256" "$work/runner" | sha256sum --check; then
+              downloaded=true
+              break
+            fi
+          done
+          # The exact upstream binary is also available in the first pinned
+          # deployment bundle if the Gitea release CDN is unavailable.
+          if ! "$downloaded"; then
+            case "$CNB_ARCH" in
+              x64) bundle_sha=3b152f34fdd25a49b6960003c6683b92091a6bdbb4688c4d5f795434fc52f4de ;;
+              arm64) bundle_sha=f2ab18570753934d7efd5c9b1aa0e07dc4ba1630629392586bfbebc066d8dec7 ;;
+              *) exit 1 ;;
+            esac
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 \
+              "https://github.com/CurioForges/RunnerMeld/releases/download/cnb-host-ad74653/cnb-host-$CNB_ARCH.zip" \
+              -o "$work/previous.zip"
+            printf '%s  %s\n' "$bundle_sha" "$work/previous.zip" | sha256sum --check
+            unzip -p "$work/previous.zip" native-runner > "$work/runner"
+            printf '%s  %s\n' "$RUNNER_SHA256" "$work/runner" | sha256sum --check
+          fi
+          chmod 755 "$work/runner"
+          python -m pip install --no-index --find-links inputs/wheels --only-binary=:all: --target "$work/deps" -r packages/provider-base/cnb-host-requirements.txt
+          mkdir -p dist
+          archive="inputs/runnermeld-host-0.1.0-linux-$CNB_ARCH.zip"
+          bundle="cnb-host-$CNB_ARCH.zip"
+          python packages/provider-base/build_cnb_host.py --host-archive "$archive" --runner "$work/runner" \
+            --runner-sha256 "$RUNNER_SHA256" --deps "$work/deps" --output "dist/$bundle"
+          (cd dist; sha256sum "$bundle" > "$bundle.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cnb-host-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 5

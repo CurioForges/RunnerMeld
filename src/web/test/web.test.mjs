@@ -624,3 +624,25 @@ test("Gitea settings render only declared inputs and report setup on the overvie
   vm.runInContext("overview={cluster:{online:true,gitea_url:'https://gitea.example',gitea_setup:{registration:'configured',webhook:'verified',diagnostic:''}}}; renderObserve();",ctx);
   assert.match(content.innerHTML,/注册令牌：已配置 · 任务通知：已验证/);
 });
+
+test("CNB shows only shared build minutes; other providers keep their quota units", () => {
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const cn = {provider_id:"provider_cnb",specs:[{spec_id:"linux-x64"},{spec_id:"linux-arm64"},{spec_id:"linux-x64-gpu"}],quota:{status:"authoritative",dimensions:[
+    {name:"dev_cpu_core_hours",unit:"core_hour",limit:1600,remaining:1599},
+    {name:"ci_cpu_core_hours",unit:"core_hour",limit:160,remaining:125.4,
+     runtime_reference:{cpu_cores:3,remaining_minutes:2508,limit_minutes:3200,platforms:["Linux x64","Linux ARM64"]}},
+  ]}};
+  const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},cn});
+  const html = vm.runInContext(script + "\n;renderQuotaDimensions(cn, []);", ctx);
+  assert.match(html,/剩余 2,508 \/ 3,200 分钟/);
+  assert.match(html,/Linux x64 \/ Linux ARM64 共享 · 按 3 核换算/);
+  assert.doesNotMatch(html,/CPU 使用额度|核时|1,600/);
+  assert.match(html, /class="quota-spec-pill">linux-x64<\/span>/);
+  assert.match(html, /class="quota-spec-pill">linux-arm64<\/span>/);
+  assert.doesNotMatch(html, /linux-x64-gpu/);
+  cn.quota.dimensions.pop();
+  const missing = vm.runInContext("renderQuotaDimensions(cn, [])", ctx);
+  assert.match(missing,/普通构建免费额度.*暂未获取/);
+  const azure = vm.runInContext('renderQuotaDimensions({provider_id:"provider_azure_pipelines",quota:{dimensions:[{name:"azure_hosted_minutes",unit:"minute",limit:1800,remaining:1750}]}}, [])', ctx);
+  assert.match(azure,/1,750 \/ 1,800 分钟/);
+});

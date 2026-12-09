@@ -485,7 +485,7 @@ const PROVIDER_STATUS_TEXT = {
   unconfigured:"待配置", blocked:"暂不可用", offline:"离线", error:"异常"
 };
 const QUOTA_NAMES = {azure_hosted_minutes:"每月免费托管额度", circleci_credits:"CircleCI 点数",
-  dev_cpu_core_hours:"CPU 使用额度", dev_gpu_core_hours:"GPU 使用额度"};
+  ci_cpu_core_hours:"普通构建免费额度", dev_cpu_core_hours:"CPU 使用额度", dev_gpu_core_hours:"GPU 使用额度"};
 const QUOTA_UNITS = {minute:"分钟", credit:"点", core_hour:"核时", slot:"个"};
 const GROUP_TEXT = {
   cluster:["Gitea 接入设置", "连接 Gitea 后，系统会配置运行器注册和任务通知。", "任务接入"],
@@ -559,7 +559,9 @@ function operationCopy(log, level, providerMap) {
 
 function renderQuotaDimensions(provider, runners) {
   const quota = provider?.quota;
-  const dims = quota?.dimensions || [];
+  const cnbBuildOnly = provider?.provider_id === "provider_cnb";
+  const dimensions = Array.isArray(quota?.dimensions) ? quota.dimensions : [];
+  const dims = cnbBuildOnly ? dimensions.filter(d => d.name === "ci_cpu_core_hours") : dimensions;
   const pools = Array.isArray(provider?.shared_pools) ? provider.shared_pools : [];
   const primaryPool = pools[0] || null;
   const poolOccupied = primaryPool ? Number(primaryPool.active || 0) + Number(primaryPool.reserved || 0) : 0;
@@ -577,6 +579,9 @@ function renderQuotaDimensions(provider, runners) {
     return "offline";
   };
 
+  if (cnbBuildOnly && !dims.length) {
+    return \`<div class="quota-block"><div class="quota-hdr"><span>普通构建免费额度</span><strong>暂未获取</strong></div></div>\`;
+  }
   if (!dims.length) {
     return \`<div class="quota-block"><div class="quota-hdr"><span>配额状态</span><strong>\${esc(({authoritative:"已获取", unavailable:"暂不可用", unconfigured:"待配置"})[quota?.status] || "待确认")}</strong></div></div>\`;
   }
@@ -585,11 +590,13 @@ function renderQuotaDimensions(provider, runners) {
     const used = Number(d.used || 0);
     const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
     const low = d.remaining !== undefined && d.soft_limit_remaining !== undefined && Number(d.remaining) <= Number(d.soft_limit_remaining);
-    const boundSpecs = Array.isArray(d.spec_ids) && d.spec_ids.length
-      ? d.spec_ids
-      : d.scope === "spec" && d.spec_id
-        ? [d.spec_id]
-        : [];
+    const boundSpecs = cnbBuildOnly
+      ? (provider.specs || []).filter(s => s.spec_id === "linux-x64" || s.spec_id === "linux-arm64").map(s => s.spec_id)
+      : Array.isArray(d.spec_ids) && d.spec_ids.length
+        ? d.spec_ids
+        : d.scope === "spec" && d.spec_id
+          ? [d.spec_id]
+          : [];
     const poolPill = idx === 0 && primaryPool
       ? \`<span class="pool-badge" title="\${esc(primaryPool.name || primaryPool.pool_id)}">共享并发 \${poolOccupied}/\${poolLimit}</span>\`
       : "";
@@ -603,6 +610,26 @@ function renderQuotaDimensions(provider, runners) {
     const specsRow = (poolPill || specPills)
       ? \`<div class="quota-specs">\${poolPill}\${specPills}</div>\`
       : "";
+    const ref = d.runtime_reference;
+    const hasRuntimeReference = ref && Number.isSafeInteger(ref.cpu_cores) && ref.cpu_cores > 0
+      && Number.isSafeInteger(ref.remaining_minutes) && ref.remaining_minutes >= 0
+      && Number.isSafeInteger(ref.limit_minutes) && ref.limit_minutes >= ref.remaining_minutes
+      && Array.isArray(ref.platforms) && ref.platforms.length;
+    if (cnbBuildOnly) {
+      const balance = hasRuntimeReference
+        ? \`剩余 \${fmtNum(ref.remaining_minutes)} / \${fmtNum(ref.limit_minutes)} 分钟\`
+        : "暂未获取";
+      const note = hasRuntimeReference
+        ? \`\${esc(ref.platforms.join(" / "))} 共享 · 按 \${fmtNum(ref.cpu_cores)} 核换算\`
+        : "运行分钟暂不可用";
+      const occupiedPct = limit > 0 ? Math.min(100, Math.max(0, (limit - Number(d.remaining)) / limit * 100)) : 0;
+      return \`<div class="quota-row">
+        <div class="quota-hdr"><span>普通构建免费额度</span><strong>\${balance}</strong></div>
+        \${specsRow}
+        <div class="bar"><div class="bar-fill" style="width:\${occupiedPct}%"></div></div>
+        <div class="quota-foot"><span>\${note}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
+      </div>\`;
+    }
     return \`<div class="quota-row">
       <div class="quota-hdr"><span>\${esc(QUOTA_NAMES[d.name] || d.label || "使用额度")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(QUOTA_UNITS[d.unit] || "")}</strong></div>
       \${specsRow}
