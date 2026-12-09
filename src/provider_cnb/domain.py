@@ -8,9 +8,10 @@ from uuid import uuid4
 from atelier_sdk import AtelierDomain
 from runnermeld_provider_base.domain import ProviderDomain, fail
 from runnermeld_provider_base.handlers import register_handlers
-from runnermeld_provider_base.lifecycle import VERSION
+from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, VERSION
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts
 from runnermeld_provider_base.reservation import ReservationIdentity
+from runnermeld_provider_base.store import StorageReadError
 
 from .client import CnbApiError, CnbClient
 from .deployment import load_artifacts
@@ -63,6 +64,51 @@ class CnbComputeProvider(ProviderDomain):
         specs.clear()
         specs.update(builtins)
         return super().project(config, specs, resources)
+
+    async def reconcile(self, data):
+        result = await super().reconcile(data)
+        if not isinstance(data, dict) or data.get("backfill_compute_usage") is not True:
+            return result
+        try:
+            async with self.lock:
+                resources = await self.store.load_resources()
+        except StorageReadError as exc:
+            fail("storage_error", str(exc), retryable=True)
+        recent = sorted((row for row in resources.values()
+                         if row["state"] == "released" and row.get("compute_usage") is None
+                         and (row.get("cnb_run") or {}).get("submission") == "accepted"),
+                        key=lambda row: row.get("created_at", ""), reverse=True)[:30]
+        updated = []
+        try:
+            async with asyncio.timeout(12):
+                for i in range(0, len(recent), 4):
+                    await asyncio.gather(*(self._backfill_usage(row["resource_id"], updated)
+                                           for row in recent[i:i + 4]))
+        except TimeoutError:
+            pass  # Existing rows can be retried on the next explicit reconciliation.
+        for rid in updated:
+            await self._notify_changed("resource", f"res:{rid}")
+        result["compute_usage_backfilled"] = len(updated)
+        return result
+
+    async def _backfill_usage(self, rid, updated):
+        lock = self._runtime_lock(rid)
+        if lock.locked():
+            return
+        try:
+            async with lock:
+                async with self.lock:
+                    config, _ = await self.store.load_config(self.default_config)
+                    row = await self.store.load_resource(rid)
+                if not row or row["state"] != "released" or row.get("compute_usage") is not None:
+                    return
+                resource = self.managed.adapter.open_resource(config, row)
+                receipt, build = await resource.build()
+                if resource.record_compute_usage(receipt, build):
+                    await self.store.save_resource(row)
+                    updated.append(rid)
+        except (StorageReadError, AdapterUnavailable, IdentityConflict):
+            return  # Display-only evidence; never re-open capacity or replay a release.
 
     async def fetch_cnb_supply(self, config, specs):
         if not is_configured(config):

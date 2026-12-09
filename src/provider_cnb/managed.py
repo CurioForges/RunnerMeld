@@ -16,7 +16,7 @@ from runnermeld_provider_base.runner import gitea_owned_runner as recover_owned_
 
 from .bootstrap import Binding, controller_key, seal, session_key, validate_token
 from .build import (DEFAULT_CPU_CORES, EVENT, KEY_TIMEOUT_SECONDS, MAX_JOB_SECONDS,
-                    key_stage, ownership_label, render_managed, terminal)
+                    compute_usage, key_stage, ownership_label, render_managed, terminal)
 from .client import CnbApiError
 from .deployment import bootstrap_script
 from .host_job import Mailbox
@@ -362,6 +362,15 @@ class CnbResource:
         except CnbApiError:
             raise AdapterUnavailable() from None
 
+    def record_compute_usage(self, receipt, build):
+        if self.row.get("compute_usage") is not None:
+            return False
+        usage = compute_usage(build, receipt.get("pipeline"))
+        if usage is None:
+            return False
+        self.row["compute_usage"] = usage
+        return True
+
     async def release(self):
         receipt = self.receipt()
         if receipt.get("submission") in {"prepared", "rejected"}:
@@ -388,6 +397,7 @@ class CnbResource:
             except CnbApiError:
                 pass
             return False
+        self.record_compute_usage(receipt, build)
         if not receipt.get("registration_sent"):
             self.runtime["cleanup"] = "none"
         elif not self.runtime.get("gitea_runner_id") and not self.runtime.get("verified_registration_id"):

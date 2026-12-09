@@ -141,7 +141,8 @@ class ManagedCnbFlowTest(IsolatedAsyncioTestCase):
             box, hosted, decode=lambda wire: read(wire, key, **scope, lane="command"),
             encode=lambda seq, phase, rid: sign(key, **scope, lane="fact", sequence=seq, action=phase,
                                                 registration_id=rid),
-            api_error=CnbApiError, interval=0.001))
+            api_error=CnbApiError, interval=0.001,
+            finish=lambda action, phase: action == "launch" and phase == "exited"))
         self.tasks.append(native_loop)
         for _ in range(30):
             await self.provider._observe_managed_once()
@@ -151,13 +152,23 @@ class ManagedCnbFlowTest(IsolatedAsyncioTestCase):
         runner.register.assert_called_once_with(TARGET, TOKEN)
         runner.spawn.assert_called_once()
         runner.control.return_value = "exited"
+        await asyncio.wait_for(native_loop, 2)
         self.cloud.get_build_status.return_value = {
-            "status": "success", "pipelinesStatus": {"pipe": {"status": "success"}}}
+            "status": "success", "pipelinesStatus": {"pipe": {"status": "success",
+                                                               "duration": 160378, "metricDuration": 128936}}}
         self.provider.managed.adapter.lookup_runner = AsyncMock(return_value=None)
         result = await self.provider.release_resource({**self.claim, "operation_id": "release",
                                                        "admin_api_token": "fixture-admin"})
         self.assertEqual(result["state"], "released")
         self.assertEqual(result["runner_runtime"]["cleanup"], "complete")
+        record = await self.provider.store.load_resource(self.rid)
+        self.assertEqual(record["compute_usage"], {"source": "cnb_pipeline_metric_duration", "duration_ms": 128936})
+        # Simulate a previously released row missing usage and exercise the same provider reconcile route.
+        record.pop("compute_usage")
+        await self.provider.store.save_resource(record)
+        self.assertEqual((await self.provider.reconcile({"backfill_compute_usage": True}))["compute_usage_backfilled"], 1)
+        self.assertEqual((await self.provider.reconcile({"backfill_compute_usage": True}))["compute_usage_backfilled"], 0)
+        self.assertEqual((await self.provider.store.load_resource(self.rid))["compute_usage"]["duration_ms"], 128936)
         self.assertEqual(self.keys, {})
         self.cloud.stop_build.assert_not_awaited()
 
