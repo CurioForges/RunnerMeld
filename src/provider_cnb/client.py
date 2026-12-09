@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import urllib.parse
 from typing import Any
 
 from cnb import CNBClient
 from cnb.exceptions import CNBAPIError
-from cnb.models import dto
+from cnb.models import dto, openapi
 
 
 from .workspace_ssh import parse_workspace_login
@@ -86,6 +87,12 @@ class CnbClient:
                     raise CNBAPIError()
                 return value
             model = getattr(getattr(sdk.cnb, service), method)(*args, **kwargs)
+            if (service, method) in {("git", "put_commit_annotations"), ("git", "delete_commit_annotation")}:
+                return {}
+            if (service, method) == ("git", "get_commit_annotations"):
+                if not isinstance(model, list) or len(model) > 1000 or any(x is None for x in model):
+                    raise CNBAPIError()
+                return {"annotations": [row.model_dump(by_alias=True, include={"key", "value"}) for row in model]}
             if model is None:
                 raise CNBAPIError()
             return model.model_dump(by_alias=True, exclude_none=True)
@@ -188,3 +195,34 @@ class CnbClient:
 
     async def stop_build(self, repo_slug: str, sn: str) -> dict[str, Any]:
         return await self._call("build", "stop_build", self._slug(repo_slug), urllib.parse.quote(sn, safe=""), write=True)
+
+    @staticmethod
+    def _commit_sha(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+            raise ValueError("CNB annotation needs an exact commit")
+        return value
+
+    @staticmethod
+    def _annotation_key(value):
+        if not isinstance(value, str) or not re.fullmatch(r"rm-[0-9a-f]{32}-(?:command|fact)", value):
+            raise ValueError("CNB annotation needs an exact mailbox key")
+        return value
+
+    async def read_mailbox(self, repo_slug: str, sha: str, key: str) -> str | None:
+        sha, key = self._commit_sha(sha), self._annotation_key(key)
+        out = await self._call("git", "get_commit_annotations", self._slug(repo_slug), sha)
+        matches = [x.get("value") for x in out["annotations"] if x.get("key") == key]
+        if len(matches) > 1 or (matches and (not isinstance(matches[0], str) or not 0 < len(matches[0]) <= 1024)):
+            raise CnbApiError("Unverifiable CNB mailbox value")
+        return matches[0] if matches else None
+
+    async def write_mailbox(self, repo_slug: str, sha: str, key: str, value: str) -> None:
+        sha, key = self._commit_sha(sha), self._annotation_key(key)
+        if not isinstance(value, str) or not 0 < len(value) <= 1024:
+            raise ValueError("Invalid CNB mailbox value")
+        body = openapi.PutCommitAnnotationsForm(annotations=[openapi.PutCommitAnnotation(key=key, value=value)])
+        await self._call("git", "put_commit_annotations", self._slug(repo_slug), sha, body, write=True)
+
+    async def delete_mailbox(self, repo_slug: str, sha: str, key: str) -> None:
+        sha, key = self._commit_sha(sha), self._annotation_key(key)
+        await self._call("git", "delete_commit_annotation", self._slug(repo_slug), sha, key, write=True)

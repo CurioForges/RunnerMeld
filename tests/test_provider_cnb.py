@@ -175,50 +175,41 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
         await self.provider.set_config({"operation_id": "op-cnb-cfg-2", "values": {"api_token": ""}})
         self.assertEqual(self.sdk.store["global"]["data"]["api_token"], "cnb_tok_secret9876")
 
-    async def test_workspace_create_ready_access_and_release(self):
-        await self.provider.set_config(
-            {
-                "operation_id": "op-cnb-init",
-                "values": {
-                    "org_slug": "curioforge",
-                    "workspace_repo": "curioforge/runner-env",
-                    "api_token": "cnb_tok_live1234",
-                },
-            }
-        )
-        created = await self.provider.create_resource(
-            {"operation_id": "op-cr-1", "client_ref": "alloc-cnb-1", "spec_id": "linux-x64"}
-        )
-        res_id = created["resource_id"]
-        self.assertEqual(created["provider_instance_ref"], "cnb-sn-9988")
-        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
+    async def test_managed_reservation_does_not_fall_back_to_workspace(self):
+        await self.provider.set_config({
+            "operation_id": "cfg-guard",
+            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+        })
+        req = {"runner_contract": 1, "operation_id": "create-guard",
+               "client_ref": "allocation-guard", "spec_id": "linux-x64"}
+        with patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
+            with self.assertRaises(DomainExecutionFailed) as error:
+                await self.provider.create_resource(req)
+            start.assert_not_awaited()
+        self.assertEqual(error.exception.payload["error"]["code"], "not_supported")
+        self.assertFalse(any(key.startswith("res:") for key in self.sdk.store))
 
-        # Reconcile promotes creating -> ready based on CNB workspace list
-        await self.provider.reconcile({"quota_only": False})
-        self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "ready")
-
-        acc = await self.provider.acquire_access({"resource_id": res_id})
-        self.assertEqual(acc["access"]["host"], "ssh.cnb.cool")
-        self.assertEqual(acc["access"]["port"], 2222)
-
-        release = {"operation_id": "op-rel-1", "resource_id": res_id}
-        with patch.object(FakeCnbClient, "delete_workspace", side_effect=CnbApiError("HTTP 503", retryable=True)):
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.release_resource(release)
-        self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "releasing")
-        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 1)
-        self.assertNotIn("op:op-rel-1", self.sdk.store)
-
-        rel = await self.provider.release_resource(release)
-        self.assertEqual(rel["state"], "released")
-        self.assertEqual(self.sdk.store["spec:linux-x64"]["data"]["active_count"], 0)
-        self.assertTrue(any(c[0] == "delete_workspace" for client in self.clients for c in client.calls))
-
-        # Ephemeral spec rejects start_resource
-        with self.assertRaises(DomainExecutionFailed) as ctx:
-            await self.provider.start_resource({"resource_id": res_id})
-        self.assertEqual(ctx.exception.payload["error"]["code"], "invalid_request")
-
+    async def test_no_new_workspace_or_ssh_but_old_owned_resource_can_release(self):
+        await self.provider.set_config({
+            "operation_id": "cfg-drain",
+            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+        })
+        with patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
+            with self.assertRaises(DomainExecutionFailed) as error:
+                await self.provider.create_resource({"operation_id": "new", "client_ref": "new", "spec_id": "linux-x64"})
+            start.assert_not_awaited()
+        self.assertEqual(error.exception.payload["error"]["code"], "not_supported")
+        await self.sdk.storage_insert("res:legacy", "resource", {
+            "resource_id": "legacy", "spec_id": "linux-x64", "state": "ready",
+            "mode": "workspace", "branch": "main", "provider_instance_ref": "owned-sn",
+        })
+        with self.assertRaises(DomainExecutionFailed):
+            await self.provider.acquire_access({"resource_id": "legacy"})
+        with patch.object(FakeCnbClient, "release_workspace", new=AsyncMock(return_value=True)) as release:
+            self.assertEqual((await self.provider.release_resource({
+                "operation_id": "rel-legacy", "resource_id": "legacy",
+            }))["state"], "released")
+            release.assert_awaited_once_with("org/runner", "main", "owned-sn")
 
     async def test_build_requires_its_own_free_allowance_and_keeps_its_branch(self):
         await self.provider.set_config({
@@ -247,49 +238,37 @@ class ProviderCnbTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("cpus: 3", start.await_args.kwargs["config_yaml"])
         self.assertEqual(self.sdk.store[f"res:{created['resource_id']}"]["data"]["mode"], "build")
 
-    async def test_missing_workspace_branch_never_calls_start(self):
+    async def test_build_missing_source_never_submits(self):
         await self.provider.set_config({
-            "operation_id": "op-config-branch",
+            "operation_id": "cfg-source",
             "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
         })
-        request = {"operation_id": "op-missing-branch", "client_ref": "alloc-missing-branch", "spec_id": "linux-arm64"}
-        with patch.object(FakeCnbClient, "get_branch", new=AsyncMock(side_effect=CnbApiError("CNB branch not found", status_code=404))) as branch, \
-             patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
-            with self.assertRaises(DomainExecutionFailed) as err:
-                await self.provider.create_resource(request)
-            self.assertFalse(err.exception.payload["error"]["details"]["outcome_unknown"])
-            branch.assert_awaited_once_with("org/runner", "arm64")
-            start.assert_not_awaited()
-
-    async def test_existing_workspace_is_not_reopened(self):
-        await self.provider.set_config({
-            "operation_id": "op-config-existing",
-            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
-        })
-        request = {"operation_id": "op-existing", "client_ref": "alloc-existing", "spec_id": "linux-x64"}
-        with patch.object(FakeCnbClient, "workspace_inventory", new=AsyncMock(return_value=[{"branch": "main", "status": "closed"}])), \
-             patch.object(FakeCnbClient, "start_workspace", new=AsyncMock()) as start:
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.create_resource(request)
-            start.assert_not_awaited()
-
-    async def test_workspace_without_new_sn_is_not_adopted_or_confirmed_released(self):
-        await self.provider.set_config({
-            "operation_id": "op-config-workspace",
-            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
-        })
-        req = {"operation_id": "op-no-sn", "client_ref": "alloc-no-sn", "spec_id": "linux-x64"}
-        with patch.object(FakeCnbClient, "start_workspace", new=AsyncMock(return_value={"url": "https://example.invalid"})) as start:
-            with self.assertRaises(DomainExecutionFailed) as err:
+        req = {"operation_id": "no-branch", "client_ref": "no-branch", "spec_id": "linux-arm64",
+               "startup_script": "true"}
+        with patch.object(FakeCnbClient, "get_branch", new=AsyncMock(side_effect=CnbApiError("not found", status_code=404))), \
+             patch.object(FakeCnbClient, "start_build", new=AsyncMock(), create=True) as start:
+            with self.assertRaises(DomainExecutionFailed) as error:
                 await self.provider.create_resource(req)
-            self.assertTrue(err.exception.payload["error"]["details"]["outcome_unknown"])
-            result = await self.provider.create_resource(req)
-            self.assertEqual(result["state"], "uncertain")
+            self.assertFalse(error.exception.payload["error"]["details"]["outcome_unknown"])
+            start.assert_not_awaited()
+
+    async def test_build_without_receipt_never_resubmits(self):
+        await self.provider.set_config({
+            "operation_id": "cfg-ambiguous",
+            "values": {"org_slug": "org", "workspace_repo": "org/runner", "api_token": "fixture_token"},
+        })
+        quota = {**self.clients[-1].quota_resp, "ci_in_sec": {"free": 576000, "total": 576000}}
+        usage = {**self.clients[-1].volume_resp, "ci_in_sec": 0}
+        req = {"operation_id": "no-sn", "client_ref": "no-sn", "spec_id": "linux-x64",
+               "startup_script": "true"}
+        with patch.object(FakeCnbClient, "get_charge_quota", new=AsyncMock(return_value=quota)), \
+             patch.object(FakeCnbClient, "get_charge_volume", new=AsyncMock(return_value=usage)), \
+             patch.object(FakeCnbClient, "start_build", new=AsyncMock(return_value={}), create=True) as start:
+            with self.assertRaises(DomainExecutionFailed) as error:
+                await self.provider.create_resource(req)
+            self.assertTrue(error.exception.payload["error"]["details"]["outcome_unknown"])
+            self.assertEqual((await self.provider.create_resource(req))["state"], "uncertain")
             start.assert_awaited_once()
-        with patch.object(FakeCnbClient, "delete_workspace", new=AsyncMock()) as delete:
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.release_resource({"operation_id": "op-no-sn-release", "resource_id": result["resource_id"]})
-            delete.assert_not_awaited()
 
     async def test_release_build_already_ended_checks_authoritative_status(self):
         await self.provider.set_config({

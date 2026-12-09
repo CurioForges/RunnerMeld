@@ -79,6 +79,19 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.call_args.args[0].path_url, "/org/repo/-/build/status/test-sn")
 
 
+    async def test_mailbox_sdk_round_trip_uses_only_exact_commit_and_key(self):
+        sha = "a" * 40
+        key = "rm-" + "1" * 32 + "-command"
+        replies = [response({}), response([{"key": key, "value": "fixture"}]), response({})]
+        with patch.object(requests.adapters.HTTPAdapter, "send", side_effect=replies) as send:
+            await self.client.write_mailbox("org/repo", sha, key, "fixture")
+            self.assertEqual(await self.client.read_mailbox("org/repo", sha, key), "fixture")
+            await self.client.delete_mailbox("org/repo", sha, key)
+            with self.assertRaises(ValueError):
+                await self.client.delete_mailbox("org/repo", "main", key)
+        self.assertEqual([r.args[0].method for r in send.call_args_list], ["PUT", "GET", "DELETE"])
+        self.assertTrue(send.call_args.args[0].path_url.endswith(f"/{sha}/{key}"))
+
     async def test_redirect_does_not_replay_write_and_rejection_omits_body(self):
         redirect = response({}, 307, Location="https://different.example.invalid/")
         rejected = response({"errmsg": "bad key fixture-token"}, 403)

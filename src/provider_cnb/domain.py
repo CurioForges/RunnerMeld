@@ -11,7 +11,6 @@ import asyncio
 import base64
 import re
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 from typing import Any
 import uuid
 
@@ -20,7 +19,7 @@ from runnermeld_provider_base.peer_link import create_provider_peer_link
 from runnermeld_provider_base.store import ProviderStore, StorageReadError
 
 from .build import DEFAULT_CPU_CORES, EVENT as BUILD_EVENT, render as render_build, terminal as build_ended
-from .client import CnbApiError, CnbClient, parse_ssh_command
+from .client import CnbApiError, CnbClient
 from .state import (
     ACTIVE_RESOURCE_STATES,
     PROVIDER_ID,
@@ -91,8 +90,6 @@ class CnbComputeProvider:
         self.peer_link = create_provider_peer_link(sdk_domain, PROVIDER_ID, build_settings_schema)
         self._client_factory = client_factory
         self.lock = asyncio.Lock()
-        # Ephemeral SSH access descriptors live ONLY in memory while state == "ready"
-        self._ephemeral_access: dict[str, dict[str, Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def _make_client(self, config: dict[str, Any]) -> CnbClient:
@@ -316,6 +313,8 @@ class CnbComputeProvider:
         return result
 
     async def create_resource(self, data: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(data, dict) and data.get("runner_contract") is not None:
+            _fail("not_supported", "CNB managed Runner migration is not yet available")
         if not isinstance(data, dict):
             _fail("invalid_request", "请求载荷必须为对象")
         op_id = str(data.get("operation_id") or "").strip()
@@ -326,8 +325,8 @@ class CnbComputeProvider:
 
         startup_script = str(data.get("startup_script") or "").strip()
         raw_env = data.get("startup_env") if isinstance(data.get("startup_env"), dict) else {}
-        is_build_mode = bool(startup_script)
-        mode = "build" if is_build_mode else "workspace"
+        if not startup_script:
+            _fail("not_supported", "Workspace creation is retired; use the ordinary build path")
 
         async with self.lock:
             cached = await self._check_op_dedup_locked(op_id, "create_resource", data)
@@ -353,10 +352,6 @@ class CnbComputeProvider:
                 _fail("disabled", f"厂商或规格 '{spec_id}' 已停用")
             if not is_configured(config):
                 _fail("disabled", "CNB 厂商尚未配置组织路径、宿主仓库或访问令牌")
-            if not is_build_mode and not spec.get("allocatable", False):
-                reason = spec.get("allocatable_reason") or spec.get("supply_stage")
-                code = "quota_unavailable" if reason in ("quota_unavailable", "quota_dimension_missing") else "quota_exhausted"
-                _fail(code, f"规格 '{spec_id}' 当前不可分配: {reason}")
             if int(spec["active_count"]) >= int(spec["capacity"]):
                 _fail(
                     "capacity_unavailable",
@@ -365,9 +360,9 @@ class CnbComputeProvider:
                 )
 
             repo = config["workspace_repo"]
-            branch = str((config.get("build_branch") or "main") if is_build_mode else (spec.get("branch") or "main"))
+            branch = str(config.get("build_branch") or "main")
             spec_arch = str(spec.get("arch") or "x64").lower()
-            spec_cpus = DEFAULT_CPU_CORES if is_build_mode else int((spec.get("hardware") or {}).get("cpu_cores") or 8)
+            spec_cpus = DEFAULT_CPU_CORES
             client = self._make_client(config)
 
             # Reserve slot in authoritative storage before calling CNB API
@@ -382,7 +377,7 @@ class CnbComputeProvider:
                 "client_ref": client_ref,
                 "provider_instance_ref": None,
                 "branch": branch,
-                "mode": mode,
+                "mode": "build",
                 "created_at": now,
                 "updated_at": now,
                 "last_error": None,
@@ -396,54 +391,47 @@ class CnbComputeProvider:
             branch_info = await client.get_branch(repo, branch)
             if branch_info.get("name") not in {branch, f"refs/heads/{branch}"}:
                 raise CnbApiError("CNB did not confirm the exact requested branch")
-            if is_build_mode:
-                # This legacy submission is a CI pipeline, not a dev workspace.
-                # Refuse any unrecognized/non-CPU specification instead of
-                # starting a different class of compute than the request.
-                if (spec.get("hardware") or {}).get("gpu") or spec_arch not in {"x64", "arm64"}:
-                    raise CnbApiError("CNB build does not match the requested compute spec")
-                try:
-                    quota_doc, usage_doc = await asyncio.gather(
-                        client.get_charge_quota(config["org_slug"]),
-                        client.get_charge_volume(config["org_slug"]),
-                    )
-                except CnbApiError as exc:
-                    # No mutation has been attempted yet; the outcome is known.
-                    raise CnbApiError("CNB build free quota unavailable", retryable=exc.retryable) from None
-                remaining = remaining_free_core_seconds(quota_doc, usage_doc, "ci_in_sec")
-                floor = max(300 * spec_cpus, 3600 * int(config["cpu_hard_remaining_hours"]))
-                if remaining is None or remaining <= floor:
-                    raise CnbApiError("CNB build free quota unavailable or insufficient")
-                try:
-                    inline_yaml = render_build(branch, spec_arch, spec_cpus)
-                except ValueError as exc:
-                    raise CnbApiError(str(exc)) from None
-                commit = branch_info.get("commit")
-                revision = commit.get("sha") if isinstance(commit, dict) else None
-                if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
-                    raise CnbApiError("CNB build source commit is unverified")
-                build_env = {str(k): str(v) for k, v in raw_env.items()}
-                build_env["RM_BOOTSTRAP_B64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
-                start_resp = await client.start_build(
-                    repo,
-                    branch=branch,
-                    sha=revision,
-                    event=BUILD_EVENT,
-                    title=f"Compute {spec_id} {res_id}",
-                    config_yaml=inline_yaml,
-                    env=build_env,
+            # This legacy submission is a CI pipeline, not a dev workspace.
+            # Refuse any unrecognized/non-CPU specification instead of
+            # starting a different class of compute than the request.
+            if (spec.get("hardware") or {}).get("gpu") or spec_arch not in {"x64", "arm64"}:
+                raise CnbApiError("CNB build does not match the requested compute spec")
+            try:
+                quota_doc, usage_doc = await asyncio.gather(
+                    client.get_charge_quota(config["org_slug"]),
+                    client.get_charge_volume(config["org_slug"]),
                 )
-            else:
-                prior_workspaces = await client.workspace_inventory(repo, branch)
-                if any(row.get("branch") == branch for row in prior_workspaces):
-                    raise CnbApiError("CNB workspace already exists on the requested branch")
-                start_resp = await client.start_workspace(repo, branch=branch)
+            except CnbApiError as exc:
+                # No mutation has been attempted yet; the outcome is known.
+                raise CnbApiError("CNB build free quota unavailable", retryable=exc.retryable) from None
+            remaining = remaining_free_core_seconds(quota_doc, usage_doc, "ci_in_sec")
+            floor = max(300 * spec_cpus, 3600 * int(config["cpu_hard_remaining_hours"]))
+            if remaining is None or remaining <= floor:
+                raise CnbApiError("CNB build free quota unavailable or insufficient")
+            try:
+                inline_yaml = render_build(branch, spec_arch, spec_cpus)
+            except ValueError as exc:
+                raise CnbApiError(str(exc)) from None
+            commit = branch_info.get("commit")
+            revision = commit.get("sha") if isinstance(commit, dict) else None
+            if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+                raise CnbApiError("CNB build source commit is unverified")
+            build_env = {str(k): str(v) for k, v in raw_env.items()}
+            build_env["RM_BOOTSTRAP_B64"] = base64.b64encode(startup_script.encode("utf-8")).decode("ascii")
+            start_resp = await client.start_build(
+                repo,
+                branch=branch,
+                sha=revision,
+                event=BUILD_EVENT,
+                title=f"Compute {spec_id} {res_id}",
+                config_yaml=inline_yaml,
+                env=build_env,
+            )
             sn = str(start_resp.get("sn") or "").strip()
-            if is_build_mode and start_resp.get("success") is False and not sn:
+            if start_resp.get("success") is False and not sn:
                 raise CnbApiError("CNB build submission rejected")
             if not sn:
-                # A response without a newly issued SN cannot be used to take
-                # ownership of an existing workspace or assume nothing started.
+                # A missing receipt cannot prove that CNB did not launch compute.
                 raise CnbApiError("CNB returned no new resource SN", outcome_unknown=True)
         except CnbApiError as exc:
             async with self.lock:
@@ -463,7 +451,6 @@ class CnbComputeProvider:
         async with self.lock:
             config, specs, quota, resources = await self._load_state_locked()
             res = resources[res_id]
-            res["mode"] = "build" if is_build_mode else "workspace"
             res["state"] = initial_state
             res["provider_instance_ref"] = sn or None
             res["updated_at"] = utc_now()
@@ -479,14 +466,10 @@ class CnbComputeProvider:
 
         await self._notify_changed("resource", f"res:{res_id}")
         self.sdk.logger.info(
-            f"CNB created {res_id} (spec={spec_id}, mode={'build' if is_build_mode else 'workspace'}, sn={sn})",
+            f"CNB created {res_id} (spec={spec_id}, mode=build, sn={sn})",
             component=PROVIDER_ID,
         )
-        if is_build_mode:
-            if sn:
-                self._spawn(self._poll_build_lifecycle(res_id, repo, sn))
-        else:
-            self._spawn(self._poll_workspace_ready(res_id, repo, sn))
+        self._spawn(self._poll_build_lifecycle(res_id, repo, sn))
         return result
 
     async def _poll_build_lifecycle(self, res_id: str, repo: str, sn: str) -> None:
@@ -525,93 +508,8 @@ class CnbComputeProvider:
             except CnbApiError:
                 pass
 
-    async def _poll_workspace_ready(self, res_id: str, repo: str, sn: str) -> None:
-        """Poll CNB workspace detail until SSH access becomes available."""
-        async with self.lock:
-            config, _ = await self.store.load_config(default_config)
-            client = self._make_client(config)
-        for _ in range(60):
-            await asyncio.sleep(3.0)
-            async with self.lock:
-                res = await self.store.load_resource(res_id)
-                if not res or res.get("state") != "creating":
-                    return
-            try:
-                if sn:
-                    detail = await client.get_workspace_detail(repo, sn)
-                    ssh_cmd = str(detail.get("ssh") or "").strip()
-                    remote_ssh = str(detail.get("remoteSsh") or "").strip()
-                    if ssh_cmd or remote_ssh:
-                        access = parse_ssh_command(ssh_cmd, remote_ssh)
-                        async with self.lock:
-                            config, specs, quota, resources = await self._load_state_locked()
-                            res = resources.get(res_id)
-                            if not res or res.get("state") != "creating":
-                                return
-                            res["state"] = "ready"
-                            res["updated_at"] = utc_now()
-                            self._ephemeral_access[res_id] = access
-                            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-                        await self._notify_changed("resource", f"res:{res_id}")
-                        self.sdk.logger.info(
-                            f"CNB workspace {sn} ({res_id}) is ready",
-                            component=PROVIDER_ID,
-                        )
-                        return
-            except CnbApiError:
-                pass
-
-        async with self.lock:
-            config, specs, quota, resources = await self._load_state_locked()
-            res = resources.get(res_id)
-            if res and res.get("state") == "creating":
-                res["state"] = "uncertain"
-                res["last_error"] = "等待 CNB 工作空间就绪超时，请触发对账确认状态"
-                res["updated_at"] = utc_now()
-                await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-        await self._notify_changed("resource", f"res:{res_id}")
-
-    async def acquire_access(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict) or not str(data.get("resource_id") or "").strip():
-            _fail("invalid_request", "acquire_access 必须提供 resource_id")
-        res_id = str(data["resource_id"]).strip()
-
-        async with self.lock:
-            try:
-                res = await self.store.load_resource(res_id)
-                config, _ = await self.store.load_config(default_config)
-            except StorageReadError as exc:
-                _fail("storage_error", str(exc), retryable=True)
-            if not res:
-                _fail("not_found", f"未找到计算资源 '{res_id}'")
-            if res.get("state") != "ready":
-                _fail("conflict", f"计算资源 '{res_id}' 当前处于 {res.get('state')}，仅 ready 状态可签发接入凭据")
-            if res.get("mode") == "build":
-                _fail("conflict", "CNB builds do not expose Workspace SSH access")
-            access = deepcopy(self._ephemeral_access.get(res_id))
-            sn = res.get("provider_instance_ref")
-            repo = config["workspace_repo"]
-            client = self._make_client(config)
-
-        if not access and sn:
-            try:
-                detail = await client.get_workspace_detail(repo, sn)
-                access = parse_ssh_command(str(detail.get("ssh") or ""), str(detail.get("remoteSsh") or ""))
-                async with self.lock:
-                    self._ephemeral_access[res_id] = deepcopy(access)
-            except CnbApiError as exc:
-                _fail("provider_error", str(exc), retryable=exc.retryable)
-
-        if not access:
-            _fail("conflict", f"计算资源 '{res_id}' 尚无可用 SSH 接入描述符")
-
-        lease_exp = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
-        return {
-            "resource_id": res_id,
-            "state": "ready",
-            "access": access,
-            "lease_expires_at": lease_exp,
-        }
+    async def acquire_access(self, _data: dict[str, Any]) -> dict[str, Any]:
+        _fail("not_supported", "The CNB build domain does not expose Workspace SSH access")
 
     async def start_resource(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
@@ -630,52 +528,8 @@ class CnbComputeProvider:
                 _fail("invalid_request", "CNB 临时型工作空间请使用 create_resource，不支持 start_resource")
         _fail("not_implemented", "CNB 当前规格均采用 ephemeral 即用即放模式")
 
-    async def stop_resource(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict):
-            _fail("invalid_request", "请求载荷必须为对象")
-        op_id = str(data.get("operation_id") or "").strip()
-        res_id = str(data.get("resource_id") or "").strip()
-        if not op_id or not res_id:
-            _fail("invalid_request", "stop_resource 必须提供 operation_id 与 resource_id")
-
-        async with self.lock:
-            cached = await self._check_op_dedup_locked(op_id, "stop_resource", data)
-            if cached is not None:
-                return cached
-            config, specs, quota, resources = await self._load_state_locked()
-            res = resources.get(res_id)
-            if not res:
-                _fail("not_found", f"未找到计算资源 '{res_id}'")
-            if res.get("mode") == "build":
-                _fail("invalid_request", "CNB build stop requires release_resource; cancellation is not graceful")
-            sn = res.get("provider_instance_ref")
-            res["state"] = "stopping"
-            res["updated_at"] = utc_now()
-            self._ephemeral_access.pop(res_id, None)
-            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-            configured = is_configured(config)
-            client = self._make_client(config)
-
-        if sn and configured:
-            try:
-                await client.stop_workspace(sn)
-            except CnbApiError as exc:
-                self.sdk.logger.warn(f"CNB stop_workspace({sn}) error: {exc}", component=PROVIDER_ID)
-
-        async with self.lock:
-            config, specs, quota, resources = await self._load_state_locked()
-            res = resources[res_id]
-            res["state"] = "stopped"
-            res["updated_at"] = utc_now()
-            await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
-            result = {"resource_id": res_id, "state": "stopped"}
-            await self.store.record_op_dedup(op_id, "stop_resource", data, result)
-            configured = is_configured(config)
-
-        await self._notify_changed("resource", f"res:{res_id}")
-        if configured:
-            self._spawn(self._post_release_quota_refresh())
-        return result
+    async def stop_resource(self, _data: dict[str, Any]) -> dict[str, Any]:
+        _fail("not_supported", "Graceful stop requires the managed CNB build adapter")
 
     async def release_resource(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
@@ -703,7 +557,6 @@ class CnbComputeProvider:
             configured = is_configured(config)
             res["state"] = "releasing"
             res["updated_at"] = utc_now()
-            self._ephemeral_access.pop(res_id, None)
             await self._publish_locked(config, quota, specs, resources, changed_resources=[res])
             client = self._make_client(config)
 
@@ -787,17 +640,10 @@ class CnbComputeProvider:
             await self._notify_changed("quota", "current")
             _fail("provider_error", f"拉取 CNB 月度额度失败: {exc}", retryable=exc.retryable)
 
-        # 2. Optionally reconcile live workspace & active build states
-        ws_by_sn: dict[str, dict[str, Any]] = {}
-        ws_fetched = False
+        # Ordinary builds only. Historical Workspace receipts are handled
+        # by the explicit ownership-checked release path, not discovery.
         active_builds: list[tuple[str, str]] = []
         if not quota_only:
-            try:
-                ws_list = await client.list_workspaces(slug=repo, page_size=100)
-                ws_by_sn = {str(w.get("sn")): w for w in ws_list if w.get("sn")}
-                ws_fetched = True
-            except CnbApiError as exc:
-                self.sdk.logger.warn(f"CNB list_workspaces error: {exc}", component=PROVIDER_ID)
             async with self.lock:
                 resources = await self.store.load_resources()
                 for rid, res in resources.items():
@@ -828,24 +674,6 @@ class CnbComputeProvider:
                         res["state"] = "released" if bst == "success" else "failed"
                         res["updated_at"] = utc_now()
                         changed_resources.append(res)
-                if ws_fetched:
-                    for res in resources.values():
-                        sn = res.get("provider_instance_ref")
-                        if not sn or res.get("mode") == "build":
-                            continue
-                        remote = ws_by_sn.get(sn)
-                        if remote:
-                            remote_status = str(remote.get("status") or "").lower()
-                            if remote_status == "running" and res.get("state") in ("creating", "uncertain"):
-                                res["state"] = "ready"
-                                res["updated_at"] = utc_now()
-                                changed_resources.append(res)
-                            elif remote_status == "closed" and res.get("state") in ("ready", "creating", "uncertain"):
-                                # Further release still has to delete the closed workspace.
-                                res["state"] = "stopping"
-                                res["updated_at"] = utc_now()
-                                self._ephemeral_access.pop(res["resource_id"], None)
-                                changed_resources.append(res)
             meta = await self._publish_locked(
                 config, quota, specs, resources, changed_resources=changed_resources
             )
