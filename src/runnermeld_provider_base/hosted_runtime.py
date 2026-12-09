@@ -7,6 +7,7 @@ import shlex
 import sys
 import subprocess
 from shutil import copyfile
+from time import monotonic
 
 from . import host_bundle
 from .host_runtime import HostRuntime, native_fact, verified_runner
@@ -33,11 +34,20 @@ def apply_host_command(host, action: str) -> str:
 class HostedRunner:
     """A hosted job owns one native Runner. The launch witness stays private."""
 
-    def __init__(self, host, target, registration_token):
+    def __init__(self, host, target, registration_token, *, report_phase=None):
         self.host = host
         self.target = target
         self._token = registration_token
+        self._report_phase = report_phase
         self._registration_id = None
+
+    def _measure(self, phase, operation, *args):
+        if self._report_phase is None:
+            return operation(*args)
+        started = monotonic()
+        result = operation(*args)
+        self._report_phase(phase, started)
+        return result
 
     def apply(self, action):
         if action == "register":
@@ -46,26 +56,31 @@ class HostedRunner:
             if self._token is None:
                 return "unknown", None
             token, self._token = self._token, None
-            self.host.register(self.target, token)
-            self._registration_id = self.host.identity(self.target)
+            self._measure("runner_registration", self.host.register, self.target, token)
+            self._registration_id = self._measure("runner_identity", self.host.identity, self.target)
             if self._registration_id is None:
                 return "unknown", None
             return "registered", self._registration_id
         if action in {"prepare", "launch"} and self._registration_id is None:
             return "unknown", None
+        if action in {"prepare", "launch"}:
+            phase = "host_prepare" if action == "prepare" else "runner_launch"
+            return self._measure(phase, apply_host_command, self.host, action), None
         return apply_host_command(self.host, action), None
 
     def inspect(self):
         return native_fact(self.host.control("inspect"))[0], None
 
 
-async def serve_hosted_runner(client, runner, *, decode, encode, api_error, interval=2, finish=None):
+async def serve_hosted_runner(client, runner, *, decode, encode, api_error, interval=2, finish=None,
+                              report_phase=None):
     """Process each accepted command once within this hosted job.
 
     A transient write failure retries the fact only. The entry point is not
     restartable on the same job: the native and registration effects might
     already have happened. A new job attempt must not consume those commands.
     """
+    entered = monotonic() if report_phase is not None else None
     sequence = 0
     action = None
     fact = None
@@ -85,6 +100,8 @@ async def serve_hosted_runner(client, runner, *, decode, encode, api_error, inte
                 else:
                     if incoming == sequence + 1:
                         sequence, action = incoming, verb
+                        if action == "register" and report_phase is not None:
+                            report_phase("wait_for_register", entered)
                         try:
                             result, identity = await asyncio.to_thread(runner.apply, action)
                         except (OSError, ValueError, subprocess.SubprocessError):

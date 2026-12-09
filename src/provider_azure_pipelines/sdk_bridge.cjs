@@ -259,13 +259,23 @@ async function dispatch(req) {
             }
             break;
         }
+        case "readMailbox":
         case "getBuild":
         case "cancelBuild":
         case "getTimeline":
         case "readProperty":
         case "writeProperty": {
             const build = await connection.getBuildApi(orgUrl);
-            if (operation === "getBuild") {
+            if (operation === "readMailbox") {
+                // One connection and one Build Properties response for both signed lanes.
+                // Hosted job bearer credentials cannot call this operation.
+                const commandKey = "runnermeld-host-v1-command";
+                const factKey = "runnermeld-host-v1-fact";
+                const b = await build.getBuild(args.project, args.buildId);
+                const properties = await build.getBuildProperties(args.project, args.buildId, [commandKey, factKey]);
+                value = {build: buildView(b, buildTypes),
+                    command: propertyValue(properties, commandKey), fact: propertyValue(properties, factKey)};
+            } else if (operation === "getBuild") {
                 value = buildView(await build.getBuild(args.project, args.buildId), buildTypes);
             } else if (operation === "cancelBuild") {
                 value = buildView(await build.updateBuild(

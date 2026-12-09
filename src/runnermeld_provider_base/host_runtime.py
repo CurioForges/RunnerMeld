@@ -55,8 +55,14 @@ class HostRuntime:
         options = dict(cwd=self.work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=60, check=True, creationflags=FLAGS)
         if os.name == "nt" and os.environ.get("RM_WINDOWS_EXEC_CREDENTIAL_FILE"):
-            subprocess.run([str(self.helper), "register", str(self.runner)],
-                           input=json.dumps(args).encode(), **options)
+            action = ("register-no-profile" if os.environ.get("RM_WINDOWS_REGISTER_NO_PROFILE") == "1"
+                      else "register")
+            completed = subprocess.run([str(self.helper), action, str(self.runner)],
+                                       input=json.dumps(args).encode(),
+                                       **{**options, "stdout": subprocess.PIPE})
+            for line in completed.stdout.splitlines():
+                if re.fullmatch(rb"RunnerMeld startup phase=register_(?:spawn|child_wait) elapsed_ms=[0-9]+", line):
+                    print(line.decode("ascii"), flush=True)
         else:
             subprocess.run([str(self.runner), *args], stdin=subprocess.DEVNULL, **options)
 

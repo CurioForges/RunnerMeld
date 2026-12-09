@@ -198,7 +198,11 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
 
         client.run_pipeline = AsyncMock(side_effect=queue)
         client.put_host_command = AsyncMock(side_effect=write)
-        client.get_control_property = AsyncMock(side_effect=lambda _p, _r, lane: fields.get(lane))
+        async def mailbox(project, run):
+            return {"build": await client.get_build(project, run),
+                    **{lane: fields.get(lane) for lane in ("command", "fact")}}
+
+        client.read_host_mailbox = AsyncMock(side_effect=mailbox)
         client.get_build = AsyncMock(side_effect=lambda _p, _r: {
             "id": 202, "definition": {"id": 7}, "sourceBranch": "refs/heads/main",
             "sourceVersion": revision, **build_state,
@@ -300,7 +304,10 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             "id": 202, "definition": {"id": 7}, "sourceBranch": "refs/heads/main",
             "sourceVersion": "a" * 40, **status,
         }
-        client.get_control_property = AsyncMock(return_value=None)
+        async def mailbox(project, run):
+            return {"build": await client.get_build(project, run), "command": None, "fact": None}
+
+        client.read_host_mailbox = AsyncMock(side_effect=mailbox)
         client.put_host_command = AsyncMock()
 
         async def cancel(_project, build):

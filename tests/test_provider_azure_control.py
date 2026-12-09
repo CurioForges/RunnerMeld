@@ -58,6 +58,18 @@ class AzurePropertyTest(IsolatedAsyncioTestCase):
         with self.assertRaises(AzurePipelinesApiError):
             await client.get_control_property("p", 81, "fact")
 
+    async def test_mailbox_reads_both_signed_lanes_in_one_sdk_call(self):
+        client = AzurePipelinesClient("https://dev.azure.com", "org", "unused")
+        valid = {"build": {"id": 81}, "command": None, "fact": "example"}
+        client._call = AsyncMock(return_value=valid)
+        self.assertEqual(await client.read_host_mailbox("runner", 81), valid)
+        client._call.assert_awaited_once_with("readMailbox", project="runner", buildId=81)
+        for bad in ({"build": {}, "command": None}, {**valid, "fact": 1}, {**valid, "fact": "x" * 1025},
+                    {**valid, "build": None}):
+            client._call.return_value = bad
+            with self.assertRaises(AzurePipelinesApiError):
+                await client.read_host_mailbox("runner", 81)
+
     async def test_pipeline_pin_comes_from_bound_repository_not_assumed_main(self):
         c = AzurePipelinesClient("https://dev.azure.com", "org", "azure-only-pat")
         c._call = AsyncMock(return_value={"githubRepository": "example/runner", "pipelineVersion": 6})
@@ -108,7 +120,12 @@ class AzureHostedJobTest(IsolatedAsyncioTestCase):
 
         host.control.side_effect = control
         host.spawn.side_effect = spawn
-        runner = HostedRunner(host, {"name": "runner"}, "registration-secret")
+        phases = []
+        def report_phase(phase, started):
+            self.assertIsInstance(started, float)
+            phases.append(phase)
+
+        runner = HostedRunner(host, {"name": "runner"}, "registration-secret", report_phase=report_phase)
         commands = [
             sign(key, **scope, lane="command", sequence=i, action=verb)
             for i, verb in enumerate(("register", "prepare", "launch", "graceful"), 1)
@@ -132,7 +149,7 @@ class AzureHostedJobTest(IsolatedAsyncioTestCase):
 
         client = Mock(read_command=AsyncMock(side_effect=read_command),
                       write_fact=AsyncMock(side_effect=write_fact))
-        worker = asyncio.create_task(serve(client, runner, key, scope, interval=0))
+        worker = asyncio.create_task(serve(client, runner, key, scope, interval=0, report_phase=report_phase))
         try:
             await asyncio.wait_for(done.wait(), timeout=3)
         finally:
@@ -143,6 +160,8 @@ class AzureHostedJobTest(IsolatedAsyncioTestCase):
                 pass
         self.assertEqual(observed, [("registered", 93), ("prepared", None),
                                     ("running", None), ("exited", None)])
+        self.assertEqual(phases, ["wait_for_register", "runner_registration", "runner_identity",
+                                  "host_prepare", "runner_launch"])
         host.register.assert_called_once_with({"name": "runner"}, "registration-secret")
         host.spawn.assert_called_once_with(*host_target())
 

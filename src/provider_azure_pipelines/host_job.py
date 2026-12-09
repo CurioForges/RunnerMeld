@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic
 from shutil import copyfile
 
 from runnermeld_provider_base import host_bundle
@@ -22,9 +23,18 @@ from .control import read, sign
 from runnermeld_provider_base.hosted_runtime import HostedRunner, private_unix_runtime, serve_hosted_runner
 
 
-async def serve(client, runner, key, scope, *, interval=2):
+def _windows_startup_timing(phase, started):
+    if os.name == "nt":
+        try:
+            print(f"RunnerMeld startup phase={phase} elapsed_ms={round((monotonic() - started) * 1000)}",
+                  flush=True)
+        except OSError:
+            pass  # Diagnostics must not change native lifecycle outcomes.
+
+
+async def serve(client, runner, key, scope, *, interval=2, report_phase=None):
     return await serve_hosted_runner(
-        client, runner, interval=interval, api_error=AzurePipelinesApiError,
+        client, runner, interval=interval, api_error=AzurePipelinesApiError, report_phase=report_phase,
         decode=lambda wire: read(wire, key, **scope, lane="command"),
         encode=lambda sequence, action, identity: sign(
             key, **scope, lane="fact", sequence=sequence, action=action, registration_id=identity),
@@ -112,14 +122,18 @@ def main():
         os.umask(0o077)
         with directory as root:
             if os.name == "nt":
+                started = monotonic()
                 host = private_windows_runtime(Path(root), args.archive, args.archive_sha256,
                                                args.runner, args.runner_sha256)
+                _windows_startup_timing("bundle_and_hashes", started)
             else:
                 host = private_runtime(Path(root), args.archive, args.archive_sha256, args.runner,
                                        args.runner_sha256, args.account)
             # Shared tool preparation must leave its binaries readable by the workload.
             os.umask(0o022)
-            asyncio.run(serve(client, HostedRunner(host, target, token), key, scope))
+            report = _windows_startup_timing if os.name == "nt" else None
+            runner = HostedRunner(host, target, token, report_phase=report)
+            asyncio.run(serve(client, runner, key, scope, report_phase=report))
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
         # Secret values must not end up in Azure task logs, even on errors.
         parser.exit(1, "RunnerMeld Azure host could not start\n")
