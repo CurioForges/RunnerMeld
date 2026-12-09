@@ -6,7 +6,6 @@ use crate::service::{extract_rows_strict, fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
 
 fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value) -> &'static str {
     let row = resource.unwrap_or(&Value::Null);
@@ -182,7 +181,7 @@ fn project(
 }
 
 impl ClusterService {
-    pub(crate) async fn get_runner_matrix(&self) -> Result<Value, DomainExecutionFailed> {
+    pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
         let supply = self.read_live_supply().await?;
         let evidence = if let Ok(response) = self
@@ -218,26 +217,39 @@ impl ClusterService {
                 resources.insert(a.allocation_id.clone(), row);
             }
         }
-        let refs: Vec<_> = allocations.iter().filter_map(|a| {
-            let row = resources.get(&a.allocation_id)?;
-            awaits_recycle_confirmation(a, row, &evidence).then(|| json!({
-                "provider_id": a.provider_id, "resource_id": a.resource_id,
-                "allocation_id": a.allocation_id,
-            }))
-        }).take(50).collect();
-        // Share the existing on-demand job history path with resource cards.
-        // If Gitea is slow, keep the existing matrix instead of blocking it.
-        let jobs = if refs.is_empty() {
-            Value::Null
-        } else {
-            match tokio::time::timeout(Duration::from_millis(1400),
-                self.get_resource_jobs(json!({"resources": refs}))).await {
-                Ok(Ok(result)) => result,
-                _ => Value::Null,
-            }
+        let visible = match input.get("resources") {
+            Some(Value::Array(items)) if items.len() <= 50 => items.as_slice(),
+            Some(_) => return Err(fail("invalid_request", "Expected no more than 50 resource references", false)),
+            None => &[],
         };
-        Ok(project(&allocations, &supply, &resources, &evidence,
-            jobs["jobs"].as_array().map_or(&[], Vec::as_slice)))
+        // Visible cards and the matrix share one Gitea history lookup. Prefer
+        // the visible refs, then include any additional exiting Runners.
+        let mut refs = visible.to_vec();
+        for a in &allocations {
+            if refs.len() >= 50 {
+                break;
+            }
+            let Some(row) = resources.get(&a.allocation_id) else { continue; };
+            if !awaits_recycle_confirmation(a, row, &evidence) {
+                continue;
+            }
+            let reference = json!({"provider_id": a.provider_id, "resource_id": a.resource_id,
+                                   "allocation_id": a.allocation_id});
+            if !refs.contains(&reference) {
+                refs.push(reference);
+            }
+        }
+        let jobs = if refs.is_empty() {
+            json!({"jobs": []})
+        } else {
+            self.get_resource_jobs(json!({"resources": refs})).await
+                .unwrap_or_else(|_| json!({"jobs": [], "history_unavailable": true}))
+        };
+        let mut view = project(&allocations, &supply, &resources, &evidence,
+            jobs["jobs"].as_array().map_or(&[], Vec::as_slice));
+        view["resource_jobs"] = jobs["jobs"].clone();
+        view["history_unavailable"] = json!(jobs["history_unavailable"] == true);
+        Ok(view)
     }
 }
 

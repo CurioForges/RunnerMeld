@@ -213,35 +213,6 @@ export class KernelBridge {
       });
     }
 
-    const clusterRt = runtimeDomains.cluster || { status: discovered ? "offline" : "unknown", active: false };
-    let clusterMeta = null;
-    let runners = [];
-    let allocations = [];
-    let cleanupObligations = [];
-    let matrixSlots = [];
-    if (clusterRt.active) {
-      const [clusterMetaRows, open, cleanup, matrix] = await Promise.all([
-        read("cluster.meta", () => this.readView({ domain: "cluster", record_id: "state" }, { limit: 2 })),
-        read("cluster.allocations", () => this.readByState(
-          "cluster", "allocation", "session_phase", OPEN_ALLOCATIONS, "allocation_id")),
-        read("cluster.cleanup", () => this.readView({
-          domain: "cluster", category: "allocation", filter: { session_phase: "closed", cleanup_pending: true },
-        }, { identity: "allocation_id" })),
-        read("cluster.matrix", async () => {
-          const receipt = await this.domain.request("cluster.get_runner_matrix", "GetRunnerMatrix", {}, {}, { timeout: 5000 });
-          const result = receipt?.data;
-          if (!Array.isArray(result?.runners) || !Array.isArray(result?.matrix_slots)) throw new Error("invalid Cluster matrix");
-          return result;
-        }),
-      ]);
-      clusterMeta = clusterMetaRows?.[0];
-      if (clusterMetaRows && !clusterMeta?.cluster_status) unavailable.push("cluster.meta");
-      allocations = open ?? [];
-      cleanupObligations = cleanup ?? [];
-      runners = matrix?.runners ?? [];
-      matrixSlots = matrix?.matrix_slots ?? [];
-    }
-
     const newestFirst = (a, b) => String(b.updated_at || b.created_at || "").localeCompare(
       String(a.updated_at || a.created_at || ""));
     // Kernel orders by creation ascending and has no offset/descending option.
@@ -256,18 +227,39 @@ export class KernelBridge {
     const resourceRefs = visibleResources.slice(0, 30)
       .filter((r) => typeof r.client_ref === "string" && r.client_ref.startsWith("alloc-"))
       .map((r) => ({ provider_id: r.provider_id, resource_id: r.resource_id, allocation_id: r.client_ref }));
+    const clusterRt = runtimeDomains.cluster || { status: discovered ? "offline" : "unknown", active: false };
+    let clusterMeta = null;
+    let runners = [];
+    let allocations = [];
+    let cleanupObligations = [];
+    let matrixSlots = [];
     let resourceJobs = [];
     let resourceJobsStatus = "not_linked";
-    if (clusterRt.active && resourceRefs.length) {
-      try {
-        const receipt = await this.domain.request("cluster.get_resource_jobs", "GetResourceJobs",
-          {}, { resources: resourceRefs }, { timeout: 8000 });
-        if (!Array.isArray(receipt?.data?.jobs)) throw new Error("invalid Cluster job projection");
-        resourceJobs = receipt.data.jobs;
-        resourceJobsStatus = receipt.data.history_unavailable ? "unavailable" : "available";
-      } catch {
-        // The resource cards remain usable even when Gitea metadata is unavailable.
-        resourceJobsStatus = "unavailable";
+    if (clusterRt.active) {
+      const [clusterMetaRows, open, cleanup, matrix] = await Promise.all([
+        read("cluster.meta", () => this.readView({ domain: "cluster", record_id: "state" }, { limit: 2 })),
+        read("cluster.allocations", () => this.readByState(
+          "cluster", "allocation", "session_phase", OPEN_ALLOCATIONS, "allocation_id")),
+        read("cluster.cleanup", () => this.readView({
+          domain: "cluster", category: "allocation", filter: { session_phase: "closed", cleanup_pending: true },
+        }, { identity: "allocation_id" })),
+        read("cluster.matrix", async () => {
+          const receipt = await this.domain.request("cluster.get_runner_matrix", "GetRunnerMatrix", {}, { resources: resourceRefs }, { timeout: 10000 });
+          const result = receipt?.data;
+          if (!Array.isArray(result?.runners) || !Array.isArray(result?.matrix_slots)) throw new Error("invalid Cluster matrix");
+          return result;
+        }),
+      ]);
+      clusterMeta = clusterMetaRows?.[0];
+      if (clusterMetaRows && !clusterMeta?.cluster_status) unavailable.push("cluster.meta");
+      allocations = open ?? [];
+      cleanupObligations = cleanup ?? [];
+      runners = matrix?.runners ?? [];
+      matrixSlots = matrix?.matrix_slots ?? [];
+      if (resourceRefs.length) {
+        resourceJobs = Array.isArray(matrix?.resource_jobs) ? matrix.resource_jobs : [];
+        resourceJobsStatus = Array.isArray(matrix?.resource_jobs) && !matrix.history_unavailable
+          ? "available" : "unavailable";
       }
     }
 
