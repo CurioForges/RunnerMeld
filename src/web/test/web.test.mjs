@@ -162,13 +162,12 @@ function createFakeDomain() {
     },
     async request(target, messageType, params, data) {
       requests.push({ target, messageType, params, data });
-      if (target === "cluster.get_resource_jobs") {
-        assert.deepEqual(data.resources, [{provider_id:"provider_cnb", resource_id:"res-01", allocation_id:"alloc-01"}]);
-        return {data:{jobs:[{provider_id:"provider_cnb",resource_id:"res-01",job_id:509,name:"smoke"}]}};
-      }
+      if (target === "cluster.get_resource_jobs") throw new Error("Overview must not fetch a second job snapshot");
       if (target === "cluster.get_runner_matrix") {
+        assert.deepEqual(data.resources, [{provider_id:"provider_cnb", resource_id:"res-01", allocation_id:"alloc-01"}]);
         const runners = [{runner_id:"runner-cnb-01",matrix_state:"creating"}];
-        return {status:"completed",data:{runners,matrix_slots:runners}};
+        const resource_jobs = [{provider_id:"provider_cnb",resource_id:"res-01",job_id:509,name:"smoke"}];
+        return {status:"completed",data:{runners,matrix_slots:runners,resource_jobs}};
       }
       if (target === "provider_cnb.get_config") {
         return { status: "completed", data: { values: structuredClone(providerConfig) } };

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from provider_circleci.client import CircleCiApiError, CircleCiClient
+from provider_circleci.client import CircleCiApiError, CircleCiClient, PipelineBinding
 
 
 class ProviderHttpTests(unittest.IsolatedAsyncioTestCase):
@@ -17,7 +17,10 @@ class ProviderHttpTests(unittest.IsolatedAsyncioTestCase):
         circleci = CircleCiClient("https://circleci.example.invalid", "fixture-token")
         cases = [
             (CircleCiApiError, circleci.list_collaborations,
-             lambda: circleci.trigger_pipeline("gh/org/runner"), b"[]"),
+             lambda: circleci.trigger_bound_pipeline(
+                 PipelineBinding("circleci/org/runner", "6a190aa9-d42b-47b6-bdb4-672e9364d064",
+                                 "a7d0bd7c-810e-48a2-96a0-b065c351e5e8", "org/runner", "main"),
+                 parameters={"rm_operation_id": "test"}), b"[]"),
         ]
         for error_type, read, write, payload in cases:
             with self.subTest(provider=error_type.__name__):

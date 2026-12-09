@@ -1,0 +1,68 @@
+version: 2.1
+parameters:
+  rm_resource_id: {type: string, default: ""}
+  rm_operation_id: {type: string, default: ""}
+  rm_source_revision: {type: string, default: ""}
+  rm_host_context: {type: string, default: ""}
+  rm_spec:
+    type: enum
+    enum: [macos-arm64, linux-x64, linux-arm64, windows-x64]
+    default: macos-arm64
+executors:
+  macos-arm64:
+    macos: {xcode: "16.4.0"}
+    resource_class: m4pro.medium
+  linux-x64:
+    machine: {image: "ubuntu-2404:current"}
+    resource_class: medium
+  linux-arm64:
+    machine: {image: "ubuntu-2404:current"}
+    resource_class: arm.medium
+  windows-x64:
+    machine: {image: "windows-server-2022-gui:current"}
+    resource_class: windows.medium
+    shell: powershell.exe -ExecutionPolicy Bypass
+jobs:
+  native-runner:
+    parameters:
+      host:
+        type: executor
+    executor: << parameters.host >>
+    environment:
+      RM_SPEC: << pipeline.parameters.rm_spec >>
+      RM_PIPELINE_ID: << pipeline.id >>
+      RM_RESOURCE_ID: << pipeline.parameters.rm_resource_id >>
+      RM_OPERATION_ID: << pipeline.parameters.rm_operation_id >>
+      RM_SOURCE_REVISION: << pipeline.parameters.rm_source_revision >>
+    steps:
+      - checkout
+      - when:
+          condition: {equal: [windows-x64, << pipeline.parameters.rm_spec >>]}
+          steps:
+            - run:
+                name: Run native ephemeral Runner
+                no_output_timeout: 65m
+                command: pwsh -NoProfile -File src/provider_circleci/template/windows-host.ps1
+      - unless:
+          condition: {equal: [windows-x64, << pipeline.parameters.rm_spec >>]}
+          steps:
+            - run:
+                name: Run native ephemeral Runner
+                no_output_timeout: 65m
+                command: /bin/bash src/provider_circleci/template/unix-host.sh << pipeline.parameters.rm_spec >>
+workflows:
+  runnermeld-hosted:
+    when:
+      and:
+        - not: {equal: ["", << pipeline.parameters.rm_resource_id >>]}
+        - not: {equal: ["", << pipeline.parameters.rm_operation_id >>]}
+        - not: {equal: ["", << pipeline.parameters.rm_source_revision >>]}
+        - not: {equal: ["", << pipeline.parameters.rm_host_context >>]}
+    jobs:
+      - allow-runner:
+          type: approval
+      - native-runner:
+          name: runnermeld-<< pipeline.parameters.rm_spec >>
+          host: << pipeline.parameters.rm_spec >>
+          requires: [allow-runner]
+          context: [<< pipeline.parameters.rm_host_context >>]

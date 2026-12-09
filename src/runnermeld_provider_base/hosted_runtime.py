@@ -194,3 +194,29 @@ def private_unix_runtime(root, archive, archive_sha, binary, binary_sha, account
     launcher.chmod(0o755)
     (work / "daemon.log").touch(mode=0o600, exist_ok=False)
     return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename(os_name), launcher)
+
+def private_windows_runtime(root, archive, archive_sha, binary, binary_sha):
+    if host_bundle.host_target() != ("windows", "x64"):
+        raise ValueError("Hosted host bundle requires Windows x64")
+    root = root.resolve(strict=True)
+    credential = root / "private" / "account"
+    work = root / "work"
+    # These boundaries are provisioned by the Hosted Windows bootstrap. Never
+    # accept a writable checkout or a missing account as an ordinary Local run.
+    if not credential.is_file() or not work.is_dir() or not root.name.startswith("RunnerMeldHost-"):
+        raise ValueError("Hosted Windows workload boundary was not prepared")
+    bundle = root / "bundle"
+    host_bundle.stage_archive(archive, archive_sha, bundle)
+    witness = root / "private" / "witness"
+    witness.mkdir()
+    pinned = root / "native-runner.exe"
+    copyfile(binary, pinned)
+    verified_runner(pinned, binary_sha)
+    home = work / "home"
+    scratch = work / "tmp"
+    for folder in (home, scratch, home / "AppData" / "Roaming", home / "AppData" / "Local"):
+        folder.mkdir(parents=True, exist_ok=True)
+    os.environ.update(RM_WINDOWS_EXEC_CREDENTIAL_FILE=str(credential), HOME=str(home), USERPROFILE=str(home),
+                      APPDATA=str(home / "AppData" / "Roaming"), LOCALAPPDATA=str(home / "AppData" / "Local"),
+                      TEMP=str(scratch), TMP=str(scratch))
+    return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename("windows"), pinned)

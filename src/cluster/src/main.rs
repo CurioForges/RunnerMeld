@@ -78,9 +78,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let s = svc.clone();
-        domain.handler("get_runner_matrix", "Read Cluster runner slot states without scheduling", move |_msg| {
+        domain.handler("get_runner_matrix", "Read Cluster runner slot states without scheduling", move |msg| {
             let s = s.clone();
-            async move { s.get_runner_matrix().await }
+            async move { s.get_runner_matrix(msg.data).await }
         });
     }
 
