@@ -518,3 +518,21 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_organization_quota_publishes_a_date_not_a_scheduling_timestamp():
+    from datetime import datetime
+
+    document = dict(hostedAgentMinutesFreeCount=1800, hostedAgentMinutesUsedCount=353,
+                    freeHostedLicenseCount=1, purchasedHostedLicenseCount=0,
+                    hostedLicensesArePremium=False, failedToReachAllProviders=False)
+    for observed, expected in (
+        ("2026-12-31T23:59:59+00:00", "2027-01-01"),
+        ("2027-01-01T00:00:00+00:00", "2027-02-01"),
+        ("2028-02-29T23:59:59+00:00", "2028-03-01"),
+    ):
+        quota = build_organization_quota(document, default_config(), {}, now=datetime.fromisoformat(observed))
+        (dimension,) = quota["dimensions"]
+        assert dimension["reset_date"] == expected
+        assert dimension.get("reset_at") is None
+        assert dimension["remaining"] == 1447

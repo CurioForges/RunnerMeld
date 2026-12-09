@@ -163,7 +163,7 @@ def build_quota_from_insights(
         "status": "authoritative",
         "dimensions": [
             {
-                "name": "circleci_credits",
+                "name": "circleci_credits", "label": "CircleCI 点数",
                 "scope": "provider",
                 "spec_id": None,
                 "spec_ids": all_spec_ids,

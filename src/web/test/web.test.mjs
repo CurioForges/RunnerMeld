@@ -625,24 +625,41 @@ test("Gitea settings render only declared inputs and report setup on the overvie
   assert.match(content.innerHTML,/注册令牌：已配置 · 任务通知：已验证/);
 });
 
-test("CNB shows only shared build minutes; other providers keep their quota units", () => {
+test("quota cards use provider-declared dimensions and presentation for any provider ID", () => {
   const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const cn = {provider_id:"provider_cnb",specs:[{spec_id:"linux-x64"},{spec_id:"linux-arm64"},{spec_id:"linux-x64-gpu"}],quota:{status:"authoritative",dimensions:[
-    {name:"dev_cpu_core_hours",unit:"core_hour",limit:1600,remaining:1599},
-    {name:"ci_cpu_core_hours",unit:"core_hour",limit:160,remaining:125.4,
-     runtime_reference:{cpu_cores:3,remaining_minutes:2508,limit_minutes:3200,platforms:["Linux x64","Linux ARM64"]}},
-  ]}};
-  const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},cn});
-  const html = vm.runInContext(script + "\n;renderQuotaDimensions(cn, []);", ctx);
+  const p = {provider_id:"another_provider", shared_pools:[{pool_id:"unrelated",limit:9,spec_ids:["other"]},
+    {pool_id:"mine",limit:1,active:0,spec_ids:["build-x64","build-arm64"]}], quota:{status:"authoritative",
+    label:"测试免费额度",dimensions:[
+      {name:"build_core_hours",label:"测试免费额度",unit:"core_hour",limit:160,remaining:125.4,
+       spec_ids:["build-x64","build-arm64"],reset_date:"2027-01-01",
+       display:{unit:"minute",limit:3200,remaining:2508,note:"双平台共享 · 按 3 核换算",occupied_percent:21.625}},
+      {name:"credit",label:"点数额度",unit:"credit",limit:25,remaining:20}
+    ]}};
+  const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},p});
+  const html = vm.runInContext(script + "\n;renderQuotaDimensions(p, []);", ctx);
   assert.match(html,/剩余 2,508 \/ 3,200 分钟/);
-  assert.match(html,/Linux x64 \/ Linux ARM64 共享 · 按 3 核换算/);
-  assert.doesNotMatch(html,/CPU 使用额度|核时|1,600/);
-  assert.match(html, /class="quota-spec-pill">linux-x64<\/span>/);
-  assert.match(html, /class="quota-spec-pill">linux-arm64<\/span>/);
-  assert.doesNotMatch(html, /linux-x64-gpu/);
-  cn.quota.dimensions.pop();
-  const missing = vm.runInContext("renderQuotaDimensions(cn, [])", ctx);
-  assert.match(missing,/普通构建免费额度.*暂未获取/);
-  const azure = vm.runInContext('renderQuotaDimensions({provider_id:"provider_azure_pipelines",quota:{dimensions:[{name:"azure_hosted_minutes",unit:"minute",limit:1800,remaining:1750}]}}, [])', ctx);
-  assert.match(azure,/1,750 \/ 1,800 分钟/);
+  assert.match(html,/双平台共享 · 按 3 核换算/);
+  assert.match(html,/共享并发 0\/1/);
+  assert.match(html,/build-arm64/);
+  assert.match(html,/重置 2027-01-01/);
+  assert.match(html,/剩余 20 \/ 25 点/);
+  assert.doesNotMatch(html,/0\/9|160 核时/);
+  p.quota.status = "unknown";
+  p.quota.dimensions = [];
+  assert.match(vm.runInContext("renderQuotaDimensions(p, [])",ctx),/测试免费额度.*暂未获取/);
+});
+
+test("quota card does not calculate a reset date or infer a balance", () => {
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const p = {provider_id:"provider_azure_pipelines",quota:{dimensions:[
+    {name:"azure_hosted_minutes", label:"每月免费托管额度", unit:"minute", limit:1800, remaining:null,
+     reset_at:null, display:{note:"共享范围由厂商提供"}}
+  ]}};
+  const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},p});
+  const html = vm.runInContext(script + "\n;renderQuotaDimensions(p, []);", ctx);
+  assert.match(html,/每月免费托管额度.*暂未获取/);
+  assert.match(html,/共享范围由厂商提供/);
+  assert.match(html,/重置 —/);
+  p.quota.dimensions[0].reset_at = "2027-01-03T11:00:00Z";
+  assert.match(vm.runInContext("renderQuotaDimensions(p, [])",ctx),/>重置 2027-01-03</);
 });

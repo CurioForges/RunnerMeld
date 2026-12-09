@@ -165,6 +165,8 @@ class CnbQuotaTests(unittest.TestCase):
             "cpu_cores": 3, "remaining_minutes": 3197, "limit_minutes": 3200,
         })
         self.assertNotIn("spec_ids", pool)
+        self.assertEqual(pool["display"]["spec_ids"], ["linux-x64", "linux-arm64"])
+        self.assertEqual(pool["display"]["remaining"], 3197)
 
     def test_paid_total_and_missing_usage_do_not_count_as_free(self):
         from provider_cnb.state import remaining_free_core_seconds
