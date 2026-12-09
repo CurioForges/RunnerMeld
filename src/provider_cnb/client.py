@@ -102,6 +102,21 @@ class CnbClient:
     async def get_build_status(self, repo_slug: str, sn: str) -> dict[str, Any]:
         return await self._call("build", "get_build_status", self._slug(repo_slug), urllib.parse.quote(sn, safe=""))
 
+    async def find_build_receipt(self, repo: str, branch: str, sha: str, title: str, event: str) -> str | None:
+        # Filters narrow the result but never substitute for exact client-side identity.
+        result = await self._call("build", "get_build_logs", self._slug(repo), page=1, page_size=20,
+                                  event=event, sha=self._commit_sha(sha), title=title)
+        rows = result.get("data")
+        if (not isinstance(rows, list) or len(rows) >= 20 or
+            ("total" in result and result["total"] != len(rows)) or any(not isinstance(r, dict) for r in rows)):
+            return None
+        matches = [row.get("sn") for row in rows
+                   if (row.get("slug"), row.get("sourceSlug"), row.get("sourceRef"), row.get("targetRef"),
+                       row.get("sha"), row.get("title"), row.get("event")) == (repo, repo, branch, branch, sha, title, event)]
+        if len(matches) != 1 or not isinstance(matches[0], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", matches[0]):
+            return None
+        return matches[0]
+
     async def get_build_public_key(self, repo_slug: str, sn: str, pipeline_id: str, stage_id: str) -> bytes:
         parts = (sn, pipeline_id, stage_id)
         if any(not isinstance(x, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", x) for x in parts):
@@ -121,7 +136,7 @@ class CnbClient:
 
     @staticmethod
     def _annotation_key(value):
-        if not isinstance(value, str) or not re.fullmatch(r"rm-[0-9a-f]{32}-(?:command|fact)", value):
+        if not isinstance(value, str) or not re.fullmatch(r"rm-[0-9a-f]{32}-(?:bootstrap|command|fact)", value):
             raise ValueError("CNB annotation needs an exact mailbox key")
         return value
 

@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from uuid import uuid4
 
 from atelier_sdk import AtelierDomain
 from runnermeld_provider_base.domain import ProviderDomain, fail
 from runnermeld_provider_base.handlers import register_handlers
-from runnermeld_provider_base.lifecycle import AdapterUnavailable
+from runnermeld_provider_base.lifecycle import VERSION
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts
 from runnermeld_provider_base.reservation import ReservationIdentity
 
 from .client import CnbApiError, CnbClient
+from .deployment import load_artifacts
+from .managed import CnbRuntimeAdapter, free_build_allowed
 from .state import (
     API_BASE, PROVIDER_ID, build_quota_from_cnb, build_settings_schema, default_config,
     default_quota, default_specs, format_config, is_configured, validate_config_update,
@@ -24,48 +27,61 @@ def reservation_identity(_spec):
 
 
 def apply_spec_updates(config, next_config, _specs, resources, _updates):
-    target = ("org_slug", "build_repo", "build_branch")
+    target = ("org_slug", "build_repo", "build_branch", "api_token")
     if (any(config.get(key) != next_config[key] for key in target)
             and any(row.get("state") in ACTIVE_RESOURCE_STATES for row in resources.values())):
         fail("conflict", "Cannot change CNB build target while resources occupy capacity")
     return []
 
 
-class CnbRuntimeUnavailable:
-    """Do not admit workloads before the authenticated host adapter is attached."""
-
-    def open_resource(self, _config, _resource):
-        raise AdapterUnavailable()
-
-    async def release_compute(self, _config, _resource, _operation_id):
-        raise AdapterUnavailable()
-
-
 class CnbComputeProvider(ProviderDomain):
-    def __init__(self, sdk_domain, client_factory=CnbClient):
+    def __init__(self, sdk_domain, client_factory=CnbClient, *, artifacts=None):
         self._client_factory = client_factory
+        if artifacts is None:
+            artifacts = load_artifacts(os.environ.get("RUNNERMELD_CNB_HOST_MANIFEST"))
+        self._artifacts = artifacts
+        adapter = CnbRuntimeAdapter(self, self._client, artifacts)
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
             apply_spec_updates=apply_spec_updates, format_config=format_config,
-            runtime_adapter=CnbRuntimeUnavailable(), allocate_identity=reservation_identity,
+            runtime_adapter=adapter, allocate_identity=reservation_identity,
             fetch_supply=self.fetch_cnb_supply,
         )
+
+    def _client(self, config):
+        return self._client_factory(API_BASE, config["api_token"])
+
+    def project(self, config, specs, resources):
+        for spec in specs.values():
+            if spec.get("arch") in self._artifacts:
+                spec["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
+            else:
+                spec["capabilities"] = {}
+        return super().project(config, specs, resources)
 
     async def fetch_cnb_supply(self, config, specs):
         if not is_configured(config):
             return SupplyFacts(default_quota(), status_reasons={"degraded": "cnb_not_configured"})
-        client = self._client_factory(API_BASE, config["api_token"])
+        client = self._client(config)
         try:
             quota, volume = await asyncio.gather(client.get_charge_quota(config["org_slug"]),
                                                   client.get_charge_volume(config["org_slug"]))
         except CnbApiError:
             return SupplyFacts(default_quota(), status_reasons={"degraded": "cnb_quota_unavailable"})
-        quota = build_quota_from_cnb(quota, volume)
-        reason = "cnb_managed_host_unavailable"
-        return SupplyFacts(quota, stages={sid: ("blocked", reason) for sid in specs},
-                           status_reasons={"degraded": reason if quota["status"] == "authoritative"
-                                           else "cnb_quota_unavailable"})
+        projection = build_quota_from_cnb(quota, volume)
+        reason = ("cnb_quota_unavailable" if projection["status"] != "authoritative"
+                  else "cnb_free_only_quota_unconfirmed" if not free_build_allowed(quota, volume)
+                  else None)
+        eligible = sorted(sid for sid, spec in specs.items() if spec.get("arch") in self._artifacts)
+        stages = {sid: ("healthy", None) if sid in eligible and not reason
+                  else ("blocked", reason if sid in eligible else "cnb_managed_host_unavailable")
+                  for sid in specs}
+        # One shared allocation budget; never count the same free balance twice.
+        pools = ({"pool_id": "cnb-build-free", "name": "CNB ordinary build", "limit": 1,
+                  "spec_ids": eligible},) if eligible else ()
+        return SupplyFacts(projection, pools=pools, stages=stages,
+                           status_reasons={"degraded": reason or "cnb_managed_host_unavailable"})
 
 
 domain = AtelierDomain("provider_cnb")

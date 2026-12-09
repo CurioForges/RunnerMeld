@@ -59,7 +59,7 @@ class HostedRunner:
         return native_fact(self.host.control("inspect"))[0], None
 
 
-async def serve_hosted_runner(client, runner, *, decode, encode, api_error, interval=2):
+async def serve_hosted_runner(client, runner, *, decode, encode, api_error, interval=2, finish=None):
     """Process each accepted command once within this hosted job.
 
     A transient write failure retries the fact only. The entry point is not
@@ -103,6 +103,8 @@ async def serve_hosted_runner(client, runner, *, decode, encode, api_error, inte
                 pass
             else:
                 published = fact
+                if finish is not None and finish(action, result):
+                    return
         await asyncio.sleep(interval)
 
 

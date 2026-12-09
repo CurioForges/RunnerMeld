@@ -33,6 +33,7 @@ def render(branch: str, arch: str, cpus: int = DEFAULT_CPU_CORES) -> str:
         image: python:3.12-trixie
       stages:
         - name: bootstrap
+          timeout: 30m
           script: |
             set -eu
             umask 077
@@ -60,6 +61,7 @@ _KEY = re.compile(r"(?:^|\s)RM_EPHEMERAL_KEY=([A-Za-z0-9+/]{392})$")
 def render_managed(branch: str, arch: str) -> str:
     """Use a completed key stage; CNB may buffer output of a running stage."""
     return render(branch, arch).replace("        - name: bootstrap", """        - name: publish-key
+          timeout: 2m
           script: |
             set -eu
             umask 077
