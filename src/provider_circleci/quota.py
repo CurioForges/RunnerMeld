@@ -168,8 +168,12 @@ class BillingBaseline:
                                                 "used": used, "billed_jobs": matched}
                         request.pop("job", None)
                         await self.save(data)
-                except (CircleCiApiError, InvalidOperation, TypeError, ValueError, OSError, StorageReadError):
+                except (CircleCiApiError, InvalidOperation, TypeError, ValueError, OSError, StorageReadError) as exc:
                     # Keep the prior accepted baseline. Unknown data never replenishes supply.
+                    diagnostic = {"kind": type(exc).__name__, "status": getattr(exc, "status_code", getattr(exc, "code", None))}
+                    if data.get("last_error") != diagnostic:
+                        data["last_error"] = diagnostic
+                        await self.save(data)
                     if request.get("day") != day:
                         request.pop("job", None)
                         await self.save(data)
