@@ -12,15 +12,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 from time import monotonic
-from shutil import copyfile
 
 from runnermeld_provider_base import host_bundle
-from runnermeld_provider_base.host_runtime import HostRuntime, verified_runner
 from runnermeld_provider_base.runner import parameters
 
 from .client import AzureJobClient, AzurePipelinesApiError
 from .control import read, sign
-from runnermeld_provider_base.hosted_runtime import HostedRunner, private_unix_runtime, serve_hosted_runner
+from runnermeld_provider_base.hosted_runtime import HostedRunner, private_unix_runtime, private_windows_runtime, serve_hosted_runner
 
 
 def _windows_startup_timing(phase, started):
@@ -45,33 +43,6 @@ def private_runtime(root, archive, archive_sha, binary, binary_sha, account):
     os_name, _ = host_bundle.host_target()
     return private_unix_runtime(root, archive, archive_sha, binary, binary_sha, account,
                                 target=(os_name, "x64"))
-
-
-def private_windows_runtime(root, archive, archive_sha, binary, binary_sha):
-    if host_bundle.host_target() != ("windows", "x64"):
-        raise ValueError("Azure host bundle requires Windows x64")
-    root = root.resolve(strict=True)
-    credential = root / "private" / "account"
-    work = root / "work"
-    # These boundaries are provisioned by the Azure Windows bootstrap. Never
-    # accept a writable checkout or a missing account as an ordinary Local run.
-    if not credential.is_file() or not work.is_dir() or not root.name.startswith("RunnerMeldHost-"):
-        raise ValueError("Azure Windows workload boundary was not prepared")
-    bundle = root / "bundle"
-    host_bundle.stage_archive(archive, archive_sha, bundle)
-    witness = root / "private" / "witness"
-    witness.mkdir()
-    pinned = root / "native-runner.exe"
-    copyfile(binary, pinned)
-    verified_runner(pinned, binary_sha)
-    home = work / "home"
-    scratch = work / "tmp"
-    for folder in (home, scratch, home / "AppData" / "Roaming", home / "AppData" / "Local"):
-        folder.mkdir(parents=True, exist_ok=True)
-    os.environ.update(RM_WINDOWS_EXEC_CREDENTIAL_FILE=str(credential), HOME=str(home), USERPROFILE=str(home),
-                      APPDATA=str(home / "AppData" / "Roaming"), LOCALAPPDATA=str(home / "AppData" / "Local"),
-                      TEMP=str(scratch), TMP=str(scratch))
-    return HostRuntime(work, witness, bundle / host_bundle.supervisor_filename("windows"), pinned)
 
 
 def main():

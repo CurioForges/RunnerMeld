@@ -8,6 +8,7 @@ from time import monotonic, sleep
 
 from runnermeld_provider_base.host_control import sign, verify
 from runnermeld_provider_base.hosted_runtime import HostedRunner
+from .shapes import job_name
 from .session import HostIdentity, _registration_token, _target
 
 FACT_PREFIX = "RUNNERMELD_HOST_FACT_V1 "
@@ -41,7 +42,7 @@ def decode_grant(wire, identity):
 
 def run_one_shot(runtime, identity, wire, *, publish=print, wait=sleep, now=monotonic):
     key, target, token = decode_grant(wire, identity)
-    target["labels"] = [*target["labels"], "runnermeld-" + identity.resource]
+    target["labels"] = [*target["labels"], ownership_label(identity.resource)]
     runner = HostedRunner(runtime, target, token)
 
     def report(sequence, phase, rid=None):
@@ -71,9 +72,14 @@ def run_one_shot(runtime, identity, wire, *, publish=print, wait=sleep, now=mono
         phase, _ = runner.inspect()
 
 
-def host_identity(env):
+def ownership_label(resource):
+    return "runnermeld-" + resource
+
+
+def host_identity(env, spec_id):
     if (env["RM_SOURCE_REVISION"] != env["CIRCLE_SHA1"]
-            or env["CIRCLE_JOB"] != "runnermeld-macos-arm64"):
+            or (env.get("RM_SPEC") or "macos-arm64") != spec_id
+            or env["CIRCLE_JOB"] not in {job_name(spec_id), "native-runner"}):
         raise ValueError("Wrong CircleCI template revision or job")
     return HostIdentity(env["RM_PIPELINE_ID"], env["CIRCLE_WORKFLOW_ID"],
                         1, env["CIRCLE_SHA1"],

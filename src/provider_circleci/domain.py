@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -16,11 +15,12 @@ from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyF
 from runnermeld_provider_base.reservation import ReservationIdentity
 
 from .client import CircleCiApiError, CircleCiClient
-from .managed import CircleCiAdapter, WORKFLOW, JOB
+from .managed import CircleCiAdapter, WORKFLOW
 from .quota import BillingBaseline, projection
+from .shapes import SHAPES, job_name
 from .state import (
-    API_BASE, PROVIDER_ID, SHAPES, build_settings_schema, default_config,
-    default_quota, default_specs, format_config, validate_callback_url, validate_config_update,
+    API_BASE, PROVIDER_ID, build_settings_schema, default_config,
+    default_quota, default_specs, format_config, validate_config_update,
 )
 
 
@@ -52,21 +52,29 @@ class CircleCiSupply(SupplyFacts):
                 spec.update(self.catalog[sid])
         specs.clear()
         specs.update(builtins)
-        rate = builtins["macos-arm64"].get("credits_per_min")
-        budget = projection(self.baseline, resources, datetime.now(timezone.utc), self.org_id, rate,
-                            free_plan=config.get("free_plan_confirmed"))
-        if budget:
-            available = self.host_ready and budget["can_start"]
-            if self.host_ready:
-                builtins["macos-arm64"]["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
-            pool = ({"pool_id": "circleci-free", "name": "CircleCI Free",
-                     "limit": 1, "spec_ids": ["macos-arm64"]},) if self.host_ready else ()
-            stages = {"macos-arm64": ("healthy", None) if available else
-                      ("blocked", "circleci_host_not_configured" if not self.host_ready else "circleci_free_budget_insufficient")}
-            return SupplyFacts(budget, pools=pool, stages=stages, status_reasons={
-                "degraded": stages["macos-arm64"][1],
-            }).project(config, specs, resources, provider_id)
-        return super().project(config, specs, resources, provider_id)
+        now = datetime.now(timezone.utc)
+        rates = {sid: spec.get("credits_per_min") for sid, spec in builtins.items()}
+        budgets = {sid: projection(self.baseline, resources, now, self.org_id,
+                                   rate, free_plan=config.get("free_plan_confirmed"))
+                   for sid, rate in rates.items() if type(rate) is int and rate > 0}
+        if not any(budgets.values()):
+            return super().project(config, specs, resources, provider_id)
+        budget = next(x for x in budgets.values() if x is not None)
+        ready = [sid for sid in builtins if self.host_ready and budgets.get(sid) is not None]
+        stages = {}
+        for sid, spec in builtins.items():
+            if sid in ready:
+                spec["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
+                stages[sid] = (("healthy", None) if budgets[sid]["can_start"]
+                               else ("blocked", "circleci_free_budget_insufficient"))
+            else:
+                stages[sid] = ("blocked", "circleci_host_not_configured" if not self.host_ready
+                               else "circleci_catalog_unavailable")
+        pool = ({"pool_id": "circleci-free", "name": "CircleCI Free", "limit": 1,
+                 "spec_ids": ready},) if ready else ()
+        return SupplyFacts(budget, pools=pool, stages=stages, status_reasons={
+            "degraded": "circleci_free_admission_unverified",
+        }).project(config, specs, resources, provider_id)
 
 
 class CircleCiComputeProvider(ProviderDomain):
@@ -81,36 +89,9 @@ class CircleCiComputeProvider(ProviderDomain):
         )
         self._supply = CircleCiSupply(default_quota())
         self.billing = BillingBaseline(self.store)
-        self._callback_runner = None
 
     async def start_domain(self, *background):
-        port = os.environ.get("RUNNERMELD_CIRCLECI_HOST_LISTEN_PORT")
-        if port:
-            from aiohttp import web
-            from .callback import Callback
-
-            callback = Callback(self)
-            runner = web.AppRunner(callback.app(), access_log=None)
-            await runner.setup()
-            try:
-                await web.TCPSite(runner, "127.0.0.1", int(port)).start()
-            except (OSError, ValueError):
-                await runner.cleanup()
-                raise
-            self._callback_runner = runner
-            self.managed.adapter.channel = callback.channel
-        try:
-            await super().start_domain(self.refresh_billing, *background)
-        except BaseException:
-            await self.close_domain()
-            raise
-
-    async def close_domain(self):
-        await super().close_domain()
-        if self._callback_runner:
-            await self._callback_runner.cleanup()
-            self._callback_runner = None
-            self.managed.adapter.channel = None
+        await super().start_domain(self.refresh_billing, *background)
 
     async def refresh_billing(self):
         # Reuse the common supply reconciliation; only the export receipt is polled.
@@ -134,20 +115,16 @@ class CircleCiComputeProvider(ProviderDomain):
         )
 
     async def admit(self, config, spec_id):
-        if (not config.get("enabled") or spec_id != "macos-arm64"
-                or not config.get("host_revision")
-                or not (config.get("native_context") or (
-                    config.get("host_callback_url") and self.managed.adapter.channel is not None))
-                or config.get("free_plan_confirmed") is not True):
+        if (not config.get("enabled") or spec_id not in SHAPES
+                or not config.get("host_revision") or config.get("free_plan_confirmed") is not True):
             raise IdentityConflict("circleci_free_admission_unverified")
         try:
-            if not config.get("native_context"):
-                validate_callback_url(config['host_callback_url'])
             client = self._client(config)
             binding = await self.bound_pipeline(config, client)
             project = await client.get_project(binding.project_slug)
             catalog = await client.get_resource_classes()
-            rate = catalog.get("macos", {}).get("m4pro.medium", {}).get("credits_per_min")
+            executor, _, resource_class = SHAPES[spec_id]
+            rate = catalog.get(executor, {}).get(resource_class, {}).get("credits_per_min")
             record = await self.store.read_one("circleci-billing") or {}
             rows = await self.store.load_resources()
             budget = projection(record.get("snapshot"), rows, datetime.now(timezone.utc),
@@ -183,7 +160,7 @@ class CircleCiComputeProvider(ProviderDomain):
                     if not ended or not exact or len(workflows) != 1 or workflows[0].get("name") != WORKFLOW:
                         continue
                     jobs = await resource.get(resource.client.list_workflow_jobs, workflows[0]["id"], receipt["slug"])
-                    hosts = [j for j in jobs if j.get("name") == JOB and j.get("type") == "build"]
+                    hosts = [j for j in jobs if j.get("name") == job_name(row["spec_id"]) and j.get("type") == "build"]
                     if len(hosts) != 1:
                         continue
                     host = hosts[0]
@@ -227,9 +204,7 @@ class CircleCiComputeProvider(ProviderDomain):
                         snapshot = await self.billing.update(client, org_id)
                         if snapshot:
                             await self.verify_unstarted_releases(config)
-            if (snapshot and config.get("free_plan_confirmed") and config.get("host_revision")
-                    and (config.get("native_context") or (
-                        config.get("host_callback_url") and self.managed.adapter.channel is not None))):
+            if snapshot and config.get("free_plan_confirmed") and config.get("host_revision"):
                 await self.bound_pipeline(config, client)
                 host_ready = True
         except (CircleCiApiError, StorageReadError):

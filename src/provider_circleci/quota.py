@@ -13,6 +13,7 @@ from urllib.request import Request, build_opener
 from runnermeld_provider_base.runner import NoRedirect
 from runnermeld_provider_base.store import StorageReadError
 
+from .shapes import SHAPES
 from .client import CircleCiApiError, _uuid
 
 FREE_CREDITS = 30_000  # CircleCI Free, ordinary monthly pool, not OSS add-ons.
@@ -106,7 +107,7 @@ def projection(snapshot, resources, now, org_id, rate, *, free_plan):
             continue
         maximum = receipt.get("credits_reserved")
         if type(maximum) is not int or maximum <= 0:
-            maximum = rate * FREE_JOB_MINUTES
+            maximum = FREE_CREDITS  # No trustworthy reserve on this receipt.
         if ended:
             measured = receipt.get("estimated_credits")
             pending += measured if type(measured) is int and measured >= 0 else maximum
@@ -117,7 +118,7 @@ def projection(snapshot, resources, now, org_id, rate, *, free_plan):
     return {"status": "estimated", "free_only": True, "observed_at": snapshot["through"],
             "can_start": remaining >= rate * FREE_JOB_MINUTES and now + timedelta(hours=1) < reset,
             "dimensions": [{"name": "circleci_credits", "label": "CircleCI 免费额度",
-                            "scope": "provider", "spec_ids": ["macos-arm64"], "unit": "credit",
+                            "scope": "provider", "spec_ids": list(SHAPES), "unit": "credit",
                             "limit": FREE_CREDITS, "used": charge + pending, "remaining": remaining,
                             "reset_at": reset.isoformat(),
                             "billed_credits": charge, "pending_credits": pending, "reserved_credits": reserved,

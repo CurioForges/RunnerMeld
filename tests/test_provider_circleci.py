@@ -1,15 +1,12 @@
 """CircleCI's shared-domain publication and asynchronous acceptance boundary."""
-import asyncio
 from unittest import IsolatedAsyncioTestCase
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 from atelier_sdk import DomainExecutionFailed
 from provider_circleci.client import CircleCiApiError
 from provider_circleci.domain import CircleCiComputeProvider
-from provider_circleci.host_job import serve
-from provider_circleci.session import derive_key, open_bootstrap
-from provider_circleci.managed import CircleCiAdapter, WORKFLOW, JOB
+from provider_circleci.managed import CircleCiAdapter, WORKFLOW
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict
 
 
@@ -20,7 +17,7 @@ CONFIG = {
     "host_repository": "example/runner", "host_branch": "circleci/managed",
     "definition_id": "6a190aa9-d42b-47b6-bdb4-672e9364d064",
     "host_revision": "c" * 40, "enabled": True,
-    "host_callback_url": "https://host.example.test/runnermeld/circleci/host",
+    "free_plan_confirmed": True,
 }
 PROJECT = "a7d0bd7c-810e-48a2-96a0-b065c351e5e8"
 PIPELINE = "dc357641-c2da-4ffa-82d4-7ac2eaa70098"
@@ -52,6 +49,9 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertFalse(specs["macos-arm64"]["allocatable"])
         self.assertIn("linux-arm64", specs)
         self.assertEqual(provider.format_config(CONFIG, specs)["values"]["api_token"], "")
+        client.get_project.return_value = {"organization_id": PROJECT}
+        provider.store.read_one = AsyncMock(return_value=None)
+        provider.store.load_resources = AsyncMock(return_value={})
         with self.assertRaises(IdentityConflict):
             await provider.admit(CONFIG, "macos-arm64")
         client.trigger_bound_pipeline.assert_not_awaited()
@@ -69,16 +69,17 @@ class ProviderTests(IsolatedAsyncioTestCase):
             "pipeline.project.slug": CONFIG["project_slug"], "pipeline.git.branch": CONFIG["host_branch"],
             "pipeline.git.revision": CONFIG["host_revision"], "pipeline.config.sha": CONFIG["host_revision"],
             "pipeline.config.file_path": ".circleci/config.yml"}
-        client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running"}]
-        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=(binding, 200, PROJECT)),
-                                  channel=lambda *_: None)
+        client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running", "name": WORKFLOW}]
+        client.list_workflow_jobs.return_value = []
+        client.find_host_context.return_value = None
+        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=(binding, 200, PROJECT)))
         return adapter.open_resource(CONFIG, record()), client
 
     async def test_no_secret_in_submission_and_cancel_is_not_terminal(self):
         resource, client = self.set_up_resource()
         await resource.register(TARGET, "native-registration-secret", "start-test")
         params = client.trigger_bound_pipeline.await_args.kwargs["parameters"]
-        self.assertEqual(set(params), {"rm_operation_id", "rm_source_revision", "rm_resource_id", "rm_control_url"})
+        self.assertEqual(set(params), {"rm_operation_id", "rm_source_revision", "rm_resource_id", "rm_host_context", "rm_spec"})
         self.assertNotIn("native-registration-secret", repr(resource.row))
         self.assertFalse(await resource.release())
         client.cancel_workflow.assert_awaited_once_with(WF)
@@ -99,89 +100,6 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertFalse(await resource.release())
         client.trigger_bound_pipeline.assert_awaited_once()
         client.cancel_workflow.assert_awaited_once_with(WF)
-
-
-    async def test_vendor_adapter_drives_the_shared_host_and_clears_host_frames(self):
-        resource, client = self.set_up_resource()
-        client.list_pipeline_workflows.return_value[0]["name"] = WORKFLOW
-        client.list_workflow_jobs.return_value = [{"name": JOB, "type": "build", "status": "running", "job_number": 84, "id": PROJECT}]
-        lanes = {}
-
-        class TestMailbox:
-            def __init__(self, *args):
-                self.identity = args[-1]
-
-            async def preflight(self):
-                return None
-
-            async def read(self, lane):
-                return lanes.get(lane)
-
-            async def load(self, lane):
-                return lanes.get(lane), "sha" if lane in lanes else None
-
-            async def write(self, lane, wire, previous):
-                assert (lane in lanes) == (previous == "sha")
-                lanes[lane] = wire
-
-            async def bootstrap(self):
-                secret = CONFIG["api_token"]
-                target, token = open_bootstrap(secret, self.identity, lanes["bootstrap"])
-                return target, token, derive_key(secret, self.identity, b"control")
-
-            async def read_command(self):
-                return lanes.get("command")
-
-            async def write_fact(self, wire):
-                lanes["fact"] = wire
-
-            async def delete(self, lane):
-                lanes.pop(lane, None)
-
-        resource.adapter.channel = TestMailbox
-        host = Mock()
-        host.identity.return_value = 91
-        native = "never_started"
-
-        def control(action):
-            nonlocal native
-            if action == "graceful":
-                native = "exited"
-            return native
-
-        def spawn(*_):
-            nonlocal native
-            native = "running"
-
-        host.control.side_effect = control
-        host.spawn.side_effect = spawn
-        await resource.register(TARGET, "native-registration-secret", "start-test")
-        self.assertTrue((await resource.observe_registration(TARGET, "start-test")).accepted)
-        receipt = resource.receipt()
-        channel = await resource.channel_for(receipt, client.list_pipeline_workflows.return_value)
-        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-            tasks.create_task(serve(channel, host, interval=.001))
-            while (await resource.observe_registration(TARGET, "start-test")).runner_id is None:
-                await asyncio.sleep(.002)
-            resource.runtime["verified_registration_id"] = 91
-            while True:
-                try:
-                    await resource.prepare_launch()
-                    break
-                except AdapterUnavailable:
-                    await asyncio.sleep(.002)
-            await resource.launch({}, "start-test")
-            while (await resource.inspect()).phase != "running":
-                await asyncio.sleep(.002)
-            await resource.request_stop("graceful", "stop-test")
-        self.assertEqual((await resource.inspect()).phase, "exited")
-        host.register.assert_called_once()
-        host.spawn.assert_called_once()
-        client.get_run.return_value["attributes"]["phase"] = "ended"
-        client.list_pipeline_workflows.return_value[0]["status"] = "success"
-        self.assertTrue(await resource.release())
-        self.assertEqual(await resource.identity(TARGET), 91)
-        self.assertEqual(lanes, {})
 
 
     async def test_newly_accepted_pipeline_not_yet_visible_is_not_released_or_resubmitted(self):
@@ -205,3 +123,40 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertTrue(await resource.release())
         self.assertEqual(resource.receipt()["estimated_credits"], 0)
         client.cancel_workflow.assert_not_awaited()
+
+    async def test_each_shape_uses_its_own_rate_and_one_shared_pool(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from provider_circleci.domain import CircleCiSupply
+        from provider_circleci.quota import calendar_month
+        from provider_circleci.shapes import SHAPES
+        now = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        cycle, _ = calendar_month(now)
+        snapshot = {"org_id": PROJECT, "cycle": cycle.isoformat(), "through": now.isoformat(),
+                    "used": 27000, "billed_jobs": []}
+        rates = {"macos-arm64": 200, "linux-x64": 10, "linux-arm64": 10, "windows-x64": 40}
+        supply = CircleCiSupply({}, baseline=snapshot, org_id=PROJECT, host_ready=True,
+                                catalog={sid: {"credits_per_min": rate} for sid, rate in rates.items()})
+        specs = {}
+        with patch("provider_circleci.domain.datetime") as clock:
+            clock.now.return_value = now
+            meta, _ = supply.project(CONFIG, specs, {}, "provider_circleci")
+        self.assertFalse(specs["macos-arm64"]["allocatable"])
+        self.assertEqual({sid for sid, spec in specs.items() if spec["allocatable"]}, set(SHAPES) - {"macos-arm64"})
+        self.assertEqual(meta["shared_pools"][0]["limit"], 1)
+        self.assertEqual(set(meta["shared_pools"][0]["spec_ids"]), set(SHAPES))
+
+    async def test_each_resource_submits_only_its_requested_shape(self):
+        from provider_circleci.shapes import SHAPES, job_name
+        for sid in SHAPES:
+            resource, client = self.set_up_resource()
+            resource.row["spec_id"] = sid
+            await resource.register(TARGET, "native-registration-secret", "start-test")
+            self.assertEqual(client.trigger_bound_pipeline.await_args.kwargs["parameters"]["rm_spec"], sid)
+            client.list_workflow_jobs.return_value = [
+                {"name": job_name(sid), "type": "build", "id": PROJECT, "status": "running"}]
+            _, _, host, _ = await resource.held_or_host(resource.receipt())
+            self.assertEqual(host["id"], PROJECT)
+            client.list_workflow_jobs.return_value[0]["name"] += "-wrong-spec"
+            with self.assertRaises(IdentityConflict):
+                await resource.held_or_host(resource.receipt())

@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock
 
 from provider_circleci.native_host import FACT_PREFIX, encode_grant, run_one_shot
-from provider_circleci.native_managed import GATE, STEP, NativeCircleCiResource
+from provider_circleci.managed import GATE, STEP, CircleCiResource
 from provider_circleci.session import HostIdentity, derive_key
 from runnermeld_provider_base.host_control import read
 from runnermeld_provider_base.lifecycle import ManagedRunner
@@ -19,7 +19,7 @@ class NativeGateTests(unittest.IsolatedAsyncioTestCase):
         self.r.update(client_ref="owner", runner_contract=1, state="creating")
         self.r["runner_runtime"]["operations"].clear()
         self.r["runner_runtime"]["phase"] = "reserved"
-        self.config = {**CONFIG, "native_context": True, "host_callback_url": ""}
+        self.config = CONFIG
         self.adapter = old.adapter
         self.client.get_pipeline_values.return_value["pipeline.git.branch"] = self.config["host_branch"]
         self.client.list_pipeline_workflows.return_value = [{"name": "runnermeld-hosted", "id": WF, "status": "on_hold"}]
@@ -44,13 +44,13 @@ class NativeGateTests(unittest.IsolatedAsyncioTestCase):
         self.client.approve_host_job.assert_awaited_once_with(WF, PROJECT)
         self.assertNotIn("temporary-test-token", repr(self.r))
         p = self.client.trigger_bound_pipeline.await_args.kwargs["parameters"]
-        self.assertEqual(set(p), {"rm_resource_id", "rm_operation_id", "rm_source_revision", "rm_host_context"})
+        self.assertEqual(set(p), {"rm_resource_id", "rm_operation_id", "rm_source_revision", "rm_host_context", "rm_spec"})
 
     async def test_graceful_does_not_cancel_after_secret_may_have_been_delivered(self):
         runtime = self.r["runner_runtime"]
         runtime["operations"]["start"] = {"id":"start-test"}
         resource = self.adapter.open_resource(self.config, self.r)
-        self.assertIsInstance(resource, NativeCircleCiResource)
+        self.assertIsInstance(resource, CircleCiResource)
         await resource.register(TARGET, "temporary-test-token", "start-test")
         resource.receipt()["registration_sent"] = True
         await resource.request_stop("graceful", "stop")

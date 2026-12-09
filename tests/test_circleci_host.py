@@ -1,13 +1,9 @@
-import asyncio
-from collections import Counter
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import Mock, patch
 
-from provider_circleci.host_job import host_identity, serve
-from provider_circleci.session import (HostIdentity, HostChannelUnavailable, derive_key,
+from provider_circleci.native_host import host_identity
+from provider_circleci.session import (HostIdentity,
                                        open_bootstrap, seal_bootstrap)
-from runnermeld_provider_base.host_control import read, sign
 
 SECRET = "a" * 40
 TARGET = {"url": "https://example.test/gitea", "name": "ci", "mode": "ephemeral", "labels": ["macos-arm64"]}
@@ -15,27 +11,6 @@ IDENTITY = HostIdentity("a7d0bd7c-810e-48a2-96a0-b065c351e5e8",
                         "6a190aa9-d42b-47b6-bdb4-672e9364d064",
                         123, "b" * 40, "cci-" + "c" * 32, "start-id")
 NATIVE_TOKEN = "test-native-token"
-
-
-class MemoryMailbox:
-    identity = IDENTITY
-
-    def __init__(self):
-        self.wire = None
-        self.fact = None
-        self.fail_fact = True
-
-    async def bootstrap(self):
-        return dict(TARGET), NATIVE_TOKEN, derive_key(SECRET, IDENTITY, b"control")
-
-    async def read_command(self):
-        return self.wire
-
-    async def write_fact(self, wire):
-        if self.fail_fact:
-            self.fail_fact = False
-            raise HostChannelUnavailable()
-        self.fact = wire
 
 
 class HostTests(IsolatedAsyncioTestCase):
@@ -55,54 +30,11 @@ class HostTests(IsolatedAsyncioTestCase):
 
     def test_circleci_job_checks_real_checkout_revision(self):
         env = {"RM_PIPELINE_ID": IDENTITY.pipeline, "CIRCLE_WORKFLOW_ID": IDENTITY.workflow,
-               "CIRCLE_BUILD_NUM": str(IDENTITY.job), "CIRCLE_SHA1": IDENTITY.revision,
+               "CIRCLE_JOB": "runnermeld-macos-arm64", "CIRCLE_SHA1": IDENTITY.revision,
                "RM_SOURCE_REVISION": IDENTITY.revision, "RM_RESOURCE_ID": IDENTITY.resource,
                "RM_OPERATION_ID": IDENTITY.operation}
-        self.assertEqual(host_identity(env), IDENTITY)
+        self.assertEqual(host_identity(env, "macos-arm64"), replace(IDENTITY, job=1))
         with self.assertRaises(ValueError):
-            host_identity({**env, "CIRCLE_SHA1": "d" * 40})
-
-    async def test_shared_runner_registers_launches_and_stops_exactly_once(self):
-        mailbox = MemoryMailbox()
-        host = Mock()
-        calls = Counter()
-        state = "never_started"
-
-        def control(action):
-            nonlocal state
-            calls[action] += 1
-            if action == "graceful":
-                state = "exited"
-            return state
-
-        def spawn(*_):
-            nonlocal state
-            calls["spawn"] += 1
-            state = "running"
-
-        host.control.side_effect = control
-        host.spawn.side_effect = spawn
-        host.identity.return_value = 91
-        key = derive_key(SECRET, IDENTITY, b"control")
-
-        async def command(seq, verb, expected, runner=None):
-            mailbox.wire = sign(key, **IDENTITY.scope(), lane="command", sequence=seq, action=verb)
-            while True:
-                fact = mailbox.fact
-                if fact and read(fact, key, **IDENTITY.scope(), lane="fact") == (seq, expected, runner):
-                    return
-                await asyncio.sleep(0.001)
-
-        with patch("provider_circleci.host_job.serve_hosted_runner",
-                   wraps=__import__("provider_circleci.host_job", fromlist=["serve_hosted_runner"]).serve_hosted_runner) as shared:
-            async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-                tasks.create_task(serve(mailbox, host, interval=0.001))
-                await command(1, "register", "registered", 91)
-                await command(2, "prepare", "prepared")
-                await command(3, "launch", "running")
-                await command(4, "graceful", "exited")
-            shared.assert_awaited_once()
-        host.register.assert_called_once()
-        self.assertEqual(host.register.call_args.args[1], NATIVE_TOKEN)
-        self.assertEqual(host.register.call_args.args[0]["labels"][-1], "runnermeld-" + IDENTITY.resource)
-        self.assertEqual((calls["prepare"], calls["spawn"], calls["graceful"]), (1, 1, 1))
+            host_identity(env, "linux-arm64")
+        with self.assertRaises(ValueError):
+            host_identity({**env, "CIRCLE_SHA1": "d" * 40}, "macos-arm64")

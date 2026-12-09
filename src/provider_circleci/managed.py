@@ -1,40 +1,36 @@
-"""CircleCI's run receipts and host channel adapter for the common lifecycle."""
+"""CircleCI native Context transport for the shared ephemeral Runner lifecycle."""
 from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-from math import ceil
 from http.client import HTTPException
+from math import ceil
 import re
 
-from runnermeld_provider_base.host_control import read, sign
+from runnermeld_provider_base.host_control import read
 from runnermeld_provider_base.lifecycle import (
     IDENTITY_ABSENT, AdapterUnavailable, IdentityConflict, RegistrationFact, RunnerFact,
 )
 from runnermeld_provider_base.runner import gitea_owned_runner, gitea_runner
 
 from .client import CircleCiApiError, _uuid
-from .host_job import ownership_label
+from .native_host import FACT_PREFIX, encode_grant, ownership_label
 from .quota import FREE_JOB_MINUTES, iso_time
-from .session import HostIdentity, HostChannelUnavailable, derive_key, open_bootstrap, seal_bootstrap
+from .session import HostIdentity, derive_key, open_bootstrap, seal_bootstrap
+from .shapes import job_name
 
 BOOTSTRAP_STAGING = "00000000-0000-0000-0000-000000000000"
 WORKFLOW = "runnermeld-hosted"
-JOB = "runnermeld-macos-arm64"
-ACTIVE_JOB = {"running"}
+GATE = "allow-runner"
+STEP = "Run native ephemeral Runner"
 TERMINAL_WORKFLOW = {"success", "failed", "error", "canceled", "unauthorized", "not_run"}
 
 
 class CircleCiAdapter:
-    def __init__(self, domain, client, admit, channel=None):
-        self.domain, self.client, self.admit, self.channel = domain, client, admit, channel
+    def __init__(self, domain, client, admit):
+        self.domain, self.client, self.admit = domain, client, admit
 
     def open_resource(self, config, row):
-        receipt = row.get("circleci_run")
-        if ((receipt and receipt.get("transport") == "native_context")
-                or (not receipt and config.get("native_context"))):
-            from .native_managed import NativeCircleCiResource
-            return NativeCircleCiResource(self, self.client(config), config, row)
         return CircleCiResource(self, self.client(config), config, row)
 
     async def release_compute(self, config, row, _operation):
@@ -83,49 +79,8 @@ class CircleCiResource:
     async def get(self, method, *args, **kwargs):
         try:
             return await method(*args, **kwargs)
-        except (CircleCiApiError, HostChannelUnavailable):
+        except CircleCiApiError:
             raise AdapterUnavailable() from None
-
-    async def register(self, target, token, operation_id):
-        if operation_id != self.operation or self.receipt() is not None:
-            raise IdentityConflict()
-        # Chart/Insights totals are not permission to submit. Recheck immediately
-        # before the side effect; the experimental catalog alone never admits.
-        binding, rate, org = await self.adapter.admit(self.config, self.row["spec_id"])
-        revision = self.config.get("host_revision", "")
-        if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
-                or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", operation_id)):
-            raise IdentityConflict("circleci_host_revision_unpinned")
-        params = {"rm_resource_id": self.resource, "rm_operation_id": operation_id,
-                  "rm_source_revision": revision}
-        staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, revision, self.resource, self.operation)
-        try:
-            encrypted = seal_bootstrap(self.config.get("api_token"), staging, target, token)
-            if self.adapter.channel is None:
-                raise IdentityConflict("circleci_host_channel_unavailable")
-        except ValueError:
-            raise IdentityConflict("invalid_circleci_bootstrap") from None
-        receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,
-                   "branch": binding.branch, "revision": revision, "parameters": params,
-                   "org": org, "repository": binding.repository,
-                   "submission": "pending", "bootstrap_staging": encrypted,
-                   "credits_rate": rate, "credits_reserved": rate * FREE_JOB_MINUTES}
-        self.row["circleci_run"] = receipt
-        await self.store.save_resource(self.row)
-        try:
-            response = await self.client.trigger_bound_pipeline(binding, parameters={
-                **params, "rm_control_url": self.config["host_callback_url"],
-            })
-            run_id = _uuid(response.get("id"))
-        except CircleCiApiError as error:
-            if not error.outcome_unknown and error.status_code in {400, 401, 403, 404, 422, 429}:
-                receipt.update(submission="rejected")
-                receipt.pop("bootstrap_staging", None)
-                await self.store.save_resource(self.row)
-                raise IdentityConflict("circleci_submission_rejected") from None
-            raise AdapterUnavailable() from None
-        receipt.update(submission="accepted", pipeline=run_id)
-        await self.store.save_resource(self.row)
 
     async def inventory(self, receipt):
         run_id = receipt["pipeline"]
@@ -146,249 +101,245 @@ class CircleCiResource:
                  and all(w.get("status") in TERMINAL_WORKFLOW for w in workflows))
         return workflows, ended, exact
 
-    async def channel_for(self, receipt, workflows, *, discover=False):
-        if "job" not in receipt:
-            if not discover or not workflows:
-                return None
-            if len(workflows) != 1 or workflows[0].get("name") != WORKFLOW:
-                raise IdentityConflict()
-            workflow = workflows[0]["id"]
-            jobs = await self.get(self.client.list_workflow_jobs, workflow, receipt["slug"])
-            if not jobs:
-                return None
-            job = jobs[0]
-            if len(jobs) != 1 or job.get("name") != JOB or job.get("type") != "build":
-                raise IdentityConflict()
-            if job.get("status") not in ACTIVE_JOB:
-                return None
-            if type(job.get("job_number")) is not int or job["job_number"] < 1 or not job.get("id"):
-                return None
-            receipt.update(workflow=workflow, job=job["job_number"], job_uuid=job.get("id"))
-            await self.store.save_resource(self.row)
-        identity = HostIdentity(receipt["pipeline"], receipt["workflow"], receipt["job"], receipt["revision"],
-                                self.resource, self.operation)
-        if self.adapter.channel is None:
-            raise AdapterUnavailable()
-        return self.adapter.channel(identity)
-
-    async def snapshot(self, channel):
-        key = derive_key(self.config["api_token"], channel.identity, b"control")
-        (command, sha), fact = await asyncio.gather(self.get(channel.load, "command"),
-                                                   self.get(channel.read, "fact"))
-        try:
-            frames = [read(wire, key, **channel.identity.scope(), lane=lane) if wire else None
-                      for wire, lane in ((command, "command"), (fact, "fact"))]
-        except (ValueError, TypeError, RecursionError):
-            raise IdentityConflict() from None
-        if frames[1] and (not frames[0] or frames[1][0] > frames[0][0]):
+    async def register(self, target, token, operation_id):
+        if operation_id != self.operation or self.receipt() is not None:
             raise IdentityConflict()
-        return (*frames, sha, key)
-
-    async def send(self, channel, action, snapshot):
-        command, fact, sha, key = snapshot
-        if command:
-            if command[1] == action:
-                return
-            if not fact or fact[0] != command[0]:
-                raise AdapterUnavailable()
-        wire = sign(key, **channel.identity.scope(), lane="command",
-                    sequence=command[0] + 1 if command else 1, action=action)
-        await self.get(channel.write, "command", wire, sha)
-
-    async def observe_registration(self, target, operation_id):
-        if operation_id != self.operation or target != self.runtime["target"]:
+        binding, rate, org = await self.adapter.admit(self.config, self.row["spec_id"])
+        spec_id = self.row["spec_id"]
+        revision = self.config["host_revision"]
+        if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", operation_id):
             raise IdentityConflict()
-        receipt = self.receipt()
-        if not receipt or receipt["submission"] != "accepted":
-            return RegistrationFact(False)
+        name = "runnermeld-ci-" + self.resource.removeprefix("cci-")
+        params = {"rm_resource_id": self.resource, "rm_operation_id": operation_id, "rm_source_revision": revision, "rm_spec": spec_id}
+        staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, revision, self.resource, operation_id)
         try:
-            workflows, ended, exact = await self.inventory(receipt)
-            if ended or not exact:
-                return RegistrationFact(False)
-            channel = await self.channel_for(receipt, workflows, discover=True)
-            if channel is None:
-                return RegistrationFact(True)
-            staged = receipt.get("bootstrap_staging")
-            if staged is not None:
-                current, sha = await self.get(channel.load, "bootstrap")
-                if current is None:
-                    staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, receipt["revision"],
-                                           self.resource, self.operation)
-                    secret = self.config["api_token"]
-                    saved_target, token = open_bootstrap(secret, staging, staged)
-                    if saved_target != target:
-                        raise IdentityConflict()
-                    wire = seal_bootstrap(secret, channel.identity, target, token)
-                    await self.get(channel.write, "bootstrap", wire, sha)
-                else:
-                    saved_target, _ = open_bootstrap(self.config["api_token"], channel.identity, current)
-                    if saved_target != target:
-                        raise IdentityConflict()
+            encrypted = seal_bootstrap(self.config["api_token"], staging, target, token)
+        except ValueError:
+            raise IdentityConflict("invalid_circleci_bootstrap") from None
+        receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,
+                   "branch": binding.branch, "revision": revision, "parameters": params, "org": org,
+                   "context_name": name, "transport": "native_context", "submission": "pending",
+                   "bootstrap_staging": encrypted, "credits_rate": rate, "credits_reserved": rate * FREE_JOB_MINUTES}
+        self.row["circleci_run"] = receipt
+        await self.store.save_resource(self.row)
+        try:
+            response = await self.client.trigger_bound_pipeline(binding, parameters={**params, "rm_host_context": name})
+            pid = _uuid(response.get("id"))
+        except CircleCiApiError as e:
+            if not e.outcome_unknown and e.status_code in {400, 401, 403, 404, 422, 429}:
+                receipt.update(submission="rejected")
                 receipt.pop("bootstrap_staging", None)
                 await self.store.save_resource(self.row)
-            snap = await self.snapshot(channel)
-            command, fact = snap[:2]
-            if command is None:
-                receipt["registration_sent"] = True
-                await self.store.save_resource(self.row)
-                await self.send(channel, "register", snap)
-            elif command[1] not in {"register", "prepare"}:
-                raise IdentityConflict()
-        except AdapterUnavailable:
-            return RegistrationFact(True)
-        except (TypeError, ValueError, KeyError):
-            raise IdentityConflict() from None
-        return RegistrationFact(True, fact[2] if fact and fact[1] == "registered"
-                                else self.runtime.get("verified_registration_id"))
+                raise IdentityConflict("circleci_submission_rejected") from None
+            raise AdapterUnavailable() from None
+        receipt.update(submission="accepted", pipeline=pid)
+        await self.store.save_resource(self.row)
 
-    async def current(self):
-        receipt = self.receipt()
-        if not receipt or receipt["submission"] != "accepted":
-            raise AdapterUnavailable()
+    async def held_or_host(self, receipt):
         workflows, ended, exact = await self.inventory(receipt)
-        if not exact:
+        if not exact or len(workflows) > 1:
             raise IdentityConflict()
-        channel = await self.channel_for(receipt, workflows)
-        if not channel:
-            raise AdapterUnavailable()
-        return channel, ended, await self.snapshot(channel)
+        if not workflows:
+            return None, None, None, ended
+        row = workflows[0]
+        if row.get("name") != WORKFLOW or receipt.get("workflow", row["id"]) != row["id"]:
+            raise IdentityConflict()
+        jobs = await self.get(self.client.list_workflow_jobs, row["id"], receipt["slug"])
+        gates = [x for x in jobs if x.get("name") == GATE and x.get("type") == "approval"]
+        hosts = [x for x in jobs if x.get("name") == job_name(self.row["spec_id"]) and x.get("type") == "build"]
+        if len(gates) > 1 or len(hosts) > 1 or len(gates) + len(hosts) != len(jobs):
+            raise IdentityConflict()
+        return row, (gates or [None])[0], (hosts or [None])[0], ended
 
-    async def prepare_launch(self):
-        channel, ended, snap = await self.current()
-        command, fact = snap[:2]
-        if not ended and command and fact == (command[0], "prepared", None):
+    def binding(self, receipt, workflow):
+        return HostIdentity(receipt["pipeline"], workflow, 1, receipt["revision"], self.resource, self.operation)
+
+    async def recover_submission(self, receipt):
+        if receipt["submission"] == "pending":
+            found = await self.get(self.client.search_submitted_pipeline, receipt["project"], receipt["parameters"])
+            if found:
+                receipt.update(submission="accepted", pipeline=found)
+                await self.store.save_resource(self.row)
+        return receipt["submission"] == "accepted"
+
+    async def prepare_gated_launch(self, target, operation):
+        if target != self.runtime["target"] or operation != self.operation:
+            raise IdentityConflict()
+        receipt = self.receipt()
+        if not receipt or receipt["submission"] == "rejected":
+            raise IdentityConflict()
+        if not await self.recover_submission(receipt):
+            return False
+        try:
+            workflow, gate, _, ended = await self.held_or_host(receipt)
+        except AdapterUnavailable:
+            return False
+        if ended or (gate and gate.get("status") not in ("queued", "on_hold", "blocked")):
+            raise IdentityConflict("circleci_host_gate_not_waiting")
+        if not gate or gate["status"] != "on_hold":
+            return False
+        receipt.update(workflow=workflow["id"], approval=_uuid(gate.get("approval_request_id") or gate["id"]))
+        await self.store.save_resource(self.row)
+        return True
+
+    async def observe_registration(self, target, operation):
+        receipt = self.receipt()
+        return RegistrationFact(bool(receipt and receipt.get("submission") == "accepted"))
+
+    async def approve(self, receipt, workflow, gate):
+        if (self.runtime["phase"] != "start_authorized"
+                or {"stop", "release"} & self.runtime["operations"].keys()
+                or not workflow or not gate or gate.get("status") != "on_hold"
+                or receipt.get("workflow") != workflow["id"]
+                or receipt.get("approval") != (gate.get("approval_request_id") or gate.get("id"))):
             return
-        if not ended and command and fact == (command[0], "registered", self.runtime.get("verified_registration_id")):
-            await self.send(channel, "prepare", snap)
-        raise AdapterUnavailable()
+        org, name = receipt["org"], receipt["context_name"]
+        ctx = await self.get(self.client.find_host_context, org, name)
+        if ctx is None:
+            # Once approval may have been accepted, do not recreate a consumed secret.
+            if receipt.get("registration_sent"):
+                raise AdapterUnavailable()
+            ctx = await self.get(self.client.create_host_context, org, name)
+        if receipt.get("context_id", ctx) != ctx:
+            raise IdentityConflict()
+        receipt["context_id"] = ctx
+        await self.store.save_resource(self.row)
+        await self.get(self.client.bind_host_context, ctx, receipt["project"], receipt["pipeline"], receipt["branch"], org_id=org)
+        if not receipt.get("registration_sent"):
+            staging = self.binding({**receipt, "pipeline": BOOTSTRAP_STAGING}, BOOTSTRAP_STAGING)
+            target, token = open_bootstrap(self.config["api_token"], staging, receipt["bootstrap_staging"])
+            if target != self.runtime["target"]:
+                raise IdentityConflict()
+            identity = self.binding(receipt, workflow["id"])
+            key = derive_key(self.config["api_token"], identity, b"control")
+            grant = encode_grant(identity, key, target, token)
+            await self.get(self.client.set_host_context_secret, ctx, grant)
+            receipt["registration_sent"] = True
+            receipt.pop("bootstrap_staging", None)
+            await self.store.save_resource(self.row)
+        await self.get(self.client.approve_host_job, workflow["id"], receipt["approval"])
 
     async def launch(self, _spec, operation_id):
         if operation_id != self.operation:
             raise IdentityConflict()
         try:
-            channel, ended, snap = await self.current()
-            command, fact = snap[:2]
-            if ended or not command or command[1] != "prepare" or fact != (command[0], "prepared", None):
-                raise AdapterUnavailable()
-            await self.send(channel, "launch", snap)
-        except IdentityConflict:
+            receipt = self.receipt()
+            workflow, gate, _, ended = await self.held_or_host(receipt)
+            if not ended:
+                await self.approve(receipt, workflow, gate)
+        except (IdentityConflict, ValueError, KeyError, TypeError):
             raise AdapterUnavailable() from None
+
+    async def observe_facts(self, receipt, workflow, host):
+        identity = self.binding(receipt, workflow["id"])
+        key = derive_key(self.config["api_token"], identity, b"control")
+        body = await self.get(self.client.get_host_log, host["id"], STEP)
+        facts = {}
+        for line in body.splitlines():
+            if not line.startswith(FACT_PREFIX):
+                continue
+            try:
+                seq, phase, rid = read(line.removeprefix(FACT_PREFIX), key, **identity.scope(), lane="fact")
+            except ValueError:
+                continue
+            if (seq, phase) not in {(1, "registered"), (2, "running"), (3, "exited")}:
+                raise IdentityConflict()
+            if seq in facts and facts[seq] != rid:
+                raise IdentityConflict()
+            facts[seq] = rid
+        if 1 not in facts:
+            return RunnerFact("unknown")
+        rid = facts[1]
+        if self.runtime.get("gitea_runner_id", rid) != rid:
+            raise IdentityConflict()
+        self.runtime["gitea_runner_id"] = rid
+        if receipt.get("context_id") and not receipt.get("context_removed"):
+            try:
+                await self.remove_context(receipt)
+            except AdapterUnavailable:
+                pass  # Release retries cleanup; preserve the observed Runner identity.
+        return RunnerFact("exited" if 3 in facts else "running" if 2 in facts else "unknown")
 
     async def inspect(self):
         try:
             receipt = self.receipt()
-            if receipt and receipt["submission"] == "accepted":
-                _, ended, exact = await self.inventory(receipt)
-                if exact and ended:
-                    return RunnerFact("exited")
-            _, ended, snap = await self.current()
-            command, fact = snap[:2]
-            if command and fact and command[0] == fact[0] and fact[1] in {"exited", "never_started"}:
-                return RunnerFact(fact[1])
+            if not receipt or not await self.recover_submission(receipt):
+                return RunnerFact("unknown")
+            workflow, gate, host, ended = await self.held_or_host(receipt)
             if ended:
-                return RunnerFact("exited")  # Ended hosted compute cannot retain a local child.
-            if command and fact and command[0] == fact[0] and fact[1] in {"running", "stopping"}:
-                return RunnerFact(fact[1])
-        except (AdapterUnavailable, IdentityConflict):
+                return RunnerFact("exited" if receipt.get("registration_sent") else "never_started")
+            if gate and gate.get("status") == "on_hold":
+                await self.approve(receipt, workflow, gate)
+            if host and workflow and receipt.get("registration_sent"):
+                return await self.observe_facts(receipt, workflow, host)
+        except (AdapterUnavailable, IdentityConflict, ValueError, KeyError, TypeError):
             pass
         return RunnerFact("unknown")
 
     async def fence_launch(self):
-        try:
-            channel, ended, snap = await self.current()
-            command, fact = snap[:2]
-            if ended or (command and fact == (command[0], "never_started", None)):
-                return True
-            if command and command[1] != "launch" and fact == (command[0], "prepared", None):
-                await self.send(channel, "fence", snap)
-        except (AdapterUnavailable, IdentityConflict):
-            pass
-        return False
+        return False  # A cloud cancellation acknowledgement is not a native stop witness.
 
     async def request_stop(self, mode, _operation_id):
-        try:
-            channel, ended, snap = await self.current()
-            if not ended:
-                await self.send(channel, "force" if mode == "hard_limit" else "graceful", snap)
-        except IdentityConflict:
-            raise AdapterUnavailable() from None
+        receipt = self.receipt()
+        if not receipt or not await self.recover_submission(receipt):
+            return
+        workflow, gate, _, ended = await self.held_or_host(receipt)
+        # There is no graceful in-band stop API after approval. The ephemeral Runner
+        # finishes the job it already owns and exits. Never use cancel as graceful stop.
+        if not ended and workflow and (mode == "hard_limit" or (
+                not receipt.get("registration_sent") and gate and gate.get("status") == "on_hold")):
+            await self.get(self.client.cancel_workflow, workflow["id"])
 
     async def identity(self, target):
         if target != self.runtime.get("target"):
             raise IdentityConflict()
-        exact = self.runtime.get("gitea_runner_id") or self.runtime.get("verified_registration_id")
-        if exact is not None:
-            return exact
-        receipt = self.receipt()
-        if not receipt or not receipt.get("registration_sent"):
-            return None
-        _, _, snap = await self.current()
-        return snap[1][2] if snap[1] and snap[1][1] == "registered" else None
+        return self.runtime.get("gitea_runner_id")
 
-    async def finish_identity_cleanup(self):
-        # Transport cleanup is fenced by terminal cloud state in release().
-        return None
+    async def remove_context(self, receipt):
+        if receipt.get("context_id") and not receipt.get("context_removed"):
+            await self.get(self.client.remove_host_context, receipt["org"], receipt["context_name"], receipt["context_id"])
+            receipt["context_removed"] = True
+            await self.store.save_resource(self.row)
 
     async def release(self):
         receipt = self.receipt()
-        if not receipt or receipt["submission"] == "rejected":
+        if not receipt or receipt.get("submission") == "rejected":
             self.runtime["cleanup"] = "none"
             return True
-        if receipt["submission"] == "pending":
-            found = await self.get(self.client.search_submitted_pipeline, receipt["project"], receipt["parameters"])
-            if not found:
-                return False
-            receipt.update(submission="accepted", pipeline=found)
-            await self.store.save_resource(self.row)
-        workflows, ended, _ = await self.inventory(receipt)
+        if not await self.recover_submission(receipt):
+            return False
+        workflow, gate, host, ended = await self.held_or_host(receipt)
         if not ended:
-            for row in workflows:
-                if row.get("status") not in TERMINAL_WORKFLOW:
-                    await self.get(self.client.cancel_workflow, row["id"])
-            return False  # A cancellation acknowledgment is not release evidence.
-        if "billing_ended_at" not in receipt:
-            receipt["billing_ended_at"] = datetime.now(timezone.utc).isoformat()
-            # Measure only the vendor VM job, not native Runner execution time.
-            jobs = None
-            if not workflows:
-                receipt["estimated_credits"] = 0  # The completed run never produced a workflow.
-            elif len(workflows) == 1:
-                try:
-                    jobs = await self.get(self.client.list_workflow_jobs, workflows[0]["id"], receipt["slug"])
-                except AdapterUnavailable:
-                    pass  # Accounting uncertainty must not block confirmed compute release.
-            if jobs is not None:
-                if len(jobs) == 1 and jobs[0].get("name") == JOB:
-                    job = jobs[0]
-                    if (job.get("status") in {"canceled", "unauthorized", "not_run"}
-                            and job.get("started_at") is None and job.get("stopped_at")
-                            and (not receipt.get("job_uuid") or receipt["job_uuid"] == job["id"])):
-                        receipt.update(job_uuid=job["id"], estimated_credits=0)
-                    try:
-                        started, stopped = iso_time(job["started_at"]), iso_time(job["stopped_at"])
-                        seconds = ceil((stopped - started).total_seconds())
-                        if seconds >= 0 and (not receipt.get("job_uuid") or receipt["job_uuid"] == job["id"]):
-                            receipt.update(job_uuid=job["id"], billing_ended_at=stopped.isoformat(),
-                                           estimated_credits=ceil(seconds * receipt["credits_rate"] / 60))
-                    except (KeyError, TypeError, ValueError):
-                        pass  # Keep the original full reservation when duration is missing.
-            await self.store.save_resource(self.row)
-        if not receipt.get("host_session_cleared"):
-            channel = await self.channel_for(receipt, workflows)
-            if channel is not None:
-                if receipt.get("registration_sent") and not self.runtime.get("gitea_runner_id"):
-                    try:
-                        snap = await self.snapshot(channel)
-                        if snap[1] and snap[1][1] == "registered":
-                            self.runtime["verified_registration_id"] = snap[1][2]
-                            await self.store.save_resource(self.row)
-                    except (AdapterUnavailable, IdentityConflict):
-                        pass  # Exact ownership can still be recovered from the Gitea Runner inventory.
-                for lane in ("bootstrap", "command", "fact"):
-                    await self.get(channel.delete, lane)
-            receipt["host_session_cleared"] = True
-            receipt.pop("bootstrap_staging", None)
-            await self.store.save_resource(self.row)
+            if workflow and not receipt.get("registration_sent"):
+                await self.get(self.client.cancel_workflow, workflow["id"])
+            return False
+        if host and receipt.get("registration_sent"):
+            try:
+                await self.observe_facts(receipt, workflow, host)
+            except AdapterUnavailable:
+                pass
+        receipt.setdefault("billing_ended_at", datetime.now(timezone.utc).isoformat())
+        if host:
+            receipt["job_uuid"] = host["id"]
+            if (host.get("status") in ("canceled", "unauthorized", "not_run")
+                    and host.get("started_at") is None and host.get("stopped_at")):
+                receipt["estimated_credits"] = 0
+            elif host.get("started_at") and host.get("stopped_at"):
+                started, stopped = iso_time(host["started_at"]), iso_time(host["stopped_at"])
+                if started <= stopped:
+                    receipt.update(billing_ended_at=stopped.isoformat(),
+                                   estimated_credits=ceil((stopped - started).total_seconds() * receipt["credits_rate"] / 60))
+                    self.row["compute_usage"] = {"source": "circleci_job_execution_timestamps",
+                                                 "duration_ms": round((stopped - started).total_seconds() * 1000)}
+        elif not workflow:
+            receipt["estimated_credits"] = 0
         if not receipt.get("registration_sent"):
             self.runtime["cleanup"] = "none"
+        if not receipt.get("context_id") and receipt.get("context_name"):
+            ctx = await self.get(self.client.find_host_context, receipt["org"], receipt["context_name"])
+            if ctx:
+                receipt["context_id"] = ctx
+        await self.remove_context(receipt)
+        receipt.pop("bootstrap_staging", None)
+        await self.store.save_resource(self.row)
         return True

@@ -14,10 +14,6 @@ from runnermeld_provider_base.runner import parameters
 WIRE_LIMIT = 4096
 
 
-class HostChannelUnavailable(Exception):
-    """The host session is unavailable."""
-
-
 @dataclass(frozen=True)
 class HostIdentity:
     pipeline: str
