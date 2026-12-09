@@ -23,8 +23,6 @@ classifiers = [
 ]
 dependencies = ["atelier-provider-http==0.1.0", "python-cnb==1.29.15", "cryptography>=44,<50"]
 
-[project.optional-dependencies]
-
 [project.urls]
 Homepage = "https://github.com/CurioForges/RunnerMeld"
 Repository = "https://github.com/CurioForges/RunnerMeld"

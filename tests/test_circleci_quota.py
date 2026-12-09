@@ -52,15 +52,36 @@ class QuotaTests(TestCase):
                 self.assertIn("Linux", d["display"]["note"])
         row = {"circleci_run": {"submission": "accepted", "credits_reserved": 12000}}
         out = projection(data, {"one": row}, NOW, ORG, 200, free_plan=True)
-        self.assertFalse(out["can_start"])
+        self.assertTrue(out["can_start"])
         self.assertEqual(out["dimensions"][0]["display"]["remaining"], 1040)
 
     def test_no_admission_on_unverified_tier_old_snapshot_or_low_balance(self):
-        data = {"org_id": ORG, "cycle": CYCLE, "through": NOW.isoformat(), "used": 18500, "billed_jobs": []}
+        data = {"org_id": ORG, "cycle": CYCLE, "through": NOW.isoformat(), "used": 29999, "billed_jobs": []}
         self.assertIsNone(projection(data, {}, NOW, ORG, 200, free_plan=False))
         self.assertIsNone(projection(data, {}, NOW + timedelta(days=2), ORG, 200, free_plan=True))
         self.assertIsNone(projection(data, {}, NOW, "other-org", 200, free_plan=True))
         self.assertFalse(projection(data, {}, NOW, ORG, 200, free_plan=True)["can_start"])
+
+
+    def test_short_tasks_can_use_low_credit_balance_and_last_minute_of_month(self):
+        now = calendar_month(NOW)[1] - timedelta(seconds=20)
+        data = {"org_id": ORG, "cycle": CYCLE, "through": now.isoformat(), "used": 29800}
+        self.assertTrue(projection(data, {}, now, ORG, 200, free_plan=True)["can_start"])
+        self.assertFalse(projection({**data,"used":29801}, {}, now, ORG, 200, free_plan=True)["can_start"])
+        self.assertIsNone(projection(data, {}, now + timedelta(seconds=21), ORG, 200, free_plan=True))
+
+    def test_pending_reserve_grows_after_approval_and_reconciles_to_exact_usage(self):
+        data = {"org_id": ORG, "cycle": CYCLE, "through": NOW.isoformat(), "used": 29960}
+        receipt = {"submission": "accepted", "credits_reserved":10, "credits_rate":10,
+                   "approval_requested_at": (NOW - timedelta(seconds=128)).isoformat()}
+        rows = {"active":{"circleci_run": receipt}}
+        q = projection(data, rows, NOW, ORG, 10, free_plan=True)
+        self.assertEqual(q["dimensions"][0]["reserved_credits"], 22)
+        self.assertTrue(q["can_start"])
+        receipt.update(billing_ended_at=NOW.isoformat(), estimated_credits=7)
+        q = projection(data, rows, NOW, ORG, 10, free_plan=True)
+        self.assertEqual(q["dimensions"][0]["pending_credits"], 7)
+        self.assertEqual(q["dimensions"][0]["reserved_credits"], 0)
 
 
 class ExportTests(IsolatedAsyncioTestCase):

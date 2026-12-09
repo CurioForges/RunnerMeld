@@ -15,9 +15,9 @@ from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyF
 from runnermeld_provider_base.reservation import ReservationIdentity
 
 from .client import CircleCiApiError, CircleCiClient
-from .managed import CircleCiAdapter, WORKFLOW
+from .managed import CircleCiAdapter
 from .quota import BillingBaseline, projection
-from .shapes import SHAPES, job_name
+from .shapes import SHAPES
 from .state import (
     API_BASE, FREE_MACOS_JOB_LIMIT, PROVIDER_ID, build_settings_schema, default_config,
     default_quota, default_specs, format_config, free_job_limit, validate_config_update,
@@ -137,8 +137,8 @@ class CircleCiComputeProvider(ProviderDomain):
         except (CircleCiApiError, StorageReadError, ValueError, KeyError):
             raise IdentityConflict("circleci_host_binding_unverified") from None
 
-    async def verify_unstarted_releases(self, config):
-        """Repair unsettled reservations only from exact terminal native evidence."""
+    async def settle_late_usage(self, config):
+        """Retry late native timestamps without holding an already released VM slot."""
         if not hasattr(self.store.sdk, "storage_query"):
             return
         rows = await self.store.load_resources()
@@ -148,7 +148,14 @@ class CircleCiComputeProvider(ProviderDomain):
             and r.get("circleci_run", {}).get("pipeline")
             and r["circleci_run"].get("estimated_credits") is None
             and r["circleci_run"].get("billing_ended_at", "").startswith(now.strftime("%Y-%m")))]
-        for rid in candidates[:3]:
+        # Native workflow may be terminal before billing timestamps are
+        # published. Retry the oldest unresolved receipts in bounded batches.
+        if not candidates:
+            return
+        candidates.sort()
+        offset = getattr(self, "_usage_retry_offset", 0) % len(candidates)
+        self._usage_retry_offset = offset + 3
+        for rid in (candidates[offset:] + candidates[:offset])[:3]:
             async with self._runtime_lock(rid):
                 row = await self.store.load_resource(rid)
                 if not row or row.get("state") != "released":
@@ -158,20 +165,11 @@ class CircleCiComputeProvider(ProviderDomain):
                     continue
                 resource = self.managed.adapter.open_resource(config, row)
                 try:
-                    workflows, ended, exact = await resource.inventory(receipt)
-                    if not ended or not exact or len(workflows) != 1 or workflows[0].get("name") != WORKFLOW:
-                        continue
-                    jobs = await resource.get(resource.client.list_workflow_jobs, workflows[0]["id"], receipt["slug"])
-                    hosts = [j for j in jobs if j.get("name") == job_name(row["spec_id"]) and j.get("type") == "build"]
-                    if len(hosts) != 1:
-                        continue
-                    host = hosts[0]
-                    if (host.get("status") not in {"canceled", "unauthorized", "not_run"}
-                            or host.get("started_at") is not None or not host.get("stopped_at")
-                            or receipt.get("job_uuid", host["id"]) != host["id"]):
-                        continue
-                    receipt.update(job_uuid=host["id"], estimated_credits=0)
-                    await self.store.save_resource(row)
+                    workflow, _, host, ended = await resource.held_or_host(receipt)
+                    if ended and host:
+                        resource.settle_terminal_usage(receipt, workflow, host)
+                        if receipt.get("estimated_credits") is not None:
+                            await self.store.save_resource(row)
                 except (AdapterUnavailable, IdentityConflict, KeyError, TypeError, ValueError):
                     continue
 
@@ -205,7 +203,7 @@ class CircleCiComputeProvider(ProviderDomain):
                     if isinstance(org_id, str) and org_id:
                         snapshot = await self.billing.update(client, org_id)
                         if snapshot:
-                            await self.verify_unstarted_releases(config)
+                            await self.settle_late_usage(config)
             if snapshot and config.get("free_plan_confirmed") and config.get("host_revision"):
                 await self.bound_pipeline(config, client)
                 host_ready = True

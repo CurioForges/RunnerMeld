@@ -13,9 +13,9 @@ from runnermeld_provider_base.lifecycle import (
 )
 from runnermeld_provider_base.runner import gitea_owned_runner, gitea_runner
 
-from .client import CircleCiApiError, _uuid
+from .client import CircleCiApiError, _uuid, submission_fingerprint
 from .native_host import FACT_PREFIX, encode_grant, ownership_label
-from .quota import FREE_JOB_MINUTES, iso_time
+from .quota import iso_time
 from .session import HostIdentity, derive_key, open_bootstrap, seal_bootstrap
 from .shapes import job_name
 
@@ -111,7 +111,7 @@ class CircleCiResource:
         if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", operation_id):
             raise IdentityConflict()
         name = "runnermeld-ci-" + self.resource.removeprefix("cci-")
-        params = {"rm_resource_id": self.resource, "rm_operation_id": operation_id, "rm_source_revision": revision, "rm_spec": spec_id}
+        params = submission_fingerprint(self.resource, operation_id, revision, spec_id)
         staging = HostIdentity(BOOTSTRAP_STAGING, BOOTSTRAP_STAGING, 1, revision, self.resource, operation_id)
         try:
             encrypted = seal_bootstrap(self.config["api_token"], staging, target, token)
@@ -124,7 +124,7 @@ class CircleCiResource:
             receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,
                        "branch": binding.branch, "revision": revision, "parameters": params, "org": org,
                        "context_name": name, "transport": "native_context", "submission": "pending",
-                       "bootstrap_staging": encrypted, "credits_rate": rate, "credits_reserved": rate * FREE_JOB_MINUTES}
+                       "bootstrap_staging": encrypted, "credits_rate": rate, "credits_reserved": rate}
             self.row["circleci_run"] = receipt
             await self.store.save_resource(self.row)
         try:
@@ -173,15 +173,15 @@ class CircleCiResource:
         receipt = self.receipt()
         if not receipt or receipt["submission"] == "rejected":
             raise IdentityConflict()
-        if not await self.recover_submission(receipt):
-            return False
         try:
-            workflow, gate, _, ended = await self.held_or_host(receipt)
+            if not await self.recover_submission(receipt):
+                return False
+            workflow, gate, host, ended = await self.held_or_host(receipt)
         except AdapterUnavailable:
             return False
         if ended or (gate and gate.get("status") not in ("queued", "on_hold", "blocked")):
             raise IdentityConflict("circleci_host_gate_not_waiting")
-        if not gate or gate["status"] != "on_hold":
+        if not self.gate_unapproved(receipt, workflow, gate, host):
             return False
         receipt.update(workflow=workflow["id"], approval=_uuid(gate.get("approval_request_id") or gate["id"]))
         await self.store.save_resource(self.row)
@@ -191,9 +191,26 @@ class CircleCiResource:
         receipt = self.receipt()
         return RegistrationFact(bool(receipt and receipt.get("submission") == "accepted"))
 
+    @staticmethod
+    def gate_unapproved(receipt, workflow, gate, host):
+        # A stored Context secret does not authorize a VM. Require the bound
+        # native approval to remain held, with no indication of execution.
+        return (workflow and workflow.get("status") == "on_hold"
+                and gate and gate.get("status") == "on_hold" and not gate.get("approved_by")
+                and receipt.get("approval", gate.get("approval_request_id") or gate.get("id"))
+                    == (gate.get("approval_request_id") or gate.get("id"))
+                and not receipt.get("approval_acknowledged")
+                and (not host or (host.get("status") in {"blocked", "not_run", "on_hold"}
+                                  and host.get("started_at") is None)))
+
+    async def cancel_if_unstarted(self, receipt, workflow, gate, host):
+        if self.gate_unapproved(receipt, workflow, gate, host):
+            await self.get(self.client.cancel_workflow, workflow["id"])
+
     async def approve(self, receipt, workflow, gate):
         if (self.runtime["phase"] != "start_authorized"
                 or {"stop", "release"} & self.runtime["operations"].keys()
+                or receipt.get("approval_acknowledged")
                 or not workflow or not gate or gate.get("status") != "on_hold"
                 or receipt.get("workflow") != workflow["id"]
                 or receipt.get("approval") != (gate.get("approval_request_id") or gate.get("id"))):
@@ -222,15 +239,21 @@ class CircleCiResource:
             receipt["registration_sent"] = True
             receipt.pop("bootstrap_staging", None)
             await self.store.save_resource(self.row)
+        # Durable before the call: its response can be lost after vendor acceptance.
+        if not receipt.get("approval_requested_at"):
+            receipt["approval_requested_at"] = datetime.now(timezone.utc).isoformat()
+            await self.store.save_resource(self.row)
         await self.get(self.client.approve_host_job, workflow["id"], receipt["approval"])
+        receipt["approval_acknowledged"] = True
+        await self.store.save_resource(self.row)
 
     async def launch(self, _spec, operation_id):
         if operation_id != self.operation:
             raise IdentityConflict()
         try:
             receipt = self.receipt()
-            workflow, gate, _, ended = await self.held_or_host(receipt)
-            if not ended:
+            workflow, gate, host, ended = await self.held_or_host(receipt)
+            if not ended and self.gate_unapproved(receipt, workflow, gate, host):
                 await self.approve(receipt, workflow, gate)
         except (IdentityConflict, ValueError, KeyError, TypeError):
             raise AdapterUnavailable() from None
@@ -276,8 +299,16 @@ class CircleCiResource:
             workflow, gate, host, ended = await self.held_or_host(receipt)
             if ended:
                 return RunnerFact("exited" if receipt.get("registration_sent") else "never_started")
-            if gate and gate.get("status") == "on_hold":
-                await self.approve(receipt, workflow, gate)
+            if self.gate_unapproved(receipt, workflow, gate, host):
+                operations = self.runtime["operations"]
+                if "release" in operations and "stop" not in operations:
+                    # A release-only caller can arrive before the common
+                    # lifecycle has saved this operation.
+                    await self.store.save_resource(self.row)
+                    await self.cancel_if_unstarted(receipt, workflow, gate, host)
+                else:
+                    await self.approve(receipt, workflow, gate)
+                return RunnerFact("unknown")
             if host and workflow and receipt.get("registration_sent"):
                 return await self.observe_facts(receipt, workflow, host)
         except (AdapterUnavailable, IdentityConflict, ValueError, KeyError, TypeError):
@@ -291,12 +322,14 @@ class CircleCiResource:
         receipt = self.receipt()
         if not receipt or not await self.recover_submission(receipt):
             return
-        workflow, gate, _, ended = await self.held_or_host(receipt)
-        # There is no graceful in-band stop API after approval. The ephemeral Runner
-        # finishes the job it already owns and exits. Never use cancel as graceful stop.
-        if not ended and workflow and (mode == "hard_limit" or (
-                not receipt.get("registration_sent") and gate and gate.get("status") == "on_hold")):
-            await self.get(self.client.cancel_workflow, workflow["id"])
+        workflow, gate, host, ended = await self.held_or_host(receipt)
+        # After approval there is no graceful out-of-band stop. Let the native
+        # one-shot finish; only an explicit hard limit may force it.
+        if not ended and workflow:
+            if mode == "hard_limit":
+                await self.get(self.client.cancel_workflow, workflow["id"])
+            else:
+                await self.cancel_if_unstarted(receipt, workflow, gate, host)
 
     async def identity(self, target):
         if target != self.runtime.get("target"):
@@ -323,25 +356,12 @@ class CircleCiResource:
         # Context deletion is verified with the compute terminal receipt in release().
         return None
 
-    async def release(self):
-        receipt = self.receipt()
-        if not receipt or receipt.get("submission") == "rejected":
-            self.runtime["cleanup"] = "none"
-            return True
-        if not await self.recover_submission(receipt):
-            return False
-        workflow, gate, host, ended = await self.held_or_host(receipt)
-        if not ended:
-            if workflow and not receipt.get("registration_sent"):
-                await self.get(self.client.cancel_workflow, workflow["id"])
-            return False
-        if host and receipt.get("registration_sent"):
-            try:
-                await self.observe_facts(receipt, workflow, host)
-            except AdapterUnavailable:
-                pass
+    def settle_terminal_usage(self, receipt, workflow, host):
+        """Use native evidence for both initial release and a late billing fact."""
         receipt.setdefault("billing_ended_at", datetime.now(timezone.utc).isoformat())
         if host:
+            if receipt.get("job_uuid", host["id"]) != host["id"]:
+                raise IdentityConflict()
             receipt["job_uuid"] = host["id"]
             if (host.get("status") in ("canceled", "unauthorized", "not_run")
                     and host.get("started_at") is None and host.get("stopped_at")):
@@ -355,6 +375,24 @@ class CircleCiResource:
                                                  "duration_ms": round((stopped - started).total_seconds() * 1000)}
         elif not workflow:
             receipt["estimated_credits"] = 0
+
+    async def release(self):
+        receipt = self.receipt()
+        if not receipt or receipt.get("submission") == "rejected":
+            self.runtime["cleanup"] = "none"
+            return True
+        if not await self.recover_submission(receipt):
+            return False
+        workflow, gate, host, ended = await self.held_or_host(receipt)
+        if not ended:
+            await self.cancel_if_unstarted(receipt, workflow, gate, host)
+            return False
+        if host and receipt.get("registration_sent"):
+            try:
+                await self.observe_facts(receipt, workflow, host)
+            except AdapterUnavailable:
+                pass
+        self.settle_terminal_usage(receipt, workflow, host)
         if not receipt.get("registration_sent"):
             self.runtime["cleanup"] = "none"
         if not receipt.get("context_id") and receipt.get("context_name"):

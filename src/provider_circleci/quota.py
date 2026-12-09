@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import gzip
 import io
+from math import ceil
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
@@ -17,7 +18,7 @@ from .shapes import SHAPES
 from .client import CircleCiApiError, _uuid
 
 FREE_CREDITS = 30_000  # CircleCI Free, ordinary monthly pool, not OSS add-ons.
-FREE_JOB_MINUTES = 60
+FREE_JOB_MAX_MINUTES = 60  # Vendor job timeout, not a launch reservation.
 # Fixed display reference (Linux VM Medium); never used for admission.
 LINUX_EQUIVALENT_CREDITS_PER_MINUTE = 10
 MAX_REPORT = 100_000_000
@@ -99,7 +100,8 @@ def projection(snapshot, resources, now, org_id, rate, *, free_plan):
     pending = reserved = 0
     for row in resources.values():
         receipt = row.get("circleci_run")
-        if not receipt or receipt.get("submission") == "rejected":
+        if (not receipt or receipt.get("submission") == "rejected"
+                or receipt.get("org", org_id) != org_id):
             continue
         ended = receipt.get("billing_ended_at")
         if ended and iso_time(ended) < start:
@@ -110,18 +112,27 @@ def projection(snapshot, resources, now, org_id, rate, *, free_plan):
         maximum = receipt.get("credits_reserved")
         if type(maximum) is not int or maximum <= 0:
             maximum = FREE_CREDITS  # No trustworthy reserve on this receipt.
+        # One actual-rate minute initially; add conservative accrued usage
+        # from the approval attempt until exact native timestamps arrive.
+        requested = receipt.get("approval_requested_at")
+        resource_rate = receipt.get("credits_rate")
+        if requested and type(resource_rate) is int and resource_rate > 0:
+            metered_from = max(start, iso_time(requested))
+            metered_to = iso_time(ended) if ended else now
+            minutes = min(FREE_JOB_MAX_MINUTES, max(0, (metered_to - metered_from).total_seconds() / 60))
+            maximum = max(maximum, ceil(resource_rate * minutes))
         if ended:
             measured = receipt.get("estimated_credits")
             pending += measured if type(measured) is int and measured >= 0 else maximum
         else:
-            # Active or ambiguous submissions keep a full host-hour reserve.
+            # Active or ambiguous submissions retain their local reserve.
             reserved += maximum
     remaining = max(0, FREE_CREDITS - charge - pending - reserved)
     display = {"limit": FREE_CREDITS // LINUX_EQUIVALENT_CREDITS_PER_MINUTE,
                "remaining": remaining // LINUX_EQUIVALENT_CREDITS_PER_MINUTE,
                "unit": "minute", "note": "Linux 等效 · 10 点/分钟 · 已扣除预留"}
     return {"status": "estimated", "free_only": True, "observed_at": snapshot["through"],
-            "can_start": remaining >= rate * FREE_JOB_MINUTES and now + timedelta(hours=1) < reset,
+            "can_start": remaining >= rate,
             "dimensions": [{"name": "circleci_credits", "label": "CircleCI 免费额度",
                             "scope": "provider", "spec_ids": list(SHAPES), "unit": "credit",
                             "limit": FREE_CREDITS, "used": charge + pending, "remaining": remaining,

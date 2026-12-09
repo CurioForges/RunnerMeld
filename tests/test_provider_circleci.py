@@ -81,6 +81,9 @@ class ProviderTests(IsolatedAsyncioTestCase):
         params = client.trigger_bound_pipeline.await_args.kwargs["parameters"]
         self.assertEqual(set(params), {"rm_operation_id", "rm_source_revision", "rm_resource_id", "rm_host_context", "rm_spec"})
         self.assertNotIn("native-registration-secret", repr(resource.row))
+        from provider_circleci.managed import GATE
+        client.list_pipeline_workflows.return_value[0]["status"] = "on_hold"
+        client.list_workflow_jobs.return_value = [{"name": GATE, "type": "approval", "id": PROJECT, "status": "on_hold"}]
         self.assertFalse(await resource.release())
         client.cancel_workflow.assert_awaited_once_with(WF)
         client.get_run.return_value["attributes"]["phase"] = "ended"
@@ -88,19 +91,36 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertTrue(await resource.release())
         self.assertEqual(resource.runtime["cleanup"], "none")
 
-    async def test_lost_submit_uses_exact_search_not_second_submission(self):
-        resource, client = self.set_up_resource()
-        client.trigger_bound_pipeline.side_effect = CircleCiApiError("timeout", outcome_unknown=True)
+    async def test_lost_submit_recovers_through_actual_client_validation(self):
+        from provider_circleci.client import CircleCiClient, SUBMISSION_FIELDS
+        resource, _ = self.set_up_resource()
+        client = CircleCiClient("https://circleci.com/api/v2", "dummy")
+        resource.client = client
+        posts, searches = [], []
+        async def request(method, path, **kwargs):
+            self.assertEqual(method, "POST")
+            if path.endswith("/pipeline/run"):
+                posts.append(kwargs["body"]["parameters"])
+                raise CircleCiApiError("timeout", outcome_unknown=True)
+            self.assertEqual(path, "/runs/search")
+            queries = kwargs["body"]
+            searches.append(queries)
+            self.assertEqual(queries["scope"], {"project_ids": [PROJECT]})
+            self.assertEqual(queries["filter"], " and ".join(
+                f'pipeline.parameters.{key} == "{posts[0][key]}"' for key in SUBMISSION_FIELDS))
+            if len(searches) == 1:
+                return {"data": [{"id": PIPELINE}, {"id": WF}]}
+            return {"data": [{"id": PIPELINE}]}
+        client._request = AsyncMock(side_effect=request)
         with self.assertRaises(AdapterUnavailable):
             await resource.register(TARGET, "native-registration-secret", "start-test")
-        client.search_submitted_pipeline.return_value = None
-        self.assertFalse(await resource.release())
-        client.cancel_workflow.assert_not_awaited()
-        client.search_submitted_pipeline.return_value = PIPELINE
-        self.assertFalse(await resource.release())
-        client.trigger_bound_pipeline.assert_awaited_once()
-        client.cancel_workflow.assert_awaited_once_with(WF)
-
+        receipt = resource.receipt()
+        self.assertEqual(receipt["parameters"], {key: posts[0][key] for key in SUBMISSION_FIELDS})
+        self.assertFalse(await resource.recover_submission(receipt))
+        self.assertEqual(receipt["submission"], "pending")
+        self.assertTrue(await resource.recover_submission(receipt))
+        self.assertEqual(receipt["pipeline"], PIPELINE)
+        self.assertEqual(len(posts), 1)
 
     async def test_newly_accepted_pipeline_not_yet_visible_is_not_released_or_resubmitted(self):
         resource, client = self.set_up_resource()
@@ -133,7 +153,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
         now = datetime(2026, 12, 9, tzinfo=timezone.utc)
         cycle, _ = calendar_month(now)
         snapshot = {"org_id": PROJECT, "cycle": cycle.isoformat(), "through": now.isoformat(),
-                    "used": 27000, "billed_jobs": []}
+                    "used": 29950, "billed_jobs": []}
         rates = {"macos-arm64": 200, "linux-x64": 10, "linux-arm64": 10, "windows-x64": 40}
         supply = CircleCiSupply({}, baseline=snapshot, org_id=PROJECT, host_ready=True,
                                 catalog={sid: {"credits_per_min": rate} for sid, rate in rates.items()})
@@ -184,6 +204,30 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertTrue(await resource.release())
         self.assertEqual(resource.row["compute_usage"], {"source": "circleci_job_execution_timestamps", "duration_ms": 42123})
 
+    async def test_released_row_gets_late_native_usage_from_the_same_settlement(self):
+        from datetime import datetime, timedelta, timezone
+        from provider_circleci.shapes import job_name
+        resource, client = self.set_up_resource()
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        client.get_run.return_value["attributes"]["phase"] = "ended"
+        client.list_pipeline_workflows.return_value[0]["status"] = "success"
+        host = {"name": job_name("macos-arm64"), "type": "build", "id": PROJECT, "status": "success"}
+        client.list_workflow_jobs.return_value = [host]
+        self.assertTrue(await resource.release())
+        self.assertNotIn("estimated_credits", resource.receipt())
+        resource.row["state"] = "released"
+        now = datetime.now(timezone.utc)
+        host.update(started_at=(now - timedelta(seconds=12)).isoformat(), stopped_at=now.isoformat())
+        provider = CircleCiComputeProvider(SimpleNamespace(storage_query=True), lambda *_: client)
+        provider.store.load_resources = AsyncMock(return_value={resource.resource: resource.row})
+        provider.store.load_resource = AsyncMock(return_value=resource.row)
+        provider.store.save_resource = AsyncMock()
+        await provider.settle_late_usage(CONFIG)
+        self.assertEqual(resource.receipt()["estimated_credits"], 40)
+        self.assertEqual(resource.row["compute_usage"]["duration_ms"], 12000)
+        provider.store.save_resource.assert_awaited_once()
+        client.cancel_workflow.assert_not_awaited()
+
     async def test_shared_release_finishes_native_identity_cleanup(self):
         from runnermeld_provider_base.lifecycle import ManagedRunner
         resource, client = self.set_up_resource()
@@ -212,20 +256,28 @@ class ProviderTests(IsolatedAsyncioTestCase):
 
     async def test_credit_approval_and_persistence_are_serialized_between_allocations(self):
         import asyncio
+        from copy import deepcopy
+        from datetime import datetime, timezone
+        from provider_circleci.quota import calendar_month, projection
+        now = datetime.now(timezone.utc)
+        baseline = {"org_id": PROJECT, "cycle": calendar_month(now)[0].isoformat(),
+                    "through": now.isoformat(), "used": 29990}
         resource, client = self.set_up_resource()
+        resource.row["spec_id"] = "linux-x64"
         second = record()
         second.update(resource_id="cci-" + "f"*32, spec_id="linux-x64")
         peer = resource.adapter.open_resource(CONFIG, second)
         saved = {}
         async def admit(_, sid):
             await asyncio.sleep(0)
-            if sid == "linux-x64" and saved:
+            self.assertEqual(sid, "linux-x64")
+            if not projection(baseline, saved, now, PROJECT, 10, free_plan=True)["can_start"]:
                 raise IdentityConflict("circleci_free_budget_insufficient")
             return SimpleNamespace(project_id=PROJECT, project_slug=CONFIG["project_slug"],
-                                   definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"]), 200, PROJECT
+                                   definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"]), 10, PROJECT
         async def save(row):
             await asyncio.sleep(0)
-            saved[row["resource_id"]] = row["circleci_run"]["submission"]
+            saved[row["resource_id"]] = deepcopy(row)
         resource.adapter.admit = admit
         resource.store.save_resource.side_effect = save
         operations = await asyncio.gather(resource.register(TARGET, "test-registration", "start-test"),

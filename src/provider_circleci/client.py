@@ -57,6 +57,14 @@ def _branch(value: str) -> str:
     return value
 
 
+SUBMISSION_FIELDS = ("rm_resource_id", "rm_operation_id", "rm_source_revision", "rm_spec")
+
+
+def submission_fingerprint(resource_id, operation_id, revision, spec):
+    """Non-secret parameters shared by trigger receipts and exact run recovery."""
+    return dict(zip(SUBMISSION_FIELDS, (resource_id, operation_id, revision, spec), strict=True))
+
+
 class CircleCiClient:
     """Thin async wrapper around CircleCI v2 Insights & Pipeline endpoints."""
 
@@ -191,7 +199,7 @@ class CircleCiClient:
         return row
 
     async def search_submitted_pipeline(self, project_id, parameters):
-        fields = ("rm_resource_id", "rm_operation_id", "rm_source_revision")
+        fields = SUBMISSION_FIELDS
         if (set(parameters) != set(fields) or any(
                 not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value)
                 for value in parameters.values())):
