@@ -1,0 +1,60 @@
+name: Build CNB host bundles
+on:
+  push:
+    paths:
+      - '.github/workflows/cnb-host.yml'
+      - 'packages/provider-base/**'
+      - 'src/provider_cnb/**'
+      - 'src/runnermeld_provider_base/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    timeout-minutes: 12
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+            runner: amd64
+            sha: 3acac8b506ac8cadc88a55155b5d6378f0fab0b8f62d1e0c0450f4ccd69733e2
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            runner: arm64
+            sha: 0b79090cd6e06adbe4f10dac500b16abae9504b70948ea94b7f888e84fae12f9
+    runs-on: ${{ matrix.os }}
+    env:
+      CNB_ARCH: ${{ matrix.arch }}
+      RUNNER_ARCH: ${{ matrix.runner }}
+      RUNNER_SHA256: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Assemble native bundle
+        shell: bash
+        run: |
+          set -eu
+          work="$(mktemp -d)"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 \
+            "https://gitea.com/gitea/act_runner/releases/download/v0.2.13/act_runner-0.2.13-linux-$RUNNER_ARCH" -o "$work/runner"
+          printf '%s  %s\n' "$RUNNER_SHA256" "$work/runner" | sha256sum --check
+          chmod 755 "$work/runner"
+          python -m pip install --only-binary=:all: --target "$work/deps" -r packages/provider-base/cnb-host-requirements.txt
+          python packages/provider-base/build_host.py "$work/native"
+          mkdir -p dist
+          archive="$work/native/runnermeld-host-0.1.0-linux-$CNB_ARCH.zip"
+          bundle="cnb-host-$CNB_ARCH.zip"
+          python packages/provider-base/build_cnb_host.py --host-archive "$archive" --runner "$work/runner" \
+            --runner-sha256 "$RUNNER_SHA256" --deps "$work/deps" --output "dist/$bundle"
+          (cd dist; sha256sum "$bundle" > "$bundle.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cnb-host-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 5
