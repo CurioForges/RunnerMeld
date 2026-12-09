@@ -29,3 +29,11 @@
 ## 当前状态
 
 仅建立迁移计划，未修改业务代码、未启动云资源、未验证 CircleCI 当前真实免费规格或账单接口。接口和计费语义以官方资料及实测为准，不把旧代码的常量当作已核实事实。
+
+## 只读实测与接入边界
+
+- 使用开发实例已有的 PAT 实测：身份、组织列表、项目、pipeline definitions、V3 资源目录均返回 200。项目属于配置的组织；现有 definition 的 config 与 checkout 都指向 `CurioForges/runner`。`circleci-project-setup` 只运行 `uname`，不是 Runner 宿主；默认分支也不能视为托管模板。托管提交应使用明确绑定的 definition 与分支，参数错误直接返回，不降级成不带参数的触发。
+- [V3 资源目录](https://circleci.com/docs/api/v3/catalog.md) 支持按执行器查询硬件、镜像和 credits/min。实测 macOS `m4pro.medium` 为 6 vCPU / 28 GiB / 200 credits/min；Linux machine `medium` 与 `arm.medium` 均为 2 vCPU / 8 GiB / 10 credits/min，不能混用同名 Docker 规格；Windows `windows.medium` 为 4 vCPU / 15 GiB / 40 credits/min。目录是产品目录，不代表组织内的套餐准入、实际剩余或并发权利。
+- [Free 计划与价格](https://circleci.com/pricing/) 及 [macOS 免费档默认规格公告](https://circleci.com/changelog/free-plan-default-macos-resource-class-changes-to-m4pro-medium-on-november/) 证明了产品支持，不证明目标组织的现行 plan 或余额。[官方 Insights API](https://circleci.com/docs/api/v2/) 明确说它不是账务报告。实测组织 Insights 能返回近 30 天消耗；V3 org / settings 不返回 plan、当前账期或剩余额度。[Usage API](https://circleci.com/docs/api/v3/usage.md) 提供指定日期范围的账务明细导出，不能在未验证账期和计划的情况下拿它反推余额。
+- [Pipeline / Workflow API](https://circleci.com/docs/api/v2/) 可提交、观察和取消 CircleCI workflow。取消请求成功不等于算力已释放；需读取完整分页并确认同一 pipeline 的终态。Workflow 取消也不是 Runner 的原生优雅退出。宿主控制仍须使用公共签名帧，单独确认主机能安全收发控制和事实，不向流水线参数下发明文凭证。
+- 此次只接入目录和显式流水线绑定客户端，未替换旧域生命周期或启动云资源。正式接入仍需证明目标组织只消费免费额度、实现复用公共宿主的 template 与事实通道，并完成真实端到端回收。

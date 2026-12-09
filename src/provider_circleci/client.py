@@ -6,7 +6,10 @@ header authentication.
 
 from __future__ import annotations
 
+import re
 import urllib.parse
+from dataclasses import dataclass
+from uuid import UUID
 from typing import Any
 
 from atelier_provider_http import HttpRequestError, request_json
@@ -14,6 +17,40 @@ from atelier_provider_http import HttpRequestError, request_json
 
 class CircleCiApiError(HttpRequestError):
     """Error raised when CircleCI API v2 returns a non-2xx status or network error."""
+
+
+@dataclass(frozen=True)
+class PipelineBinding:
+    """A verified GitHub App config and checkout source, not the project's first pipeline."""
+
+    project_slug: str
+    project_id: str
+    definition_id: str
+    repository: str
+    branch: str
+
+
+def _uuid(value: Any) -> str:
+    try:
+        return str(UUID(value))
+    except (TypeError, AttributeError, ValueError):
+        raise CircleCiApiError("CircleCI did not provide a valid resource UUID") from None
+
+
+def _slug(value: str, size: int) -> str:
+    if (not isinstance(value, str) or len(value.split("/")) != size
+            or any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", item)
+                   for item in value.split("/"))):
+        raise CircleCiApiError("Invalid CircleCI slug")
+    return value
+
+
+def _branch(value: str) -> str:
+    if (not isinstance(value, str) or len(value) > 255 or ".." in value
+            or any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", item)
+                   or item.endswith((".", ".lock")) for item in value.split("/"))):
+        raise CircleCiApiError("An explicit CircleCI host branch is required")
+    return value
 
 
 class CircleCiClient:
@@ -31,8 +68,9 @@ class CircleCiClient:
         *,
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
+        api_base: str | None = None,
     ) -> dict[str, Any]:
-        url = f"{self.api_base}{path}"
+        url = f"{api_base or self.api_base}{path}"
         if params:
             qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None and v != ""})
             if qs:
@@ -68,6 +106,63 @@ class CircleCiClient:
         items = resp.get("pipeline_definitions") or resp.get("items")
         return items if isinstance(items, list) else []
 
+    async def resolve_host_binding(
+        self, project_slug: str, *, org_slug: str, repository: str,
+        definition_id: str, branch: str,
+    ) -> PipelineBinding:
+        project_slug, org_slug = _slug(project_slug, 3), _slug(org_slug, 2)
+        repository, branch = _slug(repository, 2), _branch(branch)
+        definition_id = _uuid(definition_id)
+        if project_slug.rsplit("/", 1)[0] != org_slug:
+            raise CircleCiApiError("CircleCI project is not in the configured organization")
+        project = await self.get_project(project_slug)
+        if project.get("slug") != project_slug:
+            raise CircleCiApiError("CircleCI returned a different project")
+        project_id = _uuid(project.get("id"))
+        definitions = await self.list_pipeline_definitions(project_id)
+        selected = [row for row in definitions if isinstance(row, dict) and row.get("id") == definition_id]
+        if len(selected) != 1:
+            raise CircleCiApiError("Configured CircleCI pipeline definition was not found uniquely")
+        for key in ("config_source", "checkout_source"):
+            source = selected[0].get(key)
+            repo = source.get("repo") if isinstance(source, dict) else None
+            if (not isinstance(repo, dict) or source.get("provider") != "github_app"
+                    or repo.get("full_name") != repository):
+                raise CircleCiApiError("CircleCI pipeline definition points to a different repository")
+        if selected[0]["config_source"].get("file_path") != ".circleci/config.yml":
+            raise CircleCiApiError("CircleCI host config path does not match the managed template")
+        return PipelineBinding(project_slug, project_id, definition_id, repository, branch)
+
+    async def trigger_bound_pipeline(
+        self, binding: PipelineBinding, *, parameters: dict[str, Any],
+    ) -> dict[str, Any]:
+        """One POST: never discard managed parameters or retry an uncertain submission."""
+        slug, branch = _slug(binding.project_slug, 3), _branch(binding.branch)
+        return await self._request("POST", f"/project/{slug}/pipeline/run", body={
+            "definition_id": _uuid(binding.definition_id),
+            "config": {"branch": branch},
+            "checkout": {"branch": branch},
+            "parameters": parameters,
+        })
+
+    async def get_resource_classes(self) -> dict[str, dict[str, Any]]:
+        """Cloud catalog facts (hardware/images/rate), not organization entitlement."""
+        response = await self._request(
+            "GET", "/catalog/resource-classes", api_base="https://circleci.com/api/v3",
+        )
+        rows = response.get("data")
+        if not isinstance(rows, list) or not rows:
+            raise CircleCiApiError("Unavailable CircleCI resource catalog")
+        classes = {}
+        for row in rows:
+            attributes = row.get("attributes") if isinstance(row, dict) else None
+            executor = attributes.get("executor") if isinstance(attributes, dict) else None
+            items = attributes.get("resource_classes") if isinstance(attributes, dict) else None
+            if not isinstance(executor, str) or not executor or executor in classes or not isinstance(items, dict):
+                raise CircleCiApiError("Invalid CircleCI resource catalog")
+            classes[executor] = items
+        return classes
+
     async def trigger_pipeline(
         self,
         project_slug: str,
@@ -92,14 +187,7 @@ class CircleCiClient:
             }
             if parameters:
                 run_body["parameters"] = parameters
-            try:
-                return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
-            except CircleCiApiError as exc:
-                if (exc.status_code == 400 and parameters and "Unexpected argument" in str(exc)
-                        and "rm_bootstrap_00" not in parameters):
-                    run_body.pop("parameters", None)
-                    return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
-                raise
+            return await self._request("POST", f"/project/{slug}/pipeline/run", body=run_body)
 
         body: dict[str, Any] = {"branch": branch}
         if parameters:
@@ -108,9 +196,32 @@ class CircleCiClient:
 
     async def list_pipeline_workflows(self, pipeline_id: str) -> list[dict[str, Any]]:
         pid = urllib.parse.quote(pipeline_id.strip(), safe="")
-        resp = await self._request("GET", f"/pipeline/{pid}/workflow")
-        items = resp.get("items")
-        return items if isinstance(items, list) else []
+        rows: list[dict[str, Any]] = []
+        cursor = None
+        seen: set[str] = set()
+        identities: set[str] = set()
+        for _ in range(100):
+            response = await self._request(
+                "GET", f"/pipeline/{pid}/workflow", params={"page-token": cursor},
+            )
+            items = response.get("items")
+            if not isinstance(items, list):
+                raise CircleCiApiError("Incomplete CircleCI workflow inventory")
+            for row in items:
+                if not isinstance(row, dict) or row.get("pipeline_id") != pipeline_id:
+                    raise CircleCiApiError("CircleCI workflow belongs to a different pipeline")
+                identity = _uuid(row.get("id"))
+                if identity in identities:
+                    raise CircleCiApiError("Duplicate workflow in CircleCI inventory")
+                identities.add(identity)
+                rows.append(row)
+            cursor = response.get("next_page_token")  # Omitted on the live API's final page.
+            if cursor is None:
+                return rows
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise CircleCiApiError("Invalid CircleCI workflow page token")
+            seen.add(cursor)
+        raise CircleCiApiError("CircleCI workflow inventory exceeded the pagination bound")
 
     async def cancel_workflow(self, workflow_id: str) -> dict[str, Any]:
         wid = urllib.parse.quote(workflow_id.strip(), safe="")
