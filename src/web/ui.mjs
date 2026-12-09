@@ -630,11 +630,25 @@ function renderQuotaDimensions(provider, runners) {
         <div class="quota-foot"><span>\${note}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
       </div>\`;
     }
+    const azureHosted = provider.provider_id === "provider_azure_pipelines" && d.name === "azure_hosted_minutes";
+    const platformNames = {macos: "macOS", windows: "Windows", linux: "Linux"};
+    const platforms = azureHosted && boundSpecs.length > 1 && boundSpecs.every(s => poolSpecSet.has(s))
+      ? boundSpecs.map(id => {
+        const spec = (provider.specs || []).find(row => row.spec_id === id);
+        const label = platformNames[spec?.os];
+        return label && spec?.arch ? label + " " + (spec.arch === "arm64" ? "ARM64" : spec.arch) : id;
+      })
+      : [];
+    const usageNote = platforms.length ? platforms.join(" / ") + " 共享" : "已用 " + fmtNum(used);
+    const balance = azureHosted && !(Number.isFinite(d.remaining) && Number.isFinite(d.limit))
+      ? "尚未获取"
+      : (azureHosted ? "剩余 " : "") + fmtNum(d.remaining) + " / " + fmtNum(limit)
+        + " " + (QUOTA_UNITS[d.unit] || "");
     return \`<div class="quota-row">
-      <div class="quota-hdr"><span>\${esc(QUOTA_NAMES[d.name] || d.label || "使用额度")}</span><strong>\${fmtNum(d.remaining)} / \${fmtNum(limit)} \${esc(QUOTA_UNITS[d.unit] || "")}</strong></div>
+      <div class="quota-hdr"><span>\${esc(QUOTA_NAMES[d.name] || d.label || "使用额度")}</span><strong>\${esc(balance)}</strong></div>
       \${specsRow}
       <div class="bar"><div class="bar-fill \${low ? "low" : ""}" style="width:\${pct}%"></div></div>
-      <div class="quota-foot"><span>已用 \${fmtNum(used)}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
+      <div class="quota-foot"><span>\${esc(usageNote)}</span><span>重置 \${esc(d.reset_at ? d.reset_at.slice(0, 10) : "—")}</span></div>
     </div>\`;
   }).join("")}</div>\`;
 }

@@ -644,5 +644,25 @@ test("CNB shows only shared build minutes; other providers keep their quota unit
   const missing = vm.runInContext("renderQuotaDimensions(cn, [])", ctx);
   assert.match(missing,/普通构建免费额度.*暂未获取/);
   const azure = vm.runInContext('renderQuotaDimensions({provider_id:"provider_azure_pipelines",quota:{dimensions:[{name:"azure_hosted_minutes",unit:"minute",limit:1800,remaining:1750}]}}, [])', ctx);
-  assert.match(azure,/1,750 \/ 1,800 分钟/);
+  assert.match(azure,/剩余 1,750 \/ 1,800 分钟/);
+});
+
+test("Azure free minutes follow the CNB card layout without inventing a reset date", () => {
+  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+  const az = {
+    provider_id: "provider_azure_pipelines",
+    specs: [{spec_id:"macos-x64",os:"macos",arch:"x64"},{spec_id:"windows-x64",os:"windows",arch:"x64"}],
+    shared_pools: [{pool_id:"azure-hosted-free",limit:1,active:0,spec_ids:["macos-x64","windows-x64"]}],
+    quota: {dimensions:[{name:"azure_hosted_minutes",unit:"minute",limit:1800,used:353,remaining:1447,
+                         spec_ids:["macos-x64","windows-x64"],reset_at:null}]},
+  };
+  const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},az});
+  const html = vm.runInContext(script + "\n;renderQuotaDimensions(az, []);",ctx);
+  assert.match(html,/剩余 1,447 \/ 1,800 分钟/);
+  assert.match(html,/共享并发 0\/1/);
+  assert.match(html,/macOS x64 \/ Windows x64 共享/);
+  assert.match(html,/重置 —/);
+  assert.doesNotMatch(html,/已用 353|按 3 核/);
+  az.quota.dimensions[0].remaining=null;
+  assert.match(vm.runInContext("renderQuotaDimensions(az, [])",ctx),/尚未获取/);
 });
