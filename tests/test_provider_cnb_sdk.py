@@ -51,6 +51,21 @@ class CnbSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["config"], "test-yaml")
         self.assertEqual(body["sync"], "false")
 
+    async def test_ambiguous_submission_recovery_requires_unique_exact_metadata(self):
+        remote = dict(sn="run-1", slug="org/repo", sourceSlug="org/repo", sourceRef="main",
+                      targetRef="main", sha="a"*40, title="RunnerMeld unique", event="custom")
+        candidates = [
+            ({"data": [remote]}, "run-1"),
+            ({"data": [remote, dict(remote, sn="run-2")]}, None),
+            ({"data": [dict(remote, sourceSlug="other/repo")]}, None),
+            ({"data": [remote], "total": 2}, None),
+        ]
+        for payload, expected in candidates:
+            with patch.object(requests.adapters.HTTPAdapter, "send", return_value=response(payload)) as send:
+                self.assertEqual(await self.client.find_build_receipt(
+                    "org/repo", "main", "a"*40, "RunnerMeld unique", "custom"), expected)
+                self.assertEqual(send.call_args.args[0].method, "GET")
+
     async def test_build_status_retains_live_numeric_labels(self):
         body = {"status": "success", "pipelinesStatus": {"p": {
             "status": "success", "labels": [{"key": "cpus", "value": [2]}],

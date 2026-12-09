@@ -40,5 +40,22 @@
 ## 第四阶段：接入原生宿主控制
 
 - 云端只拿一次性公钥对应的加密注册信封。信封签名绑定仓库、提交、构建、流水线、资源、操作和目标，控制命令及事实复用公共签名与序号。真实 CNB Linux x64 任务已用合成值验证该信封和官方构建环境绑定。
-- 在可信 Linux x64/ARM64 原生环境分别构建宿主 ZIP，以锁定 wheel 将依赖安装到临时目录，再运行 \`packages/provider-base/build_cnb_host.py\` 打包原生宿主、Runner、当前 CNB 客户端和依赖。设置 \`RUNNERMELD_CNB_HOST_MANIFEST\` 为 JSON 文件路径，键为 x64/arm64，每项为 HTTPS 制品 URL 与 SHA-256。未配置制品的规格不开放调度。构建工作仓及其分支必须由用户控制。
-- 实际下单前重新核对免费额度，要求可证的 free-only 余额。宿主阶段最多 30 分钟，不访问开发或 GPU 池。提交结果未知只可凭精确的原构建回执完成回收，不重提。8796 未切换，真实 Gitea 接单链路仍需验收。
+- 在可信 Linux x64/ARM64 原生环境分别构建宿主 ZIP，以锁定 wheel 将依赖安装到临时目录，再运行 `packages/provider-base/build_cnb_host.py` 打包原生宿主、Runner、当前 CNB 客户端和依赖。设置 `RUNNERMELD_CNB_HOST_MANIFEST` 为 JSON 文件路径，键为 x64/arm64，每项为 HTTPS 制品 URL 与 SHA-256。未配置制品的规格不开放调度。构建工作仓及其分支必须由用户控制。
+- 实际下单前重新核对免费额度，要求可证的 free-only 余额。宿主阶段最多 30 分钟，不访问开发或 GPU 池。提交结果未知只可凭精确的原构建回执完成回收，不重提。8796 未切换。
+
+### 验收边界
+
+- 真实验收使用隔离 CNB fixture 与私有 Gitea 测试仓，宿主按架构在云内编译，公共 ProviderDomain/ManagedRunner 使用隔离存储。仅将测试仓级注册令牌加密发给该构建，不发送管理员凭证。
+- 这是公用处理器到真实厂商/Gitea 的验证，不代表 8796 的 Cluster 事件入口或远程制品发布流程已上线。部署用制品仍需分别生成、校验、发布，并设置制品清单。
+- Linux x64 和 Linux ARM64 各完成一次真实 CNB 普通构建 + Gitea 工作流。公共处理器收到原生 Runner 注册、启动证据；对应架构工作流成功后，公共释放确认 CNB 构建终态及 Runner 清理。临时注解与测试仓均已清除。
+
+- 另一次真实普通构建在原生 Runner 注册前取消。公共生命周期观察到 CNB 构建终止，返回已释放；未注册 Runner、没有待清理身份。
+
+制品清单示例（占位符须替换为实际 URL 和完整 SHA-256）：
+
+```json
+{
+  "x64": {"url": "https://artifacts.example.org/cnb-host-x64.zip", "sha256": "<64 hex>"},
+  "arm64": {"url": "https://artifacts.example.org/cnb-host-arm64.zip", "sha256": "<64 hex>"}
+}
+```
