@@ -17,7 +17,10 @@ def _validate(key, run_id, resource_id, operation_id, lane, sequence, action, re
              and isinstance(resource_id, str) and re.fullmatch(r"azp-[0-9a-f]{32}", resource_id))
     cnb = (type(run_id) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,200}", run_id)
            and isinstance(resource_id, str) and re.fullmatch(r"cnb-[0-9a-f]{32}", resource_id))
-    if (not (azure or cnb)
+    circleci = (type(run_id) is str and re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run_id)
+        and isinstance(resource_id, str) and re.fullmatch(r"cci-[0-9a-f]{32}", resource_id))
+    if (not (azure or cnb or circleci)
             or not isinstance(operation_id, str) or not 0 < len(operation_id) <= 160
             or type(sequence) is not int or not 0 < sequence < 2**31):
         raise ValueError("invalid hosted control identity")

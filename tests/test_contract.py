@@ -182,6 +182,16 @@ class ContractTests(unittest.TestCase):
                     )
                     text = text.replace("asyncio.to_thread(gitea_runner,", "asyncio.to_thread(shared_identity,")
                     text = text.replace('"gitea_runner_id"', '""')
+                if provider.name == "provider_circleci":
+                    # Trusted mailbox is not Runner administration; identity access still delegates
+                    # to the shared audited instance helpers, never an admin endpoint here.
+                    self.assertNotIn("/admin/actions/runners", text)
+                    text = text.replace("giteamailbox", "mailbox")
+                    text = text.replace("gitea_owned_runner", "shared_owned_identity")
+                    text = text.replace('"gitea_runner_id"', '""')
+                    text = text.replace("gitea_runner", "shared_identity")
+                    if src_file.name in {"host_job.py", "mailbox.py", "managed.py", "state.py"}:
+                        text = text.replace("gitea", "configured git server")
                 # The new contract puts Gitea Runner execution in the
                 # owning Provider. Unadapted cloud domains remain unchanged.
                 allowed = {"gitea", "act_runner", "runner_id", "runner_name"} if provider.name == "provider_local" else set()

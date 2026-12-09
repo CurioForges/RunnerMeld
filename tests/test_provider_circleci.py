@@ -1,171 +1,97 @@
-"""Unit tests for provider_circleci (Linux x64 / ARM64 / Windows x64) credits and pipeline lifecycle."""
+"""CircleCI's shared-domain publication and asynchronous acceptance boundary."""
+from unittest import IsolatedAsyncioTestCase
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from __future__ import annotations
-
-import sys
-import unittest
-from pathlib import Path
-from unittest.mock import patch
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
-from atelier_sdk import DomainExecutionFailed  # noqa: E402
-from provider_circleci.client import CircleCiApiError  # noqa: E402
-from provider_circleci.domain import CircleCiComputeProvider  # noqa: E402
+from atelier_sdk import DomainExecutionFailed
+from provider_circleci.client import CircleCiApiError
+from provider_circleci.domain import CircleCiComputeProvider
+from provider_circleci.managed import CircleCiAdapter
+from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict
 
 
-class FakeLogger:
-    def info(self, *args, **kwargs):
-        pass
 
-    def warn(self, *args, **kwargs):
-        pass
-
-    def error(self, *args, **kwargs):
-        pass
-
-
-class FakeSdk:
-    def __init__(self) -> None:
-        self.logger = FakeLogger()
-        self.store: dict[str, dict] = {}
-        self.notifications: list[dict] = []
-
-    async def storage_insert(self, record_id, category, data, upsert=True):
-        self.store[record_id] = {"record_id": record_id, "category": category, "data": data}
-        return {"ok": True}
-
-    async def storage_delete(self, record_id=None, category=None):
-        if record_id is not None:
-            self.store.pop(record_id, None)
-        return {"ok": True}
-
-    async def storage_query(self, domain=None, record_id=None, category=None, filter=None, limit=500):
-        rows = list(self.store.values())
-        if record_id is not None:
-            rows = [r for r in rows if r["record_id"] == record_id]
-        if category is not None:
-            rows = [r for r in rows if r["category"] == category]
-        return {"records": rows[:limit]}
-
-    async def notify(self, level, message, title="", details=None):
-        self.notifications.append({"level": level, "message": message, "title": title, "details": details or {}})
-        return {"ok": True}
-
-    async def request(self, target, message_type, params=None, data=None, timeout=None):
-        return {"status": "completed", "data": {"registered": True}}
+CONFIG = {
+    "display_name": "CircleCI", "api_token": "test-personal-token", "mailbox_token": "a" * 40,
+    "project_slug": "circleci/org/repo", "org_slug": "circleci/org",
+    "host_repository": "example/runner", "host_branch": "circleci/managed",
+    "definition_id": "6a190aa9-d42b-47b6-bdb4-672e9364d064",
+    "host_revision": "c" * 40, "mailbox_origin": "https://git.example.test",
+    "mailbox_repo": "owner/test", "mailbox_branch": "main", "enabled": True,
+}
+PROJECT = "a7d0bd7c-810e-48a2-96a0-b065c351e5e8"
+PIPELINE = "dc357641-c2da-4ffa-82d4-7ac2eaa70098"
+WF = "8f220cd6-3974-436b-936c-352f0c4fcd53"
+TARGET = {"url": "https://git.example.test", "mode": "ephemeral", "name": "demo", "labels": ["macos-arm64"]}
 
 
-class FakeCircleCiClient:
-    def __init__(self, api_base: str, api_token: str) -> None:
-        self.api_base = api_base
-        self.api_token = api_token
-        self.calls: list[tuple] = []
-
-    async def list_collaborations(self):
-        self.calls.append(("list_collaborations",))
-        return [{"slug": "gh/CurioForges", "name": "CurioForges", "vcs_type": "github"}]
-
-    async def get_org_summary(self, org_slug: str, *, window: str = "last-30-days"):
-        self.calls.append(("get_org_summary", org_slug))
-        return {"org_data": {"metrics": {"total_credits_used": 1250}}}
-
-    async def trigger_pipeline(self, project_slug: str, *, branch: str = "main", parameters=None):
-        self.calls.append(("trigger_pipeline", project_slug, branch, parameters))
-        return {"id": "pipe-uuid-001", "state": "pending"}
-
-    async def list_pipeline_workflows(self, pipeline_id: str):
-        return [{"id": "wf-uuid-001", "status": "running"}]
-
-    async def cancel_workflow(self, workflow_id: str):
-        self.calls.append(("cancel_workflow", workflow_id))
-        return {"message": "Accepted."}
+def record():
+    return {"resource_id": "cci-" + "e" * 32, "spec_id": "macos-arm64", "runner_runtime": {
+        "target": TARGET, "phase": "registering", "cleanup": "pending",
+        "operations": {"start": {"id": "start-test"}},
+    }}
 
 
-class ProviderCircleCiTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.sdk = FakeSdk()
-        self.clients: list[FakeCircleCiClient] = []
+class ProviderTests(IsolatedAsyncioTestCase):
+    async def test_catalog_does_not_enable_dispatch_or_publish_fake_quota(self):
+        client = AsyncMock()
+        client.get_resource_classes.return_value = {"macos": {
+            "m4pro.medium": {"cpu": 6, "ram_mb": 28672, "credits_per_min": 200},
+        }}
+        sdk = SimpleNamespace()
+        provider = CircleCiComputeProvider(sdk, lambda *_: client)
+        report = await provider.fetch_circleci_supply(CONFIG, {})
+        specs = {}
+        meta, quota = report.project(CONFIG, specs, {}, "provider_circleci")
+        self.assertEqual(meta["status"], "degraded")
+        self.assertEqual(quota["status"], "unknown")
+        self.assertEqual(specs["macos-arm64"]["hardware"]["cpu_cores"], 6)
+        self.assertFalse(specs["macos-arm64"]["allocatable"])
+        self.assertIn("linux-arm64", specs)
+        self.assertEqual(provider.format_config(CONFIG, specs)["values"]["mailbox_token"], "")
+        with self.assertRaises(IdentityConflict):
+            await provider.admit(CONFIG, "macos-arm64")
+        client.trigger_bound_pipeline.assert_not_awaited()
 
-        def factory(api_base: str, api_token: str) -> FakeCircleCiClient:
-            c = FakeCircleCiClient(api_base, api_token)
-            self.clients.append(c)
-            return c
+    def set_up_resource(self):
+        binding = SimpleNamespace(project_id=PROJECT, project_slug=CONFIG["project_slug"],
+                                  definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"])
+        store = SimpleNamespace(save_resource=AsyncMock())
+        client = AsyncMock()
+        client.trigger_bound_pipeline.return_value = {"id": PIPELINE}
+        client.get_run.return_value = {"id": PIPELINE, "attributes": {"phase": "running"}, "references": {
+            "project": {"id": PROJECT}, "pipeline": {"id": CONFIG["definition_id"]},
+        }}
+        client.get_pipeline_values.return_value = {"pipeline.definition.id": CONFIG["definition_id"],
+            "pipeline.project.slug": CONFIG["project_slug"], "pipeline.git.branch": CONFIG["host_branch"],
+            "pipeline.git.revision": CONFIG["host_revision"], "pipeline.config.sha": CONFIG["host_revision"],
+            "pipeline.config.file_path": ".circleci/config.yml"}
+        client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running"}]
+        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=binding))
+        return adapter.open_resource(CONFIG, record()), client
 
-        self.provider = CircleCiComputeProvider(self.sdk, client_factory=factory)
-        await self.provider.bootstrap()
+    async def test_no_secret_in_submission_and_cancel_is_not_terminal(self):
+        resource, client = self.set_up_resource()
+        await resource.register(TARGET, "native-registration-secret", "start-test")
+        params = client.trigger_bound_pipeline.await_args.kwargs["parameters"]
+        self.assertEqual(set(params), {"rm_operation_id", "rm_source_revision", "rm_resource_id"})
+        self.assertNotIn("native-registration-secret", repr(resource.row))
+        self.assertFalse(await resource.release())
+        client.cancel_workflow.assert_awaited_once_with(WF)
+        client.get_run.return_value["attributes"]["phase"] = "ended"
+        client.list_pipeline_workflows.return_value[0]["status"] = "canceled"
+        self.assertTrue(await resource.release())
+        self.assertEqual(resource.runtime["cleanup"], "none")
 
-    async def test_auto_discovers_org_and_reconciles_credits(self):
-        await self.provider.set_config(
-            {
-                "operation_id": "op-cci-cfg-1",
-                "values": {
-                    "project_slug": "gh/CurioForges/runner",
-                    "api_token": "CCIPAT_secret5678",
-                },
-            }
-        )
-        self.assertEqual(self.sdk.store["global"]["data"]["org_slug"], "gh/CurioForges")
-        dim = self.sdk.store["current"]["data"]["dimensions"][0]
-        self.assertEqual(dim["name"], "circleci_credits")
-        self.assertEqual(dim["limit"], 30000.0)
-        self.assertEqual(dim["used"], 1250.0)
-        self.assertEqual(dim["remaining"], 28750.0)
-        self.assertEqual(dim["spec_ids"], ["linux-arm64", "linux-x64", "windows-x64"])
-        self.assertTrue(self.sdk.store["spec:linux-arm64"]["data"]["allocatable"])
-        self.assertTrue(self.sdk.store["spec:windows-x64"]["data"]["allocatable"])
-
-    async def test_trigger_and_cancel_workflow(self):
-        await self.provider.set_config(
-            {
-                "operation_id": "op-cci-init",
-                "values": {
-                    "project_slug": "gh/CurioForges/runner",
-                    "api_token": "CCIPAT_live1234",
-                },
-            }
-        )
-        created = await self.provider.create_resource(
-            {
-                "operation_id": "op-cci-cr1", "client_ref": "alloc-cci-1", "spec_id": "linux-arm64",
-                "startup_script": "#!/usr/bin/env bash\n" + "printf '%s\\n' 验证\n" * 400,
-            }
-        )
-        import base64
-
-        parameters = next(c[-1] for client in self.clients for c in client.calls if c[0] == "trigger_pipeline")
-        parts = [parameters[key] for key in sorted(parameters) if key.startswith("rm_bootstrap_")]
-        self.assertGreater(len(parts), 1)
-        self.assertTrue(all(len(part) <= 500 for part in parts))
-        self.assertEqual(
-            base64.b64decode("".join(parts)).decode("utf-8"),
-            "#!/usr/bin/env bash\n" + "printf '%s\\n' 验证\n" * 400,
-        )
-        res_id = created["resource_id"]
-        self.assertEqual(created["provider_instance_ref"], "pipe-uuid-001")
-        self.sdk.store[f"res:{res_id}"]["data"]["workflow_id"] = "wf-uuid-001"
-        self.sdk.store[f"res:{res_id}"]["data"]["state"] = "ready"
-
-        acc = await self.provider.acquire_access({"resource_id": res_id})
-        self.assertEqual(acc["access"]["workflow_id"], "wf-uuid-001")
-
-        release = {"operation_id": "op-cci-rel1", "resource_id": res_id}
-        with patch.object(FakeCircleCiClient, "cancel_workflow", side_effect=CircleCiApiError("HTTP 503", retryable=True)):
-            with self.assertRaises(DomainExecutionFailed):
-                await self.provider.release_resource(release)
-        self.assertEqual(self.sdk.store[f"res:{res_id}"]["data"]["state"], "releasing")
-        self.assertNotIn("op:op-cci-rel1", self.sdk.store)
-
-        del self.sdk.store[f"res:{res_id}"]["data"]["workflow_id"]
-        rel = await self.provider.release_resource(release)
-        self.assertEqual(rel["state"], "released")
-        self.assertTrue(any(c[0] == "cancel_workflow" for client in self.clients for c in client.calls))
-
-        with self.assertRaises(DomainExecutionFailed) as ctx:
-            await self.provider.stop_resource({"operation_id": "op-s", "resource_id": res_id})
-        self.assertEqual(ctx.exception.payload["error"]["code"], "invalid_request")
-
-
-if __name__ == "__main__":
-    unittest.main()
+    async def test_lost_submit_uses_exact_search_not_second_submission(self):
+        resource, client = self.set_up_resource()
+        client.trigger_bound_pipeline.side_effect = CircleCiApiError("timeout", outcome_unknown=True)
+        with self.assertRaises(AdapterUnavailable):
+            await resource.register(TARGET, "native-registration-secret", "start-test")
+        client.search_submitted_pipeline.return_value = None
+        self.assertFalse(await resource.release())
+        client.cancel_workflow.assert_not_awaited()
+        client.search_submitted_pipeline.return_value = PIPELINE
+        self.assertFalse(await resource.release())
+        client.trigger_bound_pipeline.assert_awaited_once()
+        client.cancel_workflow.assert_awaited_once_with(WF)

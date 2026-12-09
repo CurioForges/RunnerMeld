@@ -194,25 +194,58 @@ class CircleCiClient:
             body["parameters"] = parameters
         return await self._request("POST", f"/project/{slug}/pipeline", body=body)
 
+    async def get_pipeline_values(self, pipeline_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/pipeline/{_uuid(pipeline_id)}/values")
+
+    async def get_run(self, pipeline_id: str) -> dict[str, Any]:
+        result = await self._request("GET", f"/runs/{_uuid(pipeline_id)}",
+                                     api_base="https://circleci.com/api/v3")
+        row = result.get("data")
+        if not isinstance(row, dict) or row.get("id") != pipeline_id:
+            raise CircleCiApiError("Unverifiable CircleCI run")
+        return row
+
+    async def search_submitted_pipeline(self, project_id, parameters):
+        fields = ("rm_resource_id", "rm_operation_id", "rm_source_revision")
+        if (set(parameters) != set(fields) or any(
+                not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value)
+                for value in parameters.values())):
+            raise CircleCiApiError("Invalid CircleCI submission fingerprint")
+        predicate = " and ".join(f'pipeline.parameters.{key} == "{parameters[key]}"' for key in fields)
+        result = await self._request("POST", "/runs/search", api_base="https://circleci.com/api/v3", body={
+            "scope": {"project_ids": [_uuid(project_id)]}, "filter": predicate, "page": {"limit": 2},
+        })
+        items = result.get("data")
+        if not isinstance(items, list) or any(not isinstance(row, dict) for row in items):
+            raise CircleCiApiError("Invalid CircleCI submission search")
+        page = result.get("page")
+        if len(items) != 1 or page not in (None, {}):
+            return None  # A zero, ambiguous or possibly paginated search is not proof of absence.
+        return _uuid(items[0].get("id"))
+
     async def list_pipeline_workflows(self, pipeline_id: str) -> list[dict[str, Any]]:
-        pid = urllib.parse.quote(pipeline_id.strip(), safe="")
+        pid = _uuid(pipeline_id)
+        return await self._inventory(f"/pipeline/{pid}/workflow", "pipeline_id", pid)
+
+    async def list_workflow_jobs(self, workflow_id: str, project_slug: str) -> list[dict[str, Any]]:
+        return await self._inventory(f"/workflow/{_uuid(workflow_id)}/job", "project_slug", _slug(project_slug, 3))
+
+    async def _inventory(self, path, binding_key, binding_value):
         rows: list[dict[str, Any]] = []
         cursor = None
         seen: set[str] = set()
         identities: set[str] = set()
         for _ in range(100):
-            response = await self._request(
-                "GET", f"/pipeline/{pid}/workflow", params={"page-token": cursor},
-            )
+            response = await self._request("GET", path, params={"page-token": cursor})
             items = response.get("items")
             if not isinstance(items, list):
                 raise CircleCiApiError("Incomplete CircleCI workflow inventory")
             for row in items:
-                if not isinstance(row, dict) or row.get("pipeline_id") != pipeline_id:
-                    raise CircleCiApiError("CircleCI workflow belongs to a different pipeline")
+                if not isinstance(row, dict) or row.get(binding_key) != binding_value:
+                    raise CircleCiApiError("CircleCI inventory item has a different binding")
                 identity = _uuid(row.get("id"))
                 if identity in identities:
-                    raise CircleCiApiError("Duplicate workflow in CircleCI inventory")
+                    raise CircleCiApiError("Duplicate item in CircleCI inventory")
                 identities.add(identity)
                 rows.append(row)
             cursor = response.get("next_page_token")  # Omitted on the live API's final page.

@@ -90,7 +90,8 @@ class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
                     provider = AzurePipelinesComputeProvider(FaultyFakeSdk())
                     meta, _ = provider.project(cfg, specs, {"unconfirmed": resource})
                 else:
-                    meta = module.recompute_spec_admission(cfg, module.default_quota(), specs, {"unconfirmed": resource})
+                    provider = CircleCiComputeProvider(FaultyFakeSdk())
+                    meta, _ = provider.project(cfg, specs, {"unconfirmed": resource})
                 self.assertEqual(specs[sid]["active_count"], 1)
                 for pool in meta.get("shared_pools", []):
                     if sid in pool["spec_ids"]:
@@ -131,7 +132,7 @@ class ProviderSsotFaultInjectionTests(unittest.IsolatedAsyncioTestCase):
                 has_specs = any(k.startswith("spec:") for k in sdk.store)
                 sdk.fail_insert_prefix = "spec:" if has_specs else "current"
                 with self.assertRaises(RuntimeError):
-                    await prov.set_enabled({"operation_id": "op-fail-partial", "enabled": False})
+                    await prov.set_enabled({"operation_id": "op-fail-partial", "enabled": not before_state["enabled"]})
 
                 # `state` (provider_meta) MUST NOT have been published with uncommitted status,
                 # and cluster MUST NOT have been notified.
