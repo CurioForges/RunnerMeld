@@ -69,3 +69,9 @@
 
 - 原生审批路径：公共 ManagedRunner 先持久化 start_authorized，然后厂商适配器向仅匹配该运行的 Context 交付封装的启动参数，最后批准原生作业。固定模板宿主校验 run/workflow/commit 后复用 HostedRunner，事实走 CircleCI 已绑定原生作业的步骤输出及现有签名帧。厂商作业 running 不等于原生 Runner ready。生效的 Context 在确认注册时删除，终态再执行保底清理。首轮受控切换前无默认自动开启。
 - 原生宿主模板：现有 CurioForges/runner 的 dot/circleci-native-context-host 分支，首个验证版本 c5789c2。仅正常一次性运行路径，执行中优雅退出依赖该单完成，不把取消执行当作优雅退出。
+
+### 真实 macOS ARM64 验收
+
+8796 仅滚动 CircleCI 厂商域，未部署回调监听；旧网关路径已撤除，Gitea 主页仍正常。使用现有宿主仓库模板 eaeeb6295b1ec14eea4811b9544650ca2f0a1e3e，已确认的 Free 额度内，Gitea [测试 #350](https://git.curioforge.top/Atelier/RunnerMeld/actions/runs/350) 的 Job #576 由原生 Runner #431 成功完成。CircleCI 原生 job #193：2026-12-09 13:01:01.868 UTC 至 13:01:35.452 UTC（33.584 秒宿主占用，112 credits 本地估算，正式账单待日对账），workflow/run 均成功终态。Runner 以准确 ID 查询已为 404；临时 Context 按组织和名称查询确认为空；资源 released / cleanup complete；测试后自动接单恢复关闭。
+
+前两次 Mac #187、#191 分别暴露 Xcode 镜像缺 Rust、旧工具链早于标准库文件锁的 1.89 最低版本，均未注册 Runner，已回收。验证范围是注册、正常接单、自然退出和释放；不宣称已验证执行中主动优雅停止或其他架构。
