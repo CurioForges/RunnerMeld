@@ -143,7 +143,8 @@ pub struct ClusterService {
     pub reconcile_unconverged: AtomicBool,
     pub reconcile_wakeup: Notify,
     pub peers: Mutex<PeerRegistrationTracker>,
-    pub(crate) resource_jobs_cache: Mutex<Option<crate::resource_jobs::JobSnapshot>>,
+    // Terminal observation deduplication is independent of the capacity state lock.
+    pub(crate) resource_job_write_lock: Mutex<()>,
 }
 
 impl ClusterService {
@@ -160,7 +161,7 @@ impl ClusterService {
                 reconcile_unconverged: AtomicBool::new(false),
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
-                resource_jobs_cache: Mutex::new(None),
+                resource_job_write_lock: Mutex::new(()),
         }
     }
 

@@ -6,6 +6,7 @@
 
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{collections::HashSet, sync::OnceLock, time::Duration};
 use url::Url;
 
@@ -347,7 +348,16 @@ pub(crate) async fn get_gitea_runner(url: &str, token: &str, id: u64) -> Result<
 }
 
 
-/// Extract `(owner, owner/repo)` from Gitea Actions job JSON (`repository.full_name`, `url`, or `html_url`).
+/// Read one job referenced by a verified Gitea event, never an instance-wide list.
+pub(crate) async fn get_gitea_action_job(
+    instance: &str, token: &str, owner: &str, repo: &str, job_id: u64,
+) -> Result<Value, String> {
+    let id = job_id.to_string();
+    let url = build_gitea_api_url(instance, &["api", "v1", "repos", owner, repo, "actions", "jobs", &id], &[])?;
+    let body = gitea_request_bytes(Method::GET, url, token, None).await?;
+    serde_json::from_slice(&body).map_err(|e| format!("Invalid Gitea job response: {e}"))
+}
+
 fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> {
     let parsed: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| format!("解析 Gitea 队列 JSON 失败: {e}"))?;

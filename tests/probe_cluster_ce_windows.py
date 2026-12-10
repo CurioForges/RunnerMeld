@@ -177,6 +177,7 @@ fetch_held = threading.Event()
 release_fetch = threading.Event()
 
 class Gate(http.server.BaseHTTPRequestHandler):
+    unfiltered_history_reads = 0
     queue_reads = 0
     runner_reads = 0
     fetch_allowed = 0
@@ -202,6 +203,8 @@ class Gate(http.server.BaseHTTPRequestHandler):
                 return
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/jobs"):
             Gate.queue_reads += 1
+            if "status" not in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query):
+                Gate.unfiltered_history_reads += 1
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/runners"):
             Gate.runner_reads += 1
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command != "GET" else None
@@ -483,6 +486,21 @@ async def test():
             assert resource["resource_id"] not in seen
             seen.add(resource["resource_id"])
             assert not await rows("cluster", "runner"), "Created an unnecessary reusable Runner row"
+            if int(os.environ["RM_REAL_WEBHOOK"]) and (automatic or ordinal == 2):
+                ref = {key: allocation[key] for key in ("allocation_id", "provider_id", "resource_id")}
+                for _ in range(32):
+                    found = (await call("cluster.get_resource_jobs", {"resources": [ref]}))["jobs"]
+                    if found:
+                        break
+                    await asyncio.sleep(.25)
+                assert len(found) == 1, found
+                assert found[0]["job_id"] == jid and found[0]["runner_id"] == gid, found
+                assert found[0]["status"] == "completed" and found[0]["conclusion"] == "success", found
+                assert isinstance(found[0]["duration_ms"], int) and found[0]["duration_ms"] >= 0, found
+                assert not (await call("cluster.get_resource_jobs", {
+                    "resources": [{**ref, "resource_id": "not-this-resource"}],
+                }))["jobs"]
+
             Path(f"ledger-{ordinal}-closed").touch()
         result.write_text("passed")
     except Exception as exc:
@@ -1082,6 +1100,7 @@ jobs:
             ).fetchall()
         assert any(event in ("workflow_job", "workflow_run") and
                    json.loads(response).get("status") == 202 for event, response in delivered), delivered
+        assert Gate.unfiltered_history_reads == 0, "Resource job history scanned all Gitea jobs"
         print("Real Gitea system hook delivered a signed event to Web (HTTP 202); no synthetic second-job wake", flush=True)
     if args.automatic_gitea_setup:
         for rid, name in external_runners:
