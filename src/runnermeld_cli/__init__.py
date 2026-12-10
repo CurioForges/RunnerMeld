@@ -1,6 +1,5 @@
 """Prepare and run a local RunnerMeld instance from a source checkout."""
 import argparse
-import getpass
 import hashlib
 import json
 import os
@@ -17,31 +16,22 @@ import urllib.error
 import urllib.request
 import zipfile
 
-ORIGIN = "https://git.curioforge.top"
-RELEASE = "/Atelier/core-kernel/releases/download"
 GITHUB_RELEASE = "https://github.com/CurioForges/Kernel/releases/download"
-TOKEN = "RUNNERMELD_ARTIFACT_TOKEN"
-SDK = "0.0.4"  # Matches the Rust path dependency and the SDK used by the live domains.
-KERNEL = "0.0.6"
+PROVIDER_HTTP_RELEASE = "https://github.com/CurioForges/RunnerMeld/releases/download/provider-http-v0.1.0"
+KERNEL = SDK = "0.0.6"
 TARGETS = {
-    ("Windows", "x64"): ("windows-x86_64", "zip", "c96831f3af5ac249a31148355a52639e4eceffe7b1752424bf37d7d4317cfba7"),
-    ("Linux", "x64"): ("linux-x86_64", "tar.gz", "452a65f5adf9617e8eb47d1908cc8e1491c54ff4418878b0f2022fc127f1f432"),
-    ("Linux", "arm64"): ("linux-aarch64", "tar.gz", "9e2cfaafa788cb6a1fa2237b58bf6112d4a27843786b0ed1a6715e5adc079fba"),
+    ("Windows", "x64"): ("windows-x86_64", "zip", "c4f9e2d35403c5d8d512cb15c1d0e5ca8d9ebffc8975a806d2cd77b00473506e"),
+    ("Linux", "x64"): ("linux-x86_64", "tar.gz", "f016c094eb7466519686c937512dcd9535f86411a90268247e0e3e1befa27d03"),
+    ("Linux", "arm64"): ("linux-aarch64", "tar.gz", "ac841d9de9bb92cbfe60b71868aaa10befffca443d148db1b73a1f3c944d953b"),
     ("Darwin", "arm64"): ("darwin-arm64", "tar.gz", "662e9fefb2e53e0c2f95aa184c039df582270dcb3ccf2ab8aaeb14cb5aacde7a"),
 }
 SDK_ASSETS = (
-    (f"atelier_sdk-{SDK}-py3-none-any.whl", "5cb2b3812ae404ce0688dd7b7e9fad58914cb02ef8cf1516c424bbdc170dca9a"),
-    (f"atelier-sdk-{SDK}.tgz", "e9bcea71bcfbf0b88a5bb31303525c46cb9185b38529baa8d1ad501fc1028222"),
-    (f"atelier-sdk-{SDK}.crate", "9cb29065d5775b3f4698861d33bc188020dfc83a9ac0657193d1936b35f9f66f"),
+    (f"atelier_sdk-{SDK}-py3-none-any.whl", "536d3118f2c6e778cbbbece5bb58f4b0bbdd47ae99b3acd88099b4086dd15277"),
+    (f"atelier-sdk-{SDK}.tgz", "69142af034773c61b3800d0cbbed2e1d381665ac5330e79667f04d125b89d102"),
+    (f"atelier-sdk-{SDK}.crate", "94d984b5dd9d9a9febac799348b3407a58b993b49c97f4aaf1dc802e4a14b4b1"),
 )
 HTTP_WHEEL = "atelier_provider_http-0.1.0-py3-none-any.whl"
 HTTP_DIGEST = "d25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf"
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Never forward the artifact token to a redirected endpoint.
-        return None
 
 
 def digest(path):
@@ -84,42 +74,22 @@ def download(cache, name, expected, request, redirect):
     return dest
 
 
-def fetch(cache, name, path, expected, token):
+def fetch_release_asset(cache, name, release_url, expected):
     cached = from_cache(cache, name, expected)
     if cached is not None:
         return cached
-    if not token:
-        raise ValueError(f"Missing {name}; set {TOKEN} for the Atelier Gitea or place the verified asset in {cache}")
-    request = urllib.request.Request(ORIGIN + path, headers={"Authorization": f"token {token}"})
-    try:
-        return download(cache, name, expected, request, NoRedirect())
-    except urllib.error.HTTPError as e:
-        raise ValueError(f"Could not download {name} (HTTP {e.code}); check Gitea repository and package read access") from None
-
-
-def fetch_kernel_asset(cache, name, version, expected, private_token=None):
-    cached = from_cache(cache, name, expected)
-    if cached is not None:
-        return cached
-    request = urllib.request.Request(f"{GITHUB_RELEASE}/v{version}/{name}")
+    request = urllib.request.Request(f"{release_url}/{name}")
     try:
         return download(cache, name, expected, request, PublicReleaseRedirect())
     except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise ValueError(f"GitHub could not serve {name} (HTTP {exc.code})") from None
-        if private_token is None:
-            raise ValueError(
-                f"GitHub has no published binary asset {name} (HTTP 404). "
-                f"Place the verified file in {cache}, or explicitly opt into "
-                "the Atelier Gitea fallback with --gitea-kernel-fallback."
-            ) from None
-    return fetch(cache, name, f"{RELEASE}/v{version}/{name}", expected, private_token())
+        raise ValueError(
+            f"GitHub could not serve {name} (HTTP {exc.code}); "
+            f"retry or place the verified asset in {cache}."
+        ) from None
 
 
 def command(*args, cwd=None, capture=False):
-    # Only fetch() receives artifact credentials; never pass them to compilers or package installers.
-    env = {k: v for k, v in os.environ.items() if k.upper() != TOKEN}
-    return subprocess.run([str(a) for a in args], cwd=cwd, env=env, check=True, text=True,
+    return subprocess.run([str(a) for a in args], cwd=cwd, check=True, text=True,
                           stdout=subprocess.PIPE if capture else None).stdout
 
 
@@ -216,30 +186,17 @@ def prepare(args):
             except OSError:
                 raise ValueError(f"127.0.0.1:{args.port} is unavailable; choose another --port") from None
     data = args.data_dir.resolve() if args.data_dir else root / "data" / "deploy"
-    cache = args.assets.resolve() if args.assets else runtime / "deploy-assets"
+    cache = args.assets.resolve() if args.assets else runtime / "deploy-assets" / f"github-v{KERNEL}"
     app = runtime / "deploy"
     app.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     target, suffix, expected = TARGETS[(system, arch)]
     name = f"Atelier-Kernel-runtime-{target}-v{KERNEL}.{suffix}"
-    token = None
-
-    def get_private_token():
-        nonlocal token
-        if token is None:
-            token = os.environ.get(TOKEN) or ""
-            if not token and sys.stdin.isatty():
-                token = getpass.getpass("Atelier Gitea read token (not saved): ").strip()
-        return token
-
-    private_fallback = get_private_token if args.gitea_kernel_fallback else None
-    kernel_zip = fetch_kernel_asset(cache, name, KERNEL, expected, private_fallback)
-    wheel, tgz, crate = [fetch_kernel_asset(cache, n, SDK, h, private_fallback) for n, h in SDK_ASSETS]
-    http_wheel = from_cache(cache, HTTP_WHEEL, HTTP_DIGEST)
-    if http_wheel is None:
-        http_wheel = fetch(cache, HTTP_WHEEL,
-                           f"/api/packages/Atelier/pypi/files/atelier-provider-http/0.1.0/{HTTP_WHEEL}",
-                           HTTP_DIGEST, get_private_token())
+    runtime_release = f"{GITHUB_RELEASE}/v{KERNEL}"
+    sdk_release = f"{GITHUB_RELEASE}/v{SDK}"
+    kernel_zip = fetch_release_asset(cache, name, runtime_release, expected)
+    wheel, tgz, crate = [fetch_release_asset(cache, n, sdk_release, h) for n, h in SDK_ASSETS]
+    http_wheel = fetch_release_asset(cache, HTTP_WHEEL, PROVIDER_HTTP_RELEASE, HTTP_DIGEST)
     ext = ".exe" if system == "Windows" else ""
     exe = app / f"atelier-kernel{ext}"
     archive_kernel(kernel_zip, app, exe)
@@ -286,9 +243,7 @@ def main(argv=None):
     deploy.add_argument("--port", type=int, default=8795, help="Local HTTP port (default: 8795)")
     deploy.add_argument("--data-dir", type=Path, help="Persistent data (default: checkout/data/deploy)")
     deploy.add_argument("--assets", type=Path,
-                        help="Read and cache pinned files (default: checkout/.runtime/deploy-assets)")
-    deploy.add_argument("--gitea-kernel-fallback", action="store_true",
-                        help="Opt into authenticated Atelier Gitea for missing GitHub Kernel/SDK releases")
+                        help=f"Read and cache pinned files (default: checkout/.runtime/deploy-assets/github-v{KERNEL})")
     deploy.add_argument("--prepare-only", action="store_true", help="Install, build and validate without starting")
     args = cli.parse_args(argv)
     if not 1024 <= args.port <= 65535:

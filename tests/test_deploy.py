@@ -1,6 +1,5 @@
 import contextlib
 import io
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -19,10 +18,10 @@ class DeploymentTests(unittest.TestCase):
             artifact = cache / "package.tgz"
             artifact.write_bytes(b"pinned contents")
             expected = deploy.digest(artifact)
-            self.assertEqual(deploy.fetch(cache, artifact.name, "/unused", expected, None), artifact)
+            self.assertEqual(deploy.fetch_release_asset(cache, artifact.name, "https://example.invalid", expected), artifact)
             artifact.write_bytes(b"wrong contents")
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                deploy.fetch(cache, artifact.name, "/unused", expected, "not-a-real-token")
+                deploy.fetch_release_asset(cache, artifact.name, "https://example.invalid", expected)
             self.assertEqual(artifact.read_bytes(), b"wrong contents")
 
     def test_runtime_configuration_binds_loopback_and_uses_requested_data_directory(self):
@@ -36,35 +35,27 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(domains["cluster"]["command"], "cluster-bin")
             self.assertTrue(all(Path(d["working_dir"]).is_absolute() for d in domains.values()))
 
-    def test_artifact_auth_is_not_inherited_by_deployment_subprocesses(self):
-        with patch.dict(os.environ, {deploy.TOKEN: "not-a-real-token"}):
-            result = deploy.command(sys.executable, "-c", f"import os; print({deploy.TOKEN!r} in os.environ)",
-                                    capture=True)
-        self.assertEqual(result.strip(), "False")
-
-    def test_github_download_does_not_send_a_token(self):
+    def test_public_requests_do_not_use_authorization(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory)
-            with patch.dict(os.environ, {deploy.TOKEN: "not-a-real-token"}):
-                with patch.object(deploy, "download", return_value=cache / "sdk.tgz") as download:
-                    token = unittest.mock.Mock()
-                    self.assertEqual(deploy.fetch_kernel_asset(cache, "sdk.tgz", "0.0.4", "hash", token),
-                                     cache / "sdk.tgz")
-            request = download.call_args.args[3]
-            self.assertEqual(request.full_url, deploy.GITHUB_RELEASE + "/v0.0.4/sdk.tgz")
-            self.assertIsNone(request.get_header("Authorization"))
-            token.assert_not_called()
+            for endpoint, asset in [(deploy.GITHUB_RELEASE + "/v0.0.6", "sdk.tgz"),
+                                    (deploy.PROVIDER_HTTP_RELEASE, deploy.HTTP_WHEEL)]:
+                with self.subTest(endpoint=endpoint), patch.object(
+                    deploy, "download", return_value=cache / asset
+                ) as download:
+                    self.assertEqual(deploy.fetch_release_asset(cache, asset, endpoint, "hash"),
+                                     cache / asset)
+                    request = download.call_args.args[3]
+                    self.assertEqual(request.full_url, endpoint + "/" + asset)
+                    self.assertIsNone(request.get_header("Authorization"))
 
-    def test_github_404_only_falls_back_with_explicit_opt_in(self):
+    def test_missing_public_asset_reports_cache_alternative(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory)
             failure = deploy.urllib.error.HTTPError(deploy.GITHUB_RELEASE, 404, "missing", {}, None)
-            with patch.object(deploy, "download", side_effect=failure), patch.object(deploy, "fetch") as fetch:
-                with self.assertRaisesRegex(ValueError, "no published binary asset"):
-                    deploy.fetch_kernel_asset(cache, "sdk.tgz", "0.0.4", "hash")
-                fetch.assert_not_called()
-                deploy.fetch_kernel_asset(cache, "sdk.tgz", "0.0.4", "hash", lambda: "test")
-                fetch.assert_called_once_with(cache, "sdk.tgz", deploy.RELEASE + "/v0.0.4/sdk.tgz", "hash", "test")
+            with patch.object(deploy, "download", side_effect=failure):
+                with self.assertRaisesRegex(ValueError, "HTTP 404.*verified asset"):
+                    deploy.fetch_release_asset(cache, "sdk.tgz", deploy.GITHUB_RELEASE + "/v0.0.6", "hash")
 
     def test_cli_deploy_dispatches_parsed_options(self):
         with patch.object(deploy, "prepare") as prepare:

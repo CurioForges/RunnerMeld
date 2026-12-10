@@ -28,7 +28,7 @@ $installer = Join-Path $env:TEMP 'runnermeld-install.ps1'; Invoke-WebRequest -Us
 
 Review [install.sh](install.sh) or [install.ps1](install.ps1) before running if you want to inspect what it does. The deployment requires Git, Python 3.11.4+, Node.js 20+ (including npm), Rust/Cargo and a native linker. `runnermeld deploy --help` lists all options. The command verifies pinned Atelier artifacts, prepares Python and Node dependencies, builds Cluster and starts the console at [127.0.0.1:8795](http://127.0.0.1:8795/). It starts an unconfigured instance: no Gitea or cloud credentials are inferred and no cloud jobs are submitted. Configure Gitea and enable only the providers you intend to use in the console.
 
-The CLI looks for Kernel and SDK release assets on public GitHub without a token. The pinned GitHub binary assets are not published yet, so for now supply the verified files with `--assets <directory>`, or explicitly enable the authenticated mirror with `--gitea-kernel-fallback`. The separate provider HTTP wheel currently requires Atelier package-registry read access unless it is already cached. See [deployment details](docs/deployment.md) for artifact names and persistent data.
+The installer downloads the pinned Kernel and SDKs from [Kernel v0.0.6](https://github.com/CurioForges/Kernel/releases/tag/v0.0.6) and the separate [Provider HTTP wheel](https://github.com/CurioForges/RunnerMeld/releases/tag/provider-http-v0.1.0) from public GitHub Releases. No Gitea or GitHub token is required to install. The Gitea and provider credentials you configure in the running app are separate. For a pre-populated cache, toolchain requirements and persistent data, see [deployment details](docs/deployment.md).
 
 ## How it works
 
@@ -68,7 +68,7 @@ A source checkout, a prebuilt host bundle, and the optional base tool ZIP are di
 
 ## Development
 
-Use matching prebuilt [Atelier Kernel and SDK artifacts](https://git.curioforge.top/Atelier/core-kernel/releases) rather than rebuilding the kernel inside RunnerMeld. The development assembly is [`kernel_boot.json`](kernel_boot.json). Keep binaries and SDKs under the ignored `.runtime/` directory; see the configured paths in the assembly and [Cluster Cargo manifest](src/cluster/Cargo.toml).
+Use matching prebuilt [Atelier Kernel and SDK artifacts](https://git.curioforge.top/Atelier/core-kernel/releases) rather than rebuilding the kernel inside RunnerMeld. For controller deployment, use the [public v0.0.6 artifacts](https://github.com/CurioForges/Kernel/releases/tag/v0.0.6). The development assembly is [`kernel_boot.json`](kernel_boot.json). Keep binaries and SDKs under the ignored `.runtime/` directory; see the configured paths in the assembly and [Cluster Cargo manifest](src/cluster/Cargo.toml).
 
 ```text
 src/cluster/                 Capacity and allocation control
