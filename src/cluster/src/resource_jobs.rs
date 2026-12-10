@@ -1,12 +1,11 @@
 use crate::allocation::AllocationRecord;
-use crate::gitea_client::{list_gitea_actions_jobs, normalize_gitea_url, GiteaActionJob};
+use crate::gitea_client::{get_gitea_action_job, get_gitea_runner, normalize_gitea_url, GiteaActionJob};
 use crate::service::{extract_rows_strict, fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use chrono::DateTime;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use url::Url;
 
 #[derive(Deserialize)]
@@ -16,10 +15,81 @@ struct ResourceRef {
     allocation_id: String,
 }
 
-pub(crate) struct JobSnapshot {
-    key: [u8; 32],
-    at: Instant,
-    jobs: Vec<GiteaActionJob>,
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TerminalJob {
+    instance: String,
+    allocation_id: String,
+    job_id: u64,
+    runner_id: u64,
+    name: Option<String>,
+    url: Option<String>,
+    conclusion: Option<String>,
+    started_at_ms: Option<i64>,
+    completed_at_ms: Option<i64>,
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn repository(value: &Value) -> Option<(&str, &str)> {
+    let (owner, repo) = nonempty(&value["repository"]["full_name"])?.split_once('/')?;
+    let valid = |s: &str| !matches!(s, "" | "." | "..") &&
+        s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
+    (valid(owner) && valid(repo)).then_some((owner, repo))
+}
+
+fn owned_job(allocation: &AllocationRecord, instance: &str, id: u64, name: Option<&str>) -> bool {
+    allocation.start_authorized && allocation.resource_id.is_some()
+        && allocation.gitea_url.as_deref() == Some(instance)
+        && name.is_none_or(|n| allocation.gitea_runner_name.as_deref() == Some(n))
+        && match allocation.gitea_runner_id {
+            Some(known) => known == id,
+            None => name.is_some(), // Provisional: not visible until the numeric ID is confirmed.
+        }
+}
+
+impl TerminalJob {
+    fn from_event(a: &AllocationRecord, instance: &str, id: u64, runner: u64, event: &Value) -> Self {
+        Self {
+            instance: instance.into(), allocation_id: a.allocation_id.clone(), job_id: id, runner_id: runner,
+            name: nonempty(&event["name"]).map(str::to_owned),
+            url: nonempty(&event["html_url"]).and_then(|link| safe_job_link(instance, link)),
+            conclusion: nonempty(&event["conclusion"]).map(str::to_owned),
+            started_at_ms: positive_time(nonempty(&event["started_at"])),
+            completed_at_ms: positive_time(nonempty(&event["completed_at"])),
+        }
+    }
+
+    fn needs_details(&self) -> bool {
+        self.conclusion.is_none() || self.started_at_ms.zip(self.completed_at_ms)
+            .is_none_or(|(start, end)| end < start)
+    }
+
+    fn fill_missing(&mut self, newer: Self) {
+        self.name = self.name.take().or(newer.name);
+        self.url = self.url.take().or(newer.url);
+        self.conclusion = self.conclusion.take().or(newer.conclusion);
+        self.started_at_ms = self.started_at_ms.or(newer.started_at_ms);
+        if self.completed_at_ms.zip(self.started_at_ms).is_none_or(|(end, start)| end < start) {
+            self.completed_at_ms = newer.completed_at_ms.or(self.completed_at_ms);
+        }
+    }
+
+    fn view(&self, a: &AllocationRecord) -> Option<Value> {
+        if self.allocation_id != a.allocation_id || a.gitea_url.as_deref() != Some(self.instance.as_str())
+            || a.gitea_runner_id != Some(self.runner_id) || !a.start_authorized || a.resource_id.is_none() {
+            return None;
+        }
+        let duration = self.started_at_ms.zip(self.completed_at_ms)
+            .filter(|(start, end)| end >= start).map(|(start, end)| end - start);
+        Some(json!({
+            "provider_id": a.provider_id, "resource_id": a.resource_id,
+            "job_id": self.job_id, "name": self.name, "url": self.url,
+            "runner_id": self.runner_id, "runner_name": a.gitea_runner_name, "status": "completed",
+            "conclusion": self.conclusion, "started_at_ms": self.started_at_ms, "duration_ms": duration,
+        }))
+    }
 }
 
 fn safe_job_link(instance: &str, input: &str) -> Option<String> {
@@ -76,73 +146,115 @@ pub(crate) fn project_job(a: &AllocationRecord, instance: &str, jobs: &[GiteaAct
 }
 
 impl ClusterService {
+    async fn terminal_job(&self, allocation_id: &str) -> Result<Option<TerminalJob>, DomainExecutionFailed> {
+        let result = self.sdk.storage_query(json!({
+            "record_id": format!("resource-job:{allocation_id}"), "category": "resource_jobs", "limit": 1
+        })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+        let row = extract_rows_strict(&result, "terminal resource job", false)
+            .map_err(|e| fail("storage_error", e, true))?.into_iter().next();
+        row.map(|row| serde_json::from_value(row).map_err(|e| fail("storage_error", e.to_string(), true))).transpose()
+    }
+
+    pub(crate) async fn record_completed_job(
+        &self, cfg: &crate::reconciler::ClusterConfig, raw_body: &str,
+    ) -> Result<(), DomainExecutionFailed> {
+        let Ok(payload) = serde_json::from_str::<Value>(raw_body) else { return Ok(()); };
+        if payload["action"].as_str() != Some("completed") { return Ok(()); }
+        let job = &payload["workflow_job"];
+        if job["status"].as_str().is_some_and(|status| status != "completed") { return Ok(()); }
+        let Some(id) = job["id"].as_u64().filter(|id| *id > 0) else { return Ok(()); };
+        let Some(runner) = job["runner_id"].as_u64().filter(|id| *id > 0) else { return Ok(()); };
+        let instance = normalize_gitea_url(&cfg.gitea_url);
+        if instance.is_empty() { return Ok(()); }
+        // A normal event resolves through the exact instance + numeric Runner binding.
+        let result = self.sdk.storage_query(json!({
+            "category": "allocation", "filter": {"gitea_url": instance, "gitea_runner_id": runner}, "limit": 2,
+        })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+        let mut matches = extract_rows_strict(&result, "terminal job Runner ownership", false)
+            .map_err(|e| fail("storage_error", e, true))?;
+        if matches.len() > 1 { return Ok(()); }
+        let mut name = nonempty(&job["runner_name"]).map(str::to_owned);
+        let a = if let Some(row) = matches.pop() {
+            serde_json::from_value::<AllocationRecord>(row)
+                .map_err(|e| fail("storage_error", e.to_string(), true))?
+        } else {
+            // Completion can beat the start receipt. The exact generated name
+            // identifies a provisional allocation, but its ID is not changed here.
+            if name.is_none() && !cfg.admin_api_token.trim().is_empty()
+                && self.load_allocations_by_phases(&["executing", "releasing"]).await?.iter()
+                    .any(|a| a.gitea_url.as_deref() == Some(instance.as_str())
+                        && a.start_authorized && a.resource_id.is_some() && a.gitea_runner_id.is_none()) {
+                if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(2),
+                    get_gitea_runner(&instance, &cfg.admin_api_token, runner)).await {
+                    if found.id == runner { name = Some(found.name); }
+                }
+            }
+            let Some(allocation_id) = name.as_deref().and_then(|n| n.strip_prefix("rm-alloc-"))
+                .and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|id| format!("alloc-{id}"))
+            else { return Ok(()); };
+            let Some(a) = self.load_allocation(&allocation_id).await? else { return Ok(()); };
+            a
+        };
+        if !owned_job(&a, &instance, runner, name.as_deref()) { return Ok(()); }
+        let mut summary = TerminalJob::from_event(&a, &instance, id, runner, job);
+        if (summary.needs_details() || summary.url.is_none()) && !cfg.admin_api_token.trim().is_empty() {
+            if let Some((owner, repo)) = repository(&payload) {
+                if let Ok(Ok(detail)) = tokio::time::timeout(Duration::from_secs(2),
+                    get_gitea_action_job(&instance, &cfg.admin_api_token, owner, repo, id)).await {
+                    if detail["id"].as_u64() == Some(id) && detail["runner_id"].as_u64() == Some(runner)
+                        && detail["status"].as_str() == Some("completed")
+                        && owned_job(&a, &instance, runner, nonempty(&detail["runner_name"]).or(name.as_deref())) {
+                        summary.fill_missing(TerminalJob::from_event(&a, &instance, id, runner, &detail));
+                    }
+                }
+            }
+        }
+        let _guard = self.resource_job_write_lock.lock().await;
+        let key = format!("resource-job:{}", a.allocation_id);
+        let output = if let Some(mut saved) = self.terminal_job(&a.allocation_id).await? {
+            if saved.instance != instance || saved.runner_id != runner || saved.job_id != id { return Ok(()); }
+            let old = json!(saved);
+            saved.fill_missing(summary);
+            let updated = json!(saved);
+            if old == updated { return Ok(()); }
+            updated
+        } else { json!(summary) };
+        self.sdk.storage_insert(&key, "resource_jobs", output, true).await
+            .map_err(|e| fail("storage_error", e.to_string(), true))?;
+        self.notify_changed("resource_jobs", Some(&key)).await;
+        Ok(())
+    }
+
     pub(crate) async fn get_resource_jobs(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let refs: Vec<ResourceRef> = serde_json::from_value(input["resources"].clone())
             .map_err(|_| fail("invalid_request", "Expected resource references", false))?;
         if refs.len() > 50 {
             return Err(fail("invalid_request", "At most 50 visible resources per query", false));
         }
-        let config = self.load_config().await?;
-        let instance = normalize_gitea_url(&config.gitea_url);
-        if instance.is_empty() || config.admin_api_token.trim().is_empty() {
-            return Ok(json!({ "jobs": [] }));
-        }
-        let mut allocations = Vec::new();
-        for item in refs {
-            let Some(a) = self.load_allocation(&item.allocation_id).await? else { continue; };
-            if a.allocation_id == item.allocation_id
-                && a.resource_id.as_deref() == Some(item.resource_id.as_str())
-                && a.provider_id == item.provider_id
-                && a.gitea_url.as_deref() == Some(instance.as_str())
-                && a.gitea_runner_id.is_some_and(|id| id > 0)
-            {
-                allocations.push(a);
-            }
-        }
-        if allocations.is_empty() {
-            return Ok(json!({ "jobs": [] }));
-        }
-
-        // Read-through only: no timer, no scheduling side effects. New allocations,
-        // teardown, or Runner observations invalidate the short coalescing window.
+        if refs.is_empty() { return Ok(json!({ "jobs": [] })); }
         let evidence = self.sdk.storage_query(json!({"record_id":"runner_observations","limit":1})).await
             .ok().and_then(|reply| extract_rows_strict(&reply, "runner observations", false).ok())
             .and_then(|mut rows| rows.pop()).unwrap_or(Value::Null);
         let mut jobs = Vec::new();
-        allocations.retain(|a| {
+        for item in refs {
+            let Some(a) = self.load_allocation(&item.allocation_id).await? else { continue; };
+            if a.allocation_id != item.allocation_id || a.provider_id != item.provider_id
+                || a.resource_id.as_deref() != Some(item.resource_id.as_str())
+                || !a.gitea_runner_id.is_some_and(|id| id > 0) { continue; }
+            if let Some(job) = self.terminal_job(&a.allocation_id).await?.and_then(|job| job.view(&a)) {
+                jobs.push(job);
+                continue;
+            }
             let row = &evidence["runners"][&a.allocation_id];
             let job = &row["job"];
             if matches!(a.session_phase.as_str(), "requesting" | "executing")
-                && evidence["gitea_url"].as_str() == Some(instance.as_str())
+                && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
                 && row["runner_id"].as_u64() == a.gitea_runner_id
                 && job["resource_id"].as_str() == a.resource_id.as_deref()
-                && job["job_id"].as_u64().is_some()
-            {
+                && job["job_id"].as_u64().is_some() {
                 jobs.push(job.clone());
-                false
-            } else {
-                true
             }
-        });
-        if allocations.is_empty() {
-            return Ok(json!({ "jobs": jobs }));
         }
-        let mut hash = Sha256::new();
-        hash.update(config.admin_api_token.as_bytes());
-        // Both read-only views share this snapshot. Ownership and job identity
-        // are still checked against the individual allocations on every read.
-        hash.update(json!([instance, evidence]).to_string().as_bytes());
-        let key = hash.finalize().into();
-        let mut cache = self.resource_jobs_cache.lock().await;
-        if !cache.as_ref().is_some_and(|snapshot| snapshot.key == key && snapshot.at.elapsed() < Duration::from_secs(10)) {
-            let Ok(Ok(snapshot)) = tokio::time::timeout(Duration::from_secs(5),
-                list_gitea_actions_jobs(&instance, &config.admin_api_token, None)).await else {
-                return Ok(json!({ "jobs": jobs, "history_unavailable": true }));
-            };
-            *cache = Some(JobSnapshot { key, at: Instant::now(), jobs: snapshot });
-        }
-        let current = cache.as_ref().expect("job snapshot loaded");
-        jobs.extend(allocations.iter().filter_map(|a| project_job(a, &instance, &current.jobs)));
         Ok(json!({ "jobs": jobs }))
     }
 }
@@ -165,4 +277,59 @@ mod tests {
         assert!(positive_time(Some("1970-01-01T00:00:00Z")).is_none());
         assert!(positive_time(Some("2026-12-08T20:58:37Z")).is_some());
     }
+    fn allocation() -> AllocationRecord {
+        serde_json::from_value(json!({
+            "allocation_id":"alloc-123", "runner_id":"alloc-123", "provider_id":"provider_azure_pipelines",
+            "resource_id":"res-1", "gitea_runner_name":"rm-alloc-123", "gitea_url":"https://forge.example",
+            "gitea_runner_id":42, "spec_id":"windows-x64", "labels":[], "create_op_id":"create-1",
+            "create_authorized":true, "start_authorized":true, "cleanup_pending":false,
+            "session_phase":"closed", "started_at":"2026-12-10T00:00:00Z"
+        })).unwrap()
+    }
+
+    #[test]
+    fn terminal_snapshot_survives_reclamation_and_needs_exact_ownership() {
+        let mut a = allocation();
+        let instance = "https://forge.example";
+        let job = json!({"name":"Build", "conclusion":"failure", "started_at":"2026-12-10T00:00:30Z",
+                         "completed_at":"2026-12-10T00:01:30Z", "html_url":"/org/repo/actions/runs/1/jobs/2"});
+        assert!(owned_job(&a, instance, 42, None));
+        assert!(!owned_job(&a, instance, 43, None));
+        assert!(!owned_job(&a, "https://other.example", 42, None));
+        a.gitea_runner_id = None;
+        assert!(owned_job(&a, instance, 42, Some("rm-alloc-123")));
+        assert!(!owned_job(&a, instance, 42, None));
+        let snapshot = TerminalJob::from_event(&a, instance, 2, 42, &job);
+        assert!(snapshot.view(&a).is_none());
+        a.gitea_runner_id = Some(42);
+        let reloaded: TerminalJob = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let view = reloaded.view(&a).unwrap();
+        assert_eq!(view["conclusion"], "failure");
+        assert_eq!(view["status"], "completed");
+        assert_eq!(view["duration_ms"], 60000);
+    }
+
+    #[test]
+    fn duplicate_terminal_event_only_fills_missing_details() {
+        let a = allocation();
+        let instance = "https://forge.example";
+        let mut snapshot = TerminalJob::from_event(&a, instance, 2, 42, &json!({"conclusion":"cancelled"}));
+        assert!(snapshot.needs_details());
+        assert!(snapshot.view(&a).unwrap()["duration_ms"].is_null());
+        snapshot.fill_missing(TerminalJob::from_event(&a, instance, 2, 42, &json!({
+            "name":"Build", "conclusion":"success", "started_at":"2026-12-10T00:01:00Z",
+            "completed_at":"2026-12-10T00:01:10Z"
+        })));
+        assert!(!snapshot.needs_details());
+        assert_eq!(snapshot.view(&a).unwrap()["conclusion"], "cancelled");
+        assert_eq!(snapshot.view(&a).unwrap()["duration_ms"], 10000);
+    }
+
+    #[test]
+    fn job_detail_target_is_a_repository_pair_not_an_arbitrary_url() {
+        assert_eq!(repository(&json!({"repository":{"full_name":"Atelier/domain-web"}})), Some(("Atelier", "domain-web")));
+        assert!(repository(&json!({"repository":{"full_name":"https://other.example/repo"}})).is_none());
+        assert!(repository(&json!({"repository":{"full_name":"Atelier/.."}})).is_none());
+    }
+
 }

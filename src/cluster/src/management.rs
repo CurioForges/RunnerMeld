@@ -210,10 +210,8 @@ impl ClusterService {
 
     /// Event-driven Gitea System Webhook ingress (A01).
     ///
-    /// Strictly acts ONLY as a convergence wake-up trigger: verifies HMAC-SHA256 signature
-    /// against `cfg.webhook_secret`, checks subscribed Actions events (`workflow_job`,
-    /// `workflow_run`), calls `request_reconcile()`, and returns immediately.
-    /// Never persists webhook payloads and never creates/releases resources inline.
+    /// Verifies the signature and requests convergence. Completed job events are
+    /// projected separately; no raw payloads or ownership changes are stored here.
     pub async fn handle_gitea_webhook(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let event = data
             .get("event")
@@ -284,6 +282,9 @@ impl ClusterService {
             }
         }
         self.request_reconcile();
+        if event == "workflow_job" {
+            self.record_completed_job(&cfg, raw_body).await?;
+        }
         let _ = self
             .sdk
             .log(
