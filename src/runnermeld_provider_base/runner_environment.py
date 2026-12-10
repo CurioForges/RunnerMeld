@@ -173,6 +173,30 @@ def versions(windows, arch):
     return node, npm
 
 
+def prepare_node(os_name, arch, work):
+    windows = os_name == "windows"
+    # The launcher can execute Node in a profile explicitly denied to the job account.
+    # For a Windows alternate identity, only reuse Node staged in the workload tree.
+    if not (windows and os.environ.get("RM_WINDOWS_EXEC_CREDENTIAL_FILE")):
+        try:
+            return versions(windows, arch)
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            pass
+
+    distribution = node_distribution(os_name, arch)
+    filename, url, digest = base_artifacts(os_name, arch)["node"]
+    install = work / distribution
+    node_bin = install if windows else install / "bin"
+    if not (node_bin / ("node.exe" if windows else "node")).is_file():
+        with tempfile.TemporaryDirectory(dir=work) as temporary:
+            archive = Path(temporary) / filename
+            verified_artifact(url, archive, digest)
+            subprocess.run(["tar", "-xf", str(archive), "-C", temporary], check=True)
+            (Path(temporary) / distribution).rename(install)
+    prepend_env("PATH", node_bin)
+    return versions(windows, arch)
+
+
 def prepare(os_name, arch, work):
     actual_os = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}.get(platform.system())
     actual_arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(
@@ -193,21 +217,7 @@ def prepare(os_name, arch, work):
     for shell in shells:
         output([shell, "-NoProfile", "-Command", "exit 0"] if windows else [shell, "-c", "true"])
 
-    try:
-        node, npm = versions(windows, arch)
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        distribution = node_distribution(os_name, arch)
-        filename, url, digest = base_artifacts(os_name, arch)["node"]
-        install = work / distribution
-        node_bin = install if windows else install / "bin"
-        if not (node_bin / ("node.exe" if windows else "node")).is_file():
-            with tempfile.TemporaryDirectory(dir=work) as temporary:
-                archive = Path(temporary) / filename
-                verified_artifact(url, archive, digest)
-                subprocess.run(["tar", "-xf", str(archive), "-C", temporary], check=True)
-                (Path(temporary) / distribution).rename(install)
-        prepend_env("PATH", node_bin)
-        node, npm = versions(windows, arch)
+    node, npm = prepare_node(os_name, arch, work)
     jq, pip = prepare_ci_tools(os_name, arch, work)
     return {"profile": PROFILE, "os": os_name, "arch": arch, "node": node, "npm": npm, "jq": jq, "pip": pip}
 
