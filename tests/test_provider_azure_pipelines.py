@@ -164,6 +164,12 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
                              for c in self.clients for call in c.calls))
 
     async def test_managed_handlers_drive_one_azure_host_and_confirm_release(self):
+        await self._exercise_hosted_release(force_ended=False)
+
+    async def test_terminal_build_reclaims_host_without_exit_receipt(self):
+        await self._exercise_hosted_release(force_ended=True)
+
+    async def _exercise_hosted_release(self, *, force_ended):
         from provider_azure_pipelines.control import read, sign
 
         await self.configure()
@@ -231,6 +237,25 @@ class ProviderAzurePipelinesTests(unittest.IsolatedAsyncioTestCase):
             await self.provider.reconcile({})
             ready = await self.provider.start_resource(start)
             self.assertEqual(ready["runner_runtime"]["phase"], "running")
+            if force_ended:
+                build_state.update(status="completed", result=None)
+                self.assertEqual(await self.provider._observe_managed_once(), [])
+                self.assertEqual((await self.provider.store.load_resource(
+                    request["resource_id"]))["runner_runtime"]["phase"], "running")
+                build_state.update(result="failed")
+                client.read_host_mailbox.side_effect = AzurePipelinesApiError("properties unavailable")
+                self.assertEqual(await self.provider._observe_managed_once(), [request["resource_id"]])
+                self.assertEqual((await self.provider.store.load_resource(
+                    request["resource_id"]))["runner_runtime"]["phase"], "exited")
+                final = await self.provider.release_resource(
+                    {**request, "operation_id": "release-1", "admin_api_token": "fixture-admin"})
+                self.assertEqual(final["state"], "released")
+                self.assertEqual(final["runner_runtime"]["cleanup"], "complete")
+                self.assertEqual(final["runner_runtime"]["gitea_runner_id"], 17)
+                client.run_pipeline.assert_awaited_once()
+                adapter.delete_runner.assert_awaited_once()
+                self.assertFalse(any(call[0] == "cancel_build" for call in client.calls))
+                return
             await self.provider.stop_resource({**request, "operation_id": "stop-1", "mode": "graceful"})
             release = {**request, "operation_id": "release-1", "admin_api_token": "fixture-admin"}
             first = await self.provider.release_resource(release)

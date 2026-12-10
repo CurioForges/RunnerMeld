@@ -148,7 +148,7 @@ class AzureHostedResource:
     def binding(self, run_id):
         return dict(run_id=run_id, resource_id=self.row["resource_id"], operation_id=self.operation)
 
-    async def mailbox(self):
+    async def mailbox(self, *, terminal_build_only=False):
         receipt = self.accepted_receipt()
         run_id = receipt["id"]
         try:
@@ -157,6 +157,8 @@ class AzureHostedResource:
             raise AdapterUnavailable() from None
         build = snapshot["build"]
         self.verify_build(receipt, build)
+        if terminal_build_only and ended(build):
+            return run_id, build, None, None
         scope = self.binding(run_id)
         try:
             command, fact = (read(snapshot[lane], self.key(), **scope, lane=lane)
@@ -222,9 +224,21 @@ class AzureHostedResource:
 
     async def inspect(self):
         try:
-            _, _, command, fact = await self.mailbox()
-        except (IdentityConflict, AdapterUnavailable):
+            _, build, command, fact = await self.mailbox(terminal_build_only=True)
+        except IdentityConflict:
             return RunnerFact("unknown")
+        except AdapterUnavailable:
+            # Build properties can be unreadable after Azure tears down the host.
+            # Only an independently verified Build can replace the missing receipt.
+            try:
+                _, build = await self.build()
+            except (IdentityConflict, AdapterUnavailable):
+                return RunnerFact("unknown")
+            return RunnerFact("exited" if ended(build) else "unknown")
+        if ended(build):
+            # The hosted VM is gone even if its last signed fact said running.
+            # This does not prove the native registration was cleaned up.
+            return RunnerFact("exited")
         if command and fact and command[0] == fact[0] and fact[1] in {
                 "running", "stopping", "exited", "never_started"}:
             return RunnerFact(fact[1])
