@@ -97,6 +97,27 @@ impl AllocationRecord {
         true
     }
 
+    fn terminal_host_release_plan(&self, row: &Value) -> Option<Self> {
+        if !self.owns(row)
+            || row["lifecycle_mode"] != "ephemeral"
+            || row["runner_runtime"]["operations"]["start"]["id"].as_str()
+                != Some(format!("op-start-{}", self.allocation_id).as_str())
+            || row["runner_runtime"]["gitea_runner_id"].as_u64() != self.gitea_runner_id
+            || row["runner_runtime"]["target"]["name"].as_str() != self.gitea_runner_name.as_deref()
+            || row["runner_runtime"]["target"]["url"].as_str().map(normalize_gitea_url).as_deref()
+                != self.gitea_url.as_deref()
+        {
+            return None;
+        }
+        let mut next = self.clone();
+        // The existing provider hard-stop transport cancels only this exact host.
+        // Graceful alone cannot stop an already-approved CircleCI host.
+        next.stop_mode = (!Self::terminal(row)).then_some(StopMode::HardLimit);
+        next.session_phase = "releasing".into();
+        next.release_op_id = Some(format!("op-rel-{}", next.allocation_id));
+        Some(next)
+    }
+
     fn terminal(row: &Value) -> bool {
         matches!(row["runner_runtime"]["phase"].as_str(), Some("exited" | "never_started"))
     }
@@ -185,6 +206,27 @@ impl ClusterService {
         a.session_phase = "releasing".into();
         a.release_op_id = Some(format!("op-rel-{}", a.allocation_id));
         self.persist_allocation(&a).await
+    }
+
+    /// Called under the state lock after a complete Gitea snapshot proved
+    /// that neither the exact native Runner nor a possible live claim remains.
+    pub(crate) async fn plan_terminal_host_stop(&self, a: &mut AllocationRecord) -> Result<bool, ()> {
+        if !self.has_owned_terminal_job(a).await.map_err(|_| ())? {
+            return Ok(false);
+        }
+        let Some(row) = self.find_created_resource(a).await.map_err(|_| ())? else {
+            return Err(());
+        };
+        let Some(next) = a.terminal_host_release_plan(&row) else {
+            return Err(());
+        };
+        if !self.persist_allocation(&next).await {
+            return Err(());
+        }
+        *a = next;
+        let _ = self.sdk.log("INFO", "Reclaiming owned host after completed job and retired Runner",
+            json!({"allocation_id":a.allocation_id,"runner_id":a.gitea_runner_id})).await;
+        Ok(true)
     }
 
     pub(crate) async fn retry_pending_releases_and_uncertain(&self) {
@@ -311,6 +353,35 @@ mod tests {
             "runner_runtime":{"phase":"exited", "cleanup":"pending", "gitea_runner_id":12,
                 "target":{"url":"https://git.test", "name":"rm-a"},
                 "operations":{"create":{"id":"c"}, "release":{"id":"rel"}}}})
+    }
+
+    #[test]
+    fn retired_runner_plan_only_targets_the_exact_one_shot_host() {
+        let a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"a","runner_id":"a","provider_id":"provider_circleci","spec_id":"linux-x64",
+            "resource_id":"resource-a","gitea_url":"https://gitea.example","gitea_runner_id":589,
+            "gitea_runner_name":"rm-a","create_op_id":"op-cr-a","create_authorized":true,
+            "start_authorized":true,"labels":[],"cleanup_pending":false,"session_phase":"executing",
+            "started_at":"2026-12-10T21:16:08Z"
+        })).unwrap();
+        let mut row = json!({
+            "runner_contract":RUNNER_CONTRACT,"lifecycle_mode":"ephemeral","client_ref":"a",
+            "spec_id":"linux-x64","resource_id":"resource-a",
+            "runner_runtime":{"phase":"running","gitea_runner_id":589,
+                "target":{"name":"rm-a","url":"https://gitea.example"},
+                "operations":{"create":{"id":"op-cr-a"},"start":{"id":"op-start-a"}}}
+        });
+        let plan = a.terminal_host_release_plan(&row).unwrap();
+        assert_eq!(plan.session_phase, "releasing");
+        assert_eq!(plan.release_op_id.as_deref(), Some("op-rel-a"));
+        assert_eq!(plan.stop_mode, Some(StopMode::HardLimit));
+        row["runner_runtime"]["phase"] = json!("exited");
+        assert!(a.terminal_host_release_plan(&row).unwrap().stop_mode.is_none());
+        row["runner_runtime"]["gitea_runner_id"] = json!(590);
+        assert!(a.terminal_host_release_plan(&row).is_none());
+        row["runner_runtime"]["gitea_runner_id"] = json!(589);
+        row["resource_id"] = json!("different-cloud-host");
+        assert!(a.terminal_host_release_plan(&row).is_none());
     }
 
     #[test]

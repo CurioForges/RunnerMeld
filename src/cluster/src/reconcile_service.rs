@@ -171,6 +171,20 @@ impl<'a> GiteaAssignments<'a> {
             .filter(|r| a.gitea_runner_name.as_deref() == Some(r.name.as_str()))
     }
 
+    fn missing_owned_runner(&self, a: &crate::allocation::AllocationRecord, instance: &str) -> bool {
+        a.session_phase == "executing"
+            && a.start_authorized
+            && a.resource_id.is_some()
+            && a.gitea_url.as_deref() == Some(instance)
+            && a.gitea_runner_id.is_some_and(|id| id > 0 && !self.by_id.contains_key(&id))
+            && a.gitea_runner_name.as_deref().is_some_and(|name|
+                !name.is_empty() && !self.by_id.values().any(|r| r.name == name))
+            && !self.unresolved.iter().any(|(j, _)|
+                j.runner_id == a.gitea_runner_id
+                || j.runner_name.as_deref().is_some_and(|n| Some(n) == a.gitea_runner_name.as_deref()))
+            && !self.protects(a.gitea_runner_id, &a.labels)
+    }
+
     fn busy(&self, runner: &GiteaRunner) -> bool {
         runner.busy || self.busy_ids.contains(&runner.id)
     }
@@ -508,7 +522,19 @@ impl ClusterService {
                 if cfg_snap != cfg_phase1 {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
-                let open_allocs = self.load_open_allocations().await?;
+                let mut open_allocs = self.load_open_allocations().await?;
+                if let Some((_, jobs, runners)) = &gitea_authority {
+                    let assignments = GiteaAssignments::new(jobs, runners);
+                    for a in &mut open_allocs {
+                        if !assignments.missing_owned_runner(a, &gitea_url) {
+                            continue;
+                        }
+                        match self.plan_terminal_host_stop(a).await {
+                            Ok(_) => {}
+                            Err(_) => incomplete_actions.push(format!("terminal_host_release_unverified:{}", a.allocation_id)),
+                        }
+                    }
+                }
                 // Publish the already-observed Gitea facts for the console; never plan from this view.
                 let mut observed_runners = serde_json::Map::new();
                 if let Some((_, jobs, runners)) = &gitea_authority {
@@ -905,6 +931,29 @@ mod tests {
         running.id = 2;
         running.runner_name = None;
         assert!(validate_gitea_capacity_snapshot(q, &[running], r).is_ok());
+    }
+
+    #[test]
+    fn unregistered_terminal_candidate_never_overrides_a_live_or_conflicting_identity() {
+        let allocation = serde_json::from_value::<crate::allocation::AllocationRecord>(json!({
+            "allocation_id":"a", "runner_id":"a", "provider_id":"provider_circleci", "spec_id":"linux-x64",
+            "resource_id":"resource-a", "gitea_url":"https://gitea.example", "gitea_runner_id":589,
+            "gitea_runner_name":"rm-a", "create_op_id":"op-cr-a", "create_authorized":true,
+            "start_authorized":true, "labels":["linux-x64"], "cleanup_pending":false,
+            "session_phase":"executing", "started_at":"2026-12-10T21:16:08Z"
+        })).unwrap();
+        let url = "https://gitea.example";
+        assert!(GiteaAssignments::new(&[], &[]).missing_owned_runner(&allocation, url));
+        assert!(!GiteaAssignments::new(&[], &[]).missing_owned_runner(&allocation, "https://other.example"));
+        let collision = GiteaRunner {
+            id: 999, name:"rm-a".into(), status:"offline".into(), busy:false, disabled:false, ephemeral:true,
+        };
+        assert!(!GiteaAssignments::new(&[], &[collision]).missing_owned_runner(&allocation, url));
+        let running = GiteaActionJob {
+            display:None, id:786, name:"publish".into(), status:"in_progress".into(),
+            labels:vec!["unrelated-label".into()], runner_id:Some(589), runner_name:None,
+        };
+        assert!(!GiteaAssignments::new(&[running], &[]).missing_owned_runner(&allocation, url));
     }
 
     #[test]

@@ -155,6 +155,14 @@ impl ClusterService {
         row.map(|row| serde_json::from_value(row).map_err(|e| fail("storage_error", e.to_string(), true))).transpose()
     }
 
+    pub(crate) async fn has_owned_terminal_job(&self, a: &AllocationRecord) -> Result<bool, DomainExecutionFailed> {
+        // The row is only recorded from a verified completed event. Missing
+        // display metadata (duration/conclusion) does not revoke that evidence.
+        Ok(self.terminal_job(&a.allocation_id).await?.is_some_and(|job| {
+            job.job_id > 0 && job.view(a).is_some()
+        }))
+    }
+
     pub(crate) async fn record_completed_job(
         &self, cfg: &crate::reconciler::ClusterConfig, raw_body: &str,
     ) -> Result<(), DomainExecutionFailed> {
