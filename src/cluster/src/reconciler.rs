@@ -130,14 +130,34 @@ pub struct SpecSupply {
     pub pool_id: Option<String>,
 }
 
-pub fn derive_runner_labels(os: &str, arch: &str, gpu: Option<&str>) -> Vec<String> {
+pub fn derive_runner_labels(provider_id: &str, os: &str, arch: &str, gpu: Option<&str>) -> Vec<String> {
     let mut labels = vec![os.to_string(), format!("{os}-{arch}")];
     if let Some(g) = gpu {
         if !g.trim().is_empty() {
             labels.push("gpu".to_string());
         }
     }
+    if provider_id == "provider_local" {
+        labels.push("local".to_owned());
+    }
     labels
+}
+
+#[cfg(test)]
+#[test]
+fn local_runner_labels_preserve_arch_and_never_enable_cloud_for_local_only_jobs() {
+    use crate::capacity_solver::matches_labels;
+    let linux_job = vec!["local".into(), "linux-x64".into()];
+    let windows_job = vec!["local".into(), "windows-x64".into()];
+    let hur = derive_runner_labels("provider_local", "windows", "x64", Some("gpu"));
+    assert!(matches_labels(&hur, &windows_job));
+    assert!(!matches_labels(&hur, &linux_job));
+    assert!(hur.contains(&"gpu".to_owned()));
+    assert!(matches_labels(&derive_runner_labels("provider_local", "linux", "x64", None), &linux_job));
+    for provider in ["provider_azure_pipelines", "provider_cnb", "provider_circleci"] {
+        assert!(!matches_labels(&derive_runner_labels(provider, "linux", "x64", None), &linux_job));
+        assert!(matches_labels(&derive_runner_labels(provider, "linux", "x64", None), &["linux-x64".into()]));
+    }
 }
 
 pub fn build_settings_schema() -> Value {

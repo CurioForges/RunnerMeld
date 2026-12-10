@@ -609,7 +609,7 @@ impl ClusterService {
                     // Build spec-level lifecycle counts & solver inputs
                     let mut spec_inputs: Vec<SpecCapacityInput> = Vec::with_capacity(supply.len());
                     for ((pid, sid), sup) in &supply {
-                        let labels = derive_runner_labels(&sup.os, &sup.arch, sup.gpu.as_deref());
+                        let labels = derive_runner_labels(pid, &sup.os, &sup.arch, sup.gpu.as_deref());
 
                         let mut executing = 0usize;
                         let mut idle = 0usize;

@@ -53,7 +53,7 @@ def default_specs() -> dict[str, dict[str, Any]]:
             "allocatable": True,
             "supply_stage": "healthy",
             "allocatable_reason": None,
-            "capacity": 2,
+            "capacity": 4,
             "active_count": 0,
             "os": os_name,
             "arch": arch,
