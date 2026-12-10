@@ -55,6 +55,7 @@ class RunnerEnvironmentTests(TestCase):
             work = Path(directory)
             name = env.node_distribution("windows", "x64")
             def unpack(argv, **_kwargs):
+                self.assertEqual(Path(argv[-1]), work, 'extract under the workload ACL, not the launcher temp ACL')
                 stage = Path(argv[-1]) / name
                 stage.mkdir()
                 (stage / "node.exe").touch()
