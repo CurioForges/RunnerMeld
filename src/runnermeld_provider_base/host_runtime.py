@@ -22,7 +22,10 @@ FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 class HostRuntime:
-    def __init__(self, work: Path, witness: Path, supervisor: Path, runner: Path | None = None):
+    def __init__(self, work: Path, witness: Path, supervisor: Path, runner: Path | None = None, *, docker_image: str | None = None):
+        if docker_image and (os.name != "posix" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,254}", docker_image)):
+            raise ValueError("invalid Docker job image")
+        self.docker_image = docker_image
         self.work = work.resolve()
         self.witness = witness.resolve()
         self.cfg = self.work / "config.yaml"
@@ -40,7 +43,8 @@ class HostRuntime:
         if self.runner is None:
             raise ValueError("missing Runner binary")
         self.work.mkdir(parents=True, exist_ok=True)
-        labels = [label if ":" in label else f"{label}:host" for label in target["labels"]]
+        executor = f"docker://{self.docker_image}" if self.docker_image else "host"
+        labels = [f"{label.split(':', 1)[0]}:{executor}" for label in target["labels"]]
         self.cfg.write_text(
             "log:\n  level: info\nrunner:\n  file: .runner\n  capacity: 1\n"
             "  fetch_interval: 10s\n  fetch_timeout: 15s\n  shutdown_timeout: 10800s\n  labels:\n"
@@ -84,6 +88,9 @@ class HostRuntime:
     def spawn(self, os_name: str, arch: str) -> subprocess.Popen:
         if self.runner is None:
             raise ValueError("missing Runner binary")
+        if self.docker_image:
+            return self._spawn_daemon(os.environ.copy())
+
         preparation = subprocess.run(
             [sys.executable, str(Path(runner_environment.__file__).resolve()), "prepare",
              os_name, arch, str(self.work / "environment")],
@@ -94,6 +101,9 @@ class HostRuntime:
         env = {**os.environ, "PATH": env_spec["path"], "RUNNERMELD_ENVIRONMENT": env_spec["profile"]}
         if env_spec.get("pythonpath"):
             env["PYTHONPATH"] = env_spec["pythonpath"]
+        return self._spawn_daemon(env)
+
+    def _spawn_daemon(self, env: dict) -> subprocess.Popen:
         # A persistent file, not an inherited pipe that breaks on Provider restart.
         with (self.work / "daemon.log").open("ab") as log:
             return subprocess.Popen(
@@ -107,13 +117,13 @@ class HostRuntime:
 RUNNER_VERSION = "0.2.13"
 
 
-def verified_runner(path: Path, digest: str) -> Path:
+def verified_runner(path: Path, digest: str, *, expected_version: str | None = RUNNER_VERSION) -> Path:
     runner = path.resolve(strict=True)
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or host_bundle.sha256(runner) != digest:
         raise ValueError("Runner artifact checksum mismatch")
     version = subprocess.check_output([str(runner), "--version"], text=True, timeout=10,
                                       creationflags=FLAGS)
-    if not re.search(rf"\bv?{re.escape(RUNNER_VERSION)}\b", version):
+    if expected_version and not re.search(rf"\bv?{re.escape(expected_version)}\b", version):
         raise ValueError("Runner version does not match the host specification")
     return runner
 
@@ -133,6 +143,7 @@ def main():
     cli.add_argument("--supervisor", type=Path)
     cli.add_argument("--runner", type=Path)
     cli.add_argument("--runner-sha256")
+    cli.add_argument("--docker-image")
     cli.add_argument("action", choices=["register", "identity", "prepare", "spawn", "inspect",
                                        "fence", "graceful", "force", "cleanup"])
     cli.add_argument("--os")
@@ -144,9 +155,11 @@ def main():
         if args.action in {"register", "spawn"}:
             if args.runner is None or not args.runner_sha256:
                 cli.error("register and spawn require --runner and a trusted --runner-sha256")
-            runner = verified_runner(args.runner, args.runner_sha256)
+            runner = verified_runner(args.runner, args.runner_sha256,
+                                     expected_version=None if args.docker_image else RUNNER_VERSION)
         default_supervisor = Path(__file__).resolve().with_name(host_bundle.supervisor_filename(os_name))
-        host = HostRuntime(args.work, args.witness, args.supervisor or default_supervisor, runner)
+        host = HostRuntime(args.work, args.witness, args.supervisor or default_supervisor, runner,
+                           docker_image=args.docker_image)
         if args.action == "register":
             payload = json.load(sys.stdin)
             host.register(payload["target"], payload["registration_token"])

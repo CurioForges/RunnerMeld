@@ -1,13 +1,13 @@
 """Pure state model, host auto-detection, and settings schema for provider_local.
 
 Auto-detects the current host's OS, CPU architecture, and core count on startup,
-exposes unlimited local concurrency slots (zero cloud quota burn), and allows
-adding extra LAN/SSH hosts via declarative UI settings.
+publishes independent on-demand capacity for the direct host and SSH Docker nodes.
 """
 
 from __future__ import annotations
 
 import os
+import re
 from runnermeld_provider_base.domain import fail
 from runnermeld_provider_base.lifecycle import VERSION
 import platform
@@ -19,6 +19,11 @@ from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyF
 
 
 PROVIDER_ID = "provider_local"
+LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+SSH_HOST = r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*"
+DOCKER_IMAGE = r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,254}"
+DOCKER_KEYS = ("docker_bundle_root", "docker_runner_sha256", "docker_image")
+
 
 def detect_local_platform() -> tuple[str, str, int]:
     sys_name = platform.system().lower()
@@ -37,6 +42,9 @@ def default_config() -> dict[str, Any]:
         "runner_binary": "",
         "runner_supervisor": "",
         "max_concurrent_slots": 4,
+        "docker_bundle_root": "",
+        "docker_runner_sha256": "",
+        "docker_image": "",
     }
 
 
@@ -126,6 +134,9 @@ def build_settings_schema() -> dict[str, Any]:
                     },
                     {"key": "runner_binary", "widget": "text", "label": "Native act_runner binary", "required": False},
                     {"key": "runner_supervisor", "widget": "text", "label": "Local Provider supervisor binary", "required": False},
+                    {"key": "docker_bundle_root", "widget": "text", "label": "SSH Docker host runtime directory", "required": False},
+                    {"key": "docker_runner_sha256", "widget": "text", "label": "SSH Docker Runner SHA-256", "required": False},
+                    {"key": "docker_image", "widget": "text", "label": "SSH Docker job image", "required": False},
                 ],
             },
             {
@@ -140,8 +151,7 @@ def build_settings_schema() -> dict[str, Any]:
                         "max_items": 16,
                         "item_fields": [
                             {"key": "spec_id", "widget": "text", "label": "规格 ID", "required": True},
-                            {"key": "native_runner_id", "widget": "number", "label": "常驻 Gitea Runner ID", "min": 1, "integer": True, "required": False},
-                            {"key": "native_runner_name", "widget": "text", "label": "常驻 Gitea Runner 名称", "required": False},
+                            {"key": "docker_arch", "widget": "text", "label": "SSH Docker architecture (x64 / arm64; blank for direct host)", "required": False},
                             {"key": "host", "widget": "text", "label": "目标主机", "required": True},
                             {
                                 "key": "capacity",
@@ -194,6 +204,18 @@ def validate_config_update(
                 raise ValueError(f"{key} must be empty or an absolute Provider host path")
             next_cfg[key] = path.strip()
 
+    rules = {
+        "docker_bundle_root": r"/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*",
+        "docker_runner_sha256": r"[0-9a-f]{64}",
+        "docker_image": DOCKER_IMAGE,
+    }
+    for key, pattern in rules.items():
+        if key in incoming:
+            value = incoming[key]
+            if not isinstance(value, str) or len(value) > 500 or (value and not re.fullmatch(pattern, value)):
+                raise ValueError(f"Invalid {key}")
+            next_cfg[key] = value
+
     if "spec_capacities" in incoming:
         raw_list = incoming["spec_capacities"]
         if not isinstance(raw_list, list) or not raw_list:
@@ -217,20 +239,15 @@ def validate_config_update(
                 raise ValueError(f"spec_capacities[{idx}].enabled must be boolean")
             if type(cap) not in (int, float) or not 1 <= cap <= 32 or int(cap) != cap:
                 raise ValueError(f"spec_capacities[{idx}].capacity must be an integer between 1 and 32")
-            native_id, native_name = item.get("native_runner_id"), item.get("native_runner_name")
-            native_arch = item.get("native_arch") or "x64"
-            native = None
-            if native_id not in (None, "") or native_name:
-                if type(native_id) not in (int, float) or not 1 <= native_id < 2**53 or int(native_id) != native_id:
-                    raise ValueError("native_runner_id must be a positive integer")
-                if not isinstance(native_name, str) or not native_name.strip() or native_arch not in {"x64", "arm64"}:
-                    raise ValueError("Native Docker Runner requires a name and Linux architecture")
-                if host in {"localhost", "127.0.0.1"}:
-                    raise ValueError("Native Docker Runner must be a separate observed host")
-                native = {"id": int(native_id), "name": native_name.strip(), "arch": native_arch}
-                if any((spec.get("native") or {}).get("id") == native["id"] for spec in parsed_specs):
-                    raise ValueError("duplicate native_runner_id")
-            parsed_specs.append({"spec_id": sid, "host": host, "capacity": int(cap), "enabled": enabled, "native": native})
+            docker_arch = item.get("docker_arch") or ""
+            if docker_arch:
+                if (docker_arch not in {"x64", "arm64"} or host in LOCAL_HOSTS
+                        or not re.fullmatch(SSH_HOST, host) or len(host) > 253):
+                    raise ValueError("SSH Docker requires a separate SSH host and Linux x64 or arm64")
+                if any(spec["host"] == host and spec["docker_arch"] for spec in parsed_specs):
+                    raise ValueError("One Docker capacity entry is allowed per SSH host")
+            parsed_specs.append({"spec_id": sid, "host": host, "capacity": int(cap), "enabled": enabled,
+                                 "docker_arch": docker_arch})
         spec_updates = parsed_specs
 
     return next_cfg, spec_updates
@@ -247,22 +264,31 @@ def local_supply_facts(
         for key in ("runner_binary", "runner_supervisor")
     )
 
-    for spec in specs.values():
+    stages = {}
+    direct_specs = []
+    for sid, spec in specs.items():
         capabilities = spec.setdefault("capabilities", {})
-        if (managed_ready and spec.get("host") in {"localhost", "127.0.0.1"}
-                and (spec.get("os"), spec.get("arch")) == (host_os, host_arch)):
-            capabilities["runner_lifecycle_version"] = 1
+        capabilities.pop("gitea_native_runner", None)
+        docker = bool(spec.get("docker_arch")) and spec.get("host") not in LOCAL_HOSTS
+        direct = spec.get("host") in LOCAL_HOSTS
+        if direct:
+            direct_specs.append(sid)
+        if ((docker and all(cfg.get(key) for key in DOCKER_KEYS))
+                or (direct and managed_ready and (spec.get("os"), spec.get("arch")) == (host_os, host_arch))):
+            capabilities["runner_lifecycle_version"] = VERSION
         else:
             capabilities.pop("runner_lifecycle_version", None)
+        if docker:
+            stages[sid] = ("healthy", None) if "runner_lifecycle_version" in capabilities else ("blocked", "docker_runtime_not_configured")
+        else:
+            stages[sid] = ("healthy", None) if direct else ("blocked", "remote_runtime_not_configured")
 
-    managed_specs = {sid: spec for sid, spec in specs.items() if not spec.get("native")}
-    pools = ({"pool_id": "local-slots", "name": "本机按需槽位",
-              "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": tuple(managed_specs)},) if managed_specs else ()
+    pools = ({"pool_id": "local-slots", "name": "Local Host slots",
+              "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": tuple(direct_specs)},) if direct_specs else ()
     return SupplyFacts(
-        quota=build_local_quota(managed_specs, {k: v for k, v in resources.items() if v.get("spec_id") in managed_specs}),
+        quota=build_local_quota(specs, resources),
         pools=pools,
-        stages={sid: ("blocked", "gitea_native_read_only") if spec.get("native") else ("healthy", None)
-                for sid, spec in specs.items()},
+        stages=stages,
         status_reasons={"disabled": "本机算力池开关已关闭", "degraded": "所有节点规格均已停用"},
     )
 
@@ -275,8 +301,7 @@ def format_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> d
             "host": spec.get("host", "localhost"),
             "capacity": int(spec["capacity"]),
             "enabled": bool(spec["enabled"]),
-            **({"native_runner_id": spec["native"]["id"], "native_runner_name": spec["native"]["name"],
-                "native_arch": spec["native"]["arch"]} if spec.get("native") else {}),
+            **({"docker_arch": spec["docker_arch"]} if spec.get("docker_arch") else {}),
         }
         for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
     ]
@@ -290,12 +315,19 @@ def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
         ) for r in resources.values()):
             fail("conflict", "Cannot change Local Runner paths while managed obligations remain")
 
+    def outstanding(res):
+        return res.get("state") in ACTIVE_RESOURCE_STATES or res.get("runner_runtime", {}).get("cleanup") == "pending"
+
+    if any(config.get(k) != next_cfg.get(k) for k in DOCKER_KEYS):
+        if any(r.get("provider_instance_ref") not in LOCAL_HOSTS and outstanding(r) for r in resources.values()):
+            fail("conflict", "Cannot change Docker runtime settings with outstanding allocations")
+
     removed_ids: list[str] = []
     if spec_updates is not None:
         incoming_ids = {item["spec_id"] for item in spec_updates}
         removed_ids = [sid for sid in list(specs.keys()) if sid not in incoming_ids]
         for sid in removed_ids:
-            if any(r.get("spec_id") == sid and r.get("state") in ACTIVE_RESOURCE_STATES
+            if any(r.get("spec_id") == sid and outstanding(r)
                    for r in resources.values()):
                 fail("conflict", f"规格 '{sid}' 仍有活跃资源，无法删除")
         for sid in removed_ids:
@@ -305,7 +337,7 @@ def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
             sid = item["spec_id"]
             host = item["host"]
             if sid in specs:
-                if (specs[sid].get("host") != host or specs[sid].get("native") != item.get("native")) and any(r.get("spec_id") == sid
+                if (specs[sid].get("host") != host or specs[sid].get("docker_arch", "") != item["docker_arch"]) and any(r.get("spec_id") == sid
                     and r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()):
                     fail("conflict", "Cannot repoint a specification with active allocations")
                 specs[sid]["host"] = host
@@ -337,16 +369,14 @@ def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
                     "updated_at": now,
                 }
 
-            native = item.get("native")
             spec = specs[sid]
-            if native:
-                spec.update(native=native, os="linux", arch=native["arch"], lifecycle_mode="persistent",
-                            execution_protocols=["docker"])
-                spec["capabilities"]["gitea_native_runner"] = {"id": native["id"], "name": native["name"]}
-                spec["capabilities"].pop("runner_lifecycle_version", None)
+            spec.pop("native", None)
+            spec["capabilities"].pop("gitea_native_runner", None)
+            spec["lifecycle_mode"] = "ephemeral"
+            if item["docker_arch"]:
+                spec.update(docker_arch=item["docker_arch"], os="linux", arch=item["docker_arch"],
+                            execution_protocols=["docker"], boot_timeout_seconds=120)
             else:
-                spec.pop("native", None)
-                spec["lifecycle_mode"] = "ephemeral"
-                spec["capabilities"].pop("gitea_native_runner", None)
+                spec.pop("docker_arch", None)
 
     return removed_ids

@@ -118,7 +118,6 @@ pub struct SpecSupply {
     pub spec_id: String,
     pub os: String,
     pub managed_runner: bool,
-    pub native_runner: Option<(u64, String)>,
     pub arch: String,
     pub gpu: Option<String>,
     pub provider_enabled: bool,
