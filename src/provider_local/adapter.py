@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-import logging
 import re
 import subprocess
 import tempfile
-import traceback
 import uuid
 
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, RunnerFact
@@ -15,11 +13,6 @@ from runnermeld_provider_base.reservation import ReservationIdentity
 from runnermeld_provider_base.runner import gitea_runner
 
 from runnermeld_provider_base.host_runtime import HostRuntime, native_fact
-
-from .ssh_docker import SshDockerRuntime
-from .state import DOCKER_KEYS, LOCAL_HOSTS, SSH_HOST
-
-_LOG = logging.getLogger(__name__)
 
 
 def reservation_identity(spec: dict) -> ReservationIdentity:
@@ -34,13 +27,7 @@ def runtime_root(config: dict) -> Path:
 async def _host_call(action, *args):
     try:
         return await asyncio.to_thread(action, *args)
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
-        # A subprocess exception can contain credentials and command arguments.
-        # Keep only the failed operation and the OS/error code in the log.
-        frames = traceback.extract_tb(exc.__traceback__)
-        _LOG.warning("Local host operation failed: %s step=%s error=%s code=%s",
-                     getattr(action, "__name__", "unknown"), frames[-1].name, type(exc).__name__,
-                     getattr(exc, "winerror", None) or getattr(exc, "returncode", None) or getattr(exc, "errno", None))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         raise AdapterUnavailable() from None
 
 
@@ -57,7 +44,7 @@ class LocalRuntimeResource:
             return await asyncio.to_thread(host.identity, target)
         except ValueError:
             raise IdentityConflict() from None
-        except (OSError, subprocess.SubprocessError, TypeError):
+        except (OSError, TypeError):
             raise AdapterUnavailable() from None
 
     async def prepare_launch(self):
@@ -87,12 +74,6 @@ class LocalRunnerAdapter:
         rid = res["resource_id"]
         if not re.fullmatch(r"loc-[0-9a-f]{8,32}", rid):
             raise ValueError("invalid Local resource identity")
-        target = res.get("provider_instance_ref", "localhost")
-        if target not in LOCAL_HOSTS:
-            if not re.fullmatch(SSH_HOST, target) or not all(config.get(key) for key in DOCKER_KEYS):
-                raise ValueError("SSH Docker runtime is not configured")
-            return SshDockerRuntime(target, config["docker_bundle_root"], rid,
-                                    config["docker_image"], config["docker_runner_sha256"])
         root = runtime_root(config)
         return HostRuntime(root / "work" / rid, root / "control" / rid,
                            Path(config["runner_supervisor"]), Path(config["runner_binary"]))

@@ -718,6 +718,32 @@ impl ClusterService {
         }
     }
 
+    pub async fn get_resident_runner_usage(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
+        let id = data["runner_id"].as_u64().filter(|id| *id > 0)
+            .ok_or_else(|| fail("invalid_request", "Missing native Runner ID", false))?;
+        let name = data["runner_name"].as_str().filter(|name| !name.is_empty())
+            .ok_or_else(|| fail("invalid_request", "Missing native Runner name", false))?;
+        let cfg = self.load_config().await?;
+        if data["gitea_url"].as_str() != Some(crate::gitea_client::normalize_gitea_url(&cfg.gitea_url).as_str()) {
+            return Err(fail("invalid_request", "Runner gateway does not target this Gitea", false));
+        }
+        let runner = crate::gitea_client::get_gitea_runner(&cfg.gitea_url, &cfg.admin_api_token, id)
+            .await.map_err(|_| fail("gitea_unavailable", "Could not verify resident Runner", true))?;
+        if runner.ephemeral || runner.disabled || runner.name != name {
+            return Err(fail("runner_unavailable", "Resident Runner is not eligible", true));
+        }
+        let jobs = crate::gitea_client::list_gitea_actions_jobs(&cfg.gitea_url, &cfg.admin_api_token, Some("in_progress"))
+            .await.map_err(|_| fail("gitea_unavailable", "Could not verify active Runner jobs", true))?;
+        let busy = jobs.iter().filter(|j| j.runner_id == Some(id)
+            && j.runner_name.as_deref().is_none_or(|observed| observed == name)).count();
+        if jobs.iter().any(|j| j.runner_name.as_deref() == Some(name) && j.runner_id != Some(id))
+            || (runner.busy && busy == 0)
+        {
+            return Err(fail("runner_unavailable", "Resident Runner assignment is ambiguous", true));
+        }
+        Ok(json!({"running": busy}))
+    }
+
     pub async fn register_provider(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let provider_id = data
             .get("provider_id")

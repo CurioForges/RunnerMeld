@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import threading
 import time
@@ -18,21 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
 from provider_local.domain import LocalComputeProvider  # noqa: E402
-from provider_local.ssh_docker import SshDockerRuntime  # noqa: E402
-
-
-class SshDockerRuntimeTests(unittest.TestCase):
-    def test_register_sends_secrets_only_over_authenticated_ssh_stdin(self):
-        host = SshDockerRuntime("debian", "/opt/host", "loc-01234567", "test:bookworm", "0" * 64)
-        target = {"name": "once", "url": "https://gitea.invalid", "labels": ["local"], "mode": "ephemeral"}
-        with patch("provider_local.ssh_docker.subprocess.run", return_value=Mock(stdout="")) as call:
-            host.register(target, "test-registration-secret")
-        args, kwargs = call.call_args
-        self.assertIn("StrictHostKeyChecking=yes", args[0])
-        self.assertEqual(args[0][-2], "debian")
-        self.assertNotIn("test-registration-secret", str(args))
-        self.assertEqual(json.loads(kwargs["input"]), {"target": target, "registration_token": "test-registration-secret"})
-        self.assertNotIn("docker ", args[0][-1])  # Docker jobs are native Runner responsibility.
+from provider_local.runner_gateway import RunnerPeer  # noqa: E402
 
 
 class FakeLogger:
@@ -292,34 +277,39 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rel["state"], "released")
         self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 3)
 
-    async def test_docker_capacity_has_four_managed_slots_independent_of_hur(self):
+    async def test_native_docker_capacity_is_read_only_and_separate(self):
         current = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]
-        with TemporaryDirectory() as tmp:
-            binary = Path(tmp) / "binary"
-            binary.touch()
-            await self.provider.set_config({"values": {
-                "runner_binary": str(binary), "runner_supervisor": str(binary),
-                "docker_bundle_root": "/opt/runnermeld-local/host-v1", "docker_runner_sha256": "0" * 64,
-                "docker_image": "atelier-ci-linux:bookworm", "spec_capacities": [current, {
-                    "spec_id": "debian-docker", "host": "debian", "capacity": 4, "docker_arch": "x64",
-                }],
-            }})
-            debian = self.sdk.store["spec:debian-docker"]["data"]
-            self.assertEqual(debian["lifecycle_mode"], "ephemeral")
-            self.assertEqual(debian["capabilities"]["runner_lifecycle_version"], 1)
-            self.assertTrue(debian["allocatable"])
-            pools = self.sdk.store["state"]["data"]["shared_pools"]
-            self.assertEqual(pools[0]["spec_ids"], [current["spec_id"]])
-            self.assertEqual(pools[0]["limit"], 4)
-            for sid in ("debian-docker", current["spec_id"]):
-                for i in range(4):
-                    await self.provider.create_resource({"runner_contract": 1, "operation_id": f"{sid}-{i}",
-                                                        "client_ref": f"{sid}-{i}", "spec_id": sid})
-                with self.assertRaises(DomainExecutionFailed):
-                    await self.provider.create_resource({"runner_contract": 1, "operation_id": f"{sid}-5",
-                                                        "client_ref": f"{sid}-5", "spec_id": sid})
-            managed = await self.provider.store.load_resources()
-            self.assertEqual(sum(row["provider_instance_ref"] == "debian" for row in managed.values()), 4)
+        await self.provider.set_config({"values": {"spec_capacities": [current, {
+            "spec_id": "debian-docker", "host": "debian", "capacity": 4,
+            "native_runner_id": 3, "native_runner_name": "debian",
+        }]}})
+        debian = self.sdk.store["spec:debian-docker"]["data"]
+        self.assertEqual(debian["lifecycle_mode"], "persistent")
+        self.assertEqual(debian["capabilities"]["gitea_native_runner"], {"id": 3, "name": "debian"})
+        self.assertFalse(debian["allocatable"])
+        pools = self.sdk.store["state"]["data"]["shared_pools"]
+        self.assertEqual(pools[0]["spec_ids"], [current["spec_id"]])
+        self.assertEqual(pools[0]["limit"], 4)
+        with self.assertRaises(DomainExecutionFailed):
+            await self.provider.create_resource(
+                {"operation_id": "op-no", "client_ref": "no", "spec_id": "debian-docker"})
+
+    async def test_resident_gateway_exact_peer_and_four_slot_admission(self):
+        peer = RunnerPeer("https://gitea.test", "debian-docker", 3, "debian", "uuid", "0"*64, "", "")
+        config = {"spec_id":"debian-docker", "host":"debian", "enabled":True, "capacity":4,
+                  "native_runner_id":3, "native_runner_name":"debian"}
+        await self.provider.set_config({"values":{"spec_capacities":[config]}})
+        async def usage(target, kind, **options):
+            if target == "cluster.get_resident_runner_usage":
+                self.assertEqual(options["data"], {"gitea_url":"https://gitea.test","runner_id":3,"runner_name":"debian"})
+                return {"data":{"running":running}}
+            return {"status":"completed","data":{"registered":True}}
+        with patch.object(self.sdk, "request", side_effect=usage):
+            for running, expected in ((0, True), (3, True), (4, False), (None, False), (True, False)):
+                self.assertEqual(await self.provider.admit_resident_fetch(peer), expected)
+            running = 0
+            await self.provider.set_config({"values":{"spec_capacities":[{**config,"enabled":False}]}})
+            self.assertFalse(await self.provider.admit_resident_fetch(peer))
 
 
 if __name__ == "__main__":

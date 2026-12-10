@@ -196,6 +196,7 @@ mod tests {
         let pools = HashMap::from([((p.into(), "pool".into()), pool)]);
         let supply = |sid: &str| SpecSupply {
             managed_runner: true,
+            native_runner: None,
             provider_id: p.into(),
             provider_display_name: p.into(),
             spec_id: sid.into(),

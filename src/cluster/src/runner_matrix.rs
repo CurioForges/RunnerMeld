@@ -137,6 +137,25 @@ fn project(
 
     let mut matrix_slots = runners.clone();
     for (key, spec) in &supply.supply_map {
+        if let Some((id, name)) = &spec.native_runner {
+            let witness = &evidence["runners"][format!("native:{}:{}", key.0, key.1)];
+            let exact = witness["runner_id"].as_u64() == Some(*id)
+                && witness["runner_name"].as_str() == Some(name.as_str());
+            let online = exact && spec.provider_enabled && spec.spec_enabled && witness["state"] == "online";
+            let busy = witness["running"].as_u64().unwrap_or(0) as usize;
+            for index in 1..=spec.capacity {
+                let state = if exact && index <= busy { "busy" }
+                    else if online { "idle" }
+                    else if exact && witness["state"] == "unknown" { "unknown" } else { "offline" };
+                matrix_slots.push(json!({
+                    "runner_id": format!("native-slot:{}", json!([key.0, key.1, index])),
+                    "slot_only": true, "index": index, "provider_id": key.0,
+                    "spec_id": key.1, "display_name": name, "gitea_runner_id": id,
+                    "os": spec.os, "arch": spec.arch, "matrix_state": state
+                }));
+            }
+            continue;
+        }
         let represented_count = represented.get(key).copied().unwrap_or(0);
         let pool = spec
             .pool_id
@@ -314,6 +333,7 @@ mod tests {
                     os: os.into(),
                     arch: "x64".into(),
                     managed_runner: true,
+                    native_runner: None,
                     gpu: None,
                     provider_enabled: true,
                     spec_enabled: true,
