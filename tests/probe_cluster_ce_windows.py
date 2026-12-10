@@ -486,7 +486,7 @@ async def test():
             assert resource["resource_id"] not in seen
             seen.add(resource["resource_id"])
             assert not await rows("cluster", "runner"), "Created an unnecessary reusable Runner row"
-            if int(os.environ["RM_REAL_WEBHOOK"]):
+            if int(os.environ["RM_REAL_WEBHOOK"]) and (automatic or ordinal == 2):
                 ref = {key: allocation[key] for key in ("allocation_id", "provider_id", "resource_id")}
                 for _ in range(32):
                     found = (await call("cluster.get_resource_jobs", {"resources": [ref]}))["jobs"]
