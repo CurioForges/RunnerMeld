@@ -44,6 +44,27 @@ class RunnerEnvironmentTests(TestCase):
             })
             download.assert_not_called()
 
+    def test_restricted_windows_does_not_reuse_launcher_node(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(env.os.environ, {"PATH": "launcher-private", "RM_WINDOWS_EXEC_CREDENTIAL_FILE": "configured"}, clear=True),
+            patch.object(env, "verified_artifact") as fetch,
+            patch.object(env.subprocess, "run") as extract,
+            patch.object(env, "versions", return_value=("22.23.5", "10.9.9")) as probe,
+        ):
+            work = Path(directory)
+            name = env.node_distribution("windows", "x64")
+            def unpack(argv, **_kwargs):
+                stage = Path(argv[-1]) / name
+                stage.mkdir()
+                (stage / "node.exe").touch()
+            extract.side_effect = unpack
+            self.assertEqual(env.prepare_node("windows", "x64", work), ("22.23.5", "10.9.9"))
+            self.assertEqual(env.os.environ["PATH"].split(env.os.pathsep), [str(work / name), "launcher-private"])
+            probe.assert_called_once_with(True, "x64")
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[2], env.NODE_HASHES[("windows", "x64")])
+
     def test_ci_tools_use_matching_artifacts_when_missing(self):
         with (
             TemporaryDirectory() as directory,
