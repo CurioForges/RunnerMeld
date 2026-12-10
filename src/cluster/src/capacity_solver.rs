@@ -488,6 +488,14 @@ mod tests {
         assert_eq!(result.target_map[&("original".into(), "linux".into())], 2);
         assert_eq!(result.target_map[&("preferred".into(), "linux".into())], 0);
 
+        // Once already online, normal quota ranking still applies.
+        let mut online = original.clone();
+        online.starting = 0;
+        online.idle = 1;
+        let result = solve_capacity(&jobs, &[online, preferred.clone()], &[]).unwrap();
+        assert_eq!(result.target_map[&("original".into(), "linux".into())], 1);
+        assert_eq!(result.target_map[&("preferred".into(), "linux".into())], 1);
+
         // Quota still selects a provider for uncovered demand.
         let jobs = [jobs[0].clone(), mk_job(3, &["linux-x64"])];
         let result = solve_capacity(&jobs, &[original, preferred], &[]).unwrap();
