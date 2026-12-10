@@ -3,12 +3,13 @@
 //! Pure computation module — NEVER calls Gitea API, Kernel SDK, or provider handlers,
 //! NEVER mutates storage, and NEVER outputs job-to-runner bindings.
 //!
-//! Uses stratified 4-tier lexicographic Min-Cost Max-Flow backed by `ac_library::MinCostFlowGraph`
+//! Uses stratified 5-tier lexicographic Min-Cost Max-Flow backed by `ac_library::MinCostFlowGraph`
 //! (AtCoder Library Primal-Dual with Johnson potentials + binary-heap Dijkstra):
 //!   1. Maximize fulfilled queued jobs under all hard constraints (spec & shared pool limits).
-//!   2. Maximize standardized quota utilization value (expiring free cloud quotas prioritized).
-//!   3. Minimize unnecessary start/stop churn (prefer keeping idle/starting capacity).
-//!   4. Deterministic tie-breaking by `(provider_id, spec_id)`.
+//!   2. Retain already-admitted in-flight capacity when it can serve the queued jobs.
+//!   3. Maximize standardized quota utilization value (expiring free cloud quotas prioritized).
+//!   4. Minimize unnecessary start/stop churn (prefer keeping idle/starting capacity).
+//!   5. Deterministic tie-breaking by `(provider_id, spec_id)`.
 
 use ac_library::MinCostFlowGraph;
 use std::collections::{BTreeMap, HashMap};
@@ -177,26 +178,31 @@ pub fn solve_capacity(
         .map(|(i, k)| (k.clone(), i))
         .collect();
 
-    // Exact 4-tier lexicographic integer weights (strictly non-negative for Johnson-potential Dijkstra):
-    // Tier 1: Max flow (1 per matched job)
-    // Tier 2: Quota utilization priority `(4000 - score) * quota_weight`
-    // Tier 3: Minimize new starts (`churn_weight`)
-    // Tier 4: Deterministic spec index tie-break (`si * tie_weight`)
-    let jobs_i64 = i64::try_from(n_jobs).map_err(|_| "job count overflow")?;
-    let specs_i64 = i64::try_from(n_specs).map_err(|_| "spec count overflow")?;
-    let churn_weight = jobs_i64
-        .checked_mul(specs_i64)
+    // Maximize matches, then reuse in-flight starts before spending new capacity.
+    // Within equally retaining plans the existing quota, churn, and tie priorities remain.
+    let jobs_cost = i128::try_from(n_jobs).map_err(|_| "job count overflow")?;
+    let specs_cost = i128::try_from(n_specs).map_err(|_| "spec count overflow")?;
+    let churn_weight = jobs_cost
+        .checked_mul(specs_cost)
         .and_then(|v| v.checked_add(1))
         .ok_or("churn weight overflow")?;
-    let quota_weight = jobs_i64
+    let quota_weight = jobs_cost
         .checked_mul(churn_weight)
         .and_then(|v| {
-            jobs_i64
-                .checked_mul(specs_i64)
+            jobs_cost
+                .checked_mul(specs_cost)
                 .and_then(|tie| v.checked_add(tie))
         })
         .and_then(|v| v.checked_add(1))
         .ok_or("quota weight overflow")?;
+
+    let retain_weight = quota_weight
+        .checked_mul(4000)
+        .and_then(|v| v.checked_add(churn_weight))
+        .and_then(|v| v.checked_add(specs_cost))
+        .and_then(|v| v.checked_mul(jobs_cost))
+        .and_then(|v| v.checked_add(1))
+        .ok_or("retention weight overflow")?;
 
     let src = 0usize;
     let job_base = 1usize;
@@ -211,17 +217,18 @@ pub fn solve_capacity(
     let max_unit_cost = quota_weight
         .checked_mul(4000)
         .and_then(|v| v.checked_add(churn_weight))
-        .and_then(|v| v.checked_add(specs_i64))
+        .and_then(|v| v.checked_add(specs_cost))
+        .and_then(|v| v.checked_add(retain_weight))
         .ok_or("unit cost overflow")?;
     // Bound total cost and residual-path arithmetic inside the library, not just edge costs.
-    let nodes_i64 = i64::try_from(node_count).map_err(|_| "node count overflow")?;
+    let nodes_cost = i128::try_from(node_count).map_err(|_| "node count overflow")?;
     max_unit_cost
-        .checked_mul(nodes_i64)
-        .and_then(|v| v.checked_mul(jobs_i64.max(1)))
+        .checked_mul(nodes_cost)
+        .and_then(|v| v.checked_mul(jobs_cost.max(1)))
         .and_then(|v| v.checked_mul(4))
         .ok_or("graph cost overflow")?;
 
-    let mut mcmf = MinCostFlowGraph::<i64>::new(node_count);
+    let mut mcmf = MinCostFlowGraph::<i128>::new(node_count);
 
     for (ji, job) in sorted_jobs.iter().enumerate() {
         mcmf.add_edge(src, job_base + ji, 1, 0);
@@ -244,11 +251,12 @@ pub fn solve_capacity(
         } else {
             0
         };
-        let keep_cap = avail_total.min(sp.idle.saturating_add(sp.starting));
-        let scale_cap = avail_total.saturating_sub(keep_cap);
+        let starting_cap = avail_total.min(sp.starting);
+        let idle_cap = (avail_total - starting_cap).min(sp.idle);
+        let scale_cap = avail_total - starting_cap - idle_cap;
 
         let score = compute_quota_priority_score(sp).clamp(0, 4000);
-        let base_cost = (4000 - score) * quota_weight + si as i64;
+        let base_cost = i128::from(4000 - score) * quota_weight + si as i128;
         let target_node = sp
             .pool_id
             .as_ref()
@@ -256,16 +264,20 @@ pub fn solve_capacity(
             .map(|&pi| pool_base + pi)
             .unwrap_or(sink);
 
-        if keep_cap > 0 {
-            let eid = mcmf.add_edge(spec_base + si, target_node, keep_cap as i64, base_cost);
+        if starting_cap > 0 {
+            let eid = mcmf.add_edge(spec_base + si, target_node, starting_cap as i128, base_cost);
+            tracked_edges.push((si, eid));
+        }
+        if idle_cap > 0 {
+            let eid = mcmf.add_edge(spec_base + si, target_node, idle_cap as i128, base_cost + retain_weight);
             tracked_edges.push((si, eid));
         }
         if scale_cap > 0 {
             let eid = mcmf.add_edge(
                 spec_base + si,
                 target_node,
-                scale_cap as i64,
-                base_cost + churn_weight,
+                scale_cap as i128,
+                base_cost + retain_weight + churn_weight,
             );
             tracked_edges.push((si, eid));
         }
@@ -276,12 +288,12 @@ pub fn solve_capacity(
         let occ = pool_fixed_occ.get(pk).copied().unwrap_or(0);
         let rem_pool = limit.saturating_sub(occ).min(n_jobs);
         if rem_pool > 0 {
-            mcmf.add_edge(pool_base + pi, sink, rem_pool as i64, 0);
+            mcmf.add_edge(pool_base + pi, sink, rem_pool as i128, 0);
         }
     }
 
-    let (matched_i64, _) = mcmf.flow(src, sink, jobs_i64);
-    let matched_jobs = matched_i64.max(0) as usize;
+    let (matched_flow, _) = mcmf.flow(src, sink, jobs_cost);
+    let matched_jobs = matched_flow.max(0) as usize;
 
     let mut spec_matched = vec![0usize; n_specs];
     for (si, eid) in tracked_edges {
@@ -460,6 +472,30 @@ mod tests {
     }
 
     #[test]
+    fn taking_first_job_does_not_replace_a_compatible_in_flight_runner() {
+        let jobs = [mk_job(2, &["linux-x64"])];
+        let mut original = mk_spec("original", "linux", &["linux-x64"], 3, None);
+        original.executing = 1;
+        original.starting = 1;
+        let preferred = mk_spec("preferred", "linux", &["linux-x64"], 3, Some(QuotaSupplyInfo {
+            authoritative: true,
+            limit: 1600.0,
+            remaining: 1500.0,
+            hard_limit_remaining: 10.0,
+            days_until_reset: Some(5.0),
+        }));
+        let result = solve_capacity(&jobs, &[original.clone(), preferred.clone()], &[]).unwrap();
+        assert_eq!(result.target_map[&("original".into(), "linux".into())], 2);
+        assert_eq!(result.target_map[&("preferred".into(), "linux".into())], 0);
+
+        // Quota still selects a provider for uncovered demand.
+        let jobs = [jobs[0].clone(), mk_job(3, &["linux-x64"])];
+        let result = solve_capacity(&jobs, &[original, preferred], &[]).unwrap();
+        assert_eq!(result.target_map[&("original".into(), "linux".into())], 2);
+        assert_eq!(result.target_map[&("preferred".into(), "linux".into())], 1);
+    }
+
+    #[test]
     fn rust_solver_matches_exhaustive_objective_and_is_order_independent() {
         use std::cmp::Reverse;
         let mut rng = 5u64;
@@ -483,6 +519,7 @@ mod tests {
                     None,
                 );
                 sp.idle = next(3);
+                sp.starting = next(2);
                 sp.executing = next(2);
                 sp.releasing = next(2);
                 if i < 2 {
@@ -509,13 +546,15 @@ mod tests {
                     .zip(&specs)
                     .map(|(&c, s)| c as i64 * compute_quota_priority_score(s))
                     .sum();
+                let retained: usize = counts.iter().zip(&specs)
+                    .map(|(&c, s)| c.min(s.starting)).sum();
                 let starts: usize = counts
                     .iter()
                     .zip(&specs)
-                    .map(|(&c, s)| c.saturating_sub(s.idle))
+                    .map(|(&c, s)| c.saturating_sub(s.idle + s.starting))
                     .sum();
                 let tie: usize = counts.iter().enumerate().map(|(i, &c)| i * c).sum();
-                (fulfilled, score, Reverse(starts), Reverse(tie))
+                (fulfilled, retained, score, Reverse(starts), Reverse(tie))
             };
             let mut best = objective([0; 3]);
             for mut encoding in 0usize..4usize.pow(jobs.len() as u32) {
