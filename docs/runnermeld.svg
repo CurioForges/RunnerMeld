@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
   <title id="title">RunnerMeld</title>
   <rect width="256" height="256" rx="56" fill="#1f2a24"/>
-  <path d="M66 72h33q17 0 29 12l21 21q11 11 26 11h21M66 184h33q17 0 29-12l21-21q11-11 26-11h21"
+  <path d="M62 72h22c28 0 25 56 56 56M62 184h22c28 0 25-56 56-56"
         fill="none" stroke="#9eb59a" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M64 128h130m-26-25 26 25-26 25" fill="none" stroke="#f4f1e8"
         stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>

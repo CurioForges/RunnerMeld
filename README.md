@@ -1,128 +1,76 @@
-# RunnerMeld
+<p align="center">
+  <img src="docs/runnermeld.svg" width="112" height="112" alt="RunnerMeld"/>
+</p>
 
-Heterogeneous compute supply and runner availability control system built on [Atelier Kernel](https://git.curioforge.top/Atelier/core-kernel) — **not a secondary scheduler**.
+<h1 align="center">RunnerMeld</h1>
 
-RunnerMeld decouples **resident native Runner daemons** from **on-demand compute resource lifecycles**, and strictly enforces a **Single Source of Truth** model over Atelier Kernel's Storage Hub (`kernel.storage`).
+<p align="center">Pool free CI compute for Gitea Actions. Start runners on demand, use them for one job, then reclaim the compute.</p>
 
-> **Project status:** early design and scaffolding. The v1 architecture contract is a design baseline, not a claim of production readiness or working provider integrations.
+RunnerMeld is a free, open-source project built on [Atelier Kernel](https://github.com/CurioForges/Kernel). It brings free capacity from Azure Pipelines, CNB Cloud and CircleCI into a single Gitea Actions instance. A Local Host provider is available for development and local compute.
 
-## Architecture
+**RunnerMeld manages capacity, not jobs.** Gitea still matches jobs to runners and owns their execution results. RunnerMeld brings native Gitea runners online when capacity is needed and reclaims the resources it created. Cloud admission is limited to eligible free capacity; there is no paid-capacity fallback.
 
-```text
-                       ┌──────────────────────┐
-                       │         web          │
-                       │  Stateless Display · │
-                       │  Config · Commands   │
-                       └───┬──────────────┬───┘
-            manage runners │              │ configure & toggle supply
-                           ▼              ▼
-┌────────────────────────────┐          ┌────────────────────────────┐
-│          cluster           │─────────▶│     provider_<vendor>      │
-│  Owns: logical runners &   │ create / │  Owns: specs, compute      │
-│  execution sessions        │ access / │  resources & native quota  │
-└──────┬──────────────┬──────┘ release  └──────┬──────────────┬──────┘
-       │              │                        │              │
-       │              ▼                        ▼              │
-       │        ┌────────────────────────────────────┐        │
-       │        │   Atelier Kernel Storage Hub       │        │
-       │        │  store_cluster · store_provider_*  │        │
-       │        │ (write-isolated, cross-read SSOT)  │        │
-       │        └────────────────────────────────────┘        │
-       ▼                                                      ▼
- Gitea native scheduler                             Actual compute resources
-(all online runners visible)                        (on-demand, released idle)
-```
+## How it works
 
-Core principles:
+1. Gitea Actions events wake Cluster. Cluster decides how much runner capacity is needed and records each allocation.
+2. The chosen provider creates compute, prepares the host, and registers and starts a native one-shot Gitea runner. Gitea assigns the job.
+3. The provider handles runner exit, identity cleanup and resource release. Cluster records the Gitea job result separately, so it can still be shown after compute is reclaimed.
 
-- **Single Source of Truth (zero state replicas):** every state record is owned and mutated solely by the domain where the change happens (`store_cluster` or `store_provider_<vendor>`). Other domains read authoritative records directly via `storage_query(domain=...)` rather than copying snapshots across domains.
-- **Zero secondary scheduling:** no multi-provider candidate pools, no provider priorities, no cross-provider failover routing, and no secondary label matching. Each logical Runner is statically bound to a single `(provider_id, spec_id)` and independently visible to Gitea's native scheduler.
-- **Spec-level availability reconciliation (`cluster`):** reconciles online `act_runner` daemon counts per `(provider_id, spec_id)` directly from authoritative `spec.allocatable` and target `spec.capacity` records.
-- **Standalone generic compute domains (`provider_<vendor>`):** completely unaware of Gitea, `cluster`, or `web`, implementing an aligned 10-handler compute contract with atomic quota/capacity checks on `create_resource` and `start_resource`.
+| Layer | Owns |
+| --- | --- |
+| **Cluster** | Capacity decisions, allocation ownership and observed Gitea job results. It does not run or stop runner processes. |
+| **Provider domains** | Supported specs, free quota and concurrency, compute provisioning, runner lifecycle, cleanup and resource release. |
+| **Web** | A read-only projection of domain facts plus settings and management commands. No independent business-state database. |
+| **Atelier Kernel** | Domain hosting, messaging, persistence and control-plane operations. |
 
-### Local managed Runner (development)
+Quota and concurrency are separate from OS/architecture availability. A shared pool with one free slot can still offer several specifications. Provider availability depends on the configured account, plan and hosted images.
 
-Build the Provider-owned helper with `cargo build --locked --manifest-path packages/provider-base/supervisor/Cargo.toml`.
-Configure its absolute path and the verified native act_runner binary in the Local Provider settings, not in Cluster.
-Use an isolated deployment with Local enabled. Existing v2 runtime ledgers require a stopped, verified clean cutover; do not delete runtime data on startup.
-See [architecture](docs/架构设计.md) and [acceptance evidence](docs/cluster-refactor-acceptance.md).
+## One environment contract, different bootstraps
 
-## Repository layout
+The [RunnerMeld base environment](docs/运行器基础环境.md) defines the common tool and environment checks. Providers import the same [Provider base library](src/runnermeld_provider_base) for host preparation and the one-shot runner lifecycle. Workflows should see the required tools and environment variables regardless of the provider. The provider's choice of image, archive, template or checkout is how it gets to that common entry point, not a separate environment contract.
 
-```text
-src/
-├── web/                         # Web console and settings
-├── cluster/                     # Runner supervision and availability
-├── provider_cnb/                # CNB Cloud
-├── provider_azure_pipelines/    # Azure Pipelines
-├── provider_circleci/           # CircleCI
-└── provider_local/              # Local Host and its native Runner supervisor (opt-in)
+| Provider | How the host is started |
+| --- | --- |
+| **CNB Cloud** | Ordinary builds download a SHA-256-pinned x64 or ARM64 host ZIP containing the runtime, Runner and startup dependencies. The `cnb-host-*` prereleases are bootstrap artifacts, not RunnerMeld application releases. |
+| **CircleCI** | A pinned project template checks out the host code and invokes the OS-specific bootstrap; the native Runner is obtained separately. |
+| **Azure Pipelines** | A configured pipeline template starts the host with the runtime archive and native Runner as inputs. |
+| **Local Host** | The local supervisor prepares the environment and starts the configured native Runner on the machine. |
 
-docs/                 # Architecture design, storage schemas, and handler contracts
-tests/                # Static contract, single-source-of-truth, and assembly tests
-kernel_boot.json      # Development variant assembly
-```
+A source checkout, a prebuilt host bundle, and the optional base tool ZIP are different delivery formats. They neither change the environment contract nor require every provider to ship the same package.
 
-Each directory directly under `src/` is one independently hosted domain (`web`, `cluster`, and `provider_<vendor>`). Do not create shared runtime imports between domains.
+## Documentation
 
-## Architecture & Contract
-
-The shared execution contract is defined in [运行器基础环境](docs/运行器基础环境.md).
-
-The authoritative design baseline is [架构设计 (v1)](docs/架构设计.md). It defines:
-
-- Single Source of Truth public read schemas on `kernel.storage` (`store_provider_<vendor>` and `store_cluster`) plus ephemeral `StateChanged` wakeup hints (`kernel.notify`);
-- `(provider_id, spec_id)` availability reconciliation (`drain_all` / `reconcile_capacity`) and `spec.capacity` target concurrency invariants;
-- sidebar-free single-page `web` console with a compact settings toggle, rendering provider-registered declarative schemas (`web.register_settings_schema`) through unified UI widgets and passing edited values straight back to each owning domain;
-- orthogonal, non-overlapping handler definitions for `web` (2 handlers), `cluster` (8 handlers), and `provider_<vendor>` (10 handlers);
-- write-ahead session allocation ledgers and redacted-on-read secret configuration (`secret` widget).
+- [Architecture and domain contracts](docs/架构设计.md)
+- [Common runner environment and provider entry points](docs/运行器基础环境.md)
+- [Provider base construction](docs/provider-base-construction.md)
+- [Cluster end-to-end acceptance notes](docs/cluster-refactor-acceptance.md)
+- [Contributing and adding a provider](CONTRIBUTING.md)
 
 ## Development
 
-Prerequisites:
-
-- Python 3.11+
-- Rust and Cargo to run the Cluster domain from source
-- A compatible prebuilt Atelier Kernel runtime
-- The matching Atelier Python SDK Wheel, or Node.js SDK Tarball for Node domains
-
-RunnerMeld does not build Atelier Kernel or its SDKs from source. Place downloaded release artifacts under the ignored `.runtime/` directory:
+Use matching prebuilt [Atelier Kernel and SDK artifacts](https://git.curioforge.top/Atelier/core-kernel/releases) rather than rebuilding the kernel inside RunnerMeld. The development assembly is [`kernel_boot.json`](kernel_boot.json). Keep binaries and SDKs under the ignored `.runtime/` directory; see the configured paths in the assembly and [Cluster Cargo manifest](src/cluster/Cargo.toml).
 
 ```text
-.runtime/
-├── kernel/           # Prebuilt atelier-kernel for the current OS/architecture
-└── sdk/
-    ├── python/       # atelier_sdk-<version>-py3-none-any.whl
-    ├── rust/         # Extracted atelier-sdk matching src/cluster/Cargo.toml
-    └── nodejs/       # atelier-sdk-<version>.tgz
+src/cluster/                 Capacity and allocation control
+src/provider_*/              Independently hosted provider adapters
+src/runnermeld_provider_base/ Shared library, not a hosted domain
+src/web/                     Web console and settings
+packages/provider-base/       Shared host packaging and native supervisor
+docs/                        Architecture, contracts and acceptance notes
 ```
 
-Configure pip to authenticate to the private Atelier PyPI registry through your credential store. Then install matching artifacts and assemble the variant:
+Prerequisites are Python 3.11+, Node.js 20+ for the Web domain, Rust/Cargo for Cluster and the native supervisor, and locally installed SDK artifacts. After installing the matching Python SDK and provider dependencies (including `atelier-provider-http` through your configured Atelier package index), typical local checks are:
 
-```bash
-python3 -m pip install --index-url https://git.curioforge.top/api/packages/Atelier/pypi/simple --no-deps atelier-provider-http==0.1.0
+```sh
 python3 -m pip install -e .
-python3 -m pip install .runtime/sdk/python/atelier_sdk-<version>-py3-none-any.whl
+python3 -m unittest discover -s tests -v
+node --test src/web/test/web.test.mjs
+cargo test --locked --manifest-path src/cluster/Cargo.toml
 .runtime/kernel/atelier-kernel --check ./kernel_boot.json
 ```
 
-Run local contract checks:
-
-```bash
-python3 -m unittest discover -s tests -v
-python3 -m compileall -q src
-```
-
-Secret values must never be placed in `kernel_boot.json`, `store_<domain_id>` records, messages, logs, or commits.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md). Provider additions must implement the complete aligned 10-handler compute contract and public `store_provider_<vendor>` schemas without introducing Gitea/Runner concepts or multi-copy snapshot caches.
-
-## Security
-
-See [SECURITY.md](SECURITY.md). Do not disclose vulnerabilities or credentials in public issues.
+Enable only configured providers. Keep credentials in the owning domain's secret settings; never put them in the boot file, public resource records, or logs. See [SECURITY.md](SECURITY.md) for reporting issues.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE). See also [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
