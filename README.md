@@ -12,15 +12,23 @@ RunnerMeld is a free, open-source project built on [Atelier Kernel](https://gith
 
 ## One-command local deployment
 
-From a RunnerMeld checkout with Python 3.11.4+, Node.js 20+ (including npm) and a Rust/Cargo toolchain installed:
+From a terminal, run the command for your OS. It downloads the installer to a local file, fetches RunnerMeld into `~/RunnerMeld`, installs the CLI in that checkout and runs `runnermeld deploy`.
 
-```sh
-python3 scripts/deploy.py
+**Linux / macOS (Bash)**
+
+```bash
+installer=$(mktemp) && curl -fsSL 'https://raw.githubusercontent.com/CurioForges/RunnerMeld/master/install.sh' -o "$installer" && bash "$installer"
 ```
 
-On Windows PowerShell use `python scripts/deploy.py`. The command verifies pinned Atelier artifacts, prepares Python and Node dependencies, builds Cluster and starts the console at [127.0.0.1:8795](http://127.0.0.1:8795/). It starts an unconfigured instance: no Gitea or cloud credentials are inferred and no cloud jobs are submitted. Configure Gitea and enable only the providers you intend to use in the console.
+**Windows (PowerShell)**
 
-The upstream kernel/SDK and provider HTTP wheel currently come from Atelier's authenticated Gitea. The launcher prompts for a read token if any artifact is missing; for unattended runs set `RUNNERMELD_ARTIFACT_TOKEN` in the local environment. This is separate from the Gitea and provider credentials configured at runtime. If you already have the pinned files, use `--assets <directory>` instead; it can run without an artifact token when all five files are present. See [deployment details](docs/deployment.md) for prerequisites, artifact names and persistent data.
+```powershell
+$installer = Join-Path $env:TEMP 'runnermeld-install.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/CurioForges/RunnerMeld/master/install.ps1' -OutFile $installer -ErrorAction Stop; & $installer
+```
+
+Review [install.sh](install.sh) or [install.ps1](install.ps1) before running if you want to inspect what it does. The deployment requires Git, Python 3.11.4+, Node.js 20+ (including npm), Rust/Cargo and a native linker. `runnermeld deploy --help` lists all options. The command verifies pinned Atelier artifacts, prepares Python and Node dependencies, builds Cluster and starts the console at [127.0.0.1:8795](http://127.0.0.1:8795/). It starts an unconfigured instance: no Gitea or cloud credentials are inferred and no cloud jobs are submitted. Configure Gitea and enable only the providers you intend to use in the console.
+
+The CLI looks for Kernel and SDK release assets on public GitHub without a token. The pinned GitHub binary assets are not published yet, so for now supply the verified files with `--assets <directory>`, or explicitly enable the authenticated mirror with `--gitea-kernel-fallback`. The separate provider HTTP wheel currently requires Atelier package-registry read access unless it is already cached. See [deployment details](docs/deployment.md) for artifact names and persistent data.
 
 ## How it works
 

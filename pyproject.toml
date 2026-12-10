@@ -22,6 +22,9 @@ classifiers = [
 ]
 dependencies = ["atelier-provider-http==0.1.0", "python-cnb==1.29.15", "cryptography>=44,<50"]
 
+[project.scripts]
+runnermeld = "runnermeld_cli:main"
+
 [project.urls]
 Homepage = "https://github.com/CurioForges/RunnerMeld"
 Repository = "https://github.com/CurioForges/RunnerMeld"
@@ -29,7 +32,7 @@ Issues = "https://github.com/CurioForges/RunnerMeld/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["provider_*", "runnermeld_provider_base"]
+include = ["provider_*", "runnermeld_provider_base", "runnermeld_cli"]
 
 [tool.setuptools.package-data]
 provider_azure_pipelines = ["sdk_bridge.cjs", "package.json", "package-lock.json", "windows_host_bootstrap.ps1"]
