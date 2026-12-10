@@ -19,8 +19,8 @@ if (-not $python) {
     $pythonArgs = @('-3')
 }
 if (-not $python) { throw 'Install Python 3.11.4 or newer first.' }
-& $python.Source @pythonArgs -c 'import sys; sys.exit(0 if sys.version_info >= (3,11,4) else "Python 3.11.4 or newer is required")'
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $python.Source @pythonArgs -c 'import sys; sys.exit(int(sys.version_info < (3,11,4)))'
+if ($LASTEXITCODE -ne 0) { throw 'Python 3.11.4 or newer is required.' }
 git clone --depth 1 "--branch=$ref" -- $repo $dest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $venv = Join-Path $dest '.runtime/cli'
