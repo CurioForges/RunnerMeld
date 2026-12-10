@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: linux-x64
+    runs-on: [local, linux-x64]
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned internal wheel
