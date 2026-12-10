@@ -662,3 +662,43 @@ test("quota card does not calculate a reset date or infer a balance", () => {
   p.quota.dimensions[0].reset_at = "2027-01-03T11:00:00Z";
   assert.match(vm.runInContext("renderQuotaDimensions(p, [])",ctx),/>重置 2027-01-03</);
 });
+
+test("Overview selects the newest history before truncating and queries jobs only for visible cards", async () => {
+  const resource = (provider_id, n, state = "released") => ({
+    record_id: `res:${provider_id}-${n}`,
+    data: { provider_id, resource_id: `${provider_id}-${n}`, client_ref: `alloc-${provider_id}-${n}`,
+      state, updated_at: new Date(Date.UTC(2026, 0, 1) + n * 60_000).toISOString() },
+  });
+  const older = Array.from({ length: 55 }, (_, i) => resource("provider_azure", i + 1));
+  const live = resource("provider_azure", 0, "ready");
+  const latest = resource("provider_circleci", 56, "failed");
+  const rows = { provider_azure: [live, ...older], provider_circleci: [latest] };
+  let refs;
+  const domain = {
+    async queryRuntime() {
+      return { domains: ["web", "cluster", ...Object.keys(rows)]
+        .map((domain_id) => ({ domain_id, status: "active" })) };
+    },
+    async storageQuery({ domain, category, record_id, filter, limit }) {
+      if (record_id === "state") return { records: [{ record_id,
+        data: domain === "cluster" ? { cluster_status: "ready" } : { status: "ready" } }] };
+      if (category !== "resource") return { records: [] };
+      // Match the current kernel: storage returns creation-ascending rows.
+      return { records: (rows[domain] || []).filter((row) => row.data.state === filter.state).slice(0, limit) };
+    },
+    async request(target, _messageType, _params, data) {
+      assert.equal(target, "cluster.get_runner_matrix");
+      refs = data.resources;
+      return { data: { runners: [], matrix_slots: [], resource_jobs: [] } };
+    },
+  };
+  const overview = await new KernelBridge(domain, new SettingsSchemaRegistry()).getOverview();
+  assert.equal(overview.view_status, "complete");
+  assert.equal(overview.active_resource_count, 1);
+  assert.equal(overview.resources.length, 50);
+  assert.deepEqual(overview.resources.slice(0, 3).map((r) => r.resource_id),
+    ["provider_azure-0", "provider_circleci-56", "provider_azure-55"]);
+  assert.equal(overview.resources.at(-1).resource_id, "provider_azure-8");
+  assert.equal(refs.length, 30);
+  assert.deepEqual(refs.map((r) => r.resource_id), overview.resources.slice(0, 30).map((r) => r.resource_id));
+});

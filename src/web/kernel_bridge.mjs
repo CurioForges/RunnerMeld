@@ -186,7 +186,7 @@ export class KernelBridge {
         read(pid + ".resources", async () => resourceProvider(pid, await this.readByState(
           pid, "resource", "state", ACTIVE_RESOURCES, "resource_id"))),
         read(pid + ".history", async () => resourceProvider(pid, await this.readByState(
-          pid, "resource", "state", RESOURCE_HISTORY, "resource_id", { limit: 50, complete: false }))),
+          pid, "resource", "state", RESOURCE_HISTORY, "resource_id"))),
         read(pid + ".quota", () => this.readView({ domain: pid, record_id: "current" }, { limit: 2 })),
       ]);
       const meta = metaRows?.[0];
@@ -213,10 +213,14 @@ export class KernelBridge {
       });
     }
 
-    const newestFirst = (a, b) => String(b.updated_at || b.created_at || "").localeCompare(
-      String(a.updated_at || a.created_at || ""));
-    // Kernel orders by creation ascending and has no offset/descending option.
-    // This bounded history sample is not used for live counts or ownership.
+    const resourceTime = (resource) => {
+      const updated = Date.parse(resource.updated_at);
+      return Number.isFinite(updated) ? updated : Date.parse(resource.created_at) || 0;
+    };
+    const newestFirst = (a, b) => resourceTime(b) - resourceTime(a)
+      || a.provider_id.localeCompare(b.provider_id) || a.resource_id.localeCompare(b.resource_id);
+    // This Kernel returns rows in ascending creation order and cannot sort by
+    // provider timestamps. Limit the display only after ranking the local rows.
     const activeKeys = new Set(activeResources.map((r) => JSON.stringify([r.provider_id, r.resource_id])));
     const visibleResources = [
       ...activeResources.sort(newestFirst),
