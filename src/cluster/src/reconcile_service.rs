@@ -115,7 +115,7 @@ fn pool_solver_input(
 }
 
 /// Reject malformed lists separately from incomplete assignment evidence.
-fn validate_gitea_capacity_snapshot(
+pub(crate) fn validate_gitea_capacity_snapshot(
     queued: &[GiteaActionJob],
     running: &[GiteaActionJob],
     runners: &[GiteaRunner],
@@ -704,8 +704,31 @@ impl ClusterService {
                     }
                 }
 
+                // Persist the whole admitted batch while planning is exclusive. A
+                // newer pass must see the slots even before provider I/O starts.
+                let mut reservations = Vec::new();
+                if !to_start.is_empty() {
+                    if !cfg_snap.allow_instance_token_lookup {
+                        incomplete_actions.push("instance_token_lookup_not_authorized".into());
+                    } else if let Err(reason) = crate::gitea_client::verify_instance_registration_token(
+                        &cfg_snap.gitea_url, &cfg_snap.admin_api_token, &cfg_snap.default_registration_token,
+                    ).await {
+                        incomplete_actions.push(reason.into());
+                    } else {
+                        for spec in &to_start {
+                            match self.reserve_one_shot_capacity(spec, &cfg_snap).await {
+                                Ok(a) => reservations.push(a),
+                                Err(reason) => {
+                                    incomplete_actions.push(format!("{reason}:{}/{}", spec.provider_id, spec.spec_id));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 (
-                    hard_stop_allocations, to_start,
+                    hard_stop_allocations, reservations,
                     deferred_drain, capacity_plan_json, open_allocs.len(), online,
                 )
             };
@@ -726,31 +749,20 @@ impl ClusterService {
         }
 
         let mut deferred_specs = HashSet::new();
-        let to_start = if to_start.is_empty() {
-            to_start
-        } else if !planned_config.allow_instance_token_lookup {
-            incomplete_actions.push("instance_token_lookup_not_authorized".into());
-            Vec::new()
-        } else {
-            let _guard = self.state_lock.lock().await;
-            if self.load_config().await? != planned_config {
-                incomplete_actions.push("instance_token_config_changed".into());
-                Vec::new()
-            } else if let Err(reason) = crate::gitea_client::verify_instance_registration_token(
-                &planned_config.gitea_url, &planned_config.admin_api_token, &planned_config.default_registration_token,
-            ).await {
-                incomplete_actions.push(reason.into());
-                Vec::new()
-            } else {
-                to_start
-            }
-        };
-        for spec in to_start {
-            let key = (spec.provider_id.clone(), spec.spec_id.clone());
+        let planned_withdrawals = deferred_drain.iter().map(String::as_str).collect();
+        for a in to_start {
+            let key = (a.provider_id.clone(), a.spec_id.clone());
             if deferred_specs.contains(&key) {
+                // No cloud effect is possible for this unpublished reservation.
+                if !self.release_owned_capacity(&a.runner_id, &a.allocation_id, ReleaseCause::NeverStarted).await {
+                    incomplete_actions.push(format!("withdraw_release_unknown:{}", a.allocation_id));
+                }
                 continue;
             }
-            match self.start_one_shot_capacity(&spec, &planned_config).await {
+            let result = self.start_reserved_capacity(
+                &a.allocation_id, &planned_config, &planned_withdrawals,
+            ).await;
+            match result {
                 Ok(()) => incomplete_actions.push(format!("runner_start_pending:{}/{}", key.0, key.1)),
                 Err(reason) => {
                     incomplete_actions.push(format!("{reason}:{}/{}", key.0, key.1));
