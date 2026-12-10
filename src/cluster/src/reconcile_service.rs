@@ -260,6 +260,13 @@ pub(crate) fn parse_provider_specs(
                 managed_runner: matches!(os, "linux" | "windows" | "macos")
                     && matches!(arch, "x64" | "arm64")
                     && spec["capabilities"]["runner_lifecycle_version"].as_u64() == Some(RUNNER_CONTRACT),
+                native_runner: (pid == "provider_local" && spec["lifecycle_mode"] == "persistent")
+                    .then(|| {
+                        let native = &spec["capabilities"]["gitea_native_runner"];
+                        let id = native["id"].as_u64().filter(|id| *id > 0)?;
+                        let name = native["name"].as_str().filter(|name| !name.is_empty())?;
+                        Some((id, name.to_owned()))
+                    }).flatten(),
                 gpu,
                 provider_enabled: meta_ok,
                 spec_enabled: spec.get("enabled").and_then(Value::as_bool).unwrap_or(false),
@@ -539,6 +546,19 @@ impl ClusterService {
                 let mut observed_runners = serde_json::Map::new();
                 if let Some((_, jobs, runners)) = &gitea_authority {
                     let assignments = GiteaAssignments::new(jobs, runners);
+                    for spec in supply.values() {
+                        if let Some((id, name)) = &spec.native_runner {
+                            if let Some(r) = runners.iter().find(|r| r.id == *id && r.name == *name && !r.ephemeral) {
+                                let running = jobs.iter().filter(|j| j.runner_id == Some(*id)
+                                    && j.runner_name.as_deref().is_none_or(|name| name == r.name)).count();
+                                let known = running > 0 || !r.busy;
+                                let state = if r.disabled || r.status != "online" { "offline" }
+                                    else if !known { "unknown" } else { "online" };
+                                observed_runners.insert(format!("native:{}:{}", spec.provider_id, spec.spec_id),
+                                    json!({"runner_id": id, "runner_name": name, "state": state, "running": running}));
+                            }
+                        }
+                    }
                     for a in &open_allocs {
                         if let Some(r) = assignments.observed(a, &gitea_url) {
                             let state = if assignments.busy(r) { "busy" }
@@ -999,7 +1019,7 @@ mod external_pool_contract {
         let spec_key = (pid.to_string(), "a".to_string());
         let spec = |count| SpecSupply {
             provider_id: pid.into(), spec_id: "a".into(), provider_display_name: pid.into(),
-            os: "linux".into(), arch: "x64".into(), managed_runner: true, gpu: None,
+            os: "linux".into(), arch: "x64".into(), managed_runner: true, native_runner: None, gpu: None,
             provider_enabled: true, spec_enabled: true, allocatable: true, supply_stage: "healthy".into(),
             capacity: 2, active_count: count, pool_id: Some("pool".into()),
         };

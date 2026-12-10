@@ -258,15 +258,15 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         specs = {k.removeprefix("spec:"): v["data"] for k, v in self.sdk.store.items() if k.startswith("spec:")}
         self.assertEqual(len(specs), 1)
         sid = next(iter(specs.keys()))
-        self.assertEqual(specs[sid]["capacity"], 2)
-
-        r1 = await self.provider.create_resource({"operation_id": "op-l1", "client_ref": "a1", "spec_id": sid})
-        r2 = await self.provider.create_resource({"operation_id": "op-l2", "client_ref": "a2", "spec_id": sid})
-        self.assertEqual(r1["state"], "ready")
-        self.assertEqual(r2["state"], "ready")
+        self.assertEqual(specs[sid]["capacity"], 4)
+        runs = [await self.provider.create_resource(
+            {"operation_id": f"op-l{i}", "client_ref": f"a{i}", "spec_id": sid}
+        ) for i in range(1, 5)]
+        r1 = runs[0]
+        self.assertEqual([row["state"] for row in runs], ["ready"] * 4)
 
         with self.assertRaises(DomainExecutionFailed) as ctx:
-            await self.provider.create_resource({"operation_id": "op-l3", "client_ref": "a3", "spec_id": sid})
+            await self.provider.create_resource({"operation_id": "op-l5", "client_ref": "a5", "spec_id": sid})
         self.assertEqual(ctx.exception.payload["error"]["code"], "capacity_unavailable")
 
         acc = await self.provider.acquire_access({"resource_id": r1["resource_id"]})
@@ -274,7 +274,24 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
 
         rel = await self.provider.release_resource({"operation_id": "op-rl1", "resource_id": r1["resource_id"]})
         self.assertEqual(rel["state"], "released")
-        self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 1)
+        self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 3)
+
+    async def test_native_docker_capacity_is_read_only_and_separate(self):
+        current = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]
+        await self.provider.set_config({"values": {"spec_capacities": [current, {
+            "spec_id": "debian-docker", "host": "debian", "capacity": 4,
+            "native_runner_id": 3, "native_runner_name": "debian",
+        }]}})
+        debian = self.sdk.store["spec:debian-docker"]["data"]
+        self.assertEqual(debian["lifecycle_mode"], "persistent")
+        self.assertEqual(debian["capabilities"]["gitea_native_runner"], {"id": 3, "name": "debian"})
+        self.assertFalse(debian["allocatable"])
+        pools = self.sdk.store["state"]["data"]["shared_pools"]
+        self.assertEqual(pools[0]["spec_ids"], [current["spec_id"]])
+        self.assertEqual(pools[0]["limit"], 4)
+        with self.assertRaises(DomainExecutionFailed):
+            await self.provider.create_resource(
+                {"operation_id": "op-no", "client_ref": "no", "spec_id": "debian-docker"})
 
 
 if __name__ == "__main__":
