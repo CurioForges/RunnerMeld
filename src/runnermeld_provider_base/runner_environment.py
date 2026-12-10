@@ -177,7 +177,8 @@ def prepare_node(os_name, arch, work):
     windows = os_name == "windows"
     # The launcher can execute Node in a profile explicitly denied to the job account.
     # For a Windows alternate identity, only reuse Node staged in the workload tree.
-    if not (windows and os.environ.get("RM_WINDOWS_EXEC_CREDENTIAL_FILE")):
+    restricted_windows = windows and bool(os.environ.get("RM_WINDOWS_EXEC_CREDENTIAL_FILE"))
+    if not restricted_windows:
         try:
             return versions(windows, arch)
         except (OSError, subprocess.CalledProcessError, ValueError):
@@ -191,8 +192,14 @@ def prepare_node(os_name, arch, work):
         with tempfile.TemporaryDirectory(dir=work) as temporary:
             archive = Path(temporary) / filename
             verified_artifact(url, archive, digest)
-            subprocess.run(["tar", "-xf", str(archive), "-C", temporary], check=True)
-            (Path(temporary) / distribution).rename(install)
+            if restricted_windows:
+                # Python 3.13+ gives its Windows temp directory a private ACL.
+                # Renaming an extracted directory can retain that ACL. Extract
+                # the verified bundle under work so the job SID inherits access.
+                subprocess.run(["tar", "-xf", str(archive), "-C", str(work)], check=True)
+            else:
+                subprocess.run(["tar", "-xf", str(archive), "-C", temporary], check=True)
+                (Path(temporary) / distribution).rename(install)
     prepend_env("PATH", node_bin)
     return versions(windows, arch)
 
