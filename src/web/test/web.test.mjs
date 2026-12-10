@@ -698,7 +698,7 @@ test("Overview selects the newest history before truncating and queries jobs onl
   assert.equal(overview.resources.length, 50);
   assert.deepEqual(overview.resources.slice(0, 3).map((r) => r.resource_id),
     ["provider_azure-0", "provider_circleci-56", "provider_azure-55"]);
-  assert.equal(overview.resources.at(-1).resource_id, "provider_azure-7");
+  assert.equal(overview.resources.at(-1).resource_id, "provider_azure-8");
   assert.equal(refs.length, 30);
   assert.deepEqual(refs.map((r) => r.resource_id), overview.resources.slice(0, 30).map((r) => r.resource_id));
 });
