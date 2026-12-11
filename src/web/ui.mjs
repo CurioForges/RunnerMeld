@@ -176,6 +176,14 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .panel{background:var(--paper);border:1px solid var(--border);border-radius:5px;overflow:hidden}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .panel-head h3{margin:0;font-size:13px}
+.history-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.resource-card.history-card{min-height:0;align-content:start;gap:5px;padding:9px 10px}
+.history-card .resource-card-head{align-items:flex-start}
+.history-card .resource-card-title{flex:1}
+.history-result{display:flex;gap:6px 9px;justify-content:flex-end;flex-wrap:wrap}
+.history-facts{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;color:var(--muted);font-size:11px;line-height:16px}
+.history-facts span{min-width:0;overflow-wrap:anywhere}
+.history-facts .history-duration{white-space:nowrap;font-variant-numeric:tabular-nums}
 .panel-body{padding:14px 16px}
 .filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .input,select,textarea{
@@ -674,18 +682,28 @@ function updateResourceClocks(now = Date.now()) {
 
 
 function renderTask(task, historical) {
-  const phase = historical ? ({released:"released", recycling:"releasing"})[task.resource_state] || "unknown"
-    : normalizeMatrixState({matrix_state:task.phase});
   const link = resourceJobUrl(task.url);
   const name = esc(task.name || (task.job_id ? "任务 #" + task.job_id : "等待任务分配"));
   const title = link ? '<a href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">' + name + '</a>' : name;
+  const usage = task.compute_usage?.duration_ms;
+  if (historical) {
+    const result = ({success:"成功",failure:"失败",cancelled:"已取消",skipped:"已跳过"})[task.conclusion] || "已结束";
+    const tone = task.conclusion === "success" ? "good" : task.conclusion === "failure" ? "warn" : "muted";
+    const scope = [task.runner_name, [task.os, task.arch].filter(Boolean).join(" / ")].filter(Boolean);
+    return '<article class="resource-card history-card"><div class="resource-card-head">'
+      + '<div class="resource-card-title">' + title + '</div><div class="history-result">' + badge(result, tone)
+      + (task.resource_state === "recycling" ? badge("回收中", "muted") : '') + '</div></div>'
+      + '<div class="history-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
+      + (Number.isFinite(task.duration_ms) ? '<span class="history-duration">执行 ' + resourceDuration(task.duration_ms) + '</span>' : '')
+      + (Number.isFinite(usage) ? '<span class="history-duration">厂商计量 ' + resourceDuration(usage) + '</span>' : '')
+      + '</div></article>';
+  }
+  const phase = normalizeMatrixState({matrix_state:task.phase});
   const start = Date.parse(task.allocation_started_at);
-  const timer = !historical && !Number.isFinite(task.duration_ms) && Number.isFinite(start);
+  const timer = !Number.isFinite(task.duration_ms) && Number.isFinite(start);
   const elapsed = '<span' + (timer ? ' data-resource-started="' + start + '"' : '') + '>'
     + resourceDuration(timer ? tickingDuration(start, Date.now()) : task.duration_ms) + '</span>';
-  return '<article class="resource-card"><div class="card-top"><strong>' + title + '</strong>'
-    + (historical ? badge(({success:"成功",failure:"失败",cancelled:"已取消",skipped:"已跳过"})[task.conclusion] || "已结束",
-      task.conclusion === "success" ? "good" : "muted") : '') + '</div>'
+  return '<article class="resource-card"><div class="card-top"><strong>' + title + '</strong></div>'
     + '<div class="spec-meta">' + esc([task.runner_name, task.os, task.arch, task.spec_id].filter(Boolean).join(" · ")) + '</div>'
     + resourceLifecycle(phase) + '<div class="spec-meta">执行 ' + elapsed
     + (Number.isFinite(task.compute_usage?.duration_ms) ? ' · 厂商计量 ' + resourceDuration(task.compute_usage.duration_ms) : '')
@@ -729,7 +747,7 @@ function renderObserve() {
     }).join("") + '</div></div>';
   }).join("");
   const hist = historyPage?.jobs;
-  const historyControls = (!hist && !historyError ? "" : '<div class="card-actions"><button type="button" class="btn sm" id="history-open"'
+  const historyControls = (!hist && !historyError ? "" : '<div class="history-controls" role="group" aria-label="历史任务翻页"><button type="button" class="btn sm" id="history-open"'
     + (historyLoading ? " disabled" : "") + '>'
     + (hist ? "刷新历史" : "重试") + '</button>'
     + (historyOffset > 0 ? '<button type="button" class="btn sm" id="history-prev">上一页</button>' : '')
@@ -744,7 +762,7 @@ function renderObserve() {
     + section("运行器矩阵", '<section class="matrix-groups">' + (matrix || empty("暂无已确认的运行器槽位")) + '</section>')
     + '<section class="lower-grid"><div class="panel"><div class="panel-head"><h3>当前任务</h3></div><div class="resource-card-list">'
     + (tasks.map(t => renderTask(t, false)).join("") || empty(c.online ? "没有活动任务" : "正在等待 Cluster"))
-    + '</div></div><div class="panel"><div class="panel-head"><h3>历史任务</h3></div>' + historyControls
+    + '</div></div><div class="panel"><div class="panel-head"><h3>历史任务</h3>' + historyControls + '</div>'
     + '<div class="resource-card-list">' + (historyError ? empty(historyError) : historyNew ? empty("有新的历史任务，可刷新查看") : "")
     + (hist ? hist.map(t => renderTask(t, true)).join("") || empty("本页没有已确认的任务")
       : historyError ? "" : empty(historyLoading ? "正在加载最近 20 条任务…" : "正在等待 Cluster"))

@@ -142,10 +142,15 @@ test("dashboard paints first and automatically loads one recent-history page", a
   assert.doesNotMatch(content.innerHTML,/href="javascript/);
   assert.match(content.innerHTML,/正在加载最近 20 条任务/);
   assert.deepEqual(requests, ["/api/history?offset=0"]);
-  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded"}],next_offset:20})});
+  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_offset:20})});
   await new Promise(resolve => setImmediate(resolve));
   assert.match(content.innerHTML,/Automatically loaded/);
+  assert.match(content.innerHTML,/<div class="panel-head"><h3>历史任务<\/h3><div class="history-controls"/);
   assert.match(content.innerHTML,/id="history-next"/);
+  const historyMarkup = content.innerHTML.split('class="resource-card history-card"')[1];
+  assert.match(historyMarkup,/linux \/ x64/);
+  assert.match(historyMarkup,/厂商计量/);
+  assert.doesNotMatch(historyMarkup,/resource-lifecycle/);
   events.get("history_task")({data:JSON.stringify({allocation_id:"released",name:"Updated via push"})});
   assert.match(content.innerHTML,/Updated via push/);
   events.get("dashboard")(dashboard);
