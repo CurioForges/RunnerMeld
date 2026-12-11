@@ -1,14 +1,36 @@
-# Resident Debian Docker Runner
+# Local: resident Docker execution with one-shot Runner identities
 
-The original Docker container remains running and keeps its original Gitea identity, labels, and job image. The Local domain supplies a dedicated Kernel-managed HTTPS port for the native Runner protocol. There is no SSH-based runtime, per-slot process, new registration, or new public proxy service.
+RunnerMeld treats each Debian Docker assignment like any other ephemeral
+allocation. Gitea never receives a permanent registration for the execution
+container. The container and its worker process remain up between jobs. Logical
+start authorizes one identity to claim at most one job. Logical stop withdraws
+that identity's polling and lets a claimed job finish; it never stops the
+container, kills the worker, or affects another lease. The shared provider
+lifecycle observes exit and removes only the allocation's exact identity.
 
-Local admits FetchTask only when the resident spec is enabled and the verified usage for that Runner is below its configured capacity. Gitea still matches and records jobs. Disabling the resident spec denies new claims without stopping the container or blocking logs/results for admitted jobs. Direct HUR capacity is separate.
+The worker embeds Gitea act_runner v0.6.1 libraries. Registration and job execution
+use the native Gitea protocol; no Gitea reverse-proxy interception, SSH scheduler,
+or job container per free slot is required. The existing Docker daemon runs the
+actual jobs, as it does for stock act_runner.
 
-## Connection and TLS
+Build on Linux from src/provider_local/resident_worker with Go 1.26 and go build.
+Run the resulting binary as the execution container's resident entrypoint.
+Reuse the trusted local Docker image, Docker socket, and an exclusive private
+persistent state directory. The worker needs:
 
-1. Give the Local worker a Kernel port, for example "ports":[{"name":"gitea_runner","listen":"192.0.2.10:8797"}]. Local binds the private endpoint assigned by the Kernel. Limit reachability to the trusted ingress or Runner network.
-2. Set RUNNERMELD_LOCAL_RUNNER_GATEWAY to a protected JSON file with these fields: upstream (the same HTTPS Gitea base URL configured in Cluster), spec_id, runner_id, runner_name, uuid, token_sha256 (SHA-256 of the existing Runner credential), certificate, private_key (PEM paths), and forwarding_token (32 random bytes encoded as 64 hex characters). Restrict access to the TLS key and the forwarding token. The gateway never stores the original Runner token.
-3. Keep the native Runner's configured address on the canonical Gitea HTTPS URL. Stock act_runner 0.6.1 derives repository and artifact URLs from that address, so replacing it with the raw Local port breaks general workflows. On the existing Gitea ingress, route only the four exact POST Runner RPC paths for this Runner's UUID to the Local port. Verify the Local TLS peer. Leave all Git, API, artifact, and other Runner traffic on the existing Gitea upstream.
-4. Local adds X-RunnerMeld-Forwarded to its return hop. On those RPC routes only, a matching shared value sends the request to Gitea instead of looping back to Local. Strip this header before forwarding and never include it in access logs. UUID selects the route; Local separately verifies the original Runner token using its pinned digest.
-5. In Local settings add a specification with the same spec_id, the Debian host, capacity 4, native_runner_id, native_runner_name and native_arch. Match the native runner's capacity and keep the local label. This resident spec is admitted at FetchTask, not through the one-shot resource allocator.
-6. With admission disabled, confirm the original runner declares successfully but cannot claim a queued task. After enabling it, confirm a fifth task waits while four run. Disabling the spec mid-run must preserve logs and results while blocking the fifth. Verify an unmodified checkout and artifact upload against the canonical Gitea URL before switching normal workflows.
+- RM_RESIDENT_CONTROL: HTTPS address of the kernel-managed gitea_runner port.
+- RM_RESIDENT_CA: path to the control port's CA certificate.
+- RM_RESIDENT_KEY_FILE: private file with a random, URL-safe worker token.
+- RM_RESIDENT_ROOT: private persistent directory used by this worker only.
+- RM_RESIDENT_GITEA: exact canonical HTTPS base URL of the Gitea instance.
+- RM_RESIDENT_IMAGE: local job-executor Docker image.
+- RM_RESIDENT_RUNNER_CONFIG: native act_runner YAML configuration;
+  runner.capacity sets the worker's hard physical limit.
+
+Supply RUNNERMELD_LOCAL_RESIDENT_PEER to the Local domain with a private JSON
+file containing host (worker alias), token_sha256, certificate, and private_key.
+The last two point to the port's PEM certificate and key. Add the managed
+gitea_runner binding to Local and a Linux spec with resident=true,
+host=<worker alias>, and the intended capacity. Configure matching capacity
+on both sides. Stop the previous stock runner and confirm its old registration
+will no longer receive jobs before enabling the replacement.

@@ -92,14 +92,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    {
-        let s = svc.clone();
-        domain.handler("get_resident_runner_usage", "Verify active tasks on a native resident Runner", move |msg| {
-            let s = s.clone();
-            async move { s.get_resident_runner_usage(msg.data).await }
-        });
-    }
-
     // Watch KernelObserver domain lifecycle events serially through a bounded/unbounded channel
     // so stream_id + revision ordering is strictly preserved (fixes R05).
     {

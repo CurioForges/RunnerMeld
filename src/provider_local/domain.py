@@ -16,7 +16,8 @@ from runnermeld_provider_base.domain import ProviderDomain
 from runnermeld_provider_base.handlers import register_handlers
 
 from .adapter import LocalRunnerAdapter, legacy_access_descriptor, reservation_identity
-from .runner_gateway import RunnerGateway, RunnerPeer
+
+from .resident import LeaseChannel, LeaseEndpoint, WorkerPeer
 
 from .state import (
     PROVIDER_ID,
@@ -36,44 +37,19 @@ class LocalComputeProvider(ProviderDomain):
     """Self-hosted local/LAN compute provider backed directly by `store_provider_local`."""
 
     def __init__(self, sdk_domain: Any) -> None:
-        self.runner_gateway = None
+        self.adapter = LocalRunnerAdapter()
+        self.lease_endpoint = None
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
-            apply_spec_updates=apply_spec_updates, format_config=format_config, supply_facts=local_supply_facts,
-            runtime_adapter=LocalRunnerAdapter(), allocate_identity=reservation_identity,
+            apply_spec_updates=apply_spec_updates, format_config=format_config, supply_facts=self._supply_facts,
+            runtime_adapter=self.adapter, allocate_identity=reservation_identity,
             legacy_access=legacy_access_descriptor,
         )
 
-    async def admit_resident_fetch(self, peer: RunnerPeer) -> bool:
-        async with self.lock:
-            cfg, _ = await self.store.load_config(self.default_config)
-            specs, _ = await self.store.load_specs(self.default_specs)
-            spec = specs.get(peer.spec_id, {})
-            native = spec.get("native") or {}
-            if not cfg.get("enabled") or not spec.get("enabled") or (
-                native.get("id"), native.get("name")
-            ) != (peer.runner_id, peer.runner_name):
-                return False
-            capacity = spec.get("capacity")
-        if type(capacity) is not int or capacity < 1:
-            return False
-        receipt = await self.sdk.request(
-            "cluster.get_resident_runner_usage", "GetResidentRunnerUsage",
-            data={"gitea_url": peer.upstream, "runner_id": peer.runner_id, "runner_name": peer.runner_name},
-            timeout=6,
-        )
-        running = receipt["data"].get("running")
-        if type(running) is not int or not 0 <= running < capacity:
-            return False
-        # Recheck enablement after the network observation. In-flight accepted
-        # assignments are never cancelled when the capacity is disabled.
-        async with self.lock:
-            latest, _ = await self.store.load_config(self.default_config)
-            specs, _ = await self.store.load_specs(self.default_specs)
-            current = specs.get(peer.spec_id, {})
-            return bool(latest.get("enabled") and current.get("enabled")
-                        and current.get("native") == native and current.get("capacity") == capacity)
+    def _supply_facts(self, cfg, specs, resources):
+        channel = self.adapter.channel
+        return local_supply_facts(cfg, specs, resources, channel.peer.host if channel and channel.ready else None)
 
 
 provider = LocalComputeProvider(domain)
@@ -83,19 +59,40 @@ register_handlers(domain, provider)
 
 
 async def _on_start() -> None:
-    await provider.start_domain()
     binding = domain.bindings.get("gitea_runner")
-    config_path = os.environ.get("RUNNERMELD_LOCAL_RUNNER_GATEWAY")
-    if config_path or binding:
-        if not (config_path and binding):
-            raise RuntimeError("Local Runner configuration and managed gitea_runner port must be supplied together")
-        peer = RunnerPeer.load(config_path)
-        provider.runner_gateway = RunnerGateway(binding, peer, lambda: provider.admit_resident_fetch(peer))
+    peer_path = os.environ.get("RUNNERMELD_LOCAL_RESIDENT_PEER")
+    if binding or peer_path:
+        if not (binding and peer_path):
+            raise RuntimeError("A Local resident peer and a kernel-managed port are both required")
+        provider.adapter.channel = LeaseChannel(WorkerPeer.load(peer_path))
+        provider.lease_endpoint = LeaseEndpoint(binding, provider.adapter.channel)
+    await provider.start_domain()
+    if provider.adapter.channel:
+        provider.resident_watch = asyncio.create_task(_supply_watch())
+
+
+async def _supply_watch():
+    # Publish only changes to worker connectivity, not each heartbeat.
+    last = None
+    while True:
+        ready = provider.adapter.channel.ready
+        if ready != last:
+            try:
+                await provider.reconcile({})
+            except Exception:
+                await asyncio.sleep(2)
+                continue
+            last = ready
+        await asyncio.sleep(1)
 
 
 async def _on_close():
-    if provider.runner_gateway is not None:
-        await provider.runner_gateway.close()
+    watch = getattr(provider, "resident_watch", None)
+    if watch:
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+    if provider.lease_endpoint:
+        await provider.lease_endpoint.close()
     await provider.close_domain()
 
 

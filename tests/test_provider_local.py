@@ -17,7 +17,6 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
 from provider_local.domain import LocalComputeProvider  # noqa: E402
-from provider_local.runner_gateway import RunnerPeer  # noqa: E402
 
 
 class FakeLogger:
@@ -260,14 +259,15 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(specs), 1)
         sid = next(iter(specs.keys()))
         self.assertEqual(specs[sid]["capacity"], 4)
-        runs = [await self.provider.create_resource(
+
+        allocated = [await self.provider.create_resource(
             {"operation_id": f"op-l{i}", "client_ref": f"a{i}", "spec_id": sid}
-        ) for i in range(1, 5)]
-        r1 = runs[0]
-        self.assertEqual([row["state"] for row in runs], ["ready"] * 4)
+        ) for i in range(4)]
+        r1 = allocated[0]
+        self.assertTrue(all(row["state"] == "ready" for row in allocated))
 
         with self.assertRaises(DomainExecutionFailed) as ctx:
-            await self.provider.create_resource({"operation_id": "op-l5", "client_ref": "a5", "spec_id": sid})
+            await self.provider.create_resource({"operation_id": "op-l4", "client_ref": "a4", "spec_id": sid})
         self.assertEqual(ctx.exception.payload["error"]["code"], "capacity_unavailable")
 
         acc = await self.provider.acquire_access({"resource_id": r1["resource_id"]})
@@ -276,40 +276,6 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         rel = await self.provider.release_resource({"operation_id": "op-rl1", "resource_id": r1["resource_id"]})
         self.assertEqual(rel["state"], "released")
         self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 3)
-
-    async def test_native_docker_capacity_is_read_only_and_separate(self):
-        current = (await self.provider.get_redacted_config())["values"]["spec_capacities"][0]
-        await self.provider.set_config({"values": {"spec_capacities": [current, {
-            "spec_id": "debian-docker", "host": "debian", "capacity": 4,
-            "native_runner_id": 3, "native_runner_name": "debian",
-        }]}})
-        debian = self.sdk.store["spec:debian-docker"]["data"]
-        self.assertEqual(debian["lifecycle_mode"], "persistent")
-        self.assertEqual(debian["capabilities"]["gitea_native_runner"], {"id": 3, "name": "debian"})
-        self.assertFalse(debian["allocatable"])
-        pools = self.sdk.store["state"]["data"]["shared_pools"]
-        self.assertEqual(pools[0]["spec_ids"], [current["spec_id"]])
-        self.assertEqual(pools[0]["limit"], 4)
-        with self.assertRaises(DomainExecutionFailed):
-            await self.provider.create_resource(
-                {"operation_id": "op-no", "client_ref": "no", "spec_id": "debian-docker"})
-
-    async def test_resident_gateway_exact_peer_and_four_slot_admission(self):
-        peer = RunnerPeer("https://gitea.test", "debian-docker", 3, "debian", "uuid", "0"*64, "", "")
-        config = {"spec_id":"debian-docker", "host":"debian", "enabled":True, "capacity":4,
-                  "native_runner_id":3, "native_runner_name":"debian"}
-        await self.provider.set_config({"values":{"spec_capacities":[config]}})
-        async def usage(target, kind, **options):
-            if target == "cluster.get_resident_runner_usage":
-                self.assertEqual(options["data"], {"gitea_url":"https://gitea.test","runner_id":3,"runner_name":"debian"})
-                return {"data":{"running":running}}
-            return {"status":"completed","data":{"registered":True}}
-        with patch.object(self.sdk, "request", side_effect=usage):
-            for running, expected in ((0, True), (3, True), (4, False), (None, False), (True, False)):
-                self.assertEqual(await self.provider.admit_resident_fetch(peer), expected)
-            running = 0
-            await self.provider.set_config({"values":{"spec_capacities":[{**config,"enabled":False}]}})
-            self.assertFalse(await self.provider.admit_resident_fetch(peer))
 
 
 if __name__ == "__main__":

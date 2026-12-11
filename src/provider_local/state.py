@@ -140,8 +140,8 @@ def build_settings_schema() -> dict[str, Any]:
                         "max_items": 16,
                         "item_fields": [
                             {"key": "spec_id", "widget": "text", "label": "规格 ID", "required": True},
-                            {"key": "native_runner_id", "widget": "number", "label": "常驻 Gitea Runner ID", "min": 1, "integer": True, "required": False},
-                            {"key": "native_runner_name", "widget": "text", "label": "常驻 Gitea Runner 名称", "required": False},
+                            {"key": "resident", "widget": "toggle", "label": "常驻 Docker 执行端", "required": False},
+                            {"key": "resident_arch", "widget": "text", "label": "常驻节点架构（x64 / arm64）", "required": False},
                             {"key": "host", "widget": "text", "label": "目标主机", "required": True},
                             {
                                 "key": "capacity",
@@ -217,20 +217,15 @@ def validate_config_update(
                 raise ValueError(f"spec_capacities[{idx}].enabled must be boolean")
             if type(cap) not in (int, float) or not 1 <= cap <= 32 or int(cap) != cap:
                 raise ValueError(f"spec_capacities[{idx}].capacity must be an integer between 1 and 32")
-            native_id, native_name = item.get("native_runner_id"), item.get("native_runner_name")
-            native_arch = item.get("native_arch") or "x64"
-            native = None
-            if native_id not in (None, "") or native_name:
-                if type(native_id) not in (int, float) or not 1 <= native_id < 2**53 or int(native_id) != native_id:
-                    raise ValueError("native_runner_id must be a positive integer")
-                if not isinstance(native_name, str) or not native_name.strip() or native_arch not in {"x64", "arm64"}:
-                    raise ValueError("Native Docker Runner requires a name and Linux architecture")
-                if host in {"localhost", "127.0.0.1"}:
-                    raise ValueError("Native Docker Runner must be a separate gateway-managed host")
-                native = {"id": int(native_id), "name": native_name.strip(), "arch": native_arch}
-                if any((spec.get("native") or {}).get("id") == native["id"] for spec in parsed_specs):
-                    raise ValueError("duplicate native_runner_id")
-            parsed_specs.append({"spec_id": sid, "host": host, "capacity": int(cap), "enabled": enabled, "native": native})
+            resident = item.get("resident", False)
+            arch = item.get("resident_arch") or "x64"
+            if type(resident) is not bool or (resident and (
+                host in {"localhost", "127.0.0.1"} or arch not in {"x64", "arm64"}
+                or any(x["resident"] for x in parsed_specs)
+            )):
+                raise ValueError("Expected one named resident Linux worker")
+            parsed_specs.append({"spec_id": sid, "host": host, "capacity": int(cap), "enabled": enabled,
+                                 "resident": resident, "resident_arch": arch})
         spec_updates = parsed_specs
 
     return next_cfg, spec_updates
@@ -240,6 +235,7 @@ def local_supply_facts(
     cfg: dict[str, Any],
     specs: dict[str, dict[str, Any]],
     resources: dict[str, dict[str, Any]],
+    reachable_resident: str | None = None,
 ) -> SupplyFacts:
     host_os, host_arch, _ = detect_local_platform()
     managed_ready = host_os in {"windows", "linux"} and all(
@@ -249,20 +245,26 @@ def local_supply_facts(
 
     for spec in specs.values():
         capabilities = spec.setdefault("capabilities", {})
-        if (managed_ready and spec.get("host") in {"localhost", "127.0.0.1"}
+        if spec.get("resident"):
+            capabilities["runner_lifecycle_version"] = VERSION
+        elif (managed_ready and spec.get("host") in {"localhost", "127.0.0.1"}
                 and (spec.get("os"), spec.get("arch")) == (host_os, host_arch)):
             capabilities["runner_lifecycle_version"] = 1
         else:
             capabilities.pop("runner_lifecycle_version", None)
 
-    managed_specs = {sid: spec for sid, spec in specs.items() if not spec.get("native")}
-    pools = ({"pool_id": "local-slots", "name": "本机按需槽位",
-              "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": tuple(managed_specs)},) if managed_specs else ()
+    direct = tuple(sid for sid, spec in specs.items() if not spec.get("resident"))
+    pools = ([{"pool_id": "local-slots", "name": "本机并发槽位",
+               "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": direct}] if direct else [])
+    pools.extend({"pool_id": f"resident:{sid}", "name": spec["display_name"],
+                  "limit": spec["capacity"], "spec_ids": (sid,)}
+                 for sid, spec in specs.items() if spec.get("resident"))
     return SupplyFacts(
-        quota=build_local_quota(managed_specs, {k: v for k, v in resources.items() if v.get("spec_id") in managed_specs}),
-        pools=pools,
-        stages={sid: ("blocked", "native_runner_gateway") if spec.get("native") else ("healthy", None)
-                for sid, spec in specs.items()},
+        quota=build_local_quota(specs, resources),
+        pools=tuple(pools),
+        stages={sid: (("blocked", "resident_worker_unavailable")
+                      if spec.get("resident") and spec["host"] != reachable_resident
+                      else ("healthy", None)) for sid, spec in specs.items()},
         status_reasons={"disabled": "本机算力池开关已关闭", "degraded": "所有节点规格均已停用"},
     )
 
@@ -275,8 +277,7 @@ def format_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> d
             "host": spec.get("host", "localhost"),
             "capacity": int(spec["capacity"]),
             "enabled": bool(spec["enabled"]),
-            **({"native_runner_id": spec["native"]["id"], "native_runner_name": spec["native"]["name"],
-                "native_arch": spec["native"]["arch"]} if spec.get("native") else {}),
+            **({"resident": True, "resident_arch": spec["arch"]} if spec.get("resident") else {}),
         }
         for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
     ]
@@ -305,7 +306,8 @@ def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
             sid = item["spec_id"]
             host = item["host"]
             if sid in specs:
-                if (specs[sid].get("host") != host or specs[sid].get("native") != item.get("native")) and any(r.get("spec_id") == sid
+                if (specs[sid].get("host") != host or bool(specs[sid].get("resident")) != item.get("resident", False)
+                    or (item.get("resident") and specs[sid].get("arch") != item["resident_arch"])) and any(r.get("spec_id") == sid
                     and r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()):
                     fail("conflict", "Cannot repoint a specification with active allocations")
                 specs[sid]["host"] = host
@@ -337,16 +339,13 @@ def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
                     "updated_at": now,
                 }
 
-            native = item.get("native")
             spec = specs[sid]
-            if native:
-                spec.update(native=native, os="linux", arch=native["arch"], lifecycle_mode="persistent",
-                            execution_protocols=["docker"])
-                spec["capabilities"]["gitea_native_runner"] = {"id": native["id"], "name": native["name"]}
-                spec["capabilities"].pop("runner_lifecycle_version", None)
+            spec.pop("native", None)
+            spec["capabilities"].pop("gitea_native_runner", None)
+            spec["lifecycle_mode"] = "ephemeral"
+            if item.get("resident"):
+                spec.update(resident=True, os="linux", arch=item["resident_arch"], execution_protocols=["docker"])
             else:
-                spec.pop("native", None)
-                spec["lifecycle_mode"] = "ephemeral"
-                spec["capabilities"].pop("gitea_native_runner", None)
+                spec.pop("resident", None)
 
     return removed_ids
