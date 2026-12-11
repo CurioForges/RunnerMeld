@@ -534,7 +534,7 @@ impl ClusterService {
             "page": true, "cursor": input["cursor"],
             "order_by": {"column":"data", "key":"history_order_ms", "type":"integer", "direction":"desc"},
         })).await.map_err(|err| {
-            if err.data["error"]["code"] == "invalid_storage_query" {
+            if err.data["error"] == "invalid_storage_query" {
                 fail("invalid_request", "Invalid history cursor", false)
             } else {
                 fail("storage_error", err.to_string(), true)
