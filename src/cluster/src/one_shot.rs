@@ -101,10 +101,10 @@ impl ClusterService {
 
         // Count only submitted and retained supply. Untouched reservations must not
         // shadow each other, and the quota plan may intentionally withdraw old idle supply.
-        let allocations = self.load_open_allocations().await.map_err(|_| "allocation_demand_unverified")?;
+        let allocations = self.load_allocation_snapshot(&["executing"]).await.map_err(|_| "allocation_demand_unverified")?;
         let available = allocations.iter().filter(|other| {
             if other.allocation_id == a.allocation_id || other.gitea_url != a.gitea_url
-                || other.session_phase != "executing" || !other.start_authorized
+                || !other.start_authorized
                 || planned_withdrawals.contains(other.allocation_id.as_str())
             {
                 return false;

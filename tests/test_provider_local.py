@@ -69,7 +69,7 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         await self.provider.bootstrap()
 
     async def test_matrix_state_contract_refuses_unrecognized_storage_states(self):
-        self.assertEqual(self.sdk.store["state"]["data"]["resource_state_contract"], 1)
+        self.assertEqual(self.sdk.store["state"]["data"]["resource_state_contract"], 2)
         for state in (None, {}, "future-active"):
             row = {"resource_id": "unverified", "state": state}
             with self.assertRaises(StorageReadError):
@@ -78,6 +78,17 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         await self.sdk.storage_insert("res:foreign", "resource", {"resource_id": "foreign", "state": "future-active"})
         with self.assertRaises(StorageReadError):
             await self.provider.store.load_resources()
+
+    async def test_bootstrap_backfills_only_legacy_occupying_resource_records(self):
+        await self.sdk.storage_insert("res:legacy-live", "resource", {"resource_id": "legacy-live", "state": "ready"})
+        await self.sdk.storage_insert("res:legacy-old", "resource", {"resource_id": "legacy-old", "state": "released"})
+        await self.provider.bootstrap()
+        row = await self.provider.store.load_resource("legacy-live")
+        self.assertIs(row["resource_occupied"], True)
+        self.assertNotIn("resource_occupied", await self.provider.store.load_resource("legacy-old"))
+        row["state"] = "released"
+        await self.provider.store.save_resource(row)
+        self.assertIs((await self.provider.store.load_resource("legacy-live"))["resource_occupied"], False)
 
     async def test_managed_release_uses_exact_exit_and_keeps_cleanup_independent(self):
         with TemporaryDirectory() as tmp:

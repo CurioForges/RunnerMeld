@@ -61,8 +61,8 @@ options.add_argument("--matrix-supply-error", action="store_true",
                      help="Verify an invalid provider cannot erase another provider from the read-only Web matrix")
 options.add_argument("--burst20", action="store_true",
                      help="After the one-job setup, run 20 light jobs through the signed Web ingress")
-options.add_argument("--overview-split", choices=["events", "benchmark", "indexed"],
-                     help="Record real SSE hints; benchmark measures 100/1,000/10,000 rows; indexed rebuilds the disposable 10,000-row ledger")
+options.add_argument("--overview-split", choices=["events", "benchmark", "indexed", "ledger"],
+                     help="Record real SSE hints; benchmark measures 100/1,000/10,000 rows; indexed rebuilds the disposable 10,000-row ledger; ledger adds 10,000 closed allocations")
 options.add_argument("--observe-pending", choices=["baseline", "fixed"],
                      help="Count activity during pending Gitea identity cleanup without manual wakes")
 options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
@@ -305,8 +305,10 @@ domain = AtelierDomain("probe_driver")
 async def call(handler, data):
     return (await domain.request(handler, "SmokeProbe", data=data, timeout=25))["data"]
 
-async def rows(owner, category):
-    response = await domain.storage_query(domain=owner, category=category, limit=100)
+async def rows(owner, category, **kwargs):
+    if owner == "cluster" and category == "allocation" and Path("allocation-history-ready").exists():
+        kwargs.setdefault("filter", {"provider_id": "provider_local"})
+    response = await domain.storage_query(domain=owner, category=category, limit=100, **kwargs)
     return [x.get("data", x) for x in response["items"]]
 
 async def test():
@@ -480,7 +482,10 @@ async def test():
                 await asyncio.sleep(.15)
             gid, jid = map(int, Path(marker).read_text().split(","))
             for _ in range(220):
-                allocations = await rows("cluster", "allocation")
+                if Path("allocation-history-ready").exists():
+                    allocations = await rows("cluster", "allocation", filter={"gitea_runner_id": gid})
+                else:
+                    allocations = await rows("cluster", "allocation")
                 resources = await rows("provider_local", "resource")
                 allocation = next((a for a in allocations if a.get("gitea_runner_id") == gid), None)
                 if allocation and allocation["session_phase"] == "closed":
@@ -611,7 +616,7 @@ try:
         d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
     ]
-    if args.overview_split in ("benchmark", "indexed"):
+    if args.overview_split in ("benchmark", "indexed", "ledger"):
         seeder = root / "provider_history.py"
         seeder.write_text("""
 import asyncio
@@ -626,7 +631,7 @@ async def get_config(_msg):
 
 async def seed():
     await domain.storage_insert("state", "provider_meta", {
-        "status": "ready", "enabled": False, "resource_state_contract": 1,
+        "status": "ready", "enabled": False, "resource_state_contract": 2,
     })
     await domain.storage_insert("current", "quota", {"status": "unknown"})
     found = 0
@@ -642,6 +647,7 @@ async def seed():
                 "resource_id": rid,
                 "state": ("released", "stopped", "failed")[n % 3] if Path("indexed-history").exists() else "released",
                 "spec_id": "retired-spec",
+                "resource_occupied": False,
                 "updated_at": f"2026-01-01T{n // 3600:02d}:{n // 60 % 60:02d}:{n % 60:02d}Z",
                 "fixture_payload": "x" * 160,
             })
@@ -818,19 +824,61 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
                          if args.registration_contract == "resume" else {})}))
     boot.write_text(json.dumps({"db_path": str(storage/"test.db"), "project_root": str(storage),
                                 "domains": domains}), encoding="utf-8")
-    if args.overview_split == "indexed":
+    if args.overview_split in ("indexed", "ledger"):
         (root / "indexed-history").touch()
         for h in (100, 1000, 10000):
             (root / f"history-target-{h}").touch()
         seed_boot = root / "seed-only.json"
+        seed_domains = [info for info in domains if info["domain_id"] == "provider_history"]
+        if args.overview_split == "ledger":
+            cluster_seed = root / "cluster_history.py"
+            cluster_seed.write_text("""
+import asyncio
+from pathlib import Path
+from atelier_sdk import AtelierDomain
+
+domain = AtelierDomain("cluster")
+
+@domain.handler("fixture_noop")
+async def fixture_noop(_msg):
+    return {}
+
+async def seed():
+    await domain.storage_insert("runtime_schema", "cluster_runtime", {"version": 3})
+    async def insert(n):
+        id = f"alloc-history-{n:05d}"
+        await domain.storage_insert("alloc:" + id, "allocation", {
+            "allocation_id": id, "runner_id": id, "provider_id": "provider_history", "spec_id": "retired-spec",
+            "labels": [], "create_op_id": "old-" + id, "create_authorized": True, "start_authorized": True,
+            "session_phase": "closed", "cleanup_pending": False, "started_at": "2026-01-01T00:00:00Z",
+        })
+    for start in range(0, 10000, 20):
+        await asyncio.gather(*(insert(n) for n in range(start, start + 20)))
+    Path("allocation-history-ready").touch()
+
+async def start():
+    asyncio.create_task(seed())
+
+asyncio.run(domain.run_async(on_start=start))
+""", encoding="utf-8")
+            seed_domains.append(d("cluster", sys.executable, [str(cluster_seed)], {"PYTHONPATH": sdk_path}))
         seed_boot.write_text(json.dumps({"db_path": str(storage/"test.db"), "project_root": str(storage),
-            "domains": [info for info in domains if info["domain_id"] == "provider_history"]}), encoding="utf-8")
+            "domains": seed_domains}), encoding="utf-8")
         kernel_bin = str(args.kernel.resolve(strict=True))
         with (root / "seed-only.log").open("wb") as seed_log:
             seed_process = subprocess.Popen([kernel_bin, "--config", str(seed_boot), "--headless"],
                                             cwd=root, stdout=seed_log, stderr=seed_log)
             try:
-                wait_for(lambda: (root / "history-ready-10000").exists())
+                deadline = time.monotonic() + 360
+                while True:
+                    ready = (root / "history-ready-10000").exists()
+                    if args.overview_split == "ledger":
+                        ready = ready and (root / "allocation-history-ready").exists()
+                    if ready:
+                        break
+                    if seed_process.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError("disposable history seed failed")
+                    time.sleep(.25)
             finally:
                 shutdown_kernel(seed_process)
         subprocess.run([kernel_bin, "--config", str(seed_boot), "--rebuild-storage-indexes"],
@@ -838,7 +886,8 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
         with closing(sqlite3.connect((storage/"test.db").as_uri()+"?mode=ro", uri=True)) as verify_db:
             ddl = [r[0] for r in verify_db.execute(
                 "SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='store_provider_history' AND sql IS NOT NULL")]
-            assert any("json_extract(data" in sql and 'state' in sql for sql in ddl), ddl
+            assert all(any("json_extract(data" in sql and field in sql for sql in ddl)
+                       for field in ("state", "resource_occupied")), ddl
             # Equivalent to v0.0.6's SQL predicate for a single indexed data key
             # and no matching key discovered in params for this isolated table.
             state = """json_extract(data, '$."state"')"""
@@ -847,7 +896,9 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
                 f"EXPLAIN QUERY PLAN SELECT record_id,message_id,category,message_type,params,data,created_at,updated_at "
                 f"FROM store_provider_history WHERE category=?1 AND ({present} AND {state} IS ?2) "
                 f"ORDER BY created_at ASC,record_id ASC", ("resource", "ready"))]
-        print(json.dumps({"verified_state_index": True, "equivalent_query_plan": plan}), flush=True)
+        print(json.dumps({"verified_state_index": True, "verified_occupied_expression_index": True,
+                          "equivalent_state_query_plan": plan,
+                          "seeded_closed_allocations": 10000 if args.overview_split == "ledger" else 0}), flush=True)
     log = root/"cluster.log"
     with log.open("wb") as out:
         kernel = subprocess.Popen([str(args.kernel.resolve(strict=True)),"--config",str(boot),"--headless"],
@@ -1239,7 +1290,7 @@ jobs:
                                              event.get("history_changed"), event.get("include_archive")))
             threading.Thread(target=read_sse, daemon=True).start()
             assert connected.wait(10)
-            sizes = {"benchmark": (100, 1000, 10000), "indexed": (10000,)}
+            sizes = {"benchmark": (100, 1000, 10000), "indexed": (10000,), "ledger": (10000,)}
             for size in sizes.get(args.overview_split, ()):
                 (root / f"history-target-{size}").touch()
                 wait_for(lambda: marker(f"history-ready-{size}"))
@@ -1263,7 +1314,7 @@ jobs:
                         else:
                             assert not history and "logs" not in view
                         samples[scope].append((round(elapsed, 1), len(body)))
-                print(json.dumps({"history_rows": size, "state_index_built": args.overview_split == "indexed", "http_views": {
+                print(json.dumps({"history_rows": size, "state_index_built": args.overview_split in ("indexed", "ledger"), "http_views": {
                     k: {"p50_ms": sorted(x[0] for x in v)[3], "max_ms": max(x[0] for x in v),
                         "max_bytes": max(x[1] for x in v)} for k, v in samples.items()
                 }}), flush=True)
@@ -1311,7 +1362,7 @@ jobs:
             # to take scheduling decisions. State comes from the actual domains.
             with closing(sqlite3.connect(root/"cluster-data"/"test.db")) as ledger:
                 allocs = [json.loads(r[0]) for r in ledger.execute(
-                    "SELECT data FROM store_cluster WHERE category='allocation'")]
+                    "SELECT data FROM store_cluster WHERE category='allocation' AND record_id NOT LIKE 'alloc:alloc-history-%'")]
                 resources = [json.loads(r[0]) for r in ledger.execute(
                     "SELECT data FROM store_provider_local WHERE category='resource'")]
             counts = {"closed": sum(a["session_phase"] == "closed" for a in allocs),

@@ -14,7 +14,7 @@ use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::sync::{
     oneshot,
-    Mutex, Notify,
+    Mutex, Notify, RwLock,
 };
 
 pub fn now_iso() -> String {
@@ -92,6 +92,64 @@ pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
     Ok(out)
 }
 
+const OPEN_PHASES: &[&str] = &["requesting", "uncertain", "unresolved_uncertain", "executing", "releasing"];
+
+fn valid_allocation_phase(phase: &str) -> bool {
+    phase == "closed" || OPEN_PHASES.contains(&phase)
+}
+
+fn decode_allocation_rows(response: &Value, scope: &str) -> Result<Vec<(i64, AllocationRecord)>, String> {
+    let rows = parse_rows_strict::<AllocationRecord>(response, scope, true)?;
+    let envelopes = response.get("records").or_else(|| response.get("rows"))
+        .or_else(|| response.get("items")).and_then(Value::as_array).ok_or("missing allocation envelopes")?;
+    let mut seen = HashSet::new();
+    rows.into_iter().zip(envelopes).map(|(record, envelope)| {
+        let id = record.allocation_id.as_str();
+        let created_at = envelope["created_at"].as_i64()
+            .ok_or_else(|| format!("{scope}: missing native allocation timestamp"))?;
+        if id.is_empty() || id.trim() != id || envelope["record_id"].as_str() != Some(format!("alloc:{id}").as_str())
+            || !valid_allocation_phase(&record.session_phase) || !seen.insert(id.to_owned())
+        {
+            return Err(format!("{scope}: invalid allocation identity or phase"));
+        }
+        Ok((created_at, record))
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocationReadMode {
+    NeedsAudit,
+    Scoped,
+    // A lost/cancelled write may complete after its local guard drops.
+    // Use atomic whole-ledger reads for this generation after such a failure.
+    WholeLedger,
+}
+
+#[cfg(test)]
+mod allocation_audit_tests {
+    use super::*;
+
+    fn row(id: &str, phase: &str) -> Value {
+        json!({"record_id":format!("alloc:{id}"), "created_at":1, "data":{
+            "allocation_id":id, "runner_id":id, "provider_id":"provider_local", "spec_id":"linux-x64",
+            "labels":[], "create_op_id":"op", "create_authorized":false, "start_authorized":false,
+            "cleanup_pending":false, "session_phase":phase, "started_at":"2026-12-11T00:00:00Z"
+        }})
+    }
+
+    #[test]
+    fn audit_must_prove_unknown_phases_and_duplicate_or_aliased_ids_are_not_hidden() {
+        let correct = [row("a", "unresolved_uncertain"), row("b", "closed")];
+        assert_eq!(decode_allocation_rows(&json!({"items": correct}), "audit").unwrap().len(), 2);
+        for bad in [row("bad", "future_active"), row("a", "closed")] {
+            assert!(decode_allocation_rows(&json!({"items":[correct[0], bad]}), "audit").is_err());
+        }
+        let mut wrong = row("a", "executing");
+        wrong["record_id"] = json!("alloc:other");
+        assert!(decode_allocation_rows(&json!({"items":[wrong]}), "audit").is_err());
+    }
+}
+
 /// Pure non-persistable runtime objects (never a second copy of business state).
 pub struct ClusterRuntime {
     /// Ephemeral `(provider_id, spec_id)` supply failure cooldowns (A01 — replaces per-job cooldowns).
@@ -129,6 +187,9 @@ pub struct ClusterService {
     pub runtime: Mutex<ClusterRuntime>,
     /// Serializes read-modify-write mutations against `store_cluster`.
     pub state_lock: Mutex<()>,
+    /// Tracks only whether this generation can prove scoped reads. The gate
+    /// serializes allocation I/O, never Gitea or Provider RPCs.
+    allocation_ledger: RwLock<AllocationReadMode>,
     pub reconcile_lock: Mutex<()>,
     pub reconcile_dirty: AtomicBool,
     reconcile_waiters: ReconcileWaiters,
@@ -148,6 +209,7 @@ impl ClusterService {
                     spec_failure_cooldowns: HashMap::new(),
                 }),
                 state_lock: Mutex::new(()),
+                allocation_ledger: RwLock::new(AllocationReadMode::NeedsAudit),
                 reconcile_lock: Mutex::new(()),
                 reconcile_dirty: AtomicBool::new(false),
                 reconcile_waiters: ReconcileWaiters::default(),
@@ -378,31 +440,54 @@ impl ClusterService {
                 }))
                 .await
                 .map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
-            let records = parse_rows_strict::<AllocationRecord>(
-                &res,
-                &format!("load_allocations_by_phases({phase})"),
-                true,
-            )
-            .map_err(|e| fail("storage_error", e, false))?;
-            for record in records {
+            let records = decode_allocation_rows(&res, &format!("allocation phase {phase}"))
+                .map_err(|e| fail("storage_error", e, true))?;
+            for (created_at, record) in records {
                 // Kernel can match top-level params or data. This reader owns
                 // decisions about persisted data, never a params-only match.
                 if record.session_phase != *phase || !seen.insert(record.allocation_id.clone()) {
                     return Err(fail("storage_error", "分配阶段查询不一致，等待重新读取", true));
                 }
-                out.push(record);
+                out.push((created_at, record));
             }
         }
-        Ok(out)
+        // Preserve the order of a single native category scan across phases.
+        out.sort_unstable_by(|(ta, a), (tb, b)| ta.cmp(tb).then(a.allocation_id.cmp(&b.allocation_id)));
+        Ok(out.into_iter().map(|(_, record)| record).collect())
     }
 
     pub async fn load_open_allocations(&self) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        self.load_allocation_snapshot(OPEN_PHASES).await
+    }
+
+    pub(crate) async fn load_allocation_snapshot(&self, phases: &[&str]) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        let guard = self.allocation_ledger.read().await;
+        match *guard {
+            AllocationReadMode::Scoped => return self.load_allocations_by_phases(phases).await,
+            AllocationReadMode::WholeLedger => return self.load_whole_allocation_snapshot(phases).await,
+            AllocationReadMode::NeedsAudit => {}
+        }
+        drop(guard);
+        let mut audit = self.allocation_ledger.write().await;
+        match *audit {
+            AllocationReadMode::Scoped => self.load_allocations_by_phases(phases).await,
+            AllocationReadMode::WholeLedger => self.load_whole_allocation_snapshot(phases).await,
+            AllocationReadMode::NeedsAudit => {
+                let rows = self.load_whole_allocation_snapshot(phases).await?;
+                *audit = AllocationReadMode::Scoped;
+                Ok(rows)
+            }
+        }
+    }
+
+    async fn load_whole_allocation_snapshot(&self, phases: &[&str]) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        // Verify all persisted identities and phases before relying on an
+        // equality allow-list. A bad existing row never enables scoped reads.
         let res = self.sdk.storage_query(json!({ "category": "allocation", "limit": u32::MAX }))
             .await.map_err(|e| fail("storage_error", e.to_string(), true))?;
-        let mut allocations = parse_rows_strict::<AllocationRecord>(&res, "open allocation evidence", true)
+        let rows = decode_allocation_rows(&res, "allocation ledger audit")
             .map_err(|e| fail("storage_error", e, true))?;
-        allocations.retain(|row| row.session_phase != "closed");
-        Ok(allocations)
+        Ok(rows.into_iter().filter_map(|(_, row)| phases.contains(&row.session_phase.as_str()).then_some(row)).collect())
     }
 
     pub async fn persist_meta(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
@@ -428,6 +513,10 @@ impl ClusterService {
     }
 
     pub async fn persist_allocation(&self, allocation: &AllocationRecord) -> bool {
+        if allocation.allocation_id.is_empty() || allocation.allocation_id.trim() != allocation.allocation_id
+            || !valid_allocation_phase(&allocation.session_phase) { return false; }
+        let mut writer = self.allocation_ledger.write().await;
+        let previous = std::mem::replace(&mut *writer, AllocationReadMode::WholeLedger);
         match self
             .sdk
             .storage_insert(
@@ -438,7 +527,10 @@ impl ClusterService {
             )
             .await
         {
-            Ok(_) => true,
+            Ok(_) => {
+                *writer = previous;
+                true
+            }
             Err(err) => {
                 let _ = self
                     .sdk

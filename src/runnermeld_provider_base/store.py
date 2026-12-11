@@ -63,8 +63,10 @@ def extract_rows_strict(res: Any, context: str, *, require_complete: bool = Fals
 
 
 FULL_QUERY_LIMIT = (1 << 32) - 1
-RESOURCE_STATES = frozenset(("creating", "starting", "ready", "stopping", "releasing",
-                             "uncertain", "released", "stopped", "failed"))
+TERMINAL_RESOURCE_STATES = frozenset(("released", "stopped", "failed"))
+RESOURCE_STATES = TERMINAL_RESOURCE_STATES | {
+    "creating", "starting", "ready", "stopping", "releasing", "uncertain",
+}
 
 
 def validate_resource_state(row: dict[str, Any]) -> None:
@@ -178,12 +180,23 @@ class ProviderStore:
             upsert=True,
         )
 
+    async def prepare_occupied_filter(self, resources: dict[str, dict[str, Any]]) -> None:
+        # Bootstrap has already audited all identities and states. Backfill
+        # only active rows (or repair a stale true flag from an older writer).
+        # Closed history with no flag is already excluded.
+        for row in resources.values():
+            occupied = row["state"] not in TERMINAL_RESOURCE_STATES
+            if (row.get("resource_occupied") is True) != occupied:
+                await self.save_resource(row)
+
     async def save_resource(self, resource: dict[str, Any]) -> None:
         validate_resource_state(resource)
         rid = resource.get("resource_id")
         if not isinstance(rid, str) or not rid or rid != rid.strip():
             raise StorageReadError("Resource record has an invalid identity")
-        await self.sdk.storage_insert(f"res:{rid}", "resource", resource, upsert=True)
+        await self.sdk.storage_insert(f"res:{rid}", "resource", {
+            **resource, "resource_occupied": resource["state"] not in TERMINAL_RESOURCE_STATES,
+        }, upsert=True)
 
     async def publish_supply(
         self,

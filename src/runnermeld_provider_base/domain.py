@@ -112,9 +112,9 @@ class ProviderDomain:
     def project(self, config, specs, resources):
         snapshot = self.supply_facts(config, specs, resources)
         meta, quota = snapshot.project(config, specs, resources, self.store.provider_id)
-        # Storage validates the state vocabulary on authoritative reads and
-        # every write. Advertise it in the regular projection, not separately.
-        return {**meta, "resource_state_contract": 1}, quota
+        # Bootstrap proves coverage before becoming ready. The shared writer
+        # updates the phase and the native selector in the same record write.
+        return {**meta, "resource_state_contract": 2}, quota
 
     def _invalidate_supply_locked(self):
         if self.fetch_supply is not None:
@@ -143,6 +143,7 @@ class ProviderDomain:
             config, has_cfg = await self.store.load_config(self.default_config)
             specs, _ = await self.store.load_specs(self.default_specs)
             resources = await self.store.load_resources()
+            await self.store.prepare_occupied_filter(resources)
             meta, quota = self.project(config, specs, resources)
             await self.store.publish_supply(
                 config=config if not has_cfg else None,
