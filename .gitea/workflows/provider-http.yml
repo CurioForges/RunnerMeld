@@ -13,25 +13,51 @@ permissions:
 
 jobs:
   test:
-    runs-on: linux-x64
+    runs-on: local
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned internal wheel
+        shell: pwsh
         env:
           PACKAGE_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
-          set -eu
-          wheel=atelier_provider_http-0.1.0-py3-none-any.whl
-          printf 'header = "Authorization: token %s"\n' "$PACKAGE_TOKEN" |
-            curl --config - --fail --silent --show-error --max-time 20 --output "$wheel" "https://git.curioforge.top/api/packages/Atelier/pypi/files/atelier-provider-http/0.1.0/$wheel"
-          printf '%s  %s\n' d25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf "$wheel" | sha256sum -c -
-          printf 'PROVIDER_HTTP_WHEEL=%s\n' "$wheel" >> "$GITHUB_ENV"
+          $ErrorActionPreference = 'Stop'
+          $wheel = 'atelier_provider_http-0.1.0-py3-none-any.whl'
+          $curl = if ($IsWindows) { 'curl.exe' } else { 'curl' }
+          ('header = "Authorization: token {0}"' -f $env:PACKAGE_TOKEN) |
+            & $curl --config - --fail --silent --show-error --max-time 20 --output $wheel "https://git.curioforge.top/api/packages/Atelier/pypi/files/atelier-provider-http/0.1.0/$wheel"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = 'd25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf'
+          if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ine $expected) { throw 'Provider HTTP wheel SHA256 mismatch' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PROVIDER_HTTP_WHEEL=$wheel" -Encoding utf8
       - name: Exercise CircleCI HTTP faults
-        # The dependency is a pure-Python wheel and can be imported directly.
-        run: PYTHONPATH="$PROVIDER_HTTP_WHEEL" python3 -m unittest discover -s tests -p test_provider_http.py -v
-      - name: Exercise official CNB SDK
+        shell: pwsh
         run: |
-          set -eu
-          python3 -m venv "$RUNNER_TEMP/cnb-sdk"
-          "$RUNNER_TEMP/cnb-sdk/bin/python" -m pip install 'python-cnb==1.29.15'
-          "$RUNNER_TEMP/cnb-sdk/bin/python" -m unittest discover -s tests -p test_provider_cnb_sdk.py -v
+          $ErrorActionPreference = 'Stop'
+          $python = if ($IsWindows) { 'python' } else { 'python3' }
+
+          $env:PYTHONPATH = $env:PROVIDER_HTTP_WHEEL
+          & $python -m unittest discover -s tests -p test_provider_http.py -v
+          exit $LASTEXITCODE
+      - name: Exercise official CNB SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = if ($IsWindows) { 'python' } else { 'python3' }
+
+          $venv = Join-Path $env:RUNNER_TEMP ('cnb-sdk-' + [guid]::NewGuid().ToString('N'))
+          & $python -m venv --without-pip $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pythonRel = if ($IsWindows) { 'Scripts/python.exe' } else { 'bin/python' }
+          $venvPython = Join-Path $venv $pythonRel
+          # Debian's stock Python has venv, but the image omits ensurepip.
+          $pipWheel = Join-Path $venv 'pip-25.3-py3-none-any.whl'
+          $pipUrl = 'https://files.pythonhosted.org/packages/44/3c/d717024885424591d5376220b5e836c2d5293ce2011523c9de23ff7bf068/pip-25.3-py3-none-any.whl'
+          Invoke-WebRequest -Uri $pipUrl -OutFile $pipWheel -TimeoutSec 30
+          if ((Get-FileHash -LiteralPath $pipWheel -Algorithm SHA256).Hash -ine '9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd') { throw 'pip wheel SHA256 mismatch' }
+          $env:PYTHONPATH = $pipWheel
+          & $venvPython -m pip --disable-pip-version-check --timeout 15 --retries 2 install 'python-cnb==1.29.15'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:PYTHONPATH
+          & $venvPython -m unittest discover -s tests -p test_provider_cnb_sdk.py -v
+          exit $LASTEXITCODE
