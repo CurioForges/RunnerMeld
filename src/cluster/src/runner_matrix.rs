@@ -186,7 +186,11 @@ fn project(
 impl ClusterService {
     pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
-        let supply = self.read_live_supply(&allocations).await?;
+        let supply = self.read_live_supply(Some(&allocations)).await.unwrap_or_else(|_| {
+            let mut unknown = LiveSupplySnapshot::default();
+            unknown.unavailable_providers.push("runtime".into());
+            unknown
+        });
         let evidence = self.read_runner_observations().await;
         let resources = &supply.matrix_resources;
         let visible = match input.get("resources") {
@@ -194,7 +198,7 @@ impl ClusterService {
             Some(_) => return Err(fail("invalid_request", "Expected no more than 50 resource references", false)),
             None => &[],
         };
-        // Visible cards and the matrix share one Gitea history lookup. Prefer
+        // Visible cards and the matrix share an authoritative job snapshot. Prefer
         // the visible refs, then include any additional exiting Runners.
         let mut refs = visible.to_vec();
         for a in &allocations {
@@ -222,6 +226,7 @@ impl ClusterService {
         };
         let mut view = project(&allocations, &supply, resources, &evidence,
             jobs["jobs"].as_array().map_or(&[], Vec::as_slice));
+        view["unavailable_supply"] = json!(supply.unavailable_providers);
         view["resource_jobs"] = jobs["jobs"].clone();
         view["history_unavailable"] = json!(jobs["history_unavailable"] == true);
         Ok(view)

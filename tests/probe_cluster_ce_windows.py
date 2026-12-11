@@ -57,6 +57,8 @@ options.add_argument("--hold-racing-claim", action="store_true",
                      help="In ordinary shrink, hold Gitea's committed FetchTask response instead of starting its body")
 options.add_argument("--sdk-node", type=pathlib.Path,
                      help="Also verify real Gitea-to-Web webhook delivery using this matching SDK tarball")
+options.add_argument("--matrix-supply-error", action="store_true",
+                     help="Verify an invalid provider cannot erase another provider from the read-only Web matrix")
 options.add_argument("--burst20", action="store_true",
                      help="After the one-job setup, run 20 light jobs through the signed Web ingress")
 options.add_argument("--observe-pending", choices=["baseline", "fixed"],
@@ -76,8 +78,10 @@ if args.sdk_node and (args.t23 or args.withdraw_before_start):
     options.error("--sdk-node runs in the two-successive-jobs scenario")
 if args.automatic_gitea_setup and (not args.sdk_node or args.t23 or args.registration_contract):
     options.error("--automatic-gitea-setup requires the normal --sdk-node two-job scenario")
-if args.burst20 and (not args.sdk_node or args.automatic_gitea_setup):
-    options.error("--burst20 requires the ordinary --sdk-node fixture")
+if (args.burst20 or args.matrix_supply_error) and (not args.sdk_node or args.automatic_gitea_setup):
+    options.error("matrix and burst probes require the ordinary --sdk-node fixture")
+if args.burst20 and args.matrix_supply_error:
+    options.error("matrix fault and burst probes are independent samples")
 is_windows = os.name == "nt"
 if not is_windows and not sys.platform.startswith("linux"):
     options.error("this fixture supports Windows and Linux")
@@ -506,7 +510,7 @@ async def test():
                 }))["jobs"]
 
             Path(f"ledger-{ordinal}-closed").touch()
-            if ordinal == 1 and Path("burst20").exists():
+            if ordinal == 1 and any(Path(p).exists() for p in ("burst20", "matrix-supply-error")):
                 os._exit(0)  # Burst only observes real requests; no background driver left.
 
         result.write_text("passed")
@@ -594,6 +598,8 @@ try:
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
     if args.burst20:
         (root / "burst20").touch()
+    if args.matrix_supply_error:
+        (root / "matrix-supply-error").touch()
     hook_secret = secrets.token_hex(32)
     driver_env = dict(RM_LABEL=native_label, RM_REAL_WEBHOOK=str(int(bool(args.sdk_node))), RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=hook_secret)
@@ -601,6 +607,36 @@ try:
         d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
     ]
+    if args.matrix_supply_error:
+        broken = root / "provider_broken.py"
+        broken.write_text("""
+import asyncio
+from pathlib import Path
+from atelier_sdk import AtelierDomain
+
+domain = AtelierDomain("provider_broken")
+
+@domain.handler("get_config")
+async def get_config(_msg):
+    return {"values": {}}
+
+async def fault():
+    await domain.storage_insert("state", "provider_meta", {"status":"ready","enabled":True})
+    await domain.storage_insert("current", "quota", {"status":"unknown"})
+    while not Path("inject-supply-error").exists():
+        await asyncio.sleep(.1)
+    await domain.storage_insert("res:broken", "resource", {"resource_id":"broken", "state":"invalid"})
+    Path("supply-error-injected").touch()
+    while not Path("done-with-supply-error").exists():
+        await asyncio.sleep(.1)
+    await domain.storage_delete(record_id="res:broken")
+
+async def start():
+    asyncio.create_task(fault())
+
+asyncio.run(domain.run_async(on_start=start))
+""")
+        domains.append(d("provider_broken", sys.executable, [str(broken)], {"PYTHONPATH": sdk_path}))
     src_dir = args.real_local_provider_src.resolve(strict=True)
     if not (src_dir/"provider_local"/"domain.py").is_file():
         raise ValueError("Expected the RunnerMeld src directory")
@@ -1081,6 +1117,28 @@ jobs:
         })
         assert status == 201 and hook.get("id"), (status, {k:v for k,v in hook.items() if k != "config"})
         hook_id = hook["id"]
+    if args.matrix_supply_error:
+        (root / "inject-supply-error").touch()
+        wait_for(lambda: marker("supply-error-injected"))
+        overview_url = web_url.removesuffix("/webhooks/gitea") + "/overview"
+        last_sources = []
+        for _ in range(20):
+            with urllib.request.urlopen(overview_url, timeout=30) as response:
+                overview = json.load(response)
+            last_sources = overview["unavailable_sources"]
+            slots = overview["cluster"]["matrix_slots"]
+            if ("cluster.supply.provider_broken" in last_sources
+                and any(r["provider_id"] == "provider_local" for r in slots)):
+                break
+            time.sleep(.25)
+        else:
+            raise AssertionError({"unavailable": last_sources,
+                                  "online_providers": [p["provider_id"] for p in overview["providers"]]})
+        assert not any(r["provider_id"] == "provider_broken" for r in slots), slots
+        (root / "done-with-supply-error").touch()
+        print("Faulty provider was excluded; valid Local matrix and independent facts remained visible",
+              flush=True)
+        raise SystemExit(0)
     if args.burst20:
         blocks = ["name: RunnerMeld 20-job baseline", "on: [push]", "jobs:"]
         for n in range(20):

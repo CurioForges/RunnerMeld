@@ -281,6 +281,11 @@ export class KernelBridge {
       if (!Array.isArray(result?.runners) || !Array.isArray(result?.matrix_slots)) throw new Error("invalid Cluster matrix");
       return result;
     }) : null;
+    if (Array.isArray(matrix?.unavailable_supply)) {
+      for (const source of matrix.unavailable_supply) {
+        if (typeof source === "string") unavailable.push("cluster.supply." + source);
+      }
+    }
     const resourceJobsStatus = !resourceRefs.length ? "not_linked"
       : Array.isArray(matrix?.resource_jobs) && !matrix.history_unavailable ? "available" : "unavailable";
 

@@ -802,7 +802,7 @@ function renderObserve() {
   const o = overview || { providers: [], resources: [], logs: [], cluster: { runners: [], allocations: [] } };
   const incomplete = o.view_status === "incomplete";
   const unavailable = o.unavailable_sources ?? [];
-  const supplyUnavailable = unavailable.some((name) => name === "runtime" || /[.]meta$|[.]specs$/.test(name) && name.startsWith("provider_"));
+  const supplyUnavailable = unavailable.some((name) => name === "runtime" || name.startsWith("cluster.supply.") || /[.]meta$|[.]specs$/.test(name) && name.startsWith("provider_"));
   const matrixUnavailable = !o.cluster?.online || unavailable.includes("cluster.matrix");
   const resourcesUnavailable = o.active_resource_count === null;
   const supplyNumber = (n) => supplyUnavailable ? "?" : n;

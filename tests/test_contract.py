@@ -47,7 +47,7 @@ def iter_domain_dirs() -> list[Path]:
     return sorted(
         path
         for path in SRC.iterdir()
-        if path.is_dir() and path.name != "runnermeld_provider_base"
+        if path.is_dir() and path.name not in {"runnermeld_provider_base", "runnermeld_cli"}
         and not path.name.startswith((".", "__"))
     )
 
