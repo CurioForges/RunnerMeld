@@ -709,12 +709,15 @@ function resourceJobUrl(value) {
 }
 
 function resourceLifecycle(phase) {
-  const labels = { ...MATRIX_LABELS, released: "已释放", failed: "失败" };
-  const phases = ["creating", phase === "idle" ? "idle" : "busy", "releasing", "released"];
+  const labels = { ...MATRIX_LABELS, released: "已释放" };
+  const phases = ["creating", "busy", "releasing", "released"];
   const currentIndex = phases.indexOf(phase);
-  const segments = (currentIndex >= 0 ? phases : [phase]).map((step) =>
-    \`<span class="resource-phase st-\${step}"\${step === phase ? ' aria-current="step"' : phases.indexOf(step) > currentIndex ? ' data-stage="upcoming"' : ' data-stage="past"'}>\${esc(labels[step])}</span>\`);
-  return \`<div class="resource-lifecycle" role="group" aria-label="当前状态：\${esc(labels[phase])}">\${segments.join("")}</div>\`;
+  if (currentIndex < 0) return "";
+  const segments = phases.map((step, index) => '<span class="resource-phase st-' + step + '"'
+    + (index === currentIndex ? ' aria-current="step"' : index > currentIndex ? ' data-stage="upcoming"' : ' data-stage="past"')
+    + '>' + esc(labels[step]) + '</span>');
+  return '<div class="resource-lifecycle" role="group" aria-label="当前状态：'
+    + esc(labels[phase]) + '">' + segments.join("") + '</div>';
 }
 
 function tickingDuration(start, now) {
@@ -729,8 +732,7 @@ function updateResourceClocks(now = Date.now()) {
 
 
 function renderTask(task, historical) {
-  const phase = historical ? ({released:"released", recycling:"releasing"})[task.resource_state]
-    : normalizeMatrixState({matrix_state:task.phase});
+  const phase = task.phase;
   const link = resourceJobUrl(task.url);
   const name = esc(task.name || (task.job_id ? "任务 #" + task.job_id : "等待任务分配"));
   const title = link ? '<a href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">' + name + '</a>' : name;
@@ -749,7 +751,7 @@ function renderTask(task, historical) {
     + (result ? badge(result, tone) : "") + '</div></div>'
     + '<div class="task-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
     + elapsed + (Number.isFinite(usage) ? '<span class="task-duration">厂商计量 ' + resourceDuration(usage) + '</span>' : '')
-    + '</div>' + (phase ? resourceLifecycle(phase) : badge("回收状态待确认", "muted")) + '</article>';
+    + '</div>' + resourceLifecycle(phase) + '</article>';
 }
 
 function renderObserve() {

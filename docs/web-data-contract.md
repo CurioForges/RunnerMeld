@@ -36,3 +36,10 @@ do not change that sample's occupancy. Cluster decodes the contract and applies
 scheduling policy; it does not cross-check counts against separately read Provider
 tables. Resource ownership still has to match before Cluster controls or reclaims
 an allocation.
+
+Cluster sends a task card's lifecycle as `phase`: creating, busy, releasing, or
+released. A durable allocation is the first fact; an owned Gitea job start,
+reclaim intent or completion, and confirmed Provider release advance it.
+`conclusion` is the independent Gitea result. A failed read does not create
+a new lifecycle phase, nor does it undo a retained job-start fact.
+Unallocated matrix slots still describe availability, not a task lifecycle.

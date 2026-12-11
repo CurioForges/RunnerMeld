@@ -452,9 +452,16 @@ impl ClusterService {
                                 else if assignments.protects(a.gitea_runner_id, &a.labels) { "unknown" }
                                 else if r.disabled || r.status == "offline" { "offline" }
                                 else if r.status == "online" { "idle" } else { "unknown" };
+                            let job = crate::resource_jobs::project_job(a, &gitea_url, jobs);
+                            if let Some(job) = job.as_ref() {
+                                if self.retain_observed_job_start(a, &gitea_url, job).await.is_err() {
+                                    let _ = self.sdk.log("WARN", "Could not retain observed job start",
+                                        json!({"allocation_id":a.allocation_id,"job_id":job["job_id"]})).await;
+                                }
+                            }
                             observed_runners.insert(a.allocation_id.clone(), json!({
                                 "runner_id": r.id, "runner_name": r.name, "state": state,
-                                "job": crate::resource_jobs::project_job(a, &gitea_url, jobs),
+                                "job": job,
                             }));
                         }
                     }

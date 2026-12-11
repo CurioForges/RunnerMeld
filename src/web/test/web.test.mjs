@@ -142,7 +142,7 @@ test("dashboard paints first and automatically loads one recent-history page", a
   assert.doesNotMatch(content.innerHTML,/href="javascript/);
   assert.match(content.innerHTML,/正在加载任务/);
   assert.deepEqual(requests, ["/api/history?offset=0"]);
-  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_offset:20})});
+  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",phase:"released",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_offset:20})});
   await new Promise(resolve => setImmediate(resolve));
   assert.match(content.innerHTML,/Automatically loaded/);
   assert.match(content.innerHTML,/<div class="panel-head"><h3>任务<\/h3>/);
@@ -152,11 +152,11 @@ test("dashboard paints first and automatically loads one recent-history page", a
   assert.match(historyMarkup,/厂商计量/);
   assert.match(historyMarkup,/st-released" aria-current="step"/);
   assert.doesNotMatch(historyMarkup,/data-stage="upcoming"/);
-  const ended = vm.runInContext('renderTask({allocation_id:"pending",conclusion:"success",resource_state:"recycling"}, true)',ctx);
+  const ended = vm.runInContext('renderTask({allocation_id:"pending",conclusion:"success",phase:"releasing",resource_state:"recycling"}, true)',ctx);
   assert.match(ended,/st-releasing" aria-current="step"/);
   assert.match(ended,/st-released" data-stage="upcoming"/);
   const unconfirmed = vm.runInContext('renderTask({allocation_id:"unconfirmed",conclusion:"success"}, true)',ctx);
-  assert.match(unconfirmed,/回收状态待确认/);
+  assert.doesNotMatch(unconfirmed,/回收状态待确认|未知|resource-lifecycle/);
   assert.doesNotMatch(unconfirmed,/st-released/);
   events.get("history_task")({data:JSON.stringify({allocation_id:"released",name:"Updated via push"})});
   assert.match(content.innerHTML,/Updated via push/);

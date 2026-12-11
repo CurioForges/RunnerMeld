@@ -14,6 +14,9 @@ impl ClusterService {
             .map_err(|err| fail("storage_error",err,true))?;
         let state = rows.first().unwrap_or(&Value::Null);
         let mut view = self.get_runner_matrix(json!({"web_view":true})).await?;
+        if view["history_unavailable"] == true {
+            return Err(fail("task_facts_unavailable", "Retain the last confirmed Cluster view", true));
+        }
         for key in ["cluster_status", "gitea_url", "gitea_setup", "updated_at"] {
             view[key] = state[key].clone();
         }
