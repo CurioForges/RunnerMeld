@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
 from provider_local.domain import LocalComputeProvider  # noqa: E402
+from runnermeld_provider_base.store import StorageReadError  # noqa: E402
 
 
 class FakeLogger:
@@ -66,6 +67,17 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         self.sdk = FakeSdk()
         self.provider = LocalComputeProvider(self.sdk)
         await self.provider.bootstrap()
+
+    async def test_matrix_state_contract_refuses_unrecognized_storage_states(self):
+        self.assertEqual(self.sdk.store["state"]["data"]["resource_state_contract"], 1)
+        for state in (None, {}, "future-active"):
+            row = {"resource_id": "unverified", "state": state}
+            with self.assertRaises(StorageReadError):
+                await self.provider.store.save_resource(row)
+        self.assertNotIn("res:unverified", self.sdk.store)
+        await self.sdk.storage_insert("res:foreign", "resource", {"resource_id": "foreign", "state": "future-active"})
+        with self.assertRaises(StorageReadError):
+            await self.provider.store.load_resources()
 
     async def test_managed_release_uses_exact_exit_and_keeps_cleanup_independent(self):
         with TemporaryDirectory() as tmp:

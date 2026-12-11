@@ -111,7 +111,10 @@ class ProviderDomain:
 
     def project(self, config, specs, resources):
         snapshot = self.supply_facts(config, specs, resources)
-        return snapshot.project(config, specs, resources, self.store.provider_id)
+        meta, quota = snapshot.project(config, specs, resources, self.store.provider_id)
+        # Storage validates the state vocabulary on authoritative reads and
+        # every write. Advertise it in the regular projection, not separately.
+        return {**meta, "resource_state_contract": 1}, quota
 
     def _invalidate_supply_locked(self):
         if self.fetch_supply is not None:

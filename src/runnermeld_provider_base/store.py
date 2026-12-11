@@ -63,6 +63,14 @@ def extract_rows_strict(res: Any, context: str, *, require_complete: bool = Fals
 
 
 FULL_QUERY_LIMIT = (1 << 32) - 1
+RESOURCE_STATES = frozenset(("creating", "starting", "ready", "stopping", "releasing",
+                             "uncertain", "released", "stopped", "failed"))
+
+
+def validate_resource_state(row: dict[str, Any]) -> None:
+    state = row.get("state")
+    if not isinstance(state, str) or state not in RESOURCE_STATES:
+        raise StorageReadError("Resource record has an unsupported state")
 
 
 def indexed_rows(res, context, field, prefix):
@@ -120,7 +128,10 @@ class ProviderStore:
 
     async def load_resources(self) -> dict[str, dict[str, Any]]:
         res = await self.sdk.storage_query(category="resource", limit=FULL_QUERY_LIMIT)
-        return indexed_rows(res, f"{self.provider_id}.load_resources", "resource_id", "res")
+        rows = indexed_rows(res, f"{self.provider_id}.load_resources", "resource_id", "res")
+        for row in rows.values():
+            validate_resource_state(row)
+        return rows
 
     async def lookup_op_dedup(
         self,
@@ -168,7 +179,10 @@ class ProviderStore:
         )
 
     async def save_resource(self, resource: dict[str, Any]) -> None:
-        rid = str(resource["resource_id"])
+        validate_resource_state(resource)
+        rid = resource.get("resource_id")
+        if not isinstance(rid, str) or not rid or rid != rid.strip():
+            raise StorageReadError("Resource record has an invalid identity")
         await self.sdk.storage_insert(f"res:{rid}", "resource", resource, upsert=True)
 
     async def publish_supply(

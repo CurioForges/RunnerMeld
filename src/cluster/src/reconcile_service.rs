@@ -321,7 +321,65 @@ pub(crate) fn parse_provider_specs(
     Ok(out)
 }
 
+const OCCUPIED_STATES: [&str; 6] = ["creating", "starting", "ready", "stopping", "releasing", "uncertain"];
+
+fn resource_record_ids(response: &Value) -> impl Iterator<Item = &str> {
+    response.get("records").or_else(|| response.get("rows")).or_else(|| response.get("items"))
+        .and_then(Value::as_array).into_iter().flatten()
+        .map(|item| item["record_id"].as_str().unwrap_or_default())
+}
+
+fn admit_matrix_row(seen: &mut HashSet<String>, record_id: &str, row: &Value, phase: Option<&str>) -> Result<(), String> {
+    let Some(id) = row["resource_id"].as_str().filter(|id| !id.is_empty() && *id == id.trim()) else {
+        return Err("matrix resource identity missing".into());
+    };
+    let actual = row["state"].as_str();
+    let phase_matches = match phase {
+        Some(target) => actual == Some(target),
+        None => matches!(actual, Some("released" | "stopped" | "failed")),
+    };
+    if record_id != format!("res:{id}") || !phase_matches || !seen.insert(id.to_owned()) {
+        return Err("matrix resource identity or phase inconsistent".into());
+    }
+    Ok(())
+}
+
 impl ClusterService {
+    async fn matrix_resource_facts<'a>(
+        &self, pid: &str, linked: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<(String, Value)>, DomainExecutionFailed> {
+        let query = |p| fail("resource_snapshot_unavailable", format!("{pid}: {p}"), true);
+        let mut seen = HashSet::new();
+        let mut facts = Vec::new();
+        for phase in OCCUPIED_STATES {
+            let answer = self.sdk.storage_query(json!({
+                "domain": pid, "category": "resource", "filter": {"state": phase}, "limit": u32::MAX,
+            })).await.map_err(|e| query(e.to_string()))?;
+            let rows = extract_rows_strict(&answer, "matrix occupied resources", true).map_err(&query)?;
+            for (key, row) in resource_record_ids(&answer).zip(rows) {
+                admit_matrix_row(&mut seen, key, &row, Some(phase)).map_err(&query)?;
+                facts.push((key.to_owned(), row));
+            }
+        }
+        for id in linked {
+            if seen.contains(id) { continue; }
+            let key = format!("res:{id}");
+            let answer = self.sdk.storage_query(json!({
+                "domain": pid, "category": "resource", "record_id": key, "limit": 2,
+            })).await.map_err(|e| query(e.to_string()))?;
+            let mut rows = extract_rows_strict(&answer, "matrix linked resource", true).map_err(&query)?;
+            // Absence is not a terminal fact. Likewise, finding an active row
+            // here proves the phase queries raced a transition.
+            if rows.len() != 1 || resource_record_ids(&answer).next() != Some(key.as_str()) {
+                return Err(query("matrix linked resource unavailable".into()));
+            }
+            let row = rows.pop().unwrap();
+            admit_matrix_row(&mut seen, &key, &row, None).map_err(&query)?;
+            facts.push((key, row));
+        }
+        Ok(facts)
+    }
+
     /// Read authoritative supply status & shared concurrency pools directly from each active `store_provider_*` table.
     pub async fn read_live_supply(&self, matrix_allocations: Option<&[AllocationRecord]>) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
         let rt = self
@@ -350,6 +408,7 @@ impl ClusterService {
         for pid in active_providers {
             let provider_result: Result<(), DomainExecutionFailed> = async {
                 let mut meta_ok = false;
+                let mut resource_state_contract = false;
                 let mut display_name = pid.clone();
                 let mut spec_to_pool: HashMap<String, String> = HashMap::new();
 
@@ -361,6 +420,7 @@ impl ClusterService {
                 let meta_rows = extract_rows_strict(&meta_res, &format!("read_live_supply state({pid})"), false)
                     .map_err(|e| fail("storage_error", format!("解析厂商 {pid} 元数据失败，中止本轮对账: {e}"), true))?;
                 if let Some(m) = meta_rows.first() {
+                    resource_state_contract = m["resource_state_contract"].as_u64() == Some(1);
                     meta_ok = m.get("enabled").and_then(Value::as_bool).unwrap_or(false)
                         && m.get("status").and_then(Value::as_str).unwrap_or("") != "disabled";
                     if let Some(dn) = m.get("display_name").and_then(Value::as_str) {
@@ -389,25 +449,31 @@ impl ClusterService {
                     supply_map.insert(k, v);
                 }
 
-                let resource_res = self.sdk
-                    .storage_query(json!({ "domain": pid, "category": "resource", "limit": u32::MAX }))
-                    .await.map_err(|e| fail("resource_snapshot_unavailable", format!("{pid}: {e}"), true))?;
-                let resource_rows = extract_rows_strict(&resource_res, &format!("provider resources({pid})"), true)
-                    .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
+                // Use the owner's validated state vocabulary only for the
+                // read-only matrix. Admission/release still see every row,
+                // including corruption beyond that writer's contract.
+                let (keys, resource_rows): (Vec<_>, Vec<_>) = if matrix_allocations.is_some() && resource_state_contract {
+                    self.matrix_resource_facts(&pid, refs.keys()
+                        .filter_map(|(owner, id)| (*owner == pid.as_str()).then_some(*id))).await?
+                        .into_iter().unzip()
+                } else {
+                    let response = self.sdk
+                        .storage_query(json!({ "domain": pid, "category": "resource", "limit": u32::MAX }))
+                        .await.map_err(|e| fail("resource_snapshot_unavailable", format!("{pid}: {e}"), true))?;
+                    let rows = extract_rows_strict(&response, &format!("provider resources({pid})"), true)
+                        .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
+                    let keys = if refs.is_empty() { Vec::new() }
+                        else { resource_record_ids(&response).map(str::to_owned).collect() };
+                    (keys, rows)
+                };
                 let occupied = OccupiedResource::read(&pid, &resource_rows, &supply_map, &shared_pools);
-                if !refs.is_empty() && !matches!(occupied, Err(SupplyError::Invalid(_))) {
-                    let envelopes = resource_res.get("records").or_else(|| resource_res.get("rows"))
-                        .or_else(|| resource_res.get("items")).and_then(Value::as_array);
-                    for (envelope, row) in envelopes.into_iter().flatten().zip(&resource_rows) {
+                if !matches!(occupied, Err(SupplyError::Invalid(_))) {
+                    for (key, row) in keys.iter().zip(&resource_rows) {
                         let Some(id) = row["resource_id"].as_str() else { continue };
                         let Some(candidates) = refs.get(&(pid.as_str(), id)) else { continue };
-                        // Preserve the previous point read's res:<id> boundary.
-                        if envelope["record_id"].as_str() != Some(format!("res:{id}").as_str()) {
-                            continue;
-                        }
+                        if key != &format!("res:{id}") { continue; }
                         let mut owners = candidates.iter().filter(|a| a.owns(row));
-                        let owner = owners.next().filter(|_| owners.next().is_none());
-                        if let Some(a) = owner {
+                        if let Some(a) = owners.next().filter(|_| owners.next().is_none()) {
                             matrix_resources.insert(a.allocation_id.clone(), row.clone());
                         }
                     }
@@ -894,6 +960,20 @@ impl ClusterService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtered_matrix_rejects_duplicates_unowned_keys_and_transitions() {
+        let mut seen = HashSet::new();
+        let row = json!({"resource_id":"r", "state":"ready"});
+        assert!(admit_matrix_row(&mut seen, "res:r", &row, Some("creating")).is_err());
+        assert!(admit_matrix_row(&mut seen, "res:wrong", &row, Some("ready")).is_err());
+        assert!(admit_matrix_row(&mut seen, "res:r", &row, None).is_err());
+        assert!(admit_matrix_row(&mut seen, "res:r", &row, Some("ready")).is_ok());
+        assert!(admit_matrix_row(&mut seen, "res:r",
+            &json!({"resource_id":"r", "state":"releasing"}), Some("releasing")).is_err());
+        assert!(admit_matrix_row(&mut seen, "res:return",
+            &json!({"resource_id":"return", "state":"released"}), None).is_ok());
+    }
 
     #[test]
     fn runner_observation_events_track_busy_idle_and_disappearance_not_time() {
