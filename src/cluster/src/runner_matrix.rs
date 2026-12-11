@@ -119,8 +119,8 @@ fn project(
             "daemon_state": resource.and_then(|row| row["runner_runtime"]["phase"].as_str()).unwrap_or("unknown"),
             "matrix_state": state,
             "constrained_reason": (state == "unknown").then_some("尚未确认 Gitea 运行器状态"),
-            "os": spec.map(|s| &s.os),
-            "arch": spec.map(|s| &s.arch),
+            "os": a.platform.as_ref().map(|p| &p.os).or_else(|| spec.map(|s| &s.os)),
+            "arch": a.platform.as_ref().map(|p| &p.arch).or_else(|| spec.map(|s| &s.arch)),
             "pool_id": spec.and_then(|s| s.pool_id.as_ref()),
             "updated_at": a.finished_at.as_deref().unwrap_or(&a.started_at),
         }));
@@ -309,6 +309,33 @@ mod tests {
             "a":{"runner_id":7,"runner_name":"rm-a","state":"busy"}
         }});
         assert_eq!(state(resource, busy, &[job]), "busy");
+    }
+
+    #[test]
+    fn allocation_platform_survives_missing_or_changed_live_supply() {
+        let mut a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"a", "runner_id":"a", "provider_id":"provider_local", "spec_id":"debian-docker",
+            "platform":{"os":"linux","arch":"x64"}, "labels":[], "create_op_id":"c",
+            "create_authorized":false, "start_authorized":false, "cleanup_pending":false,
+            "session_phase":"requesting", "started_at":"2026-12-08T03:00:00Z"
+        })).unwrap();
+        let mut supply = LiveSupplySnapshot::default();
+        let row = |a: &AllocationRecord, supply: &LiveSupplySnapshot| {
+            project(std::slice::from_ref(a), supply, &HashMap::new(), &Value::Null, &[])["runners"][0].clone()
+        };
+        assert_eq!(row(&a, &supply)["os"], "linux");
+        a.session_phase = "releasing".into();
+        assert_eq!(row(&a, &supply)["arch"], "x64");
+        supply.supply_map.insert(("provider_local".into(), "debian-docker".into()),
+            SpecSupply {
+                provider_id:"provider_local".into(), provider_display_name:"Local".into(), spec_id:"debian-docker".into(),
+                os:"linux".into(), arch:"arm64".into(), managed_runner:true, gpu:None,
+                provider_enabled:true, spec_enabled:true, allocatable:false, supply_stage:"healthy".into(),
+                capacity:4, active_count:0, pool_id:None,
+            });
+        assert_eq!(row(&a, &supply)["arch"], "x64");
+        a.platform = None;
+        assert_eq!(row(&a, &supply)["arch"], "arm64");
     }
 
     #[test]

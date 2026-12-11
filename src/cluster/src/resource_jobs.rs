@@ -359,6 +359,10 @@ impl ClusterService {
     }
 
     async fn web_task_platform(&self, a: &AllocationRecord) -> Option<(Value, Value)> {
+        if let Some(platform) = &a.platform {
+            return Some((json!(platform.os), json!(platform.arch)));
+        }
+        // Older allocations had no immutable platform: use only the exact spec.
         let result = self.sdk.storage_query(json!({
             "domain":a.provider_id, "record_id":format!("spec:{}",a.spec_id), "category":"spec", "limit":2,
         })).await.ok()?;

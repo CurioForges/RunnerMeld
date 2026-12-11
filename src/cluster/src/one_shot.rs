@@ -1,5 +1,5 @@
 //! Uniform one-shot capacity coordination. No host or vendor execution.
-use crate::allocation::{AllocationRecord, ReleaseCause};
+use crate::allocation::{AllocationPlatform, AllocationRecord, ReleaseCause};
 use crate::capacity_solver::{solve_capacity, QueuedJobDemand, SpecCapacityInput};
 use crate::gitea_client::{get_gitea_runner, normalize_gitea_url};
 use crate::reconcile_service::read_gitea_capacity;
@@ -61,6 +61,7 @@ impl ClusterService {
         let a = AllocationRecord {
             allocation_id: id.clone(), runner_id: id.clone(), provider_id: spec.provider_id.clone(),
             spec_id: spec.spec_id.clone(), resource_id: None,
+            platform: Some(AllocationPlatform { os: spec.os.clone(), arch: spec.arch.clone() }),
             gitea_runner_name: Some(format!("rm-{id}")), gitea_url: Some(url.clone()), gitea_runner_id: None,
             labels: derive_runner_labels(&spec.os, &spec.arch, spec.gpu.as_deref()),
             create_op_id: format!("op-cr-{id}"), create_authorized: false, start_authorized: false,

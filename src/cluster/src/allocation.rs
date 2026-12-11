@@ -11,11 +11,19 @@ use std::time::Duration;
 pub(crate) const RUNNER_CONTRACT: u64 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AllocationPlatform {
+    pub os: String,
+    pub arch: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AllocationRecord {
     pub allocation_id: String,
     pub runner_id: String,
     pub provider_id: String,
     pub spec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<AllocationPlatform>,
     pub resource_id: Option<String>,
     pub gitea_runner_name: Option<String>,
     pub gitea_url: Option<String>,
