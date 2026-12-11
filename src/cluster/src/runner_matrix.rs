@@ -223,7 +223,7 @@ impl ClusterService {
             json!({"jobs": []})
         } else {
             match serde_json::from_value::<Vec<ResourceRef>>(json!(refs)) {
-                Ok(refs) => self.read_resource_jobs(refs, &evidence, &allocations).await
+                Ok(refs) => self.read_resource_jobs(refs, &evidence, &allocations, false).await
                     .unwrap_or_else(|_| json!({"jobs": [], "history_unavailable": true})),
                 Err(_) => json!({"jobs": [], "history_unavailable": true}),
             }

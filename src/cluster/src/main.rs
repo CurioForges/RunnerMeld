@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let s = svc.clone();
         domain.handler("notify_provider_changed", "Reconcile supply on reliable provider state/quota change messages", move |msg| {
             let s = s.clone();
-            async move { s.notify_provider_changed(msg.data).await }
+            async move { s.notify_provider_changed(&msg.source_domain, msg.data).await }
         });
     }
     {

@@ -130,3 +130,16 @@ durable stream of distinct resource events. A future Cluster history consumer
 must verify the Provider/resource/allocation binding, merge repeated or late
 facts without regressing state, and recover missed facts from authoritative
 records by key. This producer change does not add that consumer or change Web.
+
+
+### Cluster history consumer
+
+Cluster verifies the Kernel source domain and exact allocation/provider/resource
+binding before enriching the existing resource-job record. Provider release
+evidence never changes Gitea's job result or elapsed time. A completed job with
+a still-open allocation can appear as recycling before a release arrives; a
+late usage report fills only missing fields. Existing resource-job readers do
+not need to scan Provider history: direct reads and the terminal webhook can
+recover a missed report by the bound Provider primary key. Matrix reads do not
+add Provider I/O. The existing reference-based history handler is the entry
+point for this step; Web has not been migrated to a Cluster-owned history feed.

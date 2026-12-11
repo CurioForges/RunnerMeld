@@ -15,6 +15,37 @@ pub(crate) struct ResourceRef {
     allocation_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct ComputeUsage {
+    duration_ms: u64,
+    source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+struct ReleaseEvidence {
+    release_confirmed_at: Option<String>,
+    compute_usage: Option<ComputeUsage>,
+}
+
+impl ReleaseEvidence {
+    fn from_row(row: &Value) -> Option<Self> {
+        if row["state"] != "released" { return None; }
+        Some(Self {
+            release_confirmed_at: nonempty(&row["release_confirmed_at"])
+                .filter(|t| positive_time(Some(t)).is_some()).map(str::to_owned),
+            compute_usage: serde_json::from_value::<ComputeUsage>(row["compute_usage"].clone()).ok()
+                .filter(|u| u.duration_ms <= (1_u64 << 53) - 1 && !u.source.is_empty()
+                    && u.source.len() <= 80
+                    && u.source.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
+        })
+    }
+
+    fn fill_missing(&mut self, newer: Self) {
+        self.release_confirmed_at = self.release_confirmed_at.take().or(newer.release_confirmed_at);
+        self.compute_usage = self.compute_usage.take().or(newer.compute_usage);
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ResourceJob {
     instance: String,
@@ -28,6 +59,8 @@ struct ResourceJob {
     conclusion: Option<String>,
     started_at_ms: Option<i64>,
     completed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<ReleaseEvidence>,
 }
 
 fn completed_status() -> String { "completed".into() }
@@ -63,6 +96,7 @@ impl ResourceJob {
             conclusion: nonempty(&event["conclusion"]).map(str::to_owned),
             started_at_ms: positive_time(nonempty(&event["started_at"])),
             completed_at_ms: positive_time(nonempty(&event["completed_at"])),
+            release: None,
         }
     }
 
@@ -92,6 +126,16 @@ impl ResourceJob {
         true
     }
 
+    fn merge_release(&mut self, evidence: ReleaseEvidence) -> bool {
+        let before = self.release.clone();
+        if let Some(current) = &mut self.release {
+            current.fill_missing(evidence);
+        } else {
+            self.release = Some(evidence);
+        }
+        self.release != before
+    }
+
     fn view(&self, a: &AllocationRecord) -> Option<Value> {
         if self.allocation_id != a.allocation_id || a.gitea_url.as_deref() != Some(self.instance.as_str())
             || a.gitea_runner_id != Some(self.runner_id) || !a.start_authorized || a.resource_id.is_none() {
@@ -104,6 +148,12 @@ impl ResourceJob {
             "job_id": self.job_id, "name": self.name, "url": self.url,
             "runner_id": self.runner_id, "runner_name": a.gitea_runner_name, "status": self.status,
             "conclusion": self.conclusion, "started_at_ms": self.started_at_ms, "duration_ms": duration,
+            "completed_at_ms": self.completed_at_ms, "allocation_id": self.allocation_id, "spec_id": a.spec_id,
+            "resource_state": if self.release.is_some() { Some("released") }
+                else if self.status == "completed" && a.session_phase != "closed" { Some("recycling") }
+                else { None },
+            "release_confirmed_at": self.release.as_ref().and_then(|r| r.release_confirmed_at.as_deref()),
+            "compute_usage": self.release.as_ref().and_then(|r| r.compute_usage.as_ref()),
         }))
     }
 }
@@ -169,6 +219,49 @@ impl ClusterService {
         let row = extract_rows_strict(&result, "resource job", false)
             .map_err(|e| fail("storage_error", e, true))?.into_iter().next();
         row.map(|row| serde_json::from_value(row).map_err(|e| fail("storage_error", e.to_string(), true))).transpose()
+    }
+
+    async fn recover_resource_release(&self, a: &AllocationRecord) -> Result<Option<ReleaseEvidence>, DomainExecutionFailed> {
+        let Some(rid) = &a.resource_id else { return Ok(None); };
+        let result = self.sdk.storage_query(json!({
+            "domain": a.provider_id, "record_id": format!("res:{rid}"), "category": "resource", "limit": 2
+        })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+        let mut rows = extract_rows_strict(&result, "resource release recovery", true)
+            .map_err(|e| fail("storage_error", e, true))?;
+        if rows.len() != 1 { return Ok(None); }
+        Ok(rows.pop().filter(|row| a.owns(row)).as_ref().and_then(ReleaseEvidence::from_row))
+    }
+
+    pub(crate) async fn record_provider_resource_fact(&self, provider: &str, data: &Value)
+        -> Result<&'static str, DomainExecutionFailed>
+    {
+        let fact = &data["resource_fact"];
+        if fact["version"].as_u64() != Some(1) { return Ok("unsupported_version"); }
+        let (Some(allocation_id), Some(resource_id)) =
+            (nonempty(&fact["allocation_id"]), nonempty(&fact["resource_id"]))
+        else { return Err(fail("invalid_request", "Invalid resource fact identity", false)); };
+        if data["category"] != "resource" || data["record_id"] != format!("res:{resource_id}") {
+            return Err(fail("invalid_request", "Invalid resource fact record key", false));
+        }
+        // Never let a delayed unconfirmed fact downgrade an already-confirmed release.
+        let Some(release) = ReleaseEvidence::from_row(fact) else { return Ok("not_released"); };
+        let Some(a) = self.load_allocation(allocation_id).await? else { return Ok("unbound"); };
+        if a.provider_id != provider || a.allocation_id != allocation_id
+            || a.resource_id.as_deref() != Some(resource_id) || !a.create_authorized {
+            return Ok("unbound");
+        }
+
+        let key = format!("resource-job:{allocation_id}");
+        {
+            let _guard = self.resource_job_write_lock.lock().await;
+            let Some(mut job) = self.resource_job(allocation_id).await? else { return Ok("no_job_yet"); };
+            if job.allocation_id != a.allocation_id || job.view(&a).is_none() { return Ok("unbound_job"); }
+            if !job.merge_release(release) { return Ok("unchanged"); }
+            self.sdk.storage_insert(&key, "resource_jobs", json!(job), true).await
+                .map_err(|e| fail("storage_error", e.to_string(), true))?;
+        }
+        self.notify_view_changed("resource_jobs", Some(&key), Some(true)).await;
+        Ok("applied")
     }
 
     pub(crate) async fn has_owned_terminal_job(&self, a: &AllocationRecord) -> Result<bool, DomainExecutionFailed> {
@@ -241,15 +334,24 @@ impl ClusterService {
                 }
             }
         }
+        // A Provider may release before the terminal job event is handled, or its
+        // notification may have been missed. Recover only the bound primary key.
+        let release = if status == "completed" {
+            self.recover_resource_release(&a).await.ok().flatten()
+        } else { None };
         let _guard = self.resource_job_write_lock.lock().await;
         let key = format!("resource-job:{}", a.allocation_id);
         let output = if let Some(mut saved) = self.resource_job(&a.allocation_id).await? {
             let old = json!(saved);
             if !saved.merge_event(summary) { return Ok(()); }
+            if let Some(release) = release { saved.merge_release(release); }
             let updated = json!(saved);
             if old == updated { return Ok(()); }
             updated
-        } else { json!(summary) };
+        } else {
+            if let Some(release) = release { summary.merge_release(release); }
+            json!(summary)
+        };
         self.sdk.storage_insert(&key, "resource_jobs", output, true).await
             .map_err(|e| fail("storage_error", e.to_string(), true))?;
         self.notify_view_changed("resource_jobs", Some(&key), Some(status == "completed")).await;
@@ -264,7 +366,7 @@ impl ClusterService {
         }
         if refs.is_empty() { return Ok(json!({ "jobs": [] })); }
         let evidence = self.read_runner_observations().await;
-        self.read_resource_jobs(refs, &evidence, &[]).await
+        self.read_resource_jobs(refs, &evidence, &[], true).await
     }
 
     pub(crate) async fn read_runner_observations(&self) -> Value {
@@ -275,6 +377,7 @@ impl ClusterService {
 
     pub(crate) async fn read_resource_jobs(
         &self, refs: Vec<ResourceRef>, evidence: &Value, allocations: &[AllocationRecord],
+        recover_release: bool,
     ) -> Result<Value, DomainExecutionFailed> {
         let mut jobs = Vec::new();
         for item in refs {
@@ -292,17 +395,25 @@ impl ClusterService {
                 || a.resource_id.as_deref() != Some(item.resource_id.as_str())
                 || !a.gitea_runner_id.is_some_and(|id| id > 0) { continue; }
             let row = &evidence["runners"][&a.allocation_id];
-            if let Some(job) = self.resource_job(&a.allocation_id).await?.and_then(|job| {
+            if let Some(mut job) = self.resource_job(&a.allocation_id).await?.and_then(|job| {
                 let superseded = matches!(row["state"].as_str(), Some("offline" | "idle"))
                     && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
                     && row["runner_id"].as_u64() == a.gitea_runner_id
                     && row["runner_name"].as_str() == a.gitea_runner_name.as_deref();
                 (job.status == "completed" || !superseded
                     && matches!(a.session_phase.as_str(), "requesting" | "executing"))
-                    .then(|| job.view(a)).flatten()
+                    .then_some(job)
             }) {
-                jobs.push(job);
-                continue;
+                if recover_release && job.status == "completed"
+                    && job.release.as_ref().is_none_or(|r| r.compute_usage.is_none()) {
+                    if let Ok(Some(fact)) = self.recover_resource_release(a).await {
+                        job.merge_release(fact);
+                    }
+                }
+                if let Some(view) = job.view(a) {
+                    jobs.push(view);
+                    continue;
+                }
             }
             let job = &row["job"];
             if matches!(a.session_phase.as_str(), "requesting" | "executing")
@@ -367,6 +478,55 @@ mod tests {
         assert_eq!(view["conclusion"], "failure");
         assert_eq!(view["status"], "completed");
         assert_eq!(view["duration_ms"], 60000);
+    }
+
+    #[test]
+    fn release_updates_history_without_rewriting_the_task_or_losing_late_usage() {
+        let mut a = allocation();
+        a.session_phase = "releasing".into();
+        let mut job = ResourceJob::from_event(&a, "https://forge.example", 2, 42, "completed", &json!({
+            "conclusion":"success", "started_at":"2026-12-10T00:00:30Z", "completed_at":"2026-12-10T00:00:33Z"
+        }));
+        assert_eq!(job.view(&a).unwrap()["resource_state"], "recycling");
+        assert!(ReleaseEvidence::from_row(&json!({"state":"stopped"})).is_none());
+        let released = ReleaseEvidence::from_row(&json!({
+            "state":"released", "release_confirmed_at":"2026-12-10T00:01:00Z"
+        })).unwrap();
+        assert!(job.merge_release(released.clone()));
+        assert!(!job.merge_release(released));
+        let late = ReleaseEvidence::from_row(&json!({
+            "state":"released", "release_confirmed_at":"2026-12-10T00:02:00Z",
+            "compute_usage":{"duration_ms":22000,"source":"cnb_pipeline_metric_duration"}
+        })).unwrap();
+        assert!(job.merge_release(late));
+        let old_update = ReleaseEvidence::from_row(&json!({"state":"released"})).unwrap();
+        assert!(!job.merge_release(old_update));
+        let view = job.view(&a).unwrap();
+        assert_eq!(view["conclusion"], "success");
+        assert_eq!(view["duration_ms"], 3000);
+        assert_eq!(view["resource_state"], "released");
+        assert_eq!(view["release_confirmed_at"], "2026-12-10T00:01:00Z");
+        assert_eq!(view["compute_usage"]["duration_ms"], 22000);
+    }
+
+    #[test]
+    fn malformed_usage_and_time_do_not_become_history_measurements() {
+        let fact = ReleaseEvidence::from_row(&json!({
+            "state":"released","release_confirmed_at":"not a timestamp",
+            "compute_usage":{"source":"https://unsafe.example","duration_ms":20}
+        })).unwrap();
+        assert!(fact.release_confirmed_at.is_none());
+        assert!(fact.compute_usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn mismatched_source_is_rejected_and_nonterminal_event_never_queries_storage() {
+        let service = ClusterService::new(atelier_sdk::AtelierDomain::new("cluster"));
+        let data = json!({"provider_id":"provider_local", "category":"resource", "record_id":"res:one",
+            "resource_fact":{"version":1,"allocation_id":"alloc-one","resource_id":"one","state":"stopped"}});
+        assert!(service.notify_provider_changed("provider_other", data.clone()).await.is_err());
+        let receipt = service.notify_provider_changed("provider_local", data).await.unwrap();
+        assert_eq!(receipt["resource_fact_status"], "not_released");
     }
 
     #[test]

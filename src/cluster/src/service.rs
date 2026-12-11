@@ -838,7 +838,7 @@ impl ClusterService {
         }))
     }
 
-    pub async fn notify_provider_changed(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
+    pub async fn notify_provider_changed(&self, source_domain: &str, data: Value) -> Result<Value, DomainExecutionFailed> {
         let provider_id = data
             .get("provider_id")
             .and_then(Value::as_str)
@@ -848,12 +848,22 @@ impl ClusterService {
         if !provider_id.starts_with("provider_") {
             return Err(fail("invalid_request", "notify_provider_changed 必须提供合法的 provider_id", false));
         }
+        let has_fact = data.get("resource_fact").is_some();
+        if has_fact && source_domain != provider_id {
+            return Err(fail("unauthorized", "Resource facts must come from their owning Provider", false));
+        }
         self.request_reconcile();
+        let result = if has_fact {
+            Some(self.record_provider_resource_fact(&provider_id, &data).await?)
+        } else {
+            None
+        };
         Ok(json!({
             "accepted": true,
             "acknowledged": true,
             "reconcile_queued": true,
             "provider_id": provider_id,
+            "resource_fact_status": result,
         }))
     }
 }
