@@ -2,7 +2,7 @@
 use crate::allocation::{AllocationPlatform, AllocationRecord, ReleaseCause};
 use crate::capacity_solver::{solve_capacity, QueuedJobDemand, SpecCapacityInput};
 use crate::gitea_client::{get_gitea_runner, normalize_gitea_url};
-use crate::reconcile_service::read_gitea_capacity;
+use crate::reconcile_service::{read_gitea_capacity, AllocationCapacity, GiteaAssignments};
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{now_iso, ClusterService};
 use std::collections::HashSet;
@@ -103,22 +103,14 @@ impl ClusterService {
         // Count only submitted and retained supply. Untouched reservations must not
         // shadow each other, and the quota plan may intentionally withdraw old idle supply.
         let allocations = self.load_allocation_snapshot(&["executing"]).await.map_err(|_| "allocation_demand_unverified")?;
+        let assignments = GiteaAssignments::new(&running, &runners);
         let available = allocations.iter().filter(|other| {
-            if other.allocation_id == a.allocation_id || other.gitea_url != a.gitea_url
-                || !other.start_authorized
-                || planned_withdrawals.contains(other.allocation_id.as_str())
-            {
-                return false;
-            }
-            let name = other.gitea_runner_name.as_deref();
-            if running.iter().any(|j| name.is_some() && j.runner_name.as_deref() == name) {
-                return false;
-            }
-            match runners.iter().find(|r| Some(r.name.as_str()) == name) {
-                Some(r) => other.gitea_runner_id.is_none_or(|id| id == r.id)
-                    && !r.busy && r.ephemeral && !r.disabled && r.status == "online",
-                None => other.gitea_runner_id.is_none(),
-            }
+            other.allocation_id != a.allocation_id
+                && !planned_withdrawals.contains(other.allocation_id.as_str())
+                && matches!(
+                    assignments.capacity(other, &url),
+                    AllocationCapacity::Starting | AllocationCapacity::Idle
+                )
         });
         let demand = jobs.into_iter().map(|job| QueuedJobDemand {
             job_id: job.id, labels: job.labels,

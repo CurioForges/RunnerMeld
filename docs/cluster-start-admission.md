@@ -1,0 +1,7 @@
+# Keep one capacity classification for Cluster start admission
+
+The Cluster planner and its final start check share the matching solver, but classify existing Runner allocations differently. The final check can exclude an owned, submitted Runner after registration but before it appears online. When the queue shrinks during candidate creation, Cluster may start an extra Runner even though existing in-flight capacity already covers the remaining task.
+
+Use the same ownership and capacity classification for planning and final admission. Final admission must use a fresh Gitea snapshot, consider only the already selected candidate, and exclude the candidate itself, unsubmitted reservations, and allocations already scheduled for withdrawal. A confirmed idle or in-flight allocation can cover a queued task once; a busy, releasing or unverified allocation must not be an extra free slot. Preserve existing quota ordering, shared pools, and the non-serial cold-start behavior.
+
+Acceptance: replay the real Cluster and Kernel with isolated Gitea and provider fixtures. The offline-after-registration cases with a cancelled job or a claim elsewhere must emit two StartResource calls, not three. Online and not-yet-registered controls must still stop at two; persistent demand, a full batch, and a deliberate withdrawal must still admit needed capacity. Run Rust tests as well. Do not deploy or use real provider resources for this PR.
