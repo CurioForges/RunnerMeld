@@ -12,6 +12,22 @@ pub(crate) struct OccupiedResource {
     waiting_create_op: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) enum SupplyError {
+    Invalid(String),
+    Mixed(String),
+}
+
+impl From<String> for SupplyError {
+    fn from(message: String) -> Self { Self::Invalid(message) }
+}
+
+impl SupplyError {
+    pub(crate) fn message(self) -> String {
+        match self { Self::Invalid(message) | Self::Mixed(message) => message }
+    }
+}
+
 impl OccupiedResource {
     pub(crate) fn matches_waiting(&self, a: &AllocationRecord) -> bool {
         a.session_phase == "executing" && a.start_authorized && a.gitea_runner_id.is_none()
@@ -25,7 +41,7 @@ impl OccupiedResource {
         rows: &[Value],
         specs: &HashMap<(String, String), SpecSupply>,
         pools: &HashMap<(String, String), SharedPoolSnapshot>,
-    ) -> Result<Vec<Self>, String> {
+    ) -> Result<Vec<Self>, SupplyError> {
         let mut seen = HashSet::new();
         let mut active_count = HashMap::<&str, usize>::new();
         let mut pool_count = HashMap::<&str, (usize, usize)>::new();
@@ -33,7 +49,7 @@ impl OccupiedResource {
         for row in rows {
             let id = required_string(row, "resource_id")?;
             if !seen.insert(id) {
-                return Err(format!("{provider} returned a duplicate resource ID"));
+                return Err(format!("{provider} returned a duplicate resource ID").into());
             }
             let phase = required_string(row, "state")?;
             let reserved = matches!(phase, "creating" | "starting");
@@ -44,7 +60,7 @@ impl OccupiedResource {
                 _ => {
                     return Err(format!(
                         "{provider} returned an unrecognized resource state"
-                    ))
+                    ).into())
                 }
             }
             let spec_id = required_string(row, "spec_id")?;
@@ -70,7 +86,7 @@ impl OccupiedResource {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) if s.trim().is_empty() => None,
                 Some(Value::String(s)) => Some(s.to_owned()),
-                _ => return Err(format!("{provider} returned an invalid client_ref")),
+                _ => return Err(format!("{provider} returned an invalid client_ref").into()),
             };
             let waiting_create_op = AllocationRecord::waiting_for_registration(row)
                 .then(|| row["runner_runtime"]["operations"]["create"]["id"].as_str().map(str::to_owned))
@@ -84,9 +100,9 @@ impl OccupiedResource {
         }
         for ((pid, sid), spec) in specs.iter().filter(|((pid, _), _)| pid == provider) {
             if active_count.get(sid.as_str()).copied().unwrap_or_default() != spec.active_count {
-                return Err(format!(
+                return Err(SupplyError::Mixed(format!(
                     "{pid}/{sid}: resource list disagrees with active_count"
-                ));
+                )));
             }
         }
         for ((pid, pool_id), pool) in pools.iter().filter(|((pid, _), _)| pid == provider) {
@@ -94,9 +110,9 @@ impl OccupiedResource {
             if active.checked_add(pool.externally_active) != Some(pool.active)
                 || reserved != pool.reserved
             {
-                return Err(format!(
+                return Err(SupplyError::Mixed(format!(
                     "{pid}/{pool_id}: resource list disagrees with shared-pool counts"
-                ));
+                )));
             }
         }
         Ok(occupied)
@@ -232,9 +248,9 @@ mod tests {
             HashMap::from([("a".to_string(), 1), ("b".to_string(), 1)])
         );
         assert!(external_occupancy(p, &resources, &[allocation("intent", Some("r2"))]).is_err());
-        assert!(OccupiedResource::read(p, &rows[..1], &specs, &pools).is_err());
+        assert!(matches!(OccupiedResource::read(p, &rows[..1], &specs, &pools), Err(SupplyError::Mixed(_))));
         let mut duplicate = rows;
         duplicate.push(row("r1", "b", "ready", None));
-        assert!(OccupiedResource::read(p, &duplicate, &specs, &pools).is_err());
+        assert!(matches!(OccupiedResource::read(p, &duplicate, &specs, &pools), Err(SupplyError::Invalid(_))));
     }
 }

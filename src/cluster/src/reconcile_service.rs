@@ -4,7 +4,7 @@
 //! without shadowing Provider execution or Gitea task facts.
 
 use crate::allocation::{AllocationRecord, ReleaseCause, RUNNER_CONTRACT};
-use crate::authority::{external_occupancy, OccupiedResource};
+use crate::authority::{SupplyError, external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
 };
@@ -394,26 +394,27 @@ impl ClusterService {
                     .await.map_err(|e| fail("resource_snapshot_unavailable", format!("{pid}: {e}"), true))?;
                 let resource_rows = extract_rows_strict(&resource_res, &format!("provider resources({pid})"), true)
                     .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
-                let occupied = OccupiedResource::read(&pid, &resource_rows, &supply_map, &shared_pools)
-                    .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
-                occupied_resources.insert(pid.clone(), occupied);
-                if !refs.is_empty() {
+                let occupied = OccupiedResource::read(&pid, &resource_rows, &supply_map, &shared_pools);
+                if !refs.is_empty() && !matches!(occupied, Err(SupplyError::Invalid(_))) {
                     let envelopes = resource_res.get("records").or_else(|| resource_res.get("rows"))
                         .or_else(|| resource_res.get("items")).and_then(Value::as_array);
-                    for (envelope, row) in envelopes.into_iter().flatten().zip(resource_rows) {
+                    for (envelope, row) in envelopes.into_iter().flatten().zip(&resource_rows) {
                         let Some(id) = row["resource_id"].as_str() else { continue };
                         let Some(candidates) = refs.get(&(pid.as_str(), id)) else { continue };
                         // Preserve the previous point read's res:<id> boundary.
                         if envelope["record_id"].as_str() != Some(format!("res:{id}").as_str()) {
                             continue;
                         }
-                        let mut owners = candidates.iter().filter(|a| a.owns(&row));
+                        let mut owners = candidates.iter().filter(|a| a.owns(row));
                         let owner = owners.next().filter(|_| owners.next().is_none());
                         if let Some(a) = owner {
-                            matrix_resources.insert(a.allocation_id.clone(), row);
+                            matrix_resources.insert(a.allocation_id.clone(), row.clone());
                         }
                     }
                 }
+
+                let occupied = occupied.map_err(|e| fail("resource_snapshot_unavailable", e.message(), true))?;
+                occupied_resources.insert(pid.clone(), occupied);
 
                 // Only the allocator ranks options by quota. Web already
                 // reads the owner directly, and matrix slots never use it.
@@ -483,7 +484,7 @@ impl ClusterService {
                 Err(error) if matrix_allocations.is_none() => return Err(error),
                 Err(_) => {
                     // Display may keep independently verified facts. Reject
-                    // all partial supply for this provider, never its peers.
+                    // all partial supply for this provider, never its peers or independently owned resource rows.
                     supply_map.retain(|(owner, _), _| owner != &pid);
                     shared_pools.retain(|(owner, _), _| owner != &pid);
                     spec_quotas.retain(|(owner, _), _| owner != &pid);

@@ -16,17 +16,21 @@ pub(crate) struct ResourceRef {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct TerminalJob {
+struct ResourceJob {
     instance: String,
     allocation_id: String,
     job_id: u64,
     runner_id: u64,
     name: Option<String>,
     url: Option<String>,
+    #[serde(default = "completed_status")]
+    status: String,
     conclusion: Option<String>,
     started_at_ms: Option<i64>,
     completed_at_ms: Option<i64>,
 }
+
+fn completed_status() -> String { "completed".into() }
 
 fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
@@ -49,12 +53,13 @@ fn owned_job(allocation: &AllocationRecord, instance: &str, id: u64, name: Optio
         }
 }
 
-impl TerminalJob {
-    fn from_event(a: &AllocationRecord, instance: &str, id: u64, runner: u64, event: &Value) -> Self {
+impl ResourceJob {
+    fn from_event(a: &AllocationRecord, instance: &str, id: u64, runner: u64, status: &str, event: &Value) -> Self {
         Self {
             instance: instance.into(), allocation_id: a.allocation_id.clone(), job_id: id, runner_id: runner,
             name: nonempty(&event["name"]).map(str::to_owned),
             url: nonempty(&event["html_url"]).and_then(|link| safe_job_link(instance, link)),
+            status: status.into(),
             conclusion: nonempty(&event["conclusion"]).map(str::to_owned),
             started_at_ms: positive_time(nonempty(&event["started_at"])),
             completed_at_ms: positive_time(nonempty(&event["completed_at"])),
@@ -76,6 +81,17 @@ impl TerminalJob {
         }
     }
 
+    fn merge_event(&mut self, newer: Self) -> bool {
+        if self.instance != newer.instance || self.runner_id != newer.runner_id
+            || self.job_id != newer.job_id || self.allocation_id != newer.allocation_id
+            || (self.status == "completed" && newer.status != "completed") {
+            return false;
+        }
+        self.status.clone_from(&newer.status);
+        self.fill_missing(newer);
+        true
+    }
+
     fn view(&self, a: &AllocationRecord) -> Option<Value> {
         if self.allocation_id != a.allocation_id || a.gitea_url.as_deref() != Some(self.instance.as_str())
             || a.gitea_runner_id != Some(self.runner_id) || !a.start_authorized || a.resource_id.is_none() {
@@ -86,7 +102,7 @@ impl TerminalJob {
         Some(json!({
             "provider_id": a.provider_id, "resource_id": a.resource_id,
             "job_id": self.job_id, "name": self.name, "url": self.url,
-            "runner_id": self.runner_id, "runner_name": a.gitea_runner_name, "status": "completed",
+            "runner_id": self.runner_id, "runner_name": a.gitea_runner_name, "status": self.status,
             "conclusion": self.conclusion, "started_at_ms": self.started_at_ms, "duration_ms": duration,
         }))
     }
@@ -146,30 +162,33 @@ pub(crate) fn project_job(a: &AllocationRecord, instance: &str, jobs: &[GiteaAct
 }
 
 impl ClusterService {
-    async fn terminal_job(&self, allocation_id: &str) -> Result<Option<TerminalJob>, DomainExecutionFailed> {
+    async fn resource_job(&self, allocation_id: &str) -> Result<Option<ResourceJob>, DomainExecutionFailed> {
         let result = self.sdk.storage_query(json!({
             "record_id": format!("resource-job:{allocation_id}"), "category": "resource_jobs", "limit": 1
         })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
-        let row = extract_rows_strict(&result, "terminal resource job", false)
+        let row = extract_rows_strict(&result, "resource job", false)
             .map_err(|e| fail("storage_error", e, true))?.into_iter().next();
         row.map(|row| serde_json::from_value(row).map_err(|e| fail("storage_error", e.to_string(), true))).transpose()
     }
 
     pub(crate) async fn has_owned_terminal_job(&self, a: &AllocationRecord) -> Result<bool, DomainExecutionFailed> {
-        // The row is only recorded from a verified completed event. Missing
+        // A completed row can only come from a verified completed event. Missing
         // display metadata (duration/conclusion) does not revoke that evidence.
-        Ok(self.terminal_job(&a.allocation_id).await?.is_some_and(|job| {
-            job.job_id > 0 && job.view(a).is_some()
+        Ok(self.resource_job(&a.allocation_id).await?.is_some_and(|job| {
+            job.status == "completed" && job.job_id > 0 && job.view(a).is_some()
         }))
     }
 
-    pub(crate) async fn record_completed_job(
+    pub(crate) async fn record_job_event(
         &self, cfg: &crate::reconciler::ClusterConfig, raw_body: &str,
     ) -> Result<(), DomainExecutionFailed> {
         let Ok(payload) = serde_json::from_str::<Value>(raw_body) else { return Ok(()); };
-        if payload["action"].as_str() != Some("completed") { return Ok(()); }
+        let status = match payload["action"].as_str() {
+            Some(status @ ("in_progress" | "completed")) => status,
+            _ => return Ok(()),
+        };
         let job = &payload["workflow_job"];
-        if job["status"].as_str().is_some_and(|status| status != "completed") { return Ok(()); }
+        if job["status"].as_str().is_some_and(|value| value != status) { return Ok(()); }
         let Some(id) = job["id"].as_u64().filter(|id| *id > 0) else { return Ok(()); };
         let Some(runner) = job["runner_id"].as_u64().filter(|id| *id > 0) else { return Ok(()); };
         let instance = normalize_gitea_url(&cfg.gitea_url);
@@ -178,17 +197,18 @@ impl ClusterService {
         let result = self.sdk.storage_query(json!({
             "category": "allocation", "filter": {"gitea_url": instance, "gitea_runner_id": runner}, "limit": 2,
         })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
-        let mut matches = extract_rows_strict(&result, "terminal job Runner ownership", false)
+        let mut matches = extract_rows_strict(&result, "job Runner ownership", false)
             .map_err(|e| fail("storage_error", e, true))?;
         if matches.len() > 1 { return Ok(()); }
         let mut name = nonempty(&job["runner_name"]).map(str::to_owned);
+        if status == "in_progress" && name.is_none() { return Ok(()); }
         let a = if let Some(row) = matches.pop() {
             serde_json::from_value::<AllocationRecord>(row)
                 .map_err(|e| fail("storage_error", e.to_string(), true))?
         } else {
-            // Completion can beat the start receipt. The exact generated name
+            // A job event can beat the start receipt. The exact generated name
             // identifies a provisional allocation, but its ID is not changed here.
-            if name.is_none() && !cfg.admin_api_token.trim().is_empty()
+            if status == "completed" && name.is_none() && !cfg.admin_api_token.trim().is_empty()
                 && self.load_allocations_by_phases(&["executing", "releasing"]).await?.iter()
                     .any(|a| a.gitea_url.as_deref() == Some(instance.as_str())
                         && a.start_authorized && a.resource_id.is_some() && a.gitea_runner_id.is_none()) {
@@ -204,25 +224,28 @@ impl ClusterService {
             a
         };
         if !owned_job(&a, &instance, runner, name.as_deref()) { return Ok(()); }
-        let mut summary = TerminalJob::from_event(&a, &instance, id, runner, job);
-        if (summary.needs_details() || summary.url.is_none()) && !cfg.admin_api_token.trim().is_empty() {
+        let mut summary = ResourceJob::from_event(&a, &instance, id, runner, status, job);
+        if status == "in_progress" && (!matches!(a.session_phase.as_str(), "requesting" | "executing")
+            || summary.started_at_ms.zip(positive_time(Some(&a.started_at))).is_none_or(|(start, since)| start < since)) {
+            return Ok(());
+        }
+        if status == "completed" && (summary.needs_details() || summary.url.is_none()) && !cfg.admin_api_token.trim().is_empty() {
             if let Some((owner, repo)) = repository(&payload) {
                 if let Ok(Ok(detail)) = tokio::time::timeout(Duration::from_secs(2),
                     get_gitea_action_job(&instance, &cfg.admin_api_token, owner, repo, id)).await {
                     if detail["id"].as_u64() == Some(id) && detail["runner_id"].as_u64() == Some(runner)
                         && detail["status"].as_str() == Some("completed")
                         && owned_job(&a, &instance, runner, nonempty(&detail["runner_name"]).or(name.as_deref())) {
-                        summary.fill_missing(TerminalJob::from_event(&a, &instance, id, runner, &detail));
+                        summary.fill_missing(ResourceJob::from_event(&a, &instance, id, runner, status, &detail));
                     }
                 }
             }
         }
         let _guard = self.resource_job_write_lock.lock().await;
         let key = format!("resource-job:{}", a.allocation_id);
-        let output = if let Some(mut saved) = self.terminal_job(&a.allocation_id).await? {
-            if saved.instance != instance || saved.runner_id != runner || saved.job_id != id { return Ok(()); }
+        let output = if let Some(mut saved) = self.resource_job(&a.allocation_id).await? {
             let old = json!(saved);
-            saved.fill_missing(summary);
+            if !saved.merge_event(summary) { return Ok(()); }
             let updated = json!(saved);
             if old == updated { return Ok(()); }
             updated
@@ -268,11 +291,19 @@ impl ClusterService {
             if a.allocation_id != item.allocation_id || a.provider_id != item.provider_id
                 || a.resource_id.as_deref() != Some(item.resource_id.as_str())
                 || !a.gitea_runner_id.is_some_and(|id| id > 0) { continue; }
-            if let Some(job) = self.terminal_job(&a.allocation_id).await?.and_then(|job| job.view(a)) {
+            let row = &evidence["runners"][&a.allocation_id];
+            if let Some(job) = self.resource_job(&a.allocation_id).await?.and_then(|job| {
+                let superseded = matches!(row["state"].as_str(), Some("offline" | "idle"))
+                    && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
+                    && row["runner_id"].as_u64() == a.gitea_runner_id
+                    && row["runner_name"].as_str() == a.gitea_runner_name.as_deref();
+                (job.status == "completed" || !superseded
+                    && matches!(a.session_phase.as_str(), "requesting" | "executing"))
+                    .then(|| job.view(a)).flatten()
+            }) {
                 jobs.push(job);
                 continue;
             }
-            let row = &evidence["runners"][&a.allocation_id];
             let job = &row["job"];
             if matches!(a.session_phase.as_str(), "requesting" | "executing")
                 && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
@@ -328,10 +359,10 @@ mod tests {
         a.gitea_runner_id = None;
         assert!(owned_job(&a, instance, 42, Some("rm-alloc-123")));
         assert!(!owned_job(&a, instance, 42, None));
-        let snapshot = TerminalJob::from_event(&a, instance, 2, 42, &job);
+        let snapshot = ResourceJob::from_event(&a, instance, 2, 42, "completed", &job);
         assert!(snapshot.view(&a).is_none());
         a.gitea_runner_id = Some(42);
-        let reloaded: TerminalJob = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let reloaded: ResourceJob = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
         let view = reloaded.view(&a).unwrap();
         assert_eq!(view["conclusion"], "failure");
         assert_eq!(view["status"], "completed");
@@ -342,16 +373,34 @@ mod tests {
     fn duplicate_terminal_event_only_fills_missing_details() {
         let a = allocation();
         let instance = "https://forge.example";
-        let mut snapshot = TerminalJob::from_event(&a, instance, 2, 42, &json!({"conclusion":"cancelled"}));
+        let mut snapshot = ResourceJob::from_event(&a, instance, 2, 42, "completed", &json!({"conclusion":"cancelled"}));
         assert!(snapshot.needs_details());
         assert!(snapshot.view(&a).unwrap()["duration_ms"].is_null());
-        snapshot.fill_missing(TerminalJob::from_event(&a, instance, 2, 42, &json!({
+        snapshot.fill_missing(ResourceJob::from_event(&a, instance, 2, 42, "completed", &json!({
             "name":"Build", "conclusion":"success", "started_at":"2026-12-10T00:01:00Z",
             "completed_at":"2026-12-10T00:01:10Z"
         })));
         assert!(!snapshot.needs_details());
         assert_eq!(snapshot.view(&a).unwrap()["conclusion"], "cancelled");
         assert_eq!(snapshot.view(&a).unwrap()["duration_ms"], 10000);
+    }
+
+    #[test]
+    fn completed_or_legacy_fact_cannot_be_rewound_by_a_late_start() {
+        let a = allocation();
+        let instance = "https://forge.example";
+        let mut start = ResourceJob::from_event(&a, instance, 2, 42, "in_progress",
+            &json!({"started_at":"2026-12-10T00:01:00Z"}));
+        let done = ResourceJob::from_event(&a, instance, 2, 42, "completed",
+            &json!({"completed_at":"2026-12-10T00:01:10Z"}));
+        let late = start.clone();
+        assert!(start.merge_event(done));
+        assert!(!start.merge_event(late));
+        assert_eq!(start.view(&a).unwrap()["duration_ms"], 10000);
+        let mut data = json!(start);
+        data.as_object_mut().unwrap().remove("status");
+        let legacy: ResourceJob = serde_json::from_value(data).unwrap();
+        assert_eq!(legacy.status, "completed");
     }
 
     #[test]

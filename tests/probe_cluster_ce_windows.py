@@ -1155,6 +1155,8 @@ jobs:
         maximum_in_progress = maximum_occupied = 0
         observation_samples = incomplete = 0
         unknown_samples = set()
+        busy_samples = set()
+        unknown_by_phase = {}
         overview_ms = []
         completed = set()
         began = time.monotonic()
@@ -1170,8 +1172,14 @@ jobs:
             incomplete += overview.get("view_status") == "incomplete"
             observation_samples += 1
             for row in overview.get("cluster", {}).get("runners", []):
-                if row.get("matrix_state") == "unknown":
-                    unknown_samples.add(row.get("active_allocation_id"))
+                phase = row.get("matrix_state")
+                allocation_id = row.get("active_allocation_id")
+                if phase == "busy":
+                    busy_samples.add(allocation_id)
+                elif phase == "unknown":
+                    unknown_samples.add(allocation_id)
+                    detail = (row.get("registration_state"), row.get("daemon_state"))
+                    unknown_by_phase.setdefault("/".join(str(x) for x in detail), set()).add(allocation_id)
             # Inspect only the disposable fixture, never write SQL or use it
             # to take scheduling decisions. State comes from the actual domains.
             with closing(sqlite3.connect(root/"cluster-data"/"test.db")) as ledger:
@@ -1209,6 +1217,8 @@ jobs:
             "signed_start_events_with_runner_id": started_assignments,
             "overview_samples": observation_samples, "incomplete_overview_samples": incomplete,
             "allocation_ids_seen_unknown": len(unknown_samples),
+            "allocation_ids_seen_busy": len(busy_samples),
+            "unknown_allocations_by_registration_and_daemon": {key: len(ids) for key, ids in unknown_by_phase.items()},
             "overview_p50_ms": ordered[len(ordered)//2],
             "overview_p95_ms": ordered[(95 * len(ordered) - 1)//100],
             "temporary_gitea_identities_removed": len(completed)}, indent=2), flush=True)

@@ -46,7 +46,7 @@ fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value
             && a.resource_id.is_none()
             && a.gitea_runner_id.is_none())
         || (lifecycle == Some("ready") && daemon == Some("start_authorized")
-            && a.start_authorized && a.gitea_runner_id.is_none())
+            && a.start_authorized && gitea_state == "unknown")
     {
         return "creating";
     }
@@ -63,18 +63,17 @@ fn awaits_recycle_confirmation(a: &AllocationRecord, row: &Value, evidence: &Val
         && row["lifecycle_mode"] == "ephemeral"
         && row["state"] == "ready"
         && a.owns(row)
-        && matches!(runner_state(a, Some(row), evidence), "unknown" | "offline" | "idle")
+        && matches!(runner_state(a, Some(row), evidence), "unknown" | "offline" | "idle" | "creating")
 }
 
-fn has_finished_job(a: &AllocationRecord, jobs: &[Value]) -> bool {
+fn has_job(a: &AllocationRecord, jobs: &[Value], status: &str) -> bool {
     jobs.iter().any(|job| {
         job["provider_id"].as_str() == Some(a.provider_id.as_str())
             && job["resource_id"].as_str() == a.resource_id.as_deref()
             && job["runner_id"].as_u64() == a.gitea_runner_id
             && job["runner_name"].as_str() == a.gitea_runner_name.as_deref()
             && job["job_id"].as_u64().is_some_and(|id| id > 0)
-            && job["status"] == "completed"
-            && job["duration_ms"].as_u64().is_some()
+            && job["status"] == status
     })
 }
 
@@ -83,7 +82,7 @@ fn project(
     supply: &LiveSupplySnapshot,
     resources: &HashMap<String, Value>,
     evidence: &Value,
-    finished_jobs: &[Value],
+    jobs: &[Value],
 ) -> Value {
     let mut runners = Vec::new();
     for a in allocations.iter().filter(|a| a.session_phase != "closed") {
@@ -97,12 +96,17 @@ fn project(
         }
         // This is presentation evidence only; it does not initiate or expedite
         // teardown. Explicit evidence of a running task still wins.
-        let state = if resource.is_some_and(|row| awaits_recycle_confirmation(a, row, evidence))
-            && has_finished_job(a, finished_jobs)
-        {
-            "releasing"
+        let observed_state = runner_state(a, resource, evidence);
+        let state = if resource.is_some_and(|row| awaits_recycle_confirmation(a, row, evidence)) {
+            if has_job(a, jobs, "completed") {
+                "releasing"
+            } else if matches!(observed_state, "unknown" | "idle" | "creating") && has_job(a, jobs, "in_progress") {
+                "busy"
+            } else {
+                observed_state
+            }
         } else {
-            runner_state(a, resource, evidence)
+            observed_state
         };
         runners.push(json!({
             "runner_id": a.runner_id,
@@ -261,10 +265,18 @@ mod tests {
                 ["runners"][0]["matrix_state"].as_str().unwrap().to_owned()
         };
         assert_eq!(state(resource.clone(), Value::Null, &[]), "unknown");
+        let mut starting = resource.clone();
+        starting["runner_runtime"]["phase"] = json!("start_authorized");
+        assert_eq!(state(starting.clone(), Value::Null, &[]), "creating");
         assert_eq!(state(resource.clone(), Value::Null, std::slice::from_ref(&job)), "releasing");
         let mut incomplete = job.clone();
         incomplete["duration_ms"] = Value::Null;
-        assert_eq!(state(resource.clone(), Value::Null, &[incomplete]), "unknown");
+        assert_eq!(state(resource.clone(), Value::Null, &[incomplete]), "releasing");
+        let mut started = job.clone();
+        started["status"] = json!("in_progress");
+        started["duration_ms"] = Value::Null;
+        assert_eq!(state(starting, Value::Null, std::slice::from_ref(&started)), "busy");
+        assert_eq!(state(resource.clone(), Value::Null, &[started]), "busy");
         let mut other = job.clone();
         other["resource_id"] = json!("another");
         assert_eq!(state(resource.clone(), Value::Null, &[other]), "unknown");

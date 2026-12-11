@@ -283,7 +283,7 @@ impl ClusterService {
         }
         self.request_reconcile();
         if event == "workflow_job" {
-            self.record_completed_job(&cfg, raw_body).await?;
+            self.record_job_event(&cfg, raw_body).await?;
         }
         let _ = self
             .sdk
