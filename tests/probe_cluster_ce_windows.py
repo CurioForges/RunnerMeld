@@ -61,6 +61,8 @@ options.add_argument("--matrix-supply-error", action="store_true",
                      help="Verify an invalid provider cannot erase another provider from the read-only Web matrix")
 options.add_argument("--burst20", action="store_true",
                      help="After the one-job setup, run 20 light jobs through the signed Web ingress")
+options.add_argument("--overview-split", choices=["events", "benchmark"],
+                     help="Record real SSE hints; benchmark also measures 100, 1,000 and 10,000 settled rows")
 options.add_argument("--observe-pending", choices=["baseline", "fixed"],
                      help="Count activity during pending Gitea identity cleanup without manual wakes")
 options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
@@ -80,6 +82,8 @@ if args.automatic_gitea_setup and (not args.sdk_node or args.t23 or args.registr
     options.error("--automatic-gitea-setup requires the normal --sdk-node two-job scenario")
 if (args.burst20 or args.matrix_supply_error) and (not args.sdk_node or args.automatic_gitea_setup):
     options.error("matrix and burst probes require the ordinary --sdk-node fixture")
+if args.overview_split and not args.burst20:
+    options.error("--overview-split requires --burst20")
 if args.burst20 and args.matrix_supply_error:
     options.error("matrix fault and burst probes are independent samples")
 is_windows = os.name == "nt"
@@ -607,6 +611,44 @@ try:
         d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
     ]
+    if args.overview_split == "benchmark":
+        seeder = root / "provider_history.py"
+        seeder.write_text("""
+import asyncio
+from pathlib import Path
+from atelier_sdk import AtelierDomain
+
+domain = AtelierDomain("provider_history")
+
+@domain.handler("get_config")
+async def get_config(_msg):
+    return {"values": {}}
+
+async def seed():
+    await domain.storage_insert("state", "provider_meta", {"status": "ready", "enabled": False})
+    await domain.storage_insert("current", "quota", {"status": "unknown"})
+    found = 0
+    for target in (100, 1000, 10000):
+        while not Path(f"history-target-{target}").exists():
+            await asyncio.sleep(.1)
+        async def insert(n):
+            rid = f"hist-{n:05d}"
+            await domain.storage_insert("res:" + rid, "resource", {
+                "resource_id": rid, "state": "released", "spec_id": "retired-spec",
+                "updated_at": f"2026-01-01T{n // 3600:02d}:{n // 60 % 60:02d}:{n % 60:02d}Z",
+                "fixture_payload": "x" * 160,
+            })
+        for start in range(found, target, 20):
+            await asyncio.gather(*(insert(n) for n in range(start, min(start + 20, target))))
+        found = target
+        Path(f"history-ready-{target}").touch()
+
+async def start():
+    asyncio.create_task(seed())
+
+asyncio.run(domain.run_async(on_start=start))
+""", encoding="utf-8")
+        domains.append(d("provider_history", sys.executable, [str(seeder)], {"PYTHONPATH": sdk_path}))
     if args.matrix_supply_error:
         broken = root / "provider_broken.py"
         broken.write_text("""
@@ -737,10 +779,10 @@ def count(name):
 
 if Path("observe-pending").exists():
     notify_changed = local.provider._notify_changed
-    async def track_notice(category, record_id=None):
+    async def track_notice(category, record_id=None, **kwargs):
         if category == "resource":
             count("resource-notices")
-        return await notify_changed(category, record_id)
+        return await notify_changed(category, record_id, **kwargs)
     local.provider._notify_changed = track_notice
 
 @local.domain.handler("release_resource")
@@ -1140,6 +1182,54 @@ jobs:
               flush=True)
         raise SystemExit(0)
     if args.burst20:
+        base = web_url.removesuffix("/webhooks/gitea")
+        overview_url = base + "/overview"
+        gathered = []
+        connected = threading.Event()
+        if args.overview_split:
+            def read_sse():
+                with urllib.request.urlopen(base + "/events", timeout=35) as stream:
+                    kind = ""
+                    for raw in stream:
+                        line = raw.decode().strip()
+                        if line.startswith("event: "):
+                            kind = line[7:]
+                            if kind == "connected":
+                                connected.set()
+                        elif kind == "invalidate" and line.startswith("data: "):
+                            event = json.loads(line[6:])
+                            gathered.append((event.get("source"), event.get("category"),
+                                             event.get("history_changed"), event.get("include_archive")))
+            threading.Thread(target=read_sse, daemon=True).start()
+            assert connected.wait(10)
+            for size in (100, 1000, 10000) if args.overview_split == "benchmark" else ():
+                (root / f"history-target-{size}").touch()
+                wait_for(lambda: marker(f"history-ready-{size}"))
+                samples = {"full": [], "live": []}
+                for _ in range(7):
+                    for scope in samples:
+                        tick = time.monotonic()
+                        with urllib.request.urlopen(overview_url + ("?scope=live" if scope == "live" else ""), timeout=35) as response:
+                            body = response.read()
+                        elapsed = (time.monotonic() - tick) * 1000
+                        view = json.loads(body)
+                        assert view["view_status"] == "complete", view["unavailable_sources"]
+                        history = [r for r in view["resources"] if r["provider_id"] == "provider_history"]
+                        if scope == "full":
+                            assert 49 <= len(history) <= 50 and history[0]["resource_id"] == f"hist-{size - 1:05d}", {
+                                "size": size, "history_rows": len(history),
+                                "first": [r["resource_id"] for r in history[:3]],
+                                "providers": [p["provider_id"] for p in view["providers"]],
+                            }
+                            assert "logs" in view
+                        else:
+                            assert not history and "logs" not in view
+                        samples[scope].append((round(elapsed, 1), len(body)))
+                print(json.dumps({"history_rows": size, "http_views": {
+                    k: {"p50_ms": sorted(x[0] for x in v)[3], "max_ms": max(x[0] for x in v),
+                        "max_bytes": max(x[1] for x in v)} for k, v in samples.items()
+                }}), flush=True)
+            overview_url += "?scope=live"
         blocks = ["name: RunnerMeld 20-job baseline", "on: [push]", "jobs:"]
         for n in range(20):
             blocks += [f"  local-{n:02d}:", f"    runs-on: {native_label}", "    steps:",
@@ -1150,7 +1240,6 @@ jobs:
                    "commit", "-qm", "twenty synthetic native jobs"])
         started = time.monotonic()
         run(git + ["push", url + "/rmprobe/rmprobe.git", "master"], env=env)
-        overview_url = web_url.removesuffix("/webhooks/gitea") + "/overview"
         counts = {}
         maximum_in_progress = maximum_occupied = 0
         observation_samples = incomplete = 0
@@ -1210,6 +1299,13 @@ jobs:
                 "AND event_type='workflow_job' AND json_extract(payload_content,'$.action')='in_progress' "
                 "AND json_extract(payload_content,'$.workflow_job.runner_id')>0", (hook_id,)).fetchone()[0]
         assert signed > 0
+        if args.overview_split:
+            for essential in (("provider_local", "resource", False, False), ("provider_local", "resource", True, True),
+                              ("cluster", "resource_jobs", False, False), ("cluster", "resource_jobs", True, True)):
+                assert essential in gathered, (essential, sorted(set(map(str, gathered))))
+            print(json.dumps({"observed_sse_history_hints": len([
+                hint for hint in gathered if isinstance(hint[2], bool)
+            ])}), flush=True)
         ordered = sorted(overview_ms)
         print(json.dumps({"scenario": "isolated_native_burst20", "successful": len(completed),
             "elapsed_s": round(time.monotonic() - started, 1), "peak_running_sampled": maximum_in_progress,

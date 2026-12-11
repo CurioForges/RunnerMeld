@@ -74,6 +74,14 @@ function isSameOriginMutation(req) {
   return origin === `http://${host}` || origin === `https://${host}`;
 }
 
+export function needsArchiveRefresh({ source, reason, category, history_changed }) {
+  if (reason !== "StateChanged" || typeof source !== "string"
+    || (source !== "cluster" && !source.startsWith("provider_"))) return true;
+  if (typeof history_changed === "boolean") return history_changed;
+  return !(source === "cluster" ? ["runner_observations", "allocation", "cluster_meta"].includes(category)
+    : ["quota", "spec"].includes(category));
+}
+
 export class WebHttpServer {
   constructor(bridge, { host = "127.0.0.1", port = 8795, logger = null } = {}) {
     this.bridge = bridge;
@@ -89,6 +97,7 @@ export class WebHttpServer {
     const frame = `event: invalidate\ndata: ${JSON.stringify({
       ts: new Date().toISOString(),
       ...payload,
+      include_archive: needsArchiveRefresh(payload),
     })}\n\n`;
     for (const res of this.clients) {
       try {
@@ -111,7 +120,12 @@ export class WebHttpServer {
     }
 
     if (method === "GET" && path === "/api/overview") {
-      const data = await this.bridge.getOverview();
+      const scope = url.searchParams.get("scope");
+      if (scope !== null && scope !== "live") {
+        sendJson(res, 400, { error: { code: "invalid_request", message: "Invalid overview scope" } });
+        return;
+      }
+      const data = await this.bridge.getOverview({ includeArchive: scope !== "live" });
       sendJson(res, 200, data);
       return;
     }

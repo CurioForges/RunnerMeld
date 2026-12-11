@@ -67,9 +67,14 @@ domain.handler(
 
 domain.onNotify((payload) => {
   if (httpServer) {
+    // NotifyEvent wraps the writer's original payload in details.
+    const body = payload?.details;
+    const fields = body?.details;
     httpServer.broadcastInvalidate({
       source: payload?.source_domain || "kernel",
-      reason: payload?.title || "state_changed",
+      reason: payload?.notification_type || body?.title || "state_changed",
+      category: fields?.category,
+      history_changed: fields?.history_changed,
     });
   }
 });

@@ -674,15 +674,19 @@ test("Overview selects the newest history before truncating and queries jobs onl
   const latest = resource("provider_circleci", 56, "failed");
   const rows = { provider_azure: [live, ...older], provider_circleci: [latest] };
   let refs;
+  let archiveReads = 0;
+  let logReads = 0;
   const domain = {
     async queryRuntime() {
       return { domains: ["web", "cluster", ...Object.keys(rows)]
         .map((domain_id) => ({ domain_id, status: "active" })) };
     },
+    async queryLogs() { logReads++; return { logs: [] }; },
     async storageQuery({ domain, category, record_id, filter, limit }) {
       if (record_id === "state") return { records: [{ record_id,
         data: domain === "cluster" ? { cluster_status: "ready" } : { status: "ready" } }] };
       if (category !== "resource") return { records: [] };
+      if (["released", "failed", "stopped"].includes(filter.state)) archiveReads++;
       // Match the current kernel: storage returns creation-ascending rows.
       return { records: (rows[domain] || []).filter((row) => row.data.state === filter.state).slice(0, limit) };
     },
@@ -692,7 +696,8 @@ test("Overview selects the newest history before truncating and queries jobs onl
       return { data: { runners: [], matrix_slots: [], resource_jobs: [] } };
     },
   };
-  const overview = await new KernelBridge(domain, new SettingsSchemaRegistry()).getOverview();
+  const bridge = new KernelBridge(domain, new SettingsSchemaRegistry());
+  const overview = await bridge.getOverview();
   assert.equal(overview.view_status, "complete");
   assert.equal(overview.active_resource_count, 1);
   assert.equal(overview.resources.length, 50);
@@ -701,6 +706,17 @@ test("Overview selects the newest history before truncating and queries jobs onl
   assert.equal(overview.resources.at(-1).resource_id, "provider_azure-8");
   assert.equal(refs.length, 30);
   assert.deepEqual(refs.map((r) => r.resource_id), overview.resources.slice(0, 30).map((r) => r.resource_id));
+  assert.equal(archiveReads, 6);
+  assert.equal(logReads, 1);
+  const active = await bridge.getOverview({ includeArchive: false });
+  assert.equal(active.view_status, "complete");
+  assert.equal(active.active_resource_count, 1);
+  assert.equal(active.resources[0].archived, false);
+  assert.equal(overview.resources[1].archived, true);
+  assert.deepEqual(active.resources.map((r) => r.resource_id), ["provider_azure-0"]);
+  assert.deepEqual(refs.map((r) => r.resource_id), ["provider_azure-0"]);
+  assert.equal(archiveReads, 6);
+  assert.equal(logReads, 1);
 });
 
 test("offline domains preserve linked durable obligations without claiming live capacity", async () => {

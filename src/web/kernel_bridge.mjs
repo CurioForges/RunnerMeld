@@ -154,7 +154,7 @@ export class KernelBridge {
     }
   }
 
-  async getOverview() {
+  async getOverview({ includeArchive = true } = {}) {
     const unavailable = [];
     const read = async (name, operation) => {
       try { return await operation(); }
@@ -185,8 +185,8 @@ export class KernelBridge {
         read(pid + ".specs", () => this.readView({ domain: pid, category: "spec" }, { identity: "spec_id" })),
         read(pid + ".resources", async () => resourceProvider(pid, await this.readByState(
           pid, "resource", "state", ACTIVE_RESOURCES, "resource_id"))),
-        read(pid + ".history", async () => resourceProvider(pid, await this.readByState(
-          pid, "resource", "state", RESOURCE_HISTORY, "resource_id"))),
+        includeArchive ? read(pid + ".history", async () => resourceProvider(pid, await this.readByState(
+          pid, "resource", "state", RESOURCE_HISTORY, "resource_id"))) : null,
         read(pid + ".quota", () => this.readView({ domain: pid, record_id: "current" }, { limit: 2 })),
       ]);
       const meta = metaRows?.[0];
@@ -267,9 +267,11 @@ export class KernelBridge {
     const newestFirst = (a, b) => resourceTime(b) - resourceTime(a)
       || a.provider_id.localeCompare(b.provider_id) || a.resource_id.localeCompare(b.resource_id);
     // Kernel v0.0.6 cannot sort these rows by provider update time.
-    const current = [...activeResources, ...lastKnown].sort(newestFirst);
+    const current = [...activeResources, ...lastKnown].sort(newestFirst)
+      .map((row) => ({ ...row, archived: false }));
     const visibleResources = current.concat(historyRows.filter((r) => !activeKeys.has(key(r)))
-      .sort(newestFirst).slice(0, Math.max(0, 50 - current.length)));
+      .sort(newestFirst).slice(0, Math.max(0, 50 - current.length))
+      .map((row) => ({ ...row, archived: true })));
 
     // Job identity is owned by Cluster; forward only visible resource references.
     const resourceRefs = visibleResources.slice(0, 30)
@@ -289,29 +291,25 @@ export class KernelBridge {
     const resourceJobsStatus = !resourceRefs.length ? "not_linked"
       : Array.isArray(matrix?.resource_jobs) && !matrix.history_unavailable ? "available" : "unavailable";
 
-    let logs = [];
-    try {
+    const logs = includeArchive ? await read("logs", async () => {
       const logRes = await this.domain.queryLogs({ limit: 200 });
-      if (logRes && Array.isArray(logRes.logs)) {
-        const activeLogs = logRes.logs.filter((l) => {
-          const dom = l?.component || l?.source_domain;
-          if (!dom || dom === "kernel" || dom === "settings_registry") return true;
-          const rt = runtimeDomains[dom];
-          return !rt || rt.active;
-        });
-        const opLogs = activeLogs.filter((l) => {
-          const layer = String(l?.layer || "").toUpperCase();
-          const lvl = String(l?.level || "INFO").toUpperCase();
-          if (layer === "NOTIFY" && lvl !== "WARN" && lvl !== "WARNING" && lvl !== "ERROR") {
-            return false;
-          }
-          return true;
-        });
-        logs = (opLogs.length ? opLogs : activeLogs).slice(0, 40);
-      }
-    } catch {
-      logs = [];
-    }
+      if (!Array.isArray(logRes?.logs)) throw new Error("invalid log view");
+      const activeLogs = logRes.logs.filter((l) => {
+        const dom = l?.component || l?.source_domain;
+        if (!dom || dom === "kernel" || dom === "settings_registry") return true;
+        const rt = runtimeDomains[dom];
+        return !rt || rt.active;
+      });
+      const opLogs = activeLogs.filter((l) => {
+        const layer = String(l?.layer || "").toUpperCase();
+        const lvl = String(l?.level || "INFO").toUpperCase();
+        if (layer === "NOTIFY" && lvl !== "WARN" && lvl !== "WARNING" && lvl !== "ERROR") {
+          return false;
+        }
+        return true;
+      });
+      return (opLogs.length ? opLogs : activeLogs).slice(0, 40);
+    }) : null;
 
     return {
       observed_at: new Date().toISOString(),
@@ -339,7 +337,7 @@ export class KernelBridge {
       resources: visibleResources,
       resource_jobs: Array.isArray(matrix?.resource_jobs) ? matrix.resource_jobs : [],
       resource_jobs_status: resourceJobsStatus,
-      logs,
+      ...(includeArchive ? { logs: logs ?? [] } : {}),
     };
   }
 

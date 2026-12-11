@@ -250,7 +250,7 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 1)
                 self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"][0]["active"], 1)
                 await self.provider.create_resource(data)
-                notify.assert_awaited_once_with("resource", f"res:{retried['resource_id']}")
+                notify.assert_awaited_once_with("resource", f"res:{retried['resource_id']}", history_changed=False)
             self.assertEqual(len(await self.provider.store.load_resources()), 1)
 
     async def test_auto_detects_local_host_and_enforces_slot_capacity(self):

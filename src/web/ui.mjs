@@ -367,6 +367,8 @@ const ico = (name) => \`<svg class="ico" viewBox="0 0 24 24" fill="none" stroke=
 let view = "observe";
 let overview = null;
 let overviewStale = false;
+let archiveSnapshot = null;
+let needsArchive = true;
 let settingsData = null;
 let selectedDomain = null;
 let draftValues = {};
@@ -426,11 +428,57 @@ function singleFlightRefresh(read) {
   };
 }
 
-const loadOverview = singleFlightRefresh(async () => {
+const archivedResource = (row) => row.archived === true;
+const resourceKey = (row) => JSON.stringify([row.provider_id, row.resource_id]);
+
+function mergeArchive(live, previous) {
+  const rows = live.resources || [];
+  const current = new Set(rows.map(resourceKey));
+  const history = previous.resources.filter((row) => !current.has(resourceKey(row)))
+    .slice(0, Math.max(0, 50 - rows.length));
+  const visible = new Set(history.slice(0, Math.max(0, 30 - rows.length)).map(resourceKey));
+  const liveSources = live.unavailable_sources || [];
+  return {
+    ...live,
+    view_status: previous.unavailable.length ? "incomplete" : live.view_status,
+    unavailable_sources: [...new Set([...liveSources, ...previous.unavailable])].sort(),
+    resources: rows.concat(history),
+    resource_jobs: (live.resource_jobs || []).concat(previous.jobs.filter((job) => visible.has(resourceKey(job)))),
+    logs: previous.logs,
+  };
+}
+
+const refreshOverview = singleFlightRefresh(async () => {
+  const includeArchive = needsArchive || !archiveSnapshot;
+  needsArchive = false;
   try {
-    overview = await apiJson("/api/overview", { signal: AbortSignal.timeout(30000) });
+    const next = await apiJson(includeArchive ? "/api/overview" : "/api/overview?scope=live",
+      { signal: AbortSignal.timeout(30000) });
+    if (includeArchive) {
+      const resources = (next.resources || []).filter(archivedResource);
+      const ids = new Set(resources.map(resourceKey));
+      const unavailable = (next.unavailable_sources || []).filter((s) => s.endsWith(".history") || s === "logs");
+      if (next.kernel_connected === false) unavailable.push("archive");
+      archiveSnapshot = { resources, unavailable,
+        jobs: (next.resource_jobs || []).filter((job) => ids.has(resourceKey(job))),
+        logs: next.logs || [] };
+      // A failed archive should not turn every following live hint into a
+      // full scan. Terminal changes, reconnect and manual refresh can retry.
+      overview = next;
+    } else {
+      if (next.view_status === "complete") {
+        const activeKeys = new Set((next.resources || []).map(resourceKey));
+        if ((overview?.resources || []).some((row) => !archivedResource(row) && !activeKeys.has(resourceKey(row)))) {
+          // A known active resource disappeared. Repair history even if the
+          // observer dropped its terminal hint.
+          loadOverview(true).catch(() => {});
+        }
+      }
+      overview = mergeArchive(next, archiveSnapshot);
+    }
     overviewStale = false;
   } catch (err) {
+    needsArchive ||= includeArchive;
     overviewStale = overview !== null;
     updateTopbar();
     if (view === "observe") {
@@ -442,6 +490,11 @@ const loadOverview = singleFlightRefresh(async () => {
   updateTopbar();
   if (view === "observe") renderObserve();
 });
+
+function loadOverview(includeArchive = true) {
+  needsArchive ||= includeArchive;
+  return refreshOverview();
+}
 
 const loadSettings = singleFlightRefresh(async () => {
   if (view !== "settings" || dirty) return;
@@ -1398,8 +1451,8 @@ document.addEventListener("click", async (e) => {
 // Connect SSE before the first read when possible. A fallback still loads the
 // page if SSE is blocked; a later connection then closes that observation gap.
 const es = new EventSource("/api/events");
-const refreshVisible = () => {
-  if (view === "observe") loadOverview().catch(() => {});
+const refreshVisible = (includeArchive = true) => {
+  if (view === "observe") loadOverview(includeArchive).catch(() => {});
   else if (!dirty) loadSettings().catch(() => {});
 };
 const initialRead = setTimeout(refreshVisible, 1200);
@@ -1407,7 +1460,13 @@ es.addEventListener("connected", () => {
   clearTimeout(initialRead);
   refreshVisible();
 });
-es.addEventListener("invalidate", refreshVisible);
+es.addEventListener("invalidate", (event) => {
+  let hint;
+  try { hint = JSON.parse(event?.data || "null"); } catch {}
+  // A reconnect or manual refresh includes both sections even if a
+  // prior notification was lost. Unrecognized hints also refresh both.
+  refreshVisible(hint?.include_archive !== false);
+});
 updateTopbar();
 setInterval(updateResourceClocks, 1000);
 </script>

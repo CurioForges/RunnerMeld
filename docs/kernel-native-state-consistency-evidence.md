@@ -66,3 +66,21 @@ Tests: Cluster Rust 40/40 and Web Node 15/15. Native Gitea CE / Local Linux, pub
 The second candidate completed **20/20 jobs, 20 exact allocations, 20 exact automatic Runner removals**, 4/4 peak sampled running/occupied, and 89.9 seconds through cleanup. The matrix sampled Busy for all 20 allocations. One of 20 appeared Unknown in at least one sample (`registered/running`: Provider daemon running is not proof that the Gitea job has started). Two of 55 Overview samples were incomplete; p50/p95 339.7/605.8 ms. The malformed second-provider fault also passed: Local remained visible and the invalid provider did not contribute slots. These are individual runs, not a guarantee of zero future unknown samples or lower latency.
 
 A separate native T23 restart run on the same candidate passed: three claimed jobs finished after restarting the isolated Local and Cluster domains; the fourth queued job was cancelled, its idle Runner exited via SIGTERM, and all four allocations closed.
+
+## K05: scope frequent Overview refreshes to active data
+
+The default `GET /api/overview` still returns the full view (including the newest history, after sorting by the provider's update time). `?scope=live` skips the three history reads per active provider, leaves archived references out of the Cluster job lookup, and does not call QueryLogs. It preserves the same runtime discovery, active and last-known resources, cleanup obligations, quota, and matrix checks. The Web service stays stateless; the browser only keeps the most recently rendered archive. The Web service identifies archived cards and translates invalidation hints; the browser does not infer a card's state from the hint.
+
+Resource and signed job events flag history updates from the owning domain after its existing write. Active-only notifications use the live scope; terminal changes, manual refresh and reconnect request the full view. A complete live refresh that observes a previously active resource disappear also requests the full view, even if its terminal notification was lost. An old or unrecognized hint remains conservative. No polling, capacity checks or new datastore were added. Failed history reads do not block active reads or force each active notification to reread history.
+
+Actual HTTP measurements on the released Kernel/SDK v0.0.6 with an isolated provider seeded through native StorageInsert. Alternating seven samples per scope after each seed, one resource from the Local warm-up in the historical list. Full returned the correct newest rows beyond the default storage result limit; live returned no archive or logs. Results include all still-required Cluster validation:
+
+| Settled synthetic rows | Full p50 / max ms | Live p50 / max ms | Max HTTP body, full / live |
+|---:|---:|---:|---:|
+| 100 | 231.8 / 282.7 | 184.9 / 200.8 | 24,482 / 3,038 B |
+| 1,000 | 666.0 / 700.5 | 429.9 / 458.8 | 24,482 / 3,038 B |
+| 10,000 | 5,126.2 / 5,288.1 | 2,906.5 / 2,959.1 | 24,482 / 3,038 B |
+
+This is not a constant-time active query: the Cluster still validates the entire Provider Resource category and open-allocation evidence. The 10,000-row live request still took about 2.9 seconds. Removing that scan requires evidence that missing, duplicated and otherwise invalid live facts remain fail-closed, including cross-record publication faults. The full scope also still scans history to return the actual latest results, because limiting the Kernel's creation-ordered query would silently change what “latest” means.
+
+A separate native Gitea burst on the final notification implementation passed: 140 typed SSE hints were observed, including both active- and archive-affecting hints emitted by Local and by Cluster. All 20 tasks completed with 20 exact allocations and 20 exact identity removals; four running/occupied at peak, 88.3 seconds through cleanup. Of 61 live Overview samples, six were incomplete; Busy was sampled for all 20 allocations, and one was briefly sampled Unknown (`registered/running`). This burst did not seed extra history and is not a claim about end-to-end 20-task throughput at 10,000 historical rows. Web 18, Cluster Rust 40, Python 161 passed / 1 skipped / 546 subtests.

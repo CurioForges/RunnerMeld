@@ -573,13 +573,17 @@ impl ClusterService {
     }
 
     pub async fn notify_changed(&self, category: &str, record_id: Option<&str>) {
+        self.notify_view_changed(category, record_id, None).await;
+    }
+
+    pub(crate) async fn notify_view_changed(&self, category: &str, record_id: Option<&str>, history_changed: Option<bool>) {
         let _ = self
             .sdk
             .notify(
                 "info",
                 &format!("cluster {category} updated"),
                 "StateChanged",
-                json!({ "category": category, "record_id": record_id }),
+                json!({ "category": category, "record_id": record_id, "history_changed": history_changed }),
             )
             .await;
     }

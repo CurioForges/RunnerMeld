@@ -148,13 +148,18 @@ class ProviderDomain:
                 specs=specs,
             )
 
-    async def _notify_changed(self, category: str, record_id: str | None = None) -> None:
+    async def _notify_changed(
+        self, category: str, record_id: str | None = None, *, history_changed: bool | None = None,
+    ) -> None:
         try:
             await self.sdk.notify(
                 "info",
                 f"{self.store.provider_id} {category} updated",
                 title="StateChanged",
-                details={"category": category, "record_id": record_id},
+                details={
+                    "category": category, "record_id": record_id,
+                    "history_changed": history_changed,
+                },
             )
         except Exception:  # noqa: BLE001
             pass
@@ -276,7 +281,7 @@ class ProviderDomain:
         except StorageReadError as exc:
             fail("storage_error", str(exc), retryable=True)
         if changed:
-            await self._notify_changed("resource", f"res:{changed}")
+            await self._notify_changed("resource", f"res:{changed}", history_changed=False)
         return response
 
     async def acquire_access(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -349,7 +354,9 @@ class ProviderDomain:
             except ManagedError as exc:
                 fail(exc.code, "Managed Runner operation was not applied")
         if supply_changed or before != managed_facts(output):
-            await self._notify_changed("resource", f"res:{res_id}")
+            await self._notify_changed("resource", f"res:{res_id}",
+                                       history_changed=any(state in ("released", "stopped", "failed")
+                                                           for state in (before[0], output["state"])))
         return output
 
     async def start_resource(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -363,7 +370,7 @@ class ProviderDomain:
         fail("invalid_request", "stop_resource requires a managed Runner allocation")
 
     async def _observe_managed_once(self, *, recover=False) -> list[str]:
-        changed = []
+        changed = {}
         resources = {}
         for state in ("ready", "creating", "starting"):
             rows = await self.sdk.storage_query(category="resource",
@@ -395,10 +402,10 @@ class ProviderDomain:
                     if current["state"] != prior_state:
                         async with self.lock:
                             await self._publish_runtime_supply_locked()
-                    changed.append(rid)
-        for rid in changed:
-            await self._notify_changed("resource", f"res:{rid}")
-        return changed
+                    changed[rid] = current["state"] in ("released", "stopped", "failed")
+        for rid, history_changed in changed.items():
+            await self._notify_changed("resource", f"res:{rid}", history_changed=history_changed)
+        return list(changed)
 
     async def observe_managed(self) -> None:
         recovery = True
@@ -446,7 +453,7 @@ class ProviderDomain:
             result = {"resource_id": res_id, "state": "released"}
             await self.store.record_op_dedup(op_id, "release_resource", data, result)
 
-        await self._notify_changed("resource", f"res:{res_id}")
+        await self._notify_changed("resource", f"res:{res_id}", history_changed=True)
         return result
 
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:

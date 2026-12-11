@@ -252,7 +252,7 @@ impl ClusterService {
         } else { json!(summary) };
         self.sdk.storage_insert(&key, "resource_jobs", output, true).await
             .map_err(|e| fail("storage_error", e.to_string(), true))?;
-        self.notify_changed("resource_jobs", Some(&key)).await;
+        self.notify_view_changed("resource_jobs", Some(&key), Some(status == "completed")).await;
         Ok(())
     }
 
