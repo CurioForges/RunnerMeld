@@ -366,6 +366,7 @@ const ico = (name) => \`<svg class="ico" viewBox="0 0 24 24" fill="none" stroke=
 
 let view = "observe";
 let overview = null;
+let overviewStale = false;
 let settingsData = null;
 let selectedDomain = null;
 let draftValues = {};
@@ -403,21 +404,57 @@ async function apiJson(url, opts = {}) {
   return body;
 }
 
-async function loadOverview() {
-  overview = await apiJson("/api/overview");
-  updateTopbar();
-  if (view === "observe") renderObserve();
+// Invalidation means "read again", not "start a competing request".
+function singleFlightRefresh(read) {
+  let pending = false;
+  let flight;
+  return function refresh() {
+    pending = true;
+    return flight ??= (async () => {
+      try {
+        do {
+          pending = false;
+          try { await read(); }
+          catch (err) {
+            if (!pending) throw err;
+          }
+        } while (pending);
+      } finally {
+        flight = undefined;
+      }
+    })();
+  };
 }
 
-async function loadSettings() {
-  settingsData = await apiJson("/api/settings/groups");
+const loadOverview = singleFlightRefresh(async () => {
+  try {
+    overview = await apiJson("/api/overview", { signal: AbortSignal.timeout(30000) });
+    overviewStale = false;
+  } catch (err) {
+    overviewStale = overview !== null;
+    updateTopbar();
+    if (view === "observe") {
+      if (overview) renderObserve();
+      else $("#content").innerHTML = '<div class="card empty" role="status">暂时无法加载运行总览</div>';
+    }
+    throw err;
+  }
+  updateTopbar();
+  if (view === "observe") renderObserve();
+});
+
+const loadSettings = singleFlightRefresh(async () => {
+  if (view !== "settings" || dirty) return;
+  const next = await apiJson("/api/settings/groups", { signal: AbortSignal.timeout(30000) });
+  if (view !== "settings" || dirty) return;
+  settingsData = next;
   const groups = settingsData.groups || [];
   if (!selectedDomain || !groups.some((g) => g.domain_id === selectedDomain)) {
     selectedDomain = groups[0]?.domain_id || null;
   }
   resetDraftForSelected();
-  if (view === "settings") renderSettings();
-}
+  renderSettings();
+});
 
 function resetDraftForSelected() {
   const g = (settingsData?.groups || []).find((x) => x.domain_id === selectedDomain);
@@ -428,7 +465,10 @@ function resetDraftForSelected() {
 function updateTopbar() {
   $("#view-pill").textContent = view === "observe" ? "算力总览" : "设置";
   const pill = $("#conn-pill");
-  if (overview?.kernel_connected) {
+  if (overviewStale) {
+    pill.className = "conn-pill warn";
+    pill.innerHTML = '<span class="dot"></span>状态未刷新';
+  } else if (overview?.kernel_connected) {
     pill.className = "conn-pill ok";
     pill.innerHTML = '<span class="dot"></span>服务在线';
   } else {
@@ -730,18 +770,21 @@ function resourceCards(resources, overview, providerMap, incomplete) {
     const terminal = ["released", "failed"].includes(resource.state);
     const began = job?.started_at_ms;
     const taskElapsed = tickingDuration(began, now);
-    const jobLive = job?.status === "in_progress" && !terminal && taskElapsed !== null;
+    const jobLive = !resource.last_known && job?.status === "in_progress" && !terminal && taskElapsed !== null;
     const time = resourceDuration(jobLive ? taskElapsed : job?.duration_ms);
     const providerDuration = resource.compute_usage?.duration_ms;
     const hasProviderDuration = Number.isFinite(providerDuration) && providerDuration >= 0;
     const createdAt = Date.parse(resource.created_at);
     const creationElapsed = tickingDuration(createdAt, now);
-    const cardLive = !terminal && !hasProviderDuration && creationElapsed !== null;
+    const cardLive = !resource.last_known && !terminal && !hasProviderDuration && creationElapsed !== null;
     const cloudTime = resource.state === "released" && !hasProviderDuration ? "待确认" :
       resourceDuration(hasProviderDuration ? providerDuration : cardLive ? creationElapsed : null);
     const runner = job?.runner_id ? "#" + job.runner_id : job?.runner_name || "—";
     return \`<article class="resource-card">
       <div class="resource-card-head"><div class="resource-card-title">\${titleHtml}</div>\${resourceLifecycle(phase)}</div>
+      \${resource.last_known ? '<div role="status">厂商域未在线，显示最后确认的记录。'
+        + (resource.updated_at ? '记录时间：' + esc(fmtTime(resource.updated_at)) + '。' : '')
+        + (resource.cleanup_pending ? '运行器身份待清理。' : '') + '</div>' : ""}
       <dl class="resource-card-facts">
         <div><dt>运行器</dt><dd title="\${esc(job?.runner_name || runner)}">\${esc(runner)}</dd></div>
         <div><dt>架构</dt><dd title="\${esc(platform || resource.spec_id || "—")}">\${esc(platform || resource.spec_id || "—")}</dd></div>
@@ -758,7 +801,13 @@ function resourceCards(resources, overview, providerMap, incomplete) {
 function renderObserve() {
   const o = overview || { providers: [], resources: [], logs: [], cluster: { runners: [], allocations: [] } };
   const incomplete = o.view_status === "incomplete";
-  const kpiNumber = (n) => incomplete ? "?" : n;
+  const unavailable = o.unavailable_sources ?? [];
+  const supplyUnavailable = unavailable.some((name) => name === "runtime" || /[.]meta$|[.]specs$/.test(name) && name.startsWith("provider_"));
+  const matrixUnavailable = !o.cluster?.online || unavailable.includes("cluster.matrix");
+  const resourcesUnavailable = o.active_resource_count === null;
+  const supplyNumber = (n) => supplyUnavailable ? "?" : n;
+  const matrixNumber = (n) => matrixUnavailable ? "?" : n;
+  const resourceNumber = (n) => resourcesUnavailable ? "?" : n;
   const gitea = o.cluster?.gitea_setup;
   const giteaDiagnostic = gitea?.diagnostic
     ? GITEA_SETUP_HELP[gitea.diagnostic] || "接入未完成，请检查连接和任务通知地址。" : "";
@@ -767,7 +816,7 @@ function renderObserve() {
   const clusterOnline = Boolean(o.cluster?.online);
   const runners = clusterOnline ? (o.cluster?.runners || []) : [];
   const matrixSlots = clusterOnline ? (o.cluster?.matrix_slots ?? runners) : [];
-  const allocations = clusterOnline ? (o.cluster?.allocations || []) : [];
+  const cleanupCount = o.cluster?.cleanup_obligations?.length ?? 0;
   const resources = o.resources || [];
 
   const allSpecs = providers.flatMap((p) => (p.specs || []).map((s) => ({ ...s, _provider_enabled: p.enabled })));
@@ -803,11 +852,13 @@ function renderObserve() {
       <div class="timestamp">更新时间<b>\${esc(fmtTime(o.observed_at))}</b></div>
     </div>
 
+    \${overviewStale ? '<div class="card empty" role="status" data-view-status="stale">刷新失败，以下为上次读取的状态。</div>' : ""}
     \${incomplete ? '<div class="card empty" role="status" data-view-status="incomplete">部分状态暂未获取，问号不代表没有资源。</div>' : ""}
+    \${cleanupCount ? '<div role="status">有 ' + cleanupCount + ' 个运行器身份待清理。</div>' : ""}
     <section class="kpis">
-      <div class="kpi"><div class="kpi-top">可用规格 / 全部规格</div><div class="kpi-val">\${kpiNumber(healthySpecs)}<span> / \${kpiNumber(allSpecs.length)}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 最多同时运行 \${kpiNumber(effectiveCap)}</div></div>
-      <div class="kpi"><div class="kpi-top">运行器（当前 / 目标）</div><div class="kpi-val">\${kpiNumber(runners.length)}<span> / \${kpiNumber(targetRunners)}</span></div><div class="kpi-sub">空闲 \${kpiNumber(idleRunners)} · 执行中 \${kpiNumber(busyRunners)} · 受限 \${kpiNumber(constrainedRunners)}</div></div>
-      <div class="kpi"><div class="kpi-top">在用资源 / 已启动运行器</div><div class="kpi-val">\${activeResources}<span> / \${kpiNumber(runningDaemons)}</span></div><div class="kpi-sub">正在回收 \${kpiNumber(releasingResources)} · 状态待确认 \${kpiNumber(uncertainResources)}</div></div>
+      <div class="kpi"><div class="kpi-top">可用规格 / 全部规格</div><div class="kpi-val">\${supplyNumber(healthySpecs)}<span> / \${supplyNumber(allSpecs.length)}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 最多同时运行 \${supplyNumber(effectiveCap)}</div></div>
+      <div class="kpi"><div class="kpi-top">运行器（当前 / 目标）</div><div class="kpi-val">\${matrixNumber(runners.length)}<span> / \${supplyNumber(targetRunners)}</span></div><div class="kpi-sub">空闲 \${matrixNumber(idleRunners)} · 执行中 \${matrixNumber(busyRunners)} · 受限 \${matrixNumber(constrainedRunners)}</div></div>
+      <div class="kpi"><div class="kpi-top">在用资源 / 已启动运行器</div><div class="kpi-val">\${activeResources}<span> / \${matrixNumber(runningDaemons)}</span></div><div class="kpi-sub">正在回收 \${resourceNumber(releasingResources)} · 状态待确认 \${resourceNumber(uncertainResources)}</div></div>
       <div class="kpi"><div class="kpi-top">Gitea 接入</div><div class="kpi-val"><span class="kpi-status">\${!clusterOnline ? "待确认" : o.cluster?.gitea_url ? "已配置" : "未配置"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "暂时无法读取连接设置")}</div>
         \${clusterOnline && gitea ? \`<div class="kpi-sub">注册令牌：\${esc(REG_TEXT[gitea.registration] || "待确认")} · 任务通知：\${esc(REG_TEXT[gitea.webhook] || "待确认")}</div>
           \${giteaDiagnostic ? \`<div class="kpi-sub">\${esc(giteaDiagnostic)}</div>\` : ""}\` : ""}
@@ -929,7 +980,7 @@ function renderObserve() {
     <section class="lower-grid">
       <div class="panel">
         <div class="panel-head"><h3>计算资源与任务</h3><small class="sec-meta">\${resources.length} 条近期记录</small></div>
-        <div class="resource-card-list">\${resourceCards(resources, o, providerMap, incomplete)}</div>
+        <div class="resource-card-list">\${resourceCards(resources, o, providerMap, resourcesUnavailable)}</div>
       </div>
 
       <div class="panel">
@@ -1344,17 +1395,20 @@ document.addEventListener("click", async (e) => {
   }
 });
 
-// Connect SSE for stateless invalidation hints
+// Connect SSE before the first read when possible. A fallback still loads the
+// page if SSE is blocked; a later connection then closes that observation gap.
 const es = new EventSource("/api/events");
-es.addEventListener("invalidate", () => {
+const refreshVisible = () => {
   if (view === "observe") loadOverview().catch(() => {});
   else if (!dirty) loadSettings().catch(() => {});
+};
+const initialRead = setTimeout(refreshVisible, 1200);
+es.addEventListener("connected", () => {
+  clearTimeout(initialRead);
+  refreshVisible();
 });
-
+es.addEventListener("invalidate", refreshVisible);
 updateTopbar();
-loadOverview().catch((err) => {
-  $("#content").innerHTML = \`<div class="card empty">暂时无法加载：\${esc(err.message)}</div>\`;
-});
 setInterval(updateResourceClocks, 1000);
 </script>
 </body>

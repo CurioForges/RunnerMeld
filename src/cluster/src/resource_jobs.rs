@@ -9,7 +9,7 @@ use std::time::Duration;
 use url::Url;
 
 #[derive(Deserialize)]
-struct ResourceRef {
+pub(crate) struct ResourceRef {
     provider_id: String,
     resource_id: String,
     allocation_id: String,
@@ -240,16 +240,35 @@ impl ClusterService {
             return Err(fail("invalid_request", "At most 50 visible resources per query", false));
         }
         if refs.is_empty() { return Ok(json!({ "jobs": [] })); }
-        let evidence = self.sdk.storage_query(json!({"record_id":"runner_observations","limit":1})).await
+        let evidence = self.read_runner_observations().await;
+        self.read_resource_jobs(refs, &evidence, &[]).await
+    }
+
+    pub(crate) async fn read_runner_observations(&self) -> Value {
+        self.sdk.storage_query(json!({"record_id":"runner_observations","limit":1})).await
             .ok().and_then(|reply| extract_rows_strict(&reply, "runner observations", false).ok())
-            .and_then(|mut rows| rows.pop()).unwrap_or(Value::Null);
+            .and_then(|mut rows| rows.pop()).unwrap_or(Value::Null)
+    }
+
+    pub(crate) async fn read_resource_jobs(
+        &self, refs: Vec<ResourceRef>, evidence: &Value, allocations: &[AllocationRecord],
+    ) -> Result<Value, DomainExecutionFailed> {
         let mut jobs = Vec::new();
         for item in refs {
-            let Some(a) = self.load_allocation(&item.allocation_id).await? else { continue; };
+            let mut cached = allocations.iter().filter(|a| a.allocation_id == item.allocation_id);
+            let stored;
+            let a = if let Some(a) = cached.next() {
+                if cached.next().is_some() { continue; }
+                a
+            } else {
+                stored = self.load_allocation(&item.allocation_id).await?;
+                let Some(a) = stored.as_ref() else { continue; };
+                a
+            };
             if a.allocation_id != item.allocation_id || a.provider_id != item.provider_id
                 || a.resource_id.as_deref() != Some(item.resource_id.as_str())
                 || !a.gitea_runner_id.is_some_and(|id| id > 0) { continue; }
-            if let Some(job) = self.terminal_job(&a.allocation_id).await?.and_then(|job| job.view(&a)) {
+            if let Some(job) = self.terminal_job(&a.allocation_id).await?.and_then(|job| job.view(a)) {
                 jobs.push(job);
                 continue;
             }
@@ -258,6 +277,8 @@ impl ClusterService {
             if matches!(a.session_phase.as_str(), "requesting" | "executing")
                 && evidence["gitea_url"].as_str() == a.gitea_url.as_deref()
                 && row["runner_id"].as_u64() == a.gitea_runner_id
+                && row["runner_name"].as_str().is_some()
+                && row["runner_name"].as_str() == a.gitea_runner_name.as_deref()
                 && job["resource_id"].as_str() == a.resource_id.as_deref()
                 && job["job_id"].as_u64().is_some() {
                 jobs.push(job.clone());

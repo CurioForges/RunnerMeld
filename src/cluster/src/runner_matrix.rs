@@ -2,7 +2,8 @@
 
 use crate::allocation::AllocationRecord;
 use crate::reconcile_service::LiveSupplySnapshot;
-use crate::service::{extract_rows_strict, fail, ClusterService};
+use crate::resource_jobs::ResourceRef;
+use crate::service::{fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -42,8 +43,10 @@ fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value
             && !matches!(lifecycle, Some("released" | "stopped" | "failed"))
         || (resource.is_none()
             && a.session_phase == "requesting"
-            && a.create_authorized
-            && a.resource_id.is_none())
+            && a.resource_id.is_none()
+            && a.gitea_runner_id.is_none())
+        || (lifecycle == Some("ready") && daemon == Some("start_authorized")
+            && a.start_authorized && a.gitea_runner_id.is_none())
     {
         return "creating";
     }
@@ -183,40 +186,9 @@ fn project(
 impl ClusterService {
     pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
-        let supply = self.read_live_supply().await?;
-        let evidence = if let Ok(response) = self
-            .sdk
-            .storage_query(json!({
-                "record_id": "runner_observations", "limit": 1,
-            }))
-            .await
-        {
-            extract_rows_strict(&response, "runner observations", false)
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
-        let mut resources = HashMap::new();
-        for a in &allocations {
-            let Some(id) = &a.resource_id else { continue };
-            if !supply.active_providers.contains(&a.provider_id) {
-                continue;
-            }
-            let response = self
-                .sdk
-                .storage_query(json!({
-                    "domain": a.provider_id, "record_id": format!("res:{id}"), "limit": 1,
-                }))
-                .await
-                .map_err(|e| fail("storage_error", format!("Read Runner resource: {e}"), true))?;
-            let rows = extract_rows_strict(&response, "runner resource", false)
-                .map_err(|e| fail("storage_error", e, true))?;
-            if let Some(row) = rows.into_iter().next() {
-                resources.insert(a.allocation_id.clone(), row);
-            }
-        }
+        let supply = self.read_live_supply(&allocations).await?;
+        let evidence = self.read_runner_observations().await;
+        let resources = &supply.matrix_resources;
         let visible = match input.get("resources") {
             Some(Value::Array(items)) if items.len() <= 50 => items.as_slice(),
             Some(_) => return Err(fail("invalid_request", "Expected no more than 50 resource references", false)),
@@ -242,10 +214,13 @@ impl ClusterService {
         let jobs = if refs.is_empty() {
             json!({"jobs": []})
         } else {
-            self.get_resource_jobs(json!({"resources": refs})).await
-                .unwrap_or_else(|_| json!({"jobs": [], "history_unavailable": true}))
+            match serde_json::from_value::<Vec<ResourceRef>>(json!(refs)) {
+                Ok(refs) => self.read_resource_jobs(refs, &evidence, &allocations).await
+                    .unwrap_or_else(|_| json!({"jobs": [], "history_unavailable": true})),
+                Err(_) => json!({"jobs": [], "history_unavailable": true}),
+            }
         };
-        let mut view = project(&allocations, &supply, &resources, &evidence,
+        let mut view = project(&allocations, &supply, resources, &evidence,
             jobs["jobs"].as_array().map_or(&[], Vec::as_slice));
         view["resource_jobs"] = jobs["jobs"].clone();
         view["history_unavailable"] = json!(jobs["history_unavailable"] == true);
@@ -346,6 +321,23 @@ mod tests {
             "start_authorized":true, "cleanup_pending":false, "session_phase":"executing",
             "started_at":"2026-12-08T03:00:00Z",
         })).unwrap();
+        // Reserved capacity is already a known local phase, even before
+        // the create call is authorized. It is not an assertion of Gitea state.
+        let mut reserved = a.clone();
+        reserved.session_phase = "requesting".into();
+        reserved.resource_id = None;
+        reserved.gitea_runner_name = None;
+        reserved.create_authorized = false;
+        reserved.start_authorized = false;
+        assert_eq!(runner_state(&reserved, None, &Value::Null), "creating");
+        reserved.session_phase = "uncertain".into();
+        assert_eq!(runner_state(&reserved, None, &Value::Null), "unknown");
+        assert_eq!(runner_state(&a, Some(&json!({
+            "state":"ready","runner_runtime":{"phase":"start_authorized"}
+        })), &Value::Null), "creating");
+        assert_eq!(runner_state(&a, Some(&json!({
+            "state":"ready","runner_runtime":{"phase":"registration_unknown"}
+        })), &Value::Null), "unknown");
         let mut resources = HashMap::from([(
             "a".into(),
             json!({

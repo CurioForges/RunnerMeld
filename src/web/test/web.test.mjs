@@ -702,3 +702,40 @@ test("Overview selects the newest history before truncating and queries jobs onl
   assert.equal(refs.length, 30);
   assert.deepEqual(refs.map((r) => r.resource_id), overview.resources.slice(0, 30).map((r) => r.resource_id));
 });
+
+test("offline domains preserve linked durable obligations without claiming live capacity", async () => {
+  const domainId = "provider_local";
+  const allocation = { allocation_id: "alloc-offline", provider_id: domainId, resource_id: "returned",
+    spec_id: "linux-x64", session_phase: "closed", cleanup_pending: true };
+  const resource = { resource_id: "returned", client_ref: allocation.allocation_id, spec_id: allocation.spec_id,
+    state: "released", updated_at: "2026-12-11T10:53:31Z" };
+  let mismatch = false;
+  const domain = {
+    async queryRuntime() {
+      return { domains: [{domain_id: "cluster", status: "offline"}, {domain_id: domainId, status: "offline"}] };
+    },
+    async queryLogs() { return {logs: []}; },
+    async request() { throw new Error("offline RPC must not run"); },
+    async storageQuery(query) {
+      if (query.domain === "cluster" && query.filter?.cleanup_pending)
+        return {items: [{record_id: "alloc:alloc-offline", data: allocation}], count: 1};
+      if (query.domain === domainId && query.record_id === "res:returned")
+        return {items: [{record_id: "res:returned", data: mismatch ? {...resource, client_ref: "other"} : resource}], count: 1};
+      return {items: [], count: 0};
+    },
+  };
+  const bridge = new KernelBridge(domain, new SettingsSchemaRegistry());
+  const view = await bridge.getOverview();
+  assert.equal(view.cluster.online, false);
+  assert.equal(view.cluster.cleanup_obligations.length, 1);
+  assert.equal(view.cluster.matrix_slots.length, 0);
+  assert.equal(view.active_resource_count, 0);
+  assert.equal(view.resources[0].last_known, true);
+  assert.equal(view.resources[0].cleanup_pending, true);
+  assert.equal(view.resources[0].state, "released");
+  mismatch = true;
+  const wrong = await bridge.getOverview();
+  assert.equal(wrong.cluster.cleanup_obligations.length, 1);
+  assert.equal(wrong.resources.length, 0);
+  assert.ok(wrong.unavailable_sources.includes(domainId + ".linked_resources"));
+});

@@ -57,6 +57,8 @@ options.add_argument("--hold-racing-claim", action="store_true",
                      help="In ordinary shrink, hold Gitea's committed FetchTask response instead of starting its body")
 options.add_argument("--sdk-node", type=pathlib.Path,
                      help="Also verify real Gitea-to-Web webhook delivery using this matching SDK tarball")
+options.add_argument("--burst20", action="store_true",
+                     help="After the one-job setup, run 20 light jobs through the signed Web ingress")
 options.add_argument("--observe-pending", choices=["baseline", "fixed"],
                      help="Count activity during pending Gitea identity cleanup without manual wakes")
 options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
@@ -74,6 +76,8 @@ if args.sdk_node and (args.t23 or args.withdraw_before_start):
     options.error("--sdk-node runs in the two-successive-jobs scenario")
 if args.automatic_gitea_setup and (not args.sdk_node or args.t23 or args.registration_contract):
     options.error("--automatic-gitea-setup requires the normal --sdk-node two-job scenario")
+if args.burst20 and (not args.sdk_node or args.automatic_gitea_setup):
+    options.error("--burst20 requires the ordinary --sdk-node fixture")
 is_windows = os.name == "nt"
 if not is_windows and not sys.platform.startswith("linux"):
     options.error("this fixture supports Windows and Linux")
@@ -294,7 +298,7 @@ async def call(handler, data):
     return (await domain.request(handler, "SmokeProbe", data=data, timeout=25))["data"]
 
 async def rows(owner, category):
-    response = await domain.storage_query(domain=owner, category=category, limit=20)
+    response = await domain.storage_query(domain=owner, category=category, limit=100)
     return [x.get("data", x) for x in response["items"]]
 
 async def test():
@@ -338,8 +342,8 @@ async def test():
                     assert view["gitea_hook_status"] == "awaiting_signed_event", view["gitea_hook_status"]
                     assert view["gitea_token_status"] == "configured"
                     assert not any(view[k] for k in ("admin_api_token","default_registration_token","webhook_secret"))
-                if Path("t23").exists() or Path("registration-contract").exists():
-                    capacity = 4 if Path("t23").exists() else 1
+                if any(Path(p).exists() for p in ("t23", "registration-contract", "burst20")):
+                    capacity = 4 if not Path("registration-contract").exists() else 1
                     await call("provider_local.set_config", {"values":{"spec_capacities":[
                         {"spec_id":os.environ["RM_LABEL"],"host":"localhost","capacity":capacity,"enabled":True}
                     ]}})
@@ -502,6 +506,9 @@ async def test():
                 }))["jobs"]
 
             Path(f"ledger-{ordinal}-closed").touch()
+            if ordinal == 1 and Path("burst20").exists():
+                os._exit(0)  # Burst only observes real requests; no background driver left.
+
         result.write_text("passed")
     except Exception as exc:
         result.write_text(type(exc).__name__ + ": " + str(exc))
@@ -585,6 +592,8 @@ try:
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
+    if args.burst20:
+        (root / "burst20").touch()
     hook_secret = secrets.token_hex(32)
     driver_env = dict(RM_LABEL=native_label, RM_REAL_WEBHOOK=str(int(bool(args.sdk_node))), RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=hook_secret)
@@ -1072,6 +1081,74 @@ jobs:
         })
         assert status == 201 and hook.get("id"), (status, {k:v for k,v in hook.items() if k != "config"})
         hook_id = hook["id"]
+    if args.burst20:
+        blocks = ["name: RunnerMeld 20-job baseline", "on: [push]", "jobs:"]
+        for n in range(20):
+            blocks += [f"  local-{n:02d}:", f"    runs-on: {native_label}", "    steps:",
+                       f"      - shell: {step_shell}", f"        run: {sleep_step(10)}"]
+        (workflow / "acceptance.yml").write_text("\n".join(blocks) + "\n", encoding="ascii")
+        run(git + ["add", "."])
+        run(git + ["-c", "user.name=RunnerMeld lab", "-c", "user.email=runner@example.invalid",
+                   "commit", "-qm", "twenty synthetic native jobs"])
+        started = time.monotonic()
+        run(git + ["push", url + "/rmprobe/rmprobe.git", "master"], env=env)
+        overview_url = web_url.removesuffix("/webhooks/gitea") + "/overview"
+        counts = {}
+        maximum_in_progress = maximum_occupied = 0
+        observation_samples = incomplete = 0
+        unknown_samples = set()
+        overview_ms = []
+        completed = set()
+        began = time.monotonic()
+        while time.monotonic() - began < 900:
+            running = request(jobs + "?status=in_progress&limit=50")[1].get("jobs", [])
+            success = request(jobs + "?status=success&limit=50")[1].get("jobs", [])
+            completed = {j["runner_id"] for j in success if j["id"] != finished["id"]}
+            maximum_in_progress = max(maximum_in_progress, len(running))
+            read_started = time.monotonic()
+            with urllib.request.urlopen(overview_url, timeout=35) as response:
+                overview = json.load(response)
+            overview_ms.append(round((time.monotonic() - read_started) * 1000, 1))
+            incomplete += overview.get("view_status") == "incomplete"
+            observation_samples += 1
+            for row in overview.get("cluster", {}).get("runners", []):
+                if row.get("matrix_state") == "unknown":
+                    unknown_samples.add(row.get("active_allocation_id"))
+            # Inspect only the disposable fixture, never write SQL or use it
+            # to take scheduling decisions. State comes from the actual domains.
+            with closing(sqlite3.connect(root/"cluster-data"/"test.db")) as ledger:
+                allocs = [json.loads(r[0]) for r in ledger.execute(
+                    "SELECT data FROM store_cluster WHERE category='allocation'")]
+                resources = [json.loads(r[0]) for r in ledger.execute(
+                    "SELECT data FROM store_provider_local WHERE category='resource'")]
+            counts = {"closed": sum(a["session_phase"] == "closed" for a in allocs),
+                      "allocations": len(allocs), "resources": len(resources),
+                      "released": sum(r["state"] == "released" for r in resources),
+                      "cleanup_pending": sum(bool(a.get("cleanup_pending")) for a in allocs)}
+            maximum_occupied = max(maximum_occupied, counts["allocations"] - counts["closed"])
+            if len(completed) == 20 and counts == dict(closed=21, allocations=21, resources=21,
+                                                       released=21, cleanup_pending=0):
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError({"successful": len(completed), **counts})
+        assert maximum_occupied <= 4
+        for rid in completed:
+            assert request(f"/api/v1/admin/actions/runners/{rid}")[0] == 404
+        with closing(sqlite3.connect(root/"lab.sqlite")) as db:
+            signed = db.execute("SELECT count(*) FROM hook_task WHERE hook_id=? AND is_succeed=1",
+                                (hook_id,)).fetchone()[0]
+        assert signed > 0
+        ordered = sorted(overview_ms)
+        print(json.dumps({"scenario": "isolated_native_burst20", "successful": len(completed),
+            "elapsed_s": round(time.monotonic() - started, 1), "peak_running_sampled": maximum_in_progress,
+            "peak_occupied_sampled": maximum_occupied, "signed_deliveries": signed,
+            "overview_samples": observation_samples, "incomplete_overview_samples": incomplete,
+            "allocation_ids_seen_unknown": len(unknown_samples),
+            "overview_p50_ms": ordered[len(ordered)//2],
+            "overview_p95_ms": ordered[(95 * len(ordered) - 1)//100],
+            "temporary_gitea_identities_removed": len(completed)}, indent=2), flush=True)
+        raise SystemExit(0)
     run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
              "commit","--allow-empty","-qm","second synthetic native job"])
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)

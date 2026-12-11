@@ -1,0 +1,40 @@
+# PR #24 implementation evidence
+
+## Reproduction and boundaries
+
+- Baseline RunnerMeld: `a679d0c`; plan commit `1ab3ef4`. The Local provider is the existing native one-shot implementation, **not** the resident Debian worker from PR #23.
+- Disposable Linux x64 Kernel release v0.0.6 (`f016c094eb7466519686c937512dcd9535f86411a90268247e0e3e1befa27d03` runtime archive), bundled Python/Rust/Node SDKs 0.0.6, isolated loopback Gitea CE 28.3.0 and act_runner 0.6.1. No public workflow, live DB, 8796 restart or cloud resource operation.
+- `tests/probe_cluster_ce_windows.py --sdk-node … --burst20` first warms up the test harness with one job, then runs 20 ten-second jobs via signed Gitea events without a manual reconcile. It samples the genuine Web Overview HTTP response and independently checks both authoritative ledgers and the exact identities at teardown. One run per code point is directional, not a throughput guarantee. The fixture is not equivalent to run #505.
+- `tests/probe_kernel_query_baseline.py` seeds the Kernel using the released Python SDK and repeats each query nine times, before and after an offline Kernel index rebuild. Reported JSON bytes are compact re-serialized SDK payload bytes, not a packet capture. SDK default limit 500 proved on 520 records, with no total/completion marker. An explicit full limit returned all 520. Filter matches `params` as well as `data`; absent and explicit null differ. An unmounted provider's ledger remains readable.
+
+## Measurements
+
+| Native 20-job comparison | Baseline | First correction |
+|---|---:|---:|
+| Successful jobs and exact native identities cleaned | 20 / 20 | 20 / 20 |
+| Sampled maximum simultaneous jobs / occupied slots | 4 / 4 | 4 / 4 |
+| Distinct allocations sampled as unknown | 14 | 10 |
+| Incomplete Overview samples | 2 / 52 | 4 / 54 |
+| Overview p50 / p95 | 424.1 / 659.9 ms | 353.3 / 583.1 ms |
+| Push through full cleanup | 85.7 s | 84.7 s |
+
+The remaining unknowns and incomplete results are not failures of the counter: the patch does not infer `busy` from an unconfirmed identity, and it does not claim a cross-domain transaction.
+
+| StorageQuery: history / live | Full rows / bytes | Filtered rows / bytes | Filter p50 / p95 before → after indexes |
+|---|---:|---:|---:|
+| 100 / 20 | 120 / 53,027 | 20 / 8,826 | 7.17 / 7.66 → 6.76 / 7.23 ms |
+| 1,000 / 20 | 1,020 / 456,948 | 20 / 8,946 | 10.71 / 11.40 → 6.99 / 7.45 ms |
+| 10,000 / 20 | 10,020 / 4,549,069 | 20 / 9,066 | 31.90 / 39.82 → 7.34 / 10.37 ms |
+| 100 / 0 | 100 / 43,647 | 0 / 46 | 6.63 / 6.92 → 6.09 / 6.64 ms |
+| 1,000 / 0 | 1,000 / 442,048 | 0 / 46 | 9.63 / 10.81 → 6.16 / 6.61 ms |
+| 10,000 / 0 | 10,000 / 4,480,049 | 0 / 46 | 31.29 / 49.12 → 5.75 / 9.21 ms |
+
+For 10,000 / 20 the full-read p50 was 1,758.05 ms before and 1,759.23 ms after. The same sample's primary-key query was 5.47 / 6.73 ms before and 5.72 / 5.94 ms after (one ~499-byte row). The rebuild created expression indexes on the seen top-level fields; timing is a candidate-path benchmark, not proof that every production query uses an index. **No production index maintenance was run.**
+
+## What's done, and what it does not prove
+
+- Web: an actual inline-script regression hit 101 concurrent reads from 100 invalidations plus the initial request. The fixed page has one in flight, at most one follow-up for that burst, a new read on SSE reconnect, and explicit stale content after failure. A late settings response cannot reset a dirty draft.
+- Cluster: matrix no longer rereads each resource already loaded by supply validation. It uses the same identity-checked records and the same Runner observation for the matrix and jobs; historical allocations absent from this read still fall back to primary-key reads. Duplicate or mismatched phases are rejected; valid pre-submit reservations and authorized starts without an identity show Creating, not Busy.
+- Web keeps exact referenced, durable resources and cleanup obligations visible when a provider or Cluster is offline. Live capacity and last-known resource facts are different; independent KPI groups no longer all become unknown on an unrelated failure.
+- Publication: unchanged spec rows are no longer rewritten during unrelated changes. A deliberate partial-publish probe reproduced a new resource and old quota on the released Kernel with identical Meta reads both before and after. The optimization narrows the write window; **it is not an atomic publication guarantee**.
+- Not yet accepted: full publication-fault recovery, authoritative low-cost active reads without losing future/malformed states, full live/independent history-query separation, full four-provider fault matrix, and the PR #23 resident-worker suite. Full-scan validation and accurate latest history are deliberately retained until equivalent semantics have been demonstrated.

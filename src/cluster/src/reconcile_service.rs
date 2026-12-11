@@ -3,7 +3,7 @@
 //! Reads authoritative `store_provider_*` and `store_cluster` records directly per pass
 //! without shadowing Provider execution or Gitea task facts.
 
-use crate::allocation::{ReleaseCause, RUNNER_CONTRACT};
+use crate::allocation::{AllocationRecord, ReleaseCause, RUNNER_CONTRACT};
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
@@ -29,6 +29,9 @@ pub struct LiveSupplySnapshot {
     pub shared_pools: HashMap<(String, String), SharedPoolSnapshot>,
     pub spec_quotas: HashMap<(String, String), QuotaSupplyInfo>,
     occupied_resources: HashMap<String, Vec<OccupiedResource>>,
+    // Only the requested, owned rows from this read. Never persisted or
+    // separately fetched after the capacity checks.
+    pub(crate) matrix_resources: HashMap<String, Value>,
 }
 
 // Timestamps are not state changes. The notification is sent only after the new view is readable.
@@ -285,7 +288,7 @@ pub(crate) fn parse_provider_specs(
 
 impl ClusterService {
     /// Read authoritative supply status & shared concurrency pools directly from each active `store_provider_*` table.
-    pub async fn read_live_supply(&self) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
+    pub async fn read_live_supply(&self, matrix_allocations: &[AllocationRecord]) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
         let rt = self
             .sdk
             .query_runtime(json!({}))
@@ -299,6 +302,13 @@ impl ClusterService {
         let mut shared_pools = HashMap::new();
         let mut spec_quotas = HashMap::new();
         let mut occupied_resources = HashMap::new();
+        let mut matrix_resources = HashMap::new();
+        let mut refs = HashMap::<_, Vec<_>>::new();
+        for a in matrix_allocations {
+            if let Some(id) = a.resource_id.as_deref() {
+                refs.entry((a.provider_id.as_str(), id)).or_default().push(a);
+            }
+        }
         let now_utc = Utc::now();
 
         for pid in active_providers {
@@ -351,6 +361,23 @@ impl ClusterService {
             let occupied = OccupiedResource::read(&pid, &resource_rows, &supply_map, &shared_pools)
                 .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
             occupied_resources.insert(pid.clone(), occupied);
+            if !refs.is_empty() {
+                let envelopes = resource_res.get("records").or_else(|| resource_res.get("rows"))
+                    .or_else(|| resource_res.get("items")).and_then(Value::as_array);
+                for (envelope, row) in envelopes.into_iter().flatten().zip(resource_rows) {
+                    let Some(id) = row["resource_id"].as_str() else { continue };
+                    let Some(candidates) = refs.get(&(pid.as_str(), id)) else { continue };
+                    // Preserve the previous point read's res:<id> boundary.
+                    if envelope["record_id"].as_str() != Some(format!("res:{id}").as_str()) {
+                        continue;
+                    }
+                    let mut owners = candidates.iter().filter(|a| a.owns(&row));
+                    let owner = owners.next().filter(|_| owners.next().is_none());
+                    if let Some(a) = owner {
+                        matrix_resources.insert(a.allocation_id.clone(), row);
+                    }
+                }
+            }
 
             // A01: Read authoritative provider quota dimensions for capacity solver prioritization.
             if let Ok(q_res) = self
@@ -417,6 +444,7 @@ impl ClusterService {
             shared_pools,
             spec_quotas,
             occupied_resources,
+            matrix_resources,
         })
     }
 
@@ -501,7 +529,7 @@ impl ClusterService {
                 None
             };
 
-            let snapshot = self.read_live_supply().await?;
+            let snapshot = self.read_live_supply(&[]).await?;
             let active_providers = snapshot.active_providers;
             let supply = snapshot.supply_map;
             let shared_pools = snapshot.shared_pools;

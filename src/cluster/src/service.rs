@@ -52,19 +52,12 @@ pub fn extract_rows_strict(val: &Value, context: &str, require_complete: bool) -
         .and_then(Value::as_array)
         .ok_or_else(|| format!("{context}: 存储查询响应缺少记录数组"))?;
     if require_complete {
-        if val.get("truncated").and_then(Value::as_bool) == Some(true)
-            || val.get("has_more").and_then(Value::as_bool) == Some(true)
+        if ["truncated", "has_more"].iter().any(|key|
+            val.get(*key).is_some_and(|flag| flag.as_bool() != Some(false)))
+            || ["total", "count"].iter().any(|key|
+                val.get(*key).is_some_and(|count| count.as_u64() != Some(arr.len() as u64)))
         {
-            return Err(format!("{context}: 存储查询响应被截断，拒绝按不完整快照决策"));
-        }
-        if let Some(total) = val.get("total").and_then(Value::as_u64) {
-            if (arr.len() as u64) < total {
-                return Err(format!(
-                    "{context}: 存储查询仅返回 {}/{} 条记录，拒绝按不完整快照决策",
-                    arr.len(),
-                    total
-                ));
-            }
+            return Err(format!("{context}: 存储响应不完整或计数不一致"));
         }
     }
     let mut rows = Vec::with_capacity(arr.len());
@@ -374,6 +367,7 @@ impl ClusterService {
         phases: &[&str],
     ) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for phase in phases {
             let res = self
                 .sdk
@@ -390,7 +384,14 @@ impl ClusterService {
                 true,
             )
             .map_err(|e| fail("storage_error", e, false))?;
-            out.extend(records);
+            for record in records {
+                // Kernel can match top-level params or data. This reader owns
+                // decisions about persisted data, never a params-only match.
+                if record.session_phase != *phase || !seen.insert(record.allocation_id.clone()) {
+                    return Err(fail("storage_error", "分配阶段查询不一致，等待重新读取", true));
+                }
+                out.push(record);
+            }
         }
         Ok(out)
     }
@@ -782,6 +783,9 @@ mod tests {
         assert!(extract_rows_strict(&json!({"records": [], "truncated": true}), "trunc", true).is_err());
         assert!(extract_rows_strict(&json!({"records": [], "has_more": true}), "more", true).is_err());
         assert!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "short", true).is_err());
+        assert!(extract_rows_strict(&json!({"items": [], "count": 1}), "bad count", true).is_err());
+        assert!(extract_rows_strict(&json!({"items": [], "has_more": null}), "bad flag", true).is_err());
+        assert!(extract_rows_strict(&json!({"items": [], "count": 0}), "empty actual", true).is_ok());
         // Single-record lookup (require_complete = false) allows total > 1
         assert_eq!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "one", false).unwrap().len(), 1);
 

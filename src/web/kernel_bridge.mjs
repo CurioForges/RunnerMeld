@@ -213,59 +213,76 @@ export class KernelBridge {
       });
     }
 
+    const clusterRt = runtimeDomains.cluster || { status: discovered ? "offline" : "unknown", active: false };
+    // A stopped process cannot answer RPC, but the Kernel still owns its
+    // persistent records. Never translate an unavailable read to "no duty".
+    const [clusterMetaRows, open, cleanup] = await Promise.all([
+      read("cluster.meta", () => this.readView({ domain: "cluster", record_id: "state" }, { limit: 2 })),
+      read("cluster.allocations", () => this.readByState(
+        "cluster", "allocation", "session_phase", OPEN_ALLOCATIONS, "allocation_id")),
+      read("cluster.cleanup", () => this.readView({
+        domain: "cluster", category: "allocation", filter: { session_phase: "closed", cleanup_pending: true },
+      }, { identity: "allocation_id" })),
+    ]);
+    const clusterMeta = clusterMetaRows?.[0];
+    if (clusterRt.active && clusterMetaRows && !clusterMeta?.cluster_status) unavailable.push("cluster.meta");
+    const allocations = open ?? [];
+    const cleanupObligations = cleanup ?? [];
+    const key = (row) => JSON.stringify([row.provider_id, row.resource_id]);
+    const activeKeys = new Set(activeResources.map(key));
+    const linked = new Map();
+    for (const allocation of [...allocations, ...cleanupObligations]) {
+      const { provider_id: pid, resource_id: rid, allocation_id: aid } = allocation;
+      if (typeof pid !== "string" || !/^provider_[a-z0-9_]+$/.test(pid) || typeof rid !== "string" || !rid
+        || runtimeDomains[pid]?.active) continue;
+      const id = key(allocation);
+      if (linked.has(id)) {
+        linked.set(id, null);
+        unavailable.push(pid + ".linked_resources");
+      } else {
+        linked.set(id, { pid, rid, aid, spec: allocation.spec_id, cleanup: allocation.cleanup_pending === true });
+      }
+    }
+    const lastKnown = [];
+    for (const [id, ref] of linked) {
+      if (!ref) continue;
+      const { pid, rid, aid, spec, cleanup } = ref;
+      const row = await read(pid + ".linked_resources", async () => {
+        const [fact] = await this.readView({ domain: pid, category: "resource", record_id: "res:" + rid }, { limit: 2 });
+        if (fact?.resource_id !== rid || fact.client_ref !== aid
+          || (fact.provider_id !== undefined && fact.provider_id !== pid)
+          || (spec && fact.spec_id !== spec)) throw new Error("unconfirmed linked resource");
+        return { ...fact, provider_id: pid, last_known: true, cleanup_pending: cleanup };
+      });
+      if (row) {
+        lastKnown.push(row);
+        activeKeys.add(id);
+      }
+    }
+
     const resourceTime = (resource) => {
       const updated = Date.parse(resource.updated_at);
       return Number.isFinite(updated) ? updated : Date.parse(resource.created_at) || 0;
     };
     const newestFirst = (a, b) => resourceTime(b) - resourceTime(a)
       || a.provider_id.localeCompare(b.provider_id) || a.resource_id.localeCompare(b.resource_id);
-    // This Kernel returns rows in ascending creation order and cannot sort by
-    // provider timestamps. Limit the display only after ranking the local rows.
-    const activeKeys = new Set(activeResources.map((r) => JSON.stringify([r.provider_id, r.resource_id])));
-    const visibleResources = [
-      ...activeResources.sort(newestFirst),
-      ...historyRows.filter((r) => !activeKeys.has(JSON.stringify([r.provider_id, r.resource_id]))).sort(newestFirst),
-    ].slice(0, 50);
+    // Kernel v0.0.6 cannot sort these rows by provider update time.
+    const current = [...activeResources, ...lastKnown].sort(newestFirst);
+    const visibleResources = current.concat(historyRows.filter((r) => !activeKeys.has(key(r)))
+      .sort(newestFirst).slice(0, Math.max(0, 50 - current.length)));
 
-    // Job identity is owned by Cluster; the Web bridge forwards only visible resource references.
+    // Job identity is owned by Cluster; forward only visible resource references.
     const resourceRefs = visibleResources.slice(0, 30)
       .filter((r) => typeof r.client_ref === "string" && r.client_ref.startsWith("alloc-"))
       .map((r) => ({ provider_id: r.provider_id, resource_id: r.resource_id, allocation_id: r.client_ref }));
-    const clusterRt = runtimeDomains.cluster || { status: discovered ? "offline" : "unknown", active: false };
-    let clusterMeta = null;
-    let runners = [];
-    let allocations = [];
-    let cleanupObligations = [];
-    let matrixSlots = [];
-    let resourceJobs = [];
-    let resourceJobsStatus = "not_linked";
-    if (clusterRt.active) {
-      const [clusterMetaRows, open, cleanup, matrix] = await Promise.all([
-        read("cluster.meta", () => this.readView({ domain: "cluster", record_id: "state" }, { limit: 2 })),
-        read("cluster.allocations", () => this.readByState(
-          "cluster", "allocation", "session_phase", OPEN_ALLOCATIONS, "allocation_id")),
-        read("cluster.cleanup", () => this.readView({
-          domain: "cluster", category: "allocation", filter: { session_phase: "closed", cleanup_pending: true },
-        }, { identity: "allocation_id" })),
-        read("cluster.matrix", async () => {
-          const receipt = await this.domain.request("cluster.get_runner_matrix", "GetRunnerMatrix", {}, { resources: resourceRefs }, { timeout: 10000 });
-          const result = receipt?.data;
-          if (!Array.isArray(result?.runners) || !Array.isArray(result?.matrix_slots)) throw new Error("invalid Cluster matrix");
-          return result;
-        }),
-      ]);
-      clusterMeta = clusterMetaRows?.[0];
-      if (clusterMetaRows && !clusterMeta?.cluster_status) unavailable.push("cluster.meta");
-      allocations = open ?? [];
-      cleanupObligations = cleanup ?? [];
-      runners = matrix?.runners ?? [];
-      matrixSlots = matrix?.matrix_slots ?? [];
-      if (resourceRefs.length) {
-        resourceJobs = Array.isArray(matrix?.resource_jobs) ? matrix.resource_jobs : [];
-        resourceJobsStatus = Array.isArray(matrix?.resource_jobs) && !matrix.history_unavailable
-          ? "available" : "unavailable";
-      }
-    }
+    const matrix = clusterRt.active ? await read("cluster.matrix", async () => {
+      const receipt = await this.domain.request("cluster.get_runner_matrix", "GetRunnerMatrix", {}, { resources: resourceRefs }, { timeout: 10000 });
+      const result = receipt?.data;
+      if (!Array.isArray(result?.runners) || !Array.isArray(result?.matrix_slots)) throw new Error("invalid Cluster matrix");
+      return result;
+    }) : null;
+    const resourceJobsStatus = !resourceRefs.length ? "not_linked"
+      : Array.isArray(matrix?.resource_jobs) && !matrix.history_unavailable ? "available" : "unavailable";
 
     let logs = [];
     try {
@@ -296,7 +313,9 @@ export class KernelBridge {
       kernel_connected: discovered !== null,
       view_status: unavailable.length ? "incomplete" : "complete",
       unavailable_sources: [...new Set(unavailable)].sort(),
-      active_resource_count: discovered !== null && !unavailable.some((name) => name.endsWith(".resources") && name !== "cluster.linked_resources")
+      active_resource_count: discovered !== null
+        && !lastKnown.some((r) => ACTIVE_RESOURCES.includes(r.state))
+        && !unavailable.some((name) => name.endsWith(".resources") || name.endsWith(".linked_resources"))
         ? activeResources.length : null,
       cluster: {
         domain_id: "cluster",
@@ -306,14 +325,14 @@ export class KernelBridge {
         gitea_url: clusterRt.active ? clusterMeta?.gitea_url ?? null : null,
         gitea_setup: clusterRt.active ? clusterMeta?.gitea_setup ?? null : null,
         updated_at: clusterRt.active ? clusterMeta?.updated_at ?? null : null,
-        runners,
-        matrix_slots: matrixSlots,
+        runners: matrix?.runners ?? [],
+        matrix_slots: matrix?.matrix_slots ?? [],
         allocations,
         cleanup_obligations: cleanupObligations,
       },
       providers,
       resources: visibleResources,
-      resource_jobs: resourceJobs,
+      resource_jobs: Array.isArray(matrix?.resource_jobs) ? matrix.resource_jobs : [],
       resource_jobs_status: resourceJobsStatus,
       logs,
     };
