@@ -143,3 +143,51 @@ not need to scan Provider history: direct reads and the terminal webhook can
 recover a missed report by the bound Provider primary key. Matrix reads do not
 add Provider I/O. The existing reference-based history handler is the entry
 point for this step; Web has not been migrated to a Cluster-owned history feed.
+
+## PR #24 review follow-up with Kernel v0.0.7
+
+RunnerMeld code under test was `25cd6a7`. The native Local run used the
+isolated combined candidate `84b15bc390daa2123e8ead00ed24f963f80aebd8`,
+which also included the PR #23 head `dea3d020`. The histories below used
+separate disposable Windows ledgers. The native run used WSL Linux x64,
+published Kernel/SDK v0.0.7, Gitea CE 28.3.0 and act_runner v0.2.13.
+
+- **Lifecycle and missed completion.** The native 20-job burst passed after
+  one warm-up job. The burst produced 19 successes and one intentional failure.
+  The proxy withheld only the failed job's signed completion event (job 2).
+  Cluster restored its failure conclusion through the existing reconcile path.
+  All 20 burst rows showed release and the correct individual result through
+  `/api/history`. The burst allocated 20 resources, removed 20 temporary Gitea
+  identities, and left zero pending cleanup. Peak sampled concurrency and
+  occupied slots were both four. All 20 allocations were sampled executing,
+  and none regressed or emitted a fifth phase in 64 Overview samples.
+  The burst took 64.3 seconds through result and release checks.
+- **Delivery.** A real Kernel delivered snapshots from the actual Cluster and
+  Local Provider to an instrumented Web receiver. Each owner received a rejection
+  on its first attempt and timed out on its second. Both were acknowledged on
+  attempt three. Rust tests cover queue overflow preserving the pending history
+  reload. Web tests cover reload delivery over SSE and first-page reread after
+  reconnect. Rust tests also cover missing observations and late start/release
+  evidence. The Rust suite passed 45 tests and the Web suite passed nine.
+- **History.** Requests through Web and Cluster traversed 100, 1,000 and 10,021
+  seeded records in order, including tied timestamps and one legacy record
+  with no job times. A cursor remained usable after restarting Kernel and
+  appending records ahead of it. A signed Webhook appended a new result while an
+  older cursor was open; a fresh first page saw the new row, and the old cursor
+  returned all remaining older rows once. A malformed cursor returned HTTP 400.
+- **Indexes.** The existing offline `--rebuild-storage-indexes` built the
+  expression index on the fixture. SQLite `EXPLAIN QUERY PLAN` for the
+  Kernel-generated statement shape selected the category/order index on
+  the first page and performed both the tied-key and earlier-key index seeks
+  on continuation. With only the ordering index removed from a disposable copy,
+  SQLite used the category index and a temporary sort. The first two pages in
+  the 10,022-row copy still matched. Seven first-page requests measured 140 ms
+  p50 at 100 unindexed records, 136 ms at 1,000 indexed records, 149 ms at
+  10,021 indexed records, and 170 ms with the ordering index removed.
+
+Open validation includes a live Web queue-saturation/reconnect combination
+and a production-equivalent Docker-resident burst. The native host run used
+the `linux-x64` Local spec. The 8796 listener remains on Kernel v0.0.6.
+The existing per-domain rollback procedure updates domain processes under the
+running Kernel. The Kernel upgrade and offline index maintenance are separate
+operations. Production rollout and PR merge were outside this validation.

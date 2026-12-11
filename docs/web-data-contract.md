@@ -18,28 +18,41 @@ for any owner, history, or logs; missing views are marked incomplete rather
 than reported as zero. Gitea's webhook URL and same-origin protections stay
 unchanged. Settings never return secret values or secret hints.
 
-The task list shows active tasks first, then automatically fetches the most recent
-20 completed tasks once Cluster is online. Scrolling loads another batch at a
-time without a separate browser-side history limit. History uses a separate request with Cluster-owned ordering and bounded output. Kernel 0.0.6 cannot order by task completion time or paginate by a
-cursor, so an explicit history request sorts one bounded scan of Cluster's
-completed-task records. It never scans Provider history, runs during first
-paint, or reruns on a normal push. Above 10,000 completed records this
-version reports an explicit limit instead of labeling a truncated sample
-as recent. OS/architecture and missing release facts use exact keys only.
-Raw kernel logs are not part of the user-facing console.
+The task list shows active tasks first, then fetches the most recent 20
+completed tasks once Cluster is online. Scrolling passes the opaque Kernel
+cursor through Web to Cluster. Cluster uses Kernel v0.0.7's native pagination
+on its existing resource-job records. The order is descending by the task's
+retained history timestamp and record ID. Cluster sets the timestamp when
+it first retains completion, using the start time if the completion time is
+missing. Later details and release updates leave the sort key intact. On
+first start with a legacy ledger, Cluster fills the key on existing completed
+rows before serving history.
+
+Scroll requests read the next page from the current ledger. An item appended
+ahead of the cursor appears on a new first-page read or through the live
+update. The console reads OS/architecture and missing release evidence by
+exact key. The Kernel can also read history before an ordering index exists.
+After a paged request records the index need, run the Kernel's existing
+`--rebuild-storage-indexes` during an offline maintenance window.
+
+Owners inspect the addressed Kernel receipt and Web's acceptance before
+clearing pending delivery. They retry a failed delivery with bounded backoff.
+Web startup and reconnect read each active owner's current view. If the
+Cluster history update queue fills, Cluster sends a history reload through
+the same addressed handler. The browser reopens the owner's recent page
+through the same path it uses after reconnect.
 
 
 Cluster receives scheduling supply through the shared Provider
 `get_cluster_supply` handler. The owner projects spec and pool counts from one
-indexed occupied-resource read. Optional linked resources are display facts and
-do not change that sample's occupancy. Cluster decodes the contract and applies
-scheduling policy; it does not cross-check counts against separately read Provider
-tables. Resource ownership still has to match before Cluster controls or reclaims
-an allocation.
+indexed occupied-resource read. Cluster decodes the contract and applies
+scheduling policy. Cluster uses its retained allocation and job facts to
+project the task lifecycle.
 
 Cluster sends a task card's lifecycle as `phase`: creating, busy, releasing, or
-released. A durable allocation is the first fact; an owned Gitea job start,
-reclaim intent or completion, and confirmed Provider release advance it.
-`conclusion` is the independent Gitea result. A failed read does not create
-a new lifecycle phase, nor does it undo a retained job-start fact.
-Unallocated matrix slots still describe availability, not a task lifecycle.
+released. An owned Gitea job start, durable reclaim intent or completion, and
+confirmed Provider release advance the lifecycle. Cluster retains Gitea job
+facts from signed events and its existing reconcile pass. When a known job
+disappears from the running snapshot, Cluster can read its exact Gitea job
+record to recover a missed completion. The `conclusion` field carries the
+independent Gitea result. The matrix's unallocated slots describe availability.
