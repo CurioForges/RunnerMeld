@@ -179,16 +179,14 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .task-feed{margin-top:24px}
 .task-feed .resource-card-list{overflow:visible}
 .task-feed-status{display:flex;align-items:center;justify-content:center;gap:8px;padding:8px;color:var(--muted);font-size:11px}
-.task-feed-active .resource-card{background:var(--surface)}
-.resource-card.history-card{min-height:0;align-content:start;gap:5px;padding:9px 10px}
-.history-card .resource-card-head{align-items:flex-start}
-.history-card .resource-card-title{flex:1}
-.history-result{display:flex;gap:6px 9px;justify-content:flex-end;flex-wrap:wrap}
-.history-facts{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;color:var(--muted);font-size:11px;line-height:16px}
-.history-meta{display:flex;align-items:center;justify-content:space-between;gap:5px 14px;flex-wrap:wrap}
-.history-meta .resource-lifecycle{flex:0 1 224px;min-width:min(100%,184px)}
-.history-facts span{min-width:0;overflow-wrap:anywhere}
-.history-facts .history-duration{white-space:nowrap;font-variant-numeric:tabular-nums}
+.resource-card.task-card{min-height:0;align-content:start;gap:6px;padding:9px 10px}
+.task-card .resource-card-head{align-items:flex-start}
+.task-card .resource-card-title{flex:1}
+.task-card .resource-lifecycle{width:min(100%,320px)}
+.task-result{display:flex;gap:6px;justify-content:flex-end;min-height:18px}
+.task-facts{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;color:var(--muted);font-size:11px;line-height:16px;min-height:16px}
+.task-facts span{min-width:0;overflow-wrap:anywhere}
+.task-facts .task-duration{white-space:nowrap;font-variant-numeric:tabular-nums}
 .panel-body{padding:14px 16px}
 .filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .input,select,textarea{
@@ -384,7 +382,7 @@ let overviewStale = false;
 let dashboardVersion = 0;
 const RECENT_PATCH_LIMIT = 100;
 let historyJobs = [], historyNext = 0, historyError = false, historyStarted = false, historyLoading = false;
-let historyObserver;
+let historyObserver, historyCatchupPending = false;
 let recentHistoryPatches = new Map();
 
 let settingsData = null;
@@ -451,7 +449,10 @@ function showDashboard(next) {
   overviewStale = false;
   updateTopbar();
   if (view === "observe") renderObserve();
-  if (next.cluster?.online && !historyStarted) void loadHistory();
+  if (next.cluster?.online && !historyStarted) {
+    historyCatchupPending = false;
+    void loadHistory();
+  } else refreshHistoryAfterReconnect();
 }
 
 async function loadOverview(refresh = true) {
@@ -494,6 +495,14 @@ async function loadHistory(offset = 0) {
   }
   historyLoading = false;
   if (view === "observe") renderObserve();
+  refreshHistoryAfterReconnect();
+}
+
+function refreshHistoryAfterReconnect() {
+  if (!historyCatchupPending || overviewStale || !overview?.cluster?.online || historyLoading) return;
+  historyCatchupPending = false;
+  recentHistoryPatches.clear();
+  void loadHistory();
 }
 
 function moreHistoryAvailable() {
@@ -720,33 +729,27 @@ function updateResourceClocks(now = Date.now()) {
 
 
 function renderTask(task, historical) {
+  const phase = historical ? ({released:"released", recycling:"releasing"})[task.resource_state]
+    : normalizeMatrixState({matrix_state:task.phase});
   const link = resourceJobUrl(task.url);
   const name = esc(task.name || (task.job_id ? "任务 #" + task.job_id : "等待任务分配"));
   const title = link ? '<a href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">' + name + '</a>' : name;
-  const usage = task.compute_usage?.duration_ms;
-  if (historical) {
-    const result = ({success:"成功",failure:"失败",cancelled:"已取消",skipped:"已跳过"})[task.conclusion] || "已结束";
-    const tone = task.conclusion === "success" ? "good" : task.conclusion === "failure" ? "warn" : "muted";
-    const scope = [task.runner_name, [task.os, task.arch].filter(Boolean).join(" / ")].filter(Boolean);
-    const resourcePhase = ({released:"released", recycling:"releasing"})[task.resource_state];
-    return '<article class="resource-card history-card" data-task-key="' + esc(task.allocation_id) + '"><div class="resource-card-head">'
-      + '<div class="resource-card-title">' + title + '</div><div class="history-result">' + badge(result, tone)
-      + '</div></div><div class="history-meta"><div class="history-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
-      + (Number.isFinite(task.duration_ms) ? '<span class="history-duration">执行 ' + resourceDuration(task.duration_ms) + '</span>' : '')
-      + (Number.isFinite(usage) ? '<span class="history-duration">厂商计量 ' + resourceDuration(usage) + '</span>' : '')
-      + '</div>' + (resourcePhase ? resourceLifecycle(resourcePhase) : badge("回收状态待确认", "muted"))
-      + '</div></article>';
-  }
-  const phase = normalizeMatrixState({matrix_state:task.phase});
+  const result = ({success:"成功",failure:"失败",cancelled:"已取消",skipped:"已跳过"})[task.conclusion];
+  const tone = task.conclusion === "success" ? "good" : task.conclusion === "failure" ? "warn" : "muted";
   const start = Date.parse(task.allocation_started_at);
-  const timer = !Number.isFinite(task.duration_ms) && Number.isFinite(start);
-  const elapsed = '<span' + (timer ? ' data-resource-started="' + start + '"' : '') + '>'
-    + resourceDuration(timer ? tickingDuration(start, Date.now()) : task.duration_ms) + '</span>';
-  return '<article class="resource-card" data-task-key="' + esc(task.allocation_id || "") + '"><div class="card-top"><strong>' + title + '</strong></div>'
-    + '<div class="spec-meta">' + esc([task.runner_name, task.os, task.arch, task.spec_id].filter(Boolean).join(" · ")) + '</div>'
-    + resourceLifecycle(phase) + '<div class="spec-meta">执行 ' + elapsed
-    + (Number.isFinite(task.compute_usage?.duration_ms) ? ' · 厂商计量 ' + resourceDuration(task.compute_usage.duration_ms) : '')
-    + '</div></article>';
+  const timer = !historical && !Number.isFinite(task.duration_ms) && Number.isFinite(start);
+  const elapsed = '<span class="task-duration">执行 <span' + (timer ? ' data-resource-started="' + start + '"' : '') + '>'
+    + resourceDuration(timer ? tickingDuration(start, Date.now()) : task.duration_ms) + '</span></span>';
+  const runner = task.runner_name && !task.runner_name.startsWith("rm-alloc-") ? task.runner_name : task.spec_id;
+  const scope = [runner, [task.os, task.arch].filter(Boolean).join(" / ")].filter(Boolean);
+  const usage = task.compute_usage?.duration_ms;
+  return '<article class="resource-card task-card" data-task-mode="' + (historical ? "history" : "active")
+    + '" data-task-key="' + esc(task.allocation_id || "") + '">'
+    + '<div class="resource-card-head"><div class="resource-card-title">' + title + '</div><div class="task-result">'
+    + (result ? badge(result, tone) : "") + '</div></div>'
+    + '<div class="task-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
+    + elapsed + (Number.isFinite(usage) ? '<span class="task-duration">厂商计量 ' + resourceDuration(usage) + '</span>' : '')
+    + '</div>' + (phase ? resourceLifecycle(phase) : badge("回收状态待确认", "muted")) + '</article>';
 }
 
 function renderObserve() {
@@ -806,7 +809,7 @@ function renderObserve() {
     + section("厂商与可用额度", '<section class="providers-grid">' + (quotaCards || empty("等待厂商上报")) + '</section>')
     + section("运行器矩阵", '<section class="matrix-groups">' + (matrix || empty("暂无已确认的运行器槽位")) + '</section>')
     + '<section class="panel task-feed"><div class="panel-head"><h3>任务</h3></div><div class="resource-card-list">'
-    + (tasks.length ? '<div class="resource-card-list task-feed-active">' + tasks.map(t => renderTask(t, false)).join("") + '</div>' : '')
+    + tasks.map(t => renderTask(t, false)).join("")
     + finished.map(t => renderTask(t, true)).join("")
     + (!tasks.length && !finished.length && historyStarted && !historyLoading && !historyError ? empty("暂无任务") : "")
     + (more ? '<div class="task-feed-status">' + more + '</div>' : '') + '</div></section>';
@@ -1152,7 +1155,6 @@ document.addEventListener("click", async (e) => {
 });
 
 const es = new EventSource("/api/events");
-let streamInterrupted = false;
 const initialRead = setTimeout(() => loadOverview(false).catch(() => {}), 1200);
 es.addEventListener("dashboard", (event) => {
   clearTimeout(initialRead);
@@ -1160,15 +1162,10 @@ es.addEventListener("dashboard", (event) => {
     const data = JSON.parse(event.data);
     dashboardVersion++;
     showDashboard(data);
-    if (streamInterrupted && data.cluster?.online && historyStarted && !historyLoading) {
-      recentHistoryPatches.clear();
-      void loadHistory();
-    }
-    streamInterrupted = false;
   } catch {}
 });
 es.addEventListener("error", () => {
-  streamInterrupted = true;
+  historyCatchupPending = true;
   overviewStale = overview !== null;
   updateTopbar();
 });
