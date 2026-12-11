@@ -185,6 +185,8 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .history-card .resource-card-title{flex:1}
 .history-result{display:flex;gap:6px 9px;justify-content:flex-end;flex-wrap:wrap}
 .history-facts{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;color:var(--muted);font-size:11px;line-height:16px}
+.history-meta{display:flex;align-items:center;justify-content:space-between;gap:5px 14px;flex-wrap:wrap}
+.history-meta .resource-lifecycle{flex:0 1 224px;min-width:min(100%,184px)}
 .history-facts span{min-width:0;overflow-wrap:anywhere}
 .history-facts .history-duration{white-space:nowrap;font-variant-numeric:tabular-nums}
 .panel-body{padding:14px 16px}
@@ -726,12 +728,13 @@ function renderTask(task, historical) {
     const result = ({success:"成功",failure:"失败",cancelled:"已取消",skipped:"已跳过"})[task.conclusion] || "已结束";
     const tone = task.conclusion === "success" ? "good" : task.conclusion === "failure" ? "warn" : "muted";
     const scope = [task.runner_name, [task.os, task.arch].filter(Boolean).join(" / ")].filter(Boolean);
+    const resourcePhase = ({released:"released", recycling:"releasing"})[task.resource_state];
     return '<article class="resource-card history-card" data-task-key="' + esc(task.allocation_id) + '"><div class="resource-card-head">'
       + '<div class="resource-card-title">' + title + '</div><div class="history-result">' + badge(result, tone)
-      + (task.resource_state === "recycling" ? badge("回收中", "muted") : '') + '</div></div>'
-      + '<div class="history-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
+      + '</div></div><div class="history-meta"><div class="history-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
       + (Number.isFinite(task.duration_ms) ? '<span class="history-duration">执行 ' + resourceDuration(task.duration_ms) + '</span>' : '')
       + (Number.isFinite(usage) ? '<span class="history-duration">厂商计量 ' + resourceDuration(usage) + '</span>' : '')
+      + '</div>' + (resourcePhase ? resourceLifecycle(resourcePhase) : badge("回收状态待确认", "muted"))
       + '</div></article>';
   }
   const phase = normalizeMatrixState({matrix_state:task.phase});

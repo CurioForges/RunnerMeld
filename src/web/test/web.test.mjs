@@ -150,7 +150,14 @@ test("dashboard paints first and automatically loads one recent-history page", a
   const historyMarkup = content.innerHTML.split('class="resource-card history-card"')[1];
   assert.match(historyMarkup,/linux \/ x64/);
   assert.match(historyMarkup,/厂商计量/);
-  assert.doesNotMatch(historyMarkup,/resource-lifecycle/);
+  assert.match(historyMarkup,/st-released" aria-current="step"/);
+  assert.doesNotMatch(historyMarkup,/data-stage="upcoming"/);
+  const ended = vm.runInContext('renderTask({allocation_id:"pending",conclusion:"success",resource_state:"recycling"}, true)',ctx);
+  assert.match(ended,/st-releasing" aria-current="step"/);
+  assert.match(ended,/st-released" data-stage="upcoming"/);
+  const unconfirmed = vm.runInContext('renderTask({allocation_id:"unconfirmed",conclusion:"success"}, true)',ctx);
+  assert.match(unconfirmed,/回收状态待确认/);
+  assert.doesNotMatch(unconfirmed,/st-released/);
   events.get("history_task")({data:JSON.stringify({allocation_id:"released",name:"Updated via push"})});
   assert.match(content.innerHTML,/Updated via push/);
   events.get("dashboard")(dashboard);
