@@ -370,6 +370,7 @@ let overview = null;
 let overviewStale = false;
 let dashboardVersion = 0;
 let historyPage = null, historyOffset = 0, historyError = null, historyNew = false, historyFlight = 0;
+let historyStarted = false, historyLoading = false;
 let recentHistoryPatches = new Map();
 
 let settingsData = null;
@@ -436,6 +437,7 @@ function showDashboard(next) {
   overviewStale = false;
   updateTopbar();
   if (view === "observe") renderObserve();
+  if (next.cluster?.online && !historyStarted) void loadHistory();
 }
 
 async function loadOverview(refresh = true) {
@@ -445,7 +447,11 @@ async function loadOverview(refresh = true) {
 }
 
 async function loadHistory(offset = 0) {
+  historyStarted = true;
+  historyLoading = true;
+  historyError = null;
   const flight = ++historyFlight;
+  if (view === "observe") renderObserve();
   try {
     const result = await apiJson("/api/history?offset=" + offset, {signal:AbortSignal.timeout(25000)});
     if (flight !== historyFlight) return;
@@ -457,6 +463,7 @@ async function loadHistory(offset = 0) {
     if (flight !== historyFlight) return;
     historyError = "暂时无法取得历史任务，可以稍后重试。";
   }
+  historyLoading = false;
   if (view === "observe") renderObserve();
 }
 
@@ -722,10 +729,11 @@ function renderObserve() {
     }).join("") + '</div></div>';
   }).join("");
   const hist = historyPage?.jobs;
-  const historyControls = '<div class="card-actions"><button type="button" class="btn sm" id="history-open">'
-    + (hist ? "刷新历史" : "查看历史任务") + '</button>'
+  const historyControls = (!hist && !historyError ? "" : '<div class="card-actions"><button type="button" class="btn sm" id="history-open"'
+    + (historyLoading ? " disabled" : "") + '>'
+    + (hist ? "刷新历史" : "重试") + '</button>'
     + (historyOffset > 0 ? '<button type="button" class="btn sm" id="history-prev">上一页</button>' : '')
-    + (historyPage?.next_offset != null ? '<button type="button" class="btn sm" id="history-next">下一页</button>' : '') + '</div>';
+    + (historyPage?.next_offset != null ? '<button type="button" class="btn sm" id="history-next">下一页</button>' : '') + '</div>');
   $("#content").innerHTML = '<div class="page-head"><div><div class="eyebrow">RUNNERMELD</div><h1>运行总览</h1></div>'
     + '<div class="timestamp">更新时间<b>' + esc(fmtTime(o.observed_at)) + '</b></div></div>'
     + (!overview || o.view_status === "incomplete" || overviewStale ? '<div class="card empty" role="status">部分状态尚未收到，不代表没有资源。</div>' : '')
@@ -738,7 +746,8 @@ function renderObserve() {
     + (tasks.map(t => renderTask(t, false)).join("") || empty(c.online ? "没有活动任务" : "正在等待 Cluster"))
     + '</div></div><div class="panel"><div class="panel-head"><h3>历史任务</h3></div>' + historyControls
     + '<div class="resource-card-list">' + (historyError ? empty(historyError) : historyNew ? empty("有新的历史任务，可刷新查看") : "")
-    + (hist ? hist.map(t => renderTask(t, true)).join("") || empty("本页没有已确认的任务") : "")
+    + (hist ? hist.map(t => renderTask(t, true)).join("") || empty("本页没有已确认的任务")
+      : historyError ? "" : empty(historyLoading ? "正在加载最近 20 条任务…" : "正在等待 Cluster"))
     + '</div></div></section>';
 }
 
@@ -1083,7 +1092,7 @@ es.addEventListener("dashboard", (event) => {
     const data = JSON.parse(event.data);
     dashboardVersion++;
     showDashboard(data);
-    if (streamInterrupted && historyPage) loadHistory(historyOffset).catch(() => {});
+    if (streamInterrupted && data.cluster?.online && historyStarted && !historyLoading) void loadHistory(historyOffset);
     streamInterrupted = false;
   } catch {}
 });

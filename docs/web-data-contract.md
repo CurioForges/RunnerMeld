@@ -7,7 +7,7 @@ storage and does not derive available capacity, job state, or quota balances.
 | --- | --- | --- | --- |
 | Gitea and scheduling health, slots, active task cards | Cluster | `cluster.get_web_view` | addressed `web.accept_view` |
 | Vendor readiness, specs, shared pools, quota and reset date | Each Provider through the common package | `provider_*.get_web_view` | addressed `web.accept_view` |
-| Terminal tasks, execution duration and Provider release/usage | Cluster | `cluster.get_web_history` when the user opens history | addressed `web.accept_history` |
+| Terminal tasks, execution duration and Provider release/usage | Cluster | `cluster.get_web_history` automatically after first paint; older pages on demand | addressed `web.accept_history` |
 | Settings, secret configured flags, action receipts | Owning domain | existing schema/config and action handlers | schema registration and explicit edits |
 | Process presence | Kernel runtime | startup and reconnect | Kernel lifecycle observation, not business-data invalidation |
 
@@ -18,8 +18,8 @@ for any owner, history, or logs; missing views are marked incomplete rather
 than reported as zero. Gitea's webhook URL and same-origin protections stay
 unchanged. Settings never return secret values or secret hints.
 
-History is a separate page request with Cluster-owned ordering and bounded
-output. Kernel 0.0.6 cannot order by task completion time or paginate by a
+History automatically opens with the recent 20 tasks once Cluster is online.
+It uses a separate page request with Cluster-owned ordering and bounded output. Kernel 0.0.6 cannot order by task completion time or paginate by a
 cursor, so an explicit history request sorts one bounded scan of Cluster's
 completed-task records. It never scans Provider history, runs during first
 paint, or reruns on a normal push. Above 10,000 completed records this

@@ -112,7 +112,7 @@ test("Gitea webhook returns 202 only when Cluster accepts the wrapped request", 
   }
 });
 
-test("served dashboard script renders trusted data and escapes task labels", () => {
+test("dashboard paints first and automatically loads one recent-history page", async () => {
   const content = {innerHTML:""};
   const element = { className:"", textContent:"", innerHTML:"", classList:{toggle(){}} };
   const events = new Map();
@@ -122,14 +122,32 @@ test("served dashboard script renders trusted data and escapes task labels", () 
     querySelectorAll() { return []; },
     addEventListener() {},
   };
-  const ctx = vm.createContext({document, EventSource, URL, setTimeout(){},clearTimeout(){},setInterval(){}});
+  const requests = [];
+  let reply;
+  const pending = new Promise(resolve => { reply = resolve; });
+  const fetch = url => { requests.push(url); return pending; };
+  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
+    setTimeout(){},clearTimeout(){},setInterval(){}});
   const script = INDEX_HTML.split("<script>").at(-1).split("</script>")[0];
   vm.runInContext(script, ctx);
-  events.get("dashboard")({data:JSON.stringify({kernel_connected:true,view_status:"complete", providers:[],
+  events.get("dashboard")({data:JSON.stringify({kernel_connected:true,cluster:{online:false}})});
+  assert.deepEqual(requests, []);
+  const dashboard = {data:JSON.stringify({kernel_connected:true,view_status:"complete", providers:[],
     cluster:{online:true, matrix_slots:[{provider_id:"provider_local",os:"linux",arch:"x64",matrix_state:"busy"}],
-      active_tasks:[{job_id:1,name:"<img onerror=alert(1)>",url:"javascript:alert(1)",phase:"busy",arch:"x64"}]}})});
+      active_tasks:[{job_id:1,name:"<img onerror=alert(1)>",url:"javascript:alert(1)",phase:"busy",arch:"x64"}]}})};
+  events.get("dashboard")(dashboard);
+  events.get("dashboard")(dashboard);
   assert.match(content.innerHTML,/class="runner-matrix"/);
   assert.match(content.innerHTML,/&lt;img/);
   assert.doesNotMatch(content.innerHTML,/href="javascript/);
-  assert.match(content.innerHTML,/历史任务/);
+  assert.match(content.innerHTML,/正在加载最近 20 条任务/);
+  assert.deepEqual(requests, ["/api/history?offset=0"]);
+  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded"}],next_offset:20})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(content.innerHTML,/Automatically loaded/);
+  assert.match(content.innerHTML,/id="history-next"/);
+  events.get("history_task")({data:JSON.stringify({allocation_id:"released",name:"Updated via push"})});
+  assert.match(content.innerHTML,/Updated via push/);
+  events.get("dashboard")(dashboard);
+  assert.deepEqual(requests, ["/api/history?offset=0"]);
 });
