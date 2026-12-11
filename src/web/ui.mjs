@@ -967,6 +967,20 @@ function renderSettings() {
   }
 }
 
+$("#btn-settings").onclick = async () => {
+  if (view === "observe") {
+    view = "settings";
+    updateTopbar();
+    await loadSettings().catch((e) => toast(e.message));
+  } else {
+    if (dirty && !confirm("有未保存的修改，确定返回总览？")) return;
+    dirty = false;
+    view = "observe";
+    updateTopbar();
+    await loadOverview().catch((e) => toast(e.message));
+  }
+};
+
 document.addEventListener("click", async (e) => {
   const btn = e.target.closest("button");
   if (btn) {
