@@ -63,7 +63,7 @@ impl ClusterService {
             spec_id: spec.spec_id.clone(), resource_id: None,
             platform: Some(AllocationPlatform { os: spec.os.clone(), arch: spec.arch.clone() }),
             gitea_runner_name: Some(format!("rm-{id}")), gitea_url: Some(url.clone()), gitea_runner_id: None,
-            labels: derive_runner_labels(&spec.os, &spec.arch, spec.gpu.as_deref()),
+            labels: derive_runner_labels(&spec.provider_id, &spec.os, &spec.arch, spec.gpu.as_deref()),
             create_op_id: format!("op-cr-{id}"), create_authorized: false, start_authorized: false,
             release_op_id: None, stop_mode: None, cleanup_pending: false,
             session_phase: "requesting".into(), started_at: now_iso(), finished_at: None,

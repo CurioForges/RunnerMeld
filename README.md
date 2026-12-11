@@ -6,7 +6,7 @@
 
 <p align="center">Pool free CI compute for Gitea Actions. Start runners on demand, use them for one job, then reclaim the compute.</p>
 
-RunnerMeld is a free, open-source project built on [Atelier Kernel](https://github.com/CurioForges/Kernel). It brings free capacity from Azure Pipelines, CNB Cloud and CircleCI into a single Gitea Actions instance. A Local Host provider is available for development and local compute.
+RunnerMeld is a free, open-source project built on [Atelier Kernel](https://github.com/CurioForges/Kernel). It brings free capacity from Azure Pipelines, CNB Cloud and CircleCI into a single Gitea Actions instance. A Local Host provider supports direct-host capacity and a [resident Debian Docker Runner](docs/local-docker.md).
 
 **RunnerMeld manages capacity, not jobs.** Gitea still matches jobs to runners and owns their execution results. RunnerMeld brings native Gitea runners online when capacity is needed and reclaims the resources it created. Cloud admission is limited to eligible free capacity; there is no paid-capacity fallback.
 

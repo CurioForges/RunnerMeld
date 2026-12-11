@@ -53,7 +53,7 @@ def default_specs() -> dict[str, dict[str, Any]]:
             "allocatable": True,
             "supply_stage": "healthy",
             "allocatable_reason": None,
-            "capacity": 2,
+            "capacity": 4,
             "active_count": 0,
             "os": os_name,
             "arch": arch,
@@ -140,6 +140,8 @@ def build_settings_schema() -> dict[str, Any]:
                         "max_items": 16,
                         "item_fields": [
                             {"key": "spec_id", "widget": "text", "label": "规格 ID", "required": True},
+                            {"key": "resident", "widget": "toggle", "label": "常驻 Docker 执行端", "required": False},
+                            {"key": "resident_arch", "widget": "text", "label": "常驻节点架构（x64 / arm64）", "required": False},
                             {"key": "host", "widget": "text", "label": "目标主机", "required": True},
                             {
                                 "key": "capacity",
@@ -215,7 +217,15 @@ def validate_config_update(
                 raise ValueError(f"spec_capacities[{idx}].enabled must be boolean")
             if type(cap) not in (int, float) or not 1 <= cap <= 32 or int(cap) != cap:
                 raise ValueError(f"spec_capacities[{idx}].capacity must be an integer between 1 and 32")
-            parsed_specs.append({"spec_id": sid, "host": host, "capacity": int(cap), "enabled": enabled})
+            resident = item.get("resident", False)
+            arch = item.get("resident_arch") or "x64"
+            if type(resident) is not bool or (resident and (
+                host in {"localhost", "127.0.0.1"} or arch not in {"x64", "arm64"}
+                or any(x["resident"] for x in parsed_specs)
+            )):
+                raise ValueError("Expected one named resident Linux worker")
+            parsed_specs.append({"spec_id": sid, "host": host, "capacity": int(cap), "enabled": enabled,
+                                 "resident": resident, "resident_arch": arch})
         spec_updates = parsed_specs
 
     return next_cfg, spec_updates
@@ -225,6 +235,7 @@ def local_supply_facts(
     cfg: dict[str, Any],
     specs: dict[str, dict[str, Any]],
     resources: dict[str, dict[str, Any]],
+    reachable_resident: str | None = None,
 ) -> SupplyFacts:
     host_os, host_arch, _ = detect_local_platform()
     managed_ready = host_os in {"windows", "linux"} and all(
@@ -234,17 +245,26 @@ def local_supply_facts(
 
     for spec in specs.values():
         capabilities = spec.setdefault("capabilities", {})
-        if (managed_ready and spec.get("host") in {"localhost", "127.0.0.1"}
+        if spec.get("resident"):
+            capabilities["runner_lifecycle_version"] = VERSION
+        elif (managed_ready and spec.get("host") in {"localhost", "127.0.0.1"}
                 and (spec.get("os"), spec.get("arch")) == (host_os, host_arch)):
             capabilities["runner_lifecycle_version"] = 1
         else:
             capabilities.pop("runner_lifecycle_version", None)
 
+    direct = tuple(sid for sid, spec in specs.items() if not spec.get("resident"))
+    pools = ([{"pool_id": "local-slots", "name": "本机并发槽位",
+               "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": direct}] if direct else [])
+    pools.extend({"pool_id": f"resident:{sid}", "name": spec["display_name"],
+                  "limit": spec["capacity"], "spec_ids": (sid,)}
+                 for sid, spec in specs.items() if spec.get("resident"))
     return SupplyFacts(
         quota=build_local_quota(specs, resources),
-        pools=({"pool_id": "local-slots", "name": "本机共享并发槽",
-                "limit": max(1, int(cfg.get("max_concurrent_slots", 4))), "spec_ids": tuple(specs)},),
-        stages={sid: ("healthy", None) for sid in specs},
+        pools=tuple(pools),
+        stages={sid: (("blocked", "resident_worker_unavailable")
+                      if spec.get("resident") and spec["host"] != reachable_resident
+                      else ("healthy", None)) for sid, spec in specs.items()},
         status_reasons={"disabled": "本机算力池开关已关闭", "degraded": "所有节点规格均已停用"},
     )
 
@@ -257,6 +277,7 @@ def format_config(config: dict[str, Any], specs: dict[str, dict[str, Any]]) -> d
             "host": spec.get("host", "localhost"),
             "capacity": int(spec["capacity"]),
             "enabled": bool(spec["enabled"]),
+            **({"resident": True, "resident_arch": spec["arch"]} if spec.get("resident") else {}),
         }
         for spec in sorted(specs.values(), key=lambda s: s["spec_id"])
     ]
@@ -285,7 +306,8 @@ def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
             sid = item["spec_id"]
             host = item["host"]
             if sid in specs:
-                if specs[sid].get("host") != host and any(r.get("spec_id") == sid
+                if (specs[sid].get("host") != host or bool(specs[sid].get("resident")) != item.get("resident", False)
+                    or (item.get("resident") and specs[sid].get("arch") != item["resident_arch"])) and any(r.get("spec_id") == sid
                     and r.get("state") in ACTIVE_RESOURCE_STATES for r in resources.values()):
                     fail("conflict", "Cannot repoint a specification with active allocations")
                 specs[sid]["host"] = host
@@ -316,5 +338,14 @@ def apply_spec_updates(config, next_cfg, specs, resources, spec_updates):
                     "capabilities": {"stoppable": False, "persistent_workspace": True},
                     "updated_at": now,
                 }
+
+            spec = specs[sid]
+            spec.pop("native", None)
+            spec["capabilities"].pop("gitea_native_runner", None)
+            spec["lifecycle_mode"] = "ephemeral"
+            if item.get("resident"):
+                spec.update(resident=True, os="linux", arch=item["resident_arch"], execution_protocols=["docker"])
+            else:
+                spec.pop("resident", None)
 
     return removed_ids
