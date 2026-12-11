@@ -156,6 +156,26 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         register_handlers(self.wire, self.provider)
         await self.provider.bootstrap()
 
+    async def test_web_quota_uses_the_same_unit_for_bar_and_card(self):
+        from unittest.mock import AsyncMock
+        self.provider.store.load_quota = AsyncMock(return_value=({
+            "dimensions": [
+                {"unit":"credit","used":18986,"limit":30000,"remaining":11014,
+                 "display":{"unit":"minute","limit":3000,"remaining":1101}},
+                {"unit":"count","used":1,"limit":4},
+                {"unit":"credit","used":18986,"limit":30000,
+                 "display":{"unit":"minute","limit":3000}},
+                {"unit":"credit","used":18986,"limit":30000,
+                 "display":{"unit":"minute","limit":3000,"occupied_percent":42}},
+            ]
+        }, True))
+        view = await self.wire.call("get_web_view")
+        dims = view["view"]["quota"]["dimensions"]
+        self.assertAlmostEqual(dims[0]["display"]["occupied_percent"], 63.3)
+        self.assertEqual(dims[1]["display"]["occupied_percent"], 25)
+        self.assertNotIn("occupied_percent", dims[2]["display"])
+        self.assertEqual(dims[3]["display"]["occupied_percent"], 42)
+
     async def rejected(self, action, payload, code, **kwargs):
         with self.assertRaises(DomainExecutionFailed) as caught:
             await self.wire.call(action, payload, **kwargs)

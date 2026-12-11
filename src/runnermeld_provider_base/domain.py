@@ -176,10 +176,21 @@ class ProviderDomain:
                 if not isinstance(dim.get("display"), dict):
                     dim["display"] = {}
                 show = dim["display"]
-                view_dim = {**dim, **show}
-                used, limit = view_dim.get("used"), view_dim.get("limit")
-                if "occupied_percent" not in show and type(used) in (int,float) and type(limit) in (int,float) and limit > 0:
-                    show["occupied_percent"] = min(100, max(0, used / limit * 100))
+                # Numerator and denominator must come from the same unit.
+                # Display limits may be converted (credits -> minutes).
+                if "occupied_percent" not in show:
+                    if "limit" in show or "unit" in show or "remaining" in show or "used" in show:
+                        limit = show.get("limit")
+                        used, free = show.get("used"), show.get("remaining")
+                        if limit is None and show.get("unit", dim.get("unit")) == dim.get("unit"):
+                            limit = dim.get("limit")
+                    else:
+                        limit, used, free = dim.get("limit"), dim.get("used"), dim.get("remaining")
+                    if type(limit) in (int, float) and limit > 0:
+                        if type(free) in (int, float):
+                            used = limit - free
+                        if type(used) in (int, float):
+                            show["occupied_percent"] = min(100, max(0, used / limit * 100))
                 remaining, floor = dim.get("remaining"), dim.get("soft_limit_remaining")
                 dim["low"] = type(remaining) in (int,float) and type(floor) in (int,float) and remaining <= floor
                 if "spec_ids" not in show and dim.get("scope") == "spec" and dim.get("spec_id"):
