@@ -331,7 +331,7 @@ impl ClusterService {
     }
 
     pub(crate) async fn recover_completed_jobs(
-        &self, instance: &str, token: &str, running: &[GiteaActionJob], open: &[AllocationRecord],
+        &self, instance: &str, token: &str, running: &[GiteaActionJob],
     ) -> Result<(), DomainExecutionFailed> {
         let response = self.sdk.storage_query(json!({
             "category": "resource_jobs", "filter": {"status":"in_progress", "instance":instance}, "limit":u32::MAX,
@@ -343,15 +343,8 @@ impl ClusterService {
         let mut failed_read = None;
         for saved in rows.into_iter().filter(|job| !running.contains(&job.job_id)) {
             let Some((owner, repo)) = saved.repository_path() else { continue; };
-            let allocation;
-            let a = if let Some(a) = open.iter().find(|a| a.allocation_id == saved.allocation_id) {
-                a
-            } else {
-                allocation = self.load_allocation(&saved.allocation_id).await?;
-                let Some(a) = &allocation else { continue; };
-                a
-            };
-            if !owned_job(a, instance, saved.runner_id, None) { continue; }
+            let Some(a) = self.load_allocation(&saved.allocation_id).await? else { continue; };
+            if !owned_job(&a, instance, saved.runner_id, None) { continue; }
             let detail = match get_gitea_action_job(instance, token, owner, repo, saved.job_id).await {
                 Ok(detail) => detail,
                 Err(e) => {
@@ -362,10 +355,10 @@ impl ClusterService {
             if detail["id"].as_u64() == Some(saved.job_id)
                 && detail["runner_id"].as_u64() == Some(saved.runner_id)
                 && detail["status"] == "completed"
-                && owned_job(a, instance, saved.runner_id, nonempty(&detail["runner_name"]))
+                && owned_job(&a, instance, saved.runner_id, nonempty(&detail["runner_name"]))
             {
-                let fact = ResourceJob::from_event(a, instance, saved.job_id, saved.runner_id, "completed", &detail);
-                self.retain_resource_job(a, fact).await?;
+                let fact = ResourceJob::from_event(&a, instance, saved.job_id, saved.runner_id, "completed", &detail);
+                self.retain_resource_job(&a, fact).await?;
             }
         }
         failed_read.map_or(Ok(()), Err)
@@ -499,12 +492,18 @@ impl ClusterService {
     }
 
     pub(crate) async fn prepare_history_order(&self) -> Result<(), atelier_sdk::DomainRequestError> {
+        self.history_order_ready.get_or_try_init(|| self.backfill_history_order()).await?;
+        Ok(())
+    }
+
+    async fn backfill_history_order(&self) -> Result<(), atelier_sdk::DomainRequestError> {
         const KEY: &str = "resource_job_history_order";
         if self.sdk.storage_query(json!({"record_id":KEY,"limit":1})).await?["count"] == 1 {
             return Ok(());
         }
         // Only a pre-v0.0.7 ledger needs backfilling. Native creation order is
         // stable while we add the sort key to the existing job records.
+        let _guard = self.resource_job_write_lock.lock().await;
         let mut cursor = Value::Null;
         loop {
             let page = self.sdk.storage_query(json!({
@@ -518,7 +517,7 @@ impl ClusterService {
             for mut job in rows.into_iter().filter(|job| job.history_order_ms.is_none()) {
                 job.set_history_order();
                 let key = format!("resource-job:{}", job.allocation_id);
-                self.sdk.storage_insert(&key, "resource_jobs", json!(job), true).await?;
+                self.sdk.storage_update(&key, json!({"history_order_ms":job.history_order_ms}), true).await?;
             }
             cursor = page["next_cursor"].clone();
             if cursor.is_null() { break; }
@@ -528,6 +527,7 @@ impl ClusterService {
     }
 
     pub(crate) async fn get_web_history(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
+        self.prepare_history_order().await.map_err(|err| fail("storage_error", err.to_string(), true))?;
         let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50);
         let response = self.sdk.storage_query(json!({
             "category": "resource_jobs", "filter": {"status":"completed"}, "limit": limit,

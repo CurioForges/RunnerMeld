@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::sync::{
     oneshot,
-    Mutex, Notify, RwLock,
+    Mutex, Notify, OnceCell, RwLock,
 };
 
 pub fn now_iso() -> String {
@@ -200,6 +200,7 @@ pub struct ClusterService {
     pub peers: Mutex<PeerRegistrationTracker>,
     // Terminal observation deduplication is independent of the capacity state lock.
     pub(crate) resource_job_write_lock: Mutex<()>,
+    pub(crate) history_order_ready: OnceCell<()>,
     pub(crate) web_enabled: AtomicBool,
     pub(crate) web_dirty: Notify,
     pub(crate) web_view_pending: AtomicBool,
@@ -224,6 +225,7 @@ impl ClusterService {
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
                 resource_job_write_lock: Mutex::new(()),
+                history_order_ready: OnceCell::new(),
                 web_enabled: AtomicBool::new(false),
                 web_dirty: Notify::new(),
                 web_view_pending: AtomicBool::new(false),

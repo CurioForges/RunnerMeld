@@ -393,6 +393,14 @@ impl ClusterService {
                 None
             };
 
+            if let Some((_, jobs, _)) = &gitea_authority {
+                if let Err(error) = self.recover_completed_jobs(&gitea_url, &cfg_phase1.admin_api_token, jobs).await {
+                    incomplete_actions.push("gitea_job_recovery_failed".into());
+                    let _ = self.sdk.log("WARN", "Could not recover completed jobs",
+                        json!({"code":error.0["error"]["code"]})).await;
+                }
+            }
+
             let snapshot = self.read_live_supply(false).await?;
             let active_providers = snapshot.active_providers;
             let supply = snapshot.supply_map;
@@ -417,12 +425,6 @@ impl ClusterService {
                 let mut open_allocs = self.load_open_allocations().await?;
                 if let Some((_, jobs, runners)) = &gitea_authority {
                     let assignments = GiteaAssignments::new(jobs, runners);
-                    if let Err(error) = self.recover_completed_jobs(
-                        &gitea_url, &cfg_snap.admin_api_token, jobs, &open_allocs,
-                    ).await {
-                        incomplete_actions.push("gitea_job_recovery_failed".into());
-                        let _ = self.sdk.log("WARN", "Could not recover completed jobs", json!({"code":error.0["error"]["code"]})).await;
-                    }
                     for a in &mut open_allocs {
                         if !assignments.missing_owned_runner(a, &gitea_url) { continue; }
                         match self.plan_terminal_host_stop(a).await {
