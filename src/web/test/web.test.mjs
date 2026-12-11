@@ -111,3 +111,25 @@ test("Gitea webhook returns 202 only when Cluster accepts the wrapped request", 
     await server.stop();
   }
 });
+
+test("served dashboard script renders trusted data and escapes task labels", () => {
+  const content = {innerHTML:""};
+  const element = { className:"", textContent:"", innerHTML:"", classList:{toggle(){}} };
+  const events = new Map();
+  class EventSource { addEventListener(name, fn) { events.set(name, fn); } }
+  const document = {
+    querySelector(id) { return id === "#content" ? content : element; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  const ctx = vm.createContext({document, EventSource, URL, setTimeout(){},clearTimeout(){},setInterval(){}});
+  const script = INDEX_HTML.split("<script>").at(-1).split("</script>")[0];
+  vm.runInContext(script, ctx);
+  events.get("dashboard")({data:JSON.stringify({kernel_connected:true,view_status:"complete", providers:[],
+    cluster:{online:true, matrix_slots:[{provider_id:"provider_local",os:"linux",arch:"x64",matrix_state:"busy"}],
+      active_tasks:[{job_id:1,name:"<img onerror=alert(1)>",url:"javascript:alert(1)",phase:"busy",arch:"x64"}]}})});
+  assert.match(content.innerHTML,/class="runner-matrix"/);
+  assert.match(content.innerHTML,/&lt;img/);
+  assert.doesNotMatch(content.innerHTML,/href="javascript/);
+  assert.match(content.innerHTML,/历史任务/);
+});

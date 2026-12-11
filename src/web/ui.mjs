@@ -710,7 +710,7 @@ function renderObserve() {
   const matrix = systems.map(([key, label]) => {
     const rows = slots.filter(row => (["linux","windows","macos"].includes(row.os) ? row.os : "other") === key);
     if (!rows.length) return "";
-    return '<div class="card"><div class="card-title">' + label + '</div><div class="runner-tiles">' + rows.map(row => {
+    return '<div class="os-group"><div class="os-head"><div class="os-title">' + label + '</div></div><div class="runner-matrix">' + rows.map(row => {
       const state = normalizeMatrixState(row);
       const title = [row.display_name || row.spec_id, MATRIX_LABELS[state], row.constrained_reason].filter(Boolean).join(" · ");
       const name = providers.find(p => p.provider_id === row.provider_id)?.display_name || row.provider_id || "";
