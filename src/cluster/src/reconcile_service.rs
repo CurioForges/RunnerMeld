@@ -1,10 +1,10 @@
 //! Live provider supply reader and target-state runner convergence orchestrator.
 //!
-//! Reads authoritative `store_provider_*` and `store_cluster` records directly per pass
+//! Consumes the Provider-owned supply contract and Cluster allocation ledger
 //! without shadowing Provider execution or Gitea task facts.
 
-use crate::allocation::{AllocationRecord, ReleaseCause, RUNNER_CONTRACT};
-use crate::authority::{SupplyError, external_occupancy, OccupiedResource};
+use crate::allocation::{AllocationRecord, ReleaseCause};
+use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
 };
@@ -18,6 +18,7 @@ use crate::reconciler::{
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -80,31 +81,43 @@ pub(crate) fn parse_active_providers_from_runtime(rt: &Value) -> Result<Vec<Stri
     }
 }
 
-fn parse_shared_pools(
-    meta: &Value,
-) -> Result<(Vec<SharedPoolSnapshot>, HashMap<String, String>), String> {
-    let Some(raw) = meta.get("shared_pools") else {
-        return Ok((Vec::new(), HashMap::new()));
-    };
-    let pools: Vec<SharedPoolSnapshot> = serde_json::from_value(raw.clone())
-        .map_err(|err| format!("invalid shared_pools: {err}"))?;
-    let mut ids = HashSet::new();
-    let mut membership = HashMap::new();
-    for pool in &pools {
-        if pool.pool_id.trim().is_empty() || pool.pool_id.trim() != pool.pool_id || !ids.insert(&pool.pool_id) {
-            return Err("empty or duplicate shared pool ID".into());
+#[derive(Deserialize)]
+struct ProviderSupply {
+    version: u32,
+    provider_id: String,
+    display_name: String,
+    enabled: bool,
+    pools: Vec<SharedPoolSnapshot>,
+    specs: Vec<ProviderSpec>,
+    occupied: Vec<Value>,
+    linked: HashMap<String, Value>,
+    quota: Value,
+}
+
+#[derive(Deserialize)]
+struct ProviderSpec {
+    spec_id: String,
+    os: String,
+    arch: String,
+    managed_runner: bool,
+    gpu: Option<String>,
+    enabled: bool,
+    allocatable: bool,
+    supply_stage: String,
+    capacity: usize,
+    active_count: usize,
+    pool_id: Option<String>,
+}
+
+impl ProviderSupply {
+    fn decode(owner: &str, data: Value) -> Result<Self, DomainExecutionFailed> {
+        let snapshot: Self = serde_json::from_value(data)
+            .map_err(|_| fail("invalid_supply_snapshot", format!("{owner}: invalid contract shape"), true))?;
+        if snapshot.version != 1 || snapshot.provider_id != owner {
+            return Err(fail("invalid_supply_snapshot", format!("{owner}: incompatible source or version"), true));
         }
-        if pool.limit == 0 || pool.spec_ids.is_empty() || pool.externally_active > pool.active
-            || pool.active.checked_add(pool.reserved).is_none() {
-            return Err(format!("invalid shared-pool facts: {}", pool.pool_id));
-        }
-        for spec in &pool.spec_ids {
-            if spec.trim().is_empty() || spec.trim() != spec || membership.insert(spec.clone(), pool.pool_id.clone()).is_some() {
-                return Err(format!("empty or ambiguous shared pool membership: {spec}"));
-            }
-        }
+        Ok(snapshot)
     }
-    Ok((pools, membership))
 }
 
 fn pool_solver_input(
@@ -238,337 +251,105 @@ impl<'a> GiteaAssignments<'a> {
     }
 }
 
-/// Strictly parses a provider's spec query response; rejects malformed/truncated payloads
-/// so a read/parse error can never be mistaken for "all specs deleted" (R01).
-pub(crate) fn parse_provider_specs(
-    pid: &str,
-    display_name: &str,
-    meta_ok: bool,
-    spec_to_pool: &HashMap<String, String>,
-    raw_res: &Value,
-) -> Result<Vec<((String, String), SpecSupply)>, String> {
-    if let Some(total) = raw_res.get("total").and_then(Value::as_u64) {
-        extract_rows_strict(raw_res, &format!("read_live_supply specs({pid}; total={total})"), true)?;
-    }
-    let raw_arr = raw_res
-        .get("records")
-        .or_else(|| raw_res.get("rows"))
-        .or_else(|| raw_res.get("items"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("厂商 {pid} 的 spec 查询响应缺少列表字段"))?;
-    if raw_res.get("has_more").and_then(Value::as_bool) == Some(true)
-        || raw_res.get("truncated").and_then(Value::as_bool) == Some(true)
-    {
-        return Err(format!("厂商 {pid} 的 spec 查询结果被截断，拒绝基于不完整快照对账"));
-    }
-    let mut out = Vec::with_capacity(raw_arr.len());
-    let mut seen = HashSet::new();
-    for item in raw_arr {
-        let spec = item.get("data").filter(|d| d.is_object()).unwrap_or(item);
-        let sid = spec
-            .get("spec_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("厂商 {pid} 存在缺少有效 spec_id 的规格记录"))?;
-        let os = spec.get("os").and_then(Value::as_str).unwrap_or("");
-        let arch = spec.get("arch").and_then(Value::as_str).unwrap_or("");
-        let gpu = spec
-            .get("hardware")
-            .and_then(|h| h.get("gpu"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        if !seen.insert(sid) {
-            return Err(format!("厂商 {pid} 有重复规格 {sid}"));
-        }
-        let pool_id = spec_to_pool.get(sid);
-        if let Some(declared_pool) = spec.get("pool_id").filter(|v| !v.is_null()) {
-            if pool_id.map(String::as_str) != declared_pool.as_str() || !declared_pool.is_string() {
-                return Err(format!("厂商 {pid} 的规格 {sid} 与共享池成员列表不一致"));
-            }
-        }
-        out.push((
-            (pid.to_string(), sid.to_string()),
-            SpecSupply {
-                provider_id: pid.to_string(),
-                provider_display_name: display_name.to_string(),
-                spec_id: sid.to_string(),
-                os: os.to_owned(),
-                arch: arch.to_owned(),
-                managed_runner: matches!(os, "linux" | "windows" | "macos")
-                    && matches!(arch, "x64" | "arm64")
-                    && spec["capabilities"]["runner_lifecycle_version"].as_u64() == Some(RUNNER_CONTRACT),
-                gpu,
-                provider_enabled: meta_ok,
-                spec_enabled: spec.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-                allocatable: spec.get("allocatable").and_then(Value::as_bool).unwrap_or(false),
-                supply_stage: spec
-                    .get("supply_stage")
-                    .and_then(Value::as_str)
-                    .unwrap_or("blocked")
-                    .to_string(),
-                capacity: spec.get("capacity").and_then(Value::as_u64).unwrap_or(0) as usize,
-                active_count: spec.get("active_count").and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .ok_or_else(|| format!("厂商 {pid} 的规格 {sid} 缺少有效 active_count"))?,
-                pool_id: pool_id.cloned(),
-            },
-        ));
-    }
-    if spec_to_pool.keys().any(|sid| !seen.contains(sid.as_str())) {
-        return Err(format!("厂商 {pid} 的共享池包含未知规格"));
-    }
-    Ok(out)
-}
-
-const OCCUPIED_STATES: [&str; 6] = ["creating", "starting", "ready", "stopping", "releasing", "uncertain"];
-
-fn resource_record_ids(response: &Value) -> impl Iterator<Item = &str> {
-    response.get("records").or_else(|| response.get("rows")).or_else(|| response.get("items"))
-        .and_then(Value::as_array).into_iter().flatten()
-        .map(|item| item["record_id"].as_str().unwrap_or_default())
-}
-
-fn admit_resource_row(seen: &mut HashSet<String>, record_id: &str, row: &Value, occupied: bool) -> Result<(), String> {
-    let Some(id) = row["resource_id"].as_str().filter(|id| !id.is_empty() && *id == id.trim()) else {
-        return Err("matrix resource identity missing".into());
-    };
-    let actual = row["state"].as_str();
-    let valid = if occupied {
-        row["resource_occupied"] == true && actual.is_some_and(|phase| OCCUPIED_STATES.contains(&phase))
-    } else {
-        row["resource_occupied"] != true && matches!(actual, Some("released" | "stopped" | "failed"))
-    };
-    if record_id != format!("res:{id}") || !valid || !seen.insert(id.to_owned()) {
-        return Err("matrix resource identity or phase inconsistent".into());
-    }
-    Ok(())
-}
-
 impl ClusterService {
-    async fn indexed_resource_facts<'a>(
-        &self, pid: &str, linked: impl Iterator<Item = &'a str>,
-    ) -> Result<Vec<(String, Value)>, DomainExecutionFailed> {
-        let query = |p| fail("resource_snapshot_unavailable", format!("{pid}: {p}"), true);
-        let mut seen = HashSet::new();
-        let mut facts = Vec::new();
-        let answer = self.sdk.storage_query(json!({
-            "domain": pid, "category": "resource", "filter": {"resource_occupied": true}, "limit": u32::MAX,
-        })).await.map_err(|e| query(e.to_string()))?;
-        let rows = extract_rows_strict(&answer, "occupied resources", true).map_err(&query)?;
-        for (key, row) in resource_record_ids(&answer).zip(rows) {
-            admit_resource_row(&mut seen, key, &row, true).map_err(&query)?;
-            facts.push((key.to_owned(), row));
-        }
-        for id in linked {
-            if seen.contains(id) { continue; }
-            let key = format!("res:{id}");
-            let answer = self.sdk.storage_query(json!({
-                "domain": pid, "category": "resource", "record_id": key, "limit": 2,
-            })).await.map_err(|e| query(e.to_string()))?;
-            let mut rows = extract_rows_strict(&answer, "matrix linked resource", true).map_err(&query)?;
-            // Absence is not a terminal fact. Likewise, finding an active row
-            // here proves the indexed snapshot and point read crossed a transition.
-            if rows.len() != 1 || resource_record_ids(&answer).next() != Some(key.as_str()) {
-                return Err(query("matrix linked resource unavailable".into()));
-            }
-            let row = rows.pop().unwrap();
-            admit_resource_row(&mut seen, &key, &row, false).map_err(&query)?;
-            facts.push((key, row));
-        }
-        Ok(facts)
-    }
-
-    /// Read authoritative supply status & shared concurrency pools directly from each active `store_provider_*` table.
+    /// The Provider combines its facts in one response. Cluster only applies
+    /// scheduling policy and associates the optional facts with its own IDs.
     pub async fn read_live_supply(&self, matrix_allocations: Option<&[AllocationRecord]>) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
-        let rt = self
-            .sdk
-            .query_runtime(json!({}))
-            .await
-            .map_err(|e| fail("runtime_unavailable", format!("查询内核运行态失败，中止本轮对账: {e}"), true))?;
-        let active_providers = parse_active_providers_from_runtime(&rt)
-            .map_err(|e| fail("runtime_unavailable", e, true))?;
-
-        let mut active_set = HashSet::new();
-        let mut supply_map = HashMap::new();
-        let mut shared_pools = HashMap::new();
-        let mut spec_quotas = HashMap::new();
-        let mut occupied_resources = HashMap::new();
-        let mut matrix_resources = HashMap::new();
-        let mut refs = HashMap::<_, Vec<_>>::new();
-        for a in matrix_allocations.unwrap_or_default() {
-            if let Some(id) = a.resource_id.as_deref() {
-                refs.entry((a.provider_id.as_str(), id)).or_default().push(a);
+        let runtime = self.sdk.query_runtime(json!({})).await
+            .map_err(|_| fail("runtime_unavailable", "Kernel runtime unavailable", true))?;
+        let providers = parse_active_providers_from_runtime(&runtime)
+            .map_err(|err| fail("runtime_unavailable", err, true))?;
+        let mut view = LiveSupplySnapshot::default();
+        let now = Utc::now();
+        for provider in providers {
+            let allocations: Vec<&AllocationRecord> = matrix_allocations.unwrap_or_default().iter()
+                .filter(|allocation| allocation.provider_id == provider).collect();
+            let refs: HashSet<&str> = allocations.iter().filter_map(|a| a.resource_id.as_deref()).collect();
+            let response = self.sdk.request(
+                &format!("{provider}.get_cluster_supply"), "GetClusterSupply", json!({}),
+                json!({"linked_resource_ids": refs}), Some(std::time::Duration::from_secs(4)),
+            ).await
+                .map_err(|err| {
+                    let code = err.data["error"]["code"].as_str()
+                        .filter(|code| matches!(*code, "storage_error" | "invalid_supply_snapshot" | "invalid_request" | "unauthorized"))
+                        .unwrap_or(&err.status);
+                    let mut error = fail("provider_supply_unavailable", format!("{provider}: {code}"), true);
+                    error.0["error"]["details"] = json!({"provider_id":provider,
+                        "cause":code,"request_id":err.message_id});
+                    error
+                })
+                .and_then(|reply| ProviderSupply::decode(&provider, reply.data))
+                .and_then(|snapshot| {
+                    OccupiedResource::from_snapshot(&snapshot.occupied)
+                        .map(|occupied| (snapshot, occupied))
+                        .map_err(|err| fail("invalid_supply_snapshot", format!("{provider}: {err}"), true))
+                });
+            let (snapshot, occupied) = match response {
+                Ok(snapshot) => {
+                    self.supply_errors.lock().await.remove(&provider);
+                    snapshot
+                }
+                Err(error) => {
+                    let cause = error.0["error"]["message"].as_str().unwrap_or("Supply unavailable").to_owned();
+                    let changed = self.supply_errors.lock().await.insert(provider.clone(), cause.clone())
+                        .as_deref() != Some(cause.as_str());
+                    if changed {
+                        let _ = self.sdk.log("WARN", &cause, error.0["error"]["details"].clone()).await;
+                    }
+                    if matrix_allocations.is_none() { return Err(error); }
+                    view.unavailable_providers.push(provider);
+                    continue;
+                }
+            };
+            view.active_providers.insert(provider.clone());
+            let ids: Vec<String> = snapshot.specs.iter().map(|s| s.spec_id.clone()).collect();
+            for spec in snapshot.specs {
+                let managed_runner = spec.managed_runner && matches!(spec.os.as_str(), "linux" | "windows" | "macos")
+                    && matches!(spec.arch.as_str(), "x64" | "arm64");
+                view.supply_map.insert((provider.clone(), spec.spec_id.clone()), SpecSupply {
+                    provider_id: provider.clone(), provider_display_name: snapshot.display_name.clone(),
+                    spec_id: spec.spec_id, os: spec.os, arch: spec.arch, gpu: spec.gpu, managed_runner,
+                    provider_enabled: snapshot.enabled, spec_enabled: spec.enabled, allocatable: spec.allocatable,
+                    supply_stage: spec.supply_stage, capacity: spec.capacity,
+                    active_count: spec.active_count, pool_id: spec.pool_id,
+                });
             }
-        }
-        let now_utc = Utc::now();
-        let mut unavailable_providers = Vec::new();
-
-        for pid in active_providers {
-            let provider_result: Result<(), DomainExecutionFailed> = async {
-                let mut meta_ok = false;
-                let mut resource_state_contract = false;
-                let mut display_name = pid.clone();
-                let mut spec_to_pool: HashMap<String, String> = HashMap::new();
-
-                let meta_res = self
-                    .sdk
-                    .storage_query(json!({ "domain": pid, "record_id": "state", "limit": 1 }))
-                    .await
-                    .map_err(|e| fail("storage_error", format!("读取厂商 {pid} 元数据失败，中止本轮对账: {e}"), true))?;
-                let meta_rows = extract_rows_strict(&meta_res, &format!("read_live_supply state({pid})"), false)
-                    .map_err(|e| fail("storage_error", format!("解析厂商 {pid} 元数据失败，中止本轮对账: {e}"), true))?;
-                if let Some(m) = meta_rows.first() {
-                    resource_state_contract = m["resource_state_contract"].as_u64() == Some(2);
-                    meta_ok = m.get("enabled").and_then(Value::as_bool).unwrap_or(false)
-                        && m.get("status").and_then(Value::as_str).unwrap_or("") != "disabled";
-                    if let Some(dn) = m.get("display_name").and_then(Value::as_str) {
-                        if !dn.trim().is_empty() {
-                            display_name = dn.trim().to_string();
+            for pool in snapshot.pools {
+                view.shared_pools.insert((provider.clone(), pool.pool_id.clone()), pool);
+            }
+            for allocation in allocations {
+                let Some(id) = allocation.resource_id.as_deref() else { continue; };
+                let row = snapshot.occupied.iter().find(|row| row["resource_id"].as_str() == Some(id))
+                    .or_else(|| snapshot.linked.get(id));
+                if let Some(row) = row.filter(|row| allocation.owns(row)) {
+                    view.matrix_resources.insert(allocation.allocation_id.clone(), row.clone());
+                }
+            }
+            view.occupied_resources.insert(provider.clone(), occupied);
+            if matrix_allocations.is_none() {
+                let authoritative = snapshot.quota["status"] == "authoritative";
+                for dim in snapshot.quota["dimensions"].as_array().into_iter().flatten() {
+                    let info = QuotaSupplyInfo {
+                        authoritative,
+                        limit: dim["limit"].as_f64().unwrap_or(0.0),
+                        remaining: dim["remaining"].as_f64().unwrap_or(0.0),
+                        hard_limit_remaining: dim["hard_limit_remaining"].as_f64().unwrap_or(0.0),
+                        days_until_reset: dim["reset_at"].as_str()
+                            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                            .map(|ts| ((ts.with_timezone(&Utc) - now).num_seconds() as f64 / 86400.0).max(1.0)),
+                    };
+                    let scoped: Vec<&str> = dim["spec_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let targets = if scoped.is_empty() { ids.iter().map(String::as_str).collect() } else { scoped };
+                    for sid in targets {
+                        let stored = view.spec_quotas.entry((provider.clone(), sid.into())).or_insert_with(|| info.clone());
+                        if quota_priority(&provider, Some(&info)) < quota_priority(&provider, Some(stored)) {
+                            *stored = info.clone();
                         }
                     }
-                    let (pools, membership) = parse_shared_pools(m)
-                        .map_err(|e| fail("invalid_supply_snapshot", format!("{pid}: {e}"), true))?;
-                    spec_to_pool = membership;
-                    for pool in pools {
-                        shared_pools.insert((pid.clone(), pool.pool_id.clone()), pool);
-                    }
-                }
-
-                let spec_res = self
-                    .sdk
-                    .storage_query(json!({ "domain": pid, "category": "spec", "limit": u32::MAX }))
-                    .await
-                    .map_err(|e| fail("storage_error", format!("读取厂商 {pid} 规格列表失败，中止本轮对账: {e}"), true))?;
-                let parsed_specs = parse_provider_specs(&pid, &display_name, meta_ok, &spec_to_pool, &spec_res)
-                    .map_err(|e| fail("invalid_supply_snapshot", e, true))?;
-                let mut provider_spec_ids = Vec::with_capacity(parsed_specs.len());
-                for (k, v) in parsed_specs {
-                    provider_spec_ids.push(k.1.clone());
-                    supply_map.insert(k, v);
-                }
-
-                // The owner attests that every occupied resource has the
-                // selector, written atomically with its phase. Keep the strict
-                // category read for legacy Providers. A single filtered read
-                // cannot skip a row as it moves between occupied phases.
-                let (keys, resource_rows): (Vec<_>, Vec<_>) = if resource_state_contract {
-                    self.indexed_resource_facts(&pid, refs.keys()
-                        .filter_map(|(owner, id)| (*owner == pid.as_str()).then_some(*id))).await?
-                        .into_iter().unzip()
-                } else {
-                    let response = self.sdk
-                        .storage_query(json!({ "domain": pid, "category": "resource", "limit": u32::MAX }))
-                        .await.map_err(|e| fail("resource_snapshot_unavailable", format!("{pid}: {e}"), true))?;
-                    let rows = extract_rows_strict(&response, &format!("provider resources({pid})"), true)
-                        .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
-                    let keys = if refs.is_empty() { Vec::new() }
-                        else { resource_record_ids(&response).map(str::to_owned).collect() };
-                    (keys, rows)
-                };
-                let occupied = OccupiedResource::read(&pid, &resource_rows, &supply_map, &shared_pools);
-                if !matches!(occupied, Err(SupplyError::Invalid(_))) {
-                    for (key, row) in keys.iter().zip(&resource_rows) {
-                        let Some(id) = row["resource_id"].as_str() else { continue };
-                        let Some(candidates) = refs.get(&(pid.as_str(), id)) else { continue };
-                        if key != &format!("res:{id}") { continue; }
-                        let mut owners = candidates.iter().filter(|a| a.owns(row));
-                        if let Some(a) = owners.next().filter(|_| owners.next().is_none()) {
-                            matrix_resources.insert(a.allocation_id.clone(), row.clone());
-                        }
-                    }
-                }
-
-                let occupied = occupied.map_err(|e| fail("resource_snapshot_unavailable", e.message(), true))?;
-                occupied_resources.insert(pid.clone(), occupied);
-
-                // Only the allocator ranks options by quota. Web already
-                // reads the owner directly, and matrix slots never use it.
-                if matrix_allocations.is_none() {
-                    // A01: Read authoritative provider quota dimensions for capacity solver prioritization.
-                    if let Ok(q_res) = self
-                        .sdk
-                        .storage_query(json!({ "domain": pid, "category": "quota", "record_id": "current", "limit": 1 }))
-                        .await
-                    {
-                        if let Ok(q_rows) = extract_rows_strict(&q_res, &format!("read_live_supply quota({pid})"), false) {
-                            if let Some(q_obj) = q_rows.first() {
-                                let authoritative = q_obj
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| s.eq_ignore_ascii_case("authoritative"));
-                                if let Some(dims) = q_obj.get("dimensions").and_then(Value::as_array) {
-                                    for dim in dims {
-                                        let limit = dim.get("limit").and_then(Value::as_f64).unwrap_or(0.0);
-                                        let remaining = dim.get("remaining").and_then(Value::as_f64).unwrap_or(0.0);
-                                        let hard_limit_remaining = dim
-                                            .get("hard_limit_remaining")
-                                            .and_then(Value::as_f64)
-                                            .unwrap_or(0.0);
-                                        let days_until_reset = dim
-                                            .get("reset_at")
-                                            .and_then(Value::as_str)
-                                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                            .map(|dt| {
-                                                let secs = (dt.with_timezone(&Utc) - now_utc).num_seconds();
-                                                (secs as f64 / 86400.0).max(1.0)
-                                            });
-                                        let info = QuotaSupplyInfo {
-                                            authoritative,
-                                            limit,
-                                            remaining,
-                                            hard_limit_remaining,
-                                            days_until_reset,
-                                        };
-                                        let target_sids: Vec<String> = dim
-                                            .get("spec_ids")
-                                            .and_then(Value::as_array)
-                                            .map(|arr| {
-                                                arr.iter()
-                                                    .filter_map(Value::as_str)
-                                                    .map(ToString::to_string)
-                                                    .collect()
-                                            })
-                                            .filter(|v: &Vec<String>| !v.is_empty())
-                                            .unwrap_or_else(|| provider_spec_ids.clone());
-                                        for sid in target_sids {
-                                            let stored = spec_quotas.entry((pid.clone(), sid)).or_insert_with(|| info.clone());
-                                            if quota_priority(&pid, Some(&info)) < quota_priority(&pid, Some(stored)) {
-                                                *stored = info.clone();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }.await;
-            match provider_result {
-                Ok(()) => { active_set.insert(pid); }
-                Err(error) if matrix_allocations.is_none() => return Err(error),
-                Err(_) => {
-                    // Display may keep independently verified facts. Reject
-                    // all partial supply for this provider, never its peers or independently owned resource rows.
-                    supply_map.retain(|(owner, _), _| owner != &pid);
-                    shared_pools.retain(|(owner, _), _| owner != &pid);
-                    spec_quotas.retain(|(owner, _), _| owner != &pid);
-                    occupied_resources.remove(&pid);
-                    unavailable_providers.push(pid);
                 }
             }
         }
-
-        Ok(LiveSupplySnapshot {
-            active_providers: active_set,
-            supply_map,
-            shared_pools,
-            spec_quotas,
-            occupied_resources,
-            matrix_resources,
-            unavailable_providers,
-        })
+        Ok(view)
     }
 
     async fn publish_runner_observations(&self, gitea_url: &str, observed_at: &str, runners: serde_json::Map<String, Value>) {
@@ -962,21 +743,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filtered_resources_reject_duplicates_unowned_keys_and_transitions() {
-        let mut seen = HashSet::new();
-        let row = json!({"resource_id":"r", "state":"ready", "resource_occupied":true});
-        assert!(admit_resource_row(&mut seen, "res:wrong", &row, true).is_err());
-        assert!(admit_resource_row(&mut seen, "res:r", &row, false).is_err());
-        assert!(admit_resource_row(&mut seen, "res:r",
-            &json!({"resource_id":"r", "state":"ready"}), true).is_err());
-        assert!(admit_resource_row(&mut seen, "res:r", &row, true).is_ok());
-        assert!(admit_resource_row(&mut seen, "res:r",
-            &json!({"resource_id":"r", "state":"releasing", "resource_occupied":true}), true).is_err());
-        assert!(admit_resource_row(&mut seen, "res:return",
-            &json!({"resource_id":"return", "state":"released"}), false).is_ok());
-    }
-
-    #[test]
     fn runner_observation_events_track_busy_idle_and_disappearance_not_time() {
         let busy = json!({"gitea_url":"https://gitea.example","observed_at":"t1","runners":{
             "a":{"runner_id":7,"runner_name":"r","state":"busy"}
@@ -991,62 +757,17 @@ mod tests {
     }
 
     #[test]
-    fn fi01_fi02_rejects_malformed_runtime_and_truncated_or_invalid_spec_snapshots() {
+    fn rejects_missing_runtime_and_incompatible_provider_contract() {
         assert!(parse_active_providers_from_runtime(&json!({})).is_err());
-        assert!(parse_active_providers_from_runtime(&json!({"domains": "bad"})).is_err());
-        assert_eq!(
-            parse_active_providers_from_runtime(&json!({"domains": []})).unwrap(),
-            Vec::<String>::new()
-        );
-
-        let empty_pools = HashMap::new();
-        assert!(parse_provider_specs("provider_cnb", "CNB", true, &empty_pools, &json!({})).is_err());
-        assert!(parse_provider_specs(
-            "provider_cnb",
-            "CNB",
-            true,
-            &empty_pools,
-            &json!({"records": [], "has_more": true})
-        )
-        .is_err());
-        assert!(parse_provider_specs(
-            "provider_cnb",
-            "CNB",
-            true,
-            &empty_pools,
-            &json!({"records": [{"data": {"enabled": true}}]})
-        )
-        .is_err());
-        assert!(parse_provider_specs(
-            "provider_cnb",
-            "CNB",
-            true,
-            &empty_pools,
-            &json!({"records": []})
-        )
-        .unwrap()
-        .is_empty());
-    }
-
-    #[test]
-    fn shared_pool_membership_is_not_last_writer_wins() {
-        let pool = json!({"pool_id":"a", "limit":1, "active":0, "reserved":0, "spec_ids":["x"]});
-        let mut other = pool.clone();
-        other["pool_id"] = json!("b");
-        assert!(parse_shared_pools(&json!({"shared_pools":[pool.clone(), other]})).is_err());
-        assert!(parse_shared_pools(&json!({"shared_pools":[pool.clone(), {}]})).is_err());
-        assert!(parse_shared_pools(&json!({"shared_pools":null})).is_err());
-        let (_, membership) = parse_shared_pools(&json!({"shared_pools":[pool]})).unwrap();
-        for rows in [
-            json!({"records":[]}),
-            json!({"records":[{"spec_id":"x","pool_id":"b"}]}),
-            json!({"records":[{"spec_id":"x"},{"spec_id":"x"}]}),
-        ] {
-            assert!(parse_provider_specs("p", "P", true, &membership, &rows).is_err());
-        }
-        let rows = json!({"records":[{"spec_id":"x","pool_id":"a","active_count":0}]});
-        let specs = parse_provider_specs("p", "P", true, &membership, &rows).unwrap();
-        assert_eq!(specs[0].1.pool_id.as_deref(), Some("a"));
+        assert!(parse_active_providers_from_runtime(&json!({"domains":"bad"})).is_err());
+        assert!(parse_active_providers_from_runtime(&json!({"domains":[]})).unwrap().is_empty());
+        let mut data = json!({"version":1,"provider_id":"provider_local","display_name":"Local",
+            "enabled":true,"pools":[],"specs":[],"occupied":[],"linked":{},"quota":{}});
+        assert!(ProviderSupply::decode("provider_local", data.clone()).is_ok());
+        assert!(ProviderSupply::decode("provider_cnb", data.clone()).is_err());
+        data["version"] = json!(2);
+        assert!(ProviderSupply::decode("provider_local", data).is_err());
+        assert!(ProviderSupply::decode("provider_local", json!({})).is_err());
     }
 
     #[tokio::test]
@@ -1163,26 +884,17 @@ mod external_pool_contract {
     #[test]
     fn explicit_external_occupation_validates_and_reaches_the_solver_once() {
         let pid = "provider_fixture";
-        let spec_key = (pid.to_string(), "a".to_string());
-        let spec = |count| SpecSupply {
-            provider_id: pid.into(), spec_id: "a".into(), provider_display_name: pid.into(),
-            os: "linux".into(), arch: "x64".into(), managed_runner: true, gpu: None,
-            provider_enabled: true, spec_enabled: true, allocatable: true, supply_stage: "healthy".into(),
-            capacity: 2, active_count: count, pool_id: Some("pool".into()),
-        };
         let jobs = vec![QueuedJobDemand { job_id: 1, labels: vec!["test".into()] },
                         QueuedJobDemand { job_id: 2, labels: vec!["test".into()] }];
         for (outside, unmatched_count, want) in [(0, 0, 2), (1, 0, 1), (2, 0, 0), (1, 1, 0)] {
-            let meta = json!({"shared_pools":[{"pool_id":"pool", "limit":2, "active":outside + unmatched_count,
-                "reserved":0, "externally_active":outside, "spec_ids":["a"]}]});
-            let (mut pools, _) = parse_shared_pools(&meta).unwrap();
-            let pool = pools.remove(0);
-            let specs = HashMap::from([(spec_key.clone(), spec(unmatched_count))]);
+            let pool = SharedPoolSnapshot {
+                pool_id:"pool".into(), name:"Pool".into(), limit:2, active:outside + unmatched_count,
+                reserved:0, externally_active:outside, spec_ids:vec!["a".into()],
+            };
             let rows = if unmatched_count == 0 { vec![] } else {
                 vec![json!({"resource_id":"unmatched","client_ref":"other","spec_id":"a","state":"ready"})]
             };
-            let ledger = OccupiedResource::read(pid, &rows, &specs,
-                &HashMap::from([((pid.into(), "pool".into()), pool.clone())])).unwrap();
+            let ledger = OccupiedResource::from_snapshot(&rows).unwrap();
             let unmatched = external_occupancy(pid, &ledger, &[]).unwrap();
             let candidate = SpecCapacityInput {
                 provider_id: pid.into(), spec_id: "a".into(), labels: vec!["test".into()], enabled: true,
@@ -1192,10 +904,6 @@ mod external_pool_contract {
             let input = pool_solver_input(pid, &pool, |sid| unmatched.get(sid).copied().unwrap_or(0));
             assert_eq!(solve_capacity(&jobs, &[candidate], &[input]).unwrap().matched_jobs, want);
         }
-        let legacy = json!({"shared_pools":[{"pool_id":"pool","limit":2,"active":1,"reserved":0,"spec_ids":["a"]}]});
-        let (pools, _) = parse_shared_pools(&legacy).unwrap();
-        assert_eq!(pools[0].externally_active, 0);
-        assert!(OccupiedResource::read(pid, &[], &HashMap::from([(spec_key, spec(0))]),
-            &HashMap::from([((pid.into(), "pool".into()), pools[0].clone())])).is_err());
+
     }
 }

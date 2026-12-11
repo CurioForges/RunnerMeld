@@ -34,6 +34,7 @@ CLUSTER_HANDLERS = {
 }
 
 PROVIDER_HANDLERS = {
+    "get_cluster_supply",
     "get_web_view",
     "get_config_schema",
     "get_config",

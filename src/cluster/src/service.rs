@@ -203,6 +203,7 @@ pub struct ClusterService {
     pub(crate) web_dirty: Notify,
     pub(crate) web_revision: Mutex<i64>,
     pub(crate) web_task_patch: Mutex<std::collections::BTreeSet<String>>,
+    pub(crate) supply_errors: Mutex<HashMap<String, String>>,
 }
 
 impl ClusterService {
@@ -225,6 +226,7 @@ impl ClusterService {
                 web_dirty: Notify::new(),
                 web_revision: Mutex::new(0),
                 web_task_patch: Mutex::new(std::collections::BTreeSet::new()),
+                supply_errors: Mutex::new(HashMap::new()),
         }
     }
 

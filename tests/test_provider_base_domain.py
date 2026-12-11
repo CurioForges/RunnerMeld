@@ -156,6 +156,27 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         register_handlers(self.wire, self.provider)
         await self.provider.bootstrap()
 
+    async def test_cluster_supply_uses_one_index_sample_and_separates_linked_reads(self):
+        await self.provider._refresh_supply()
+        await self.provider.store.save_resource({"resource_id":"busy","spec_id":"sku","state":"ready",
+            "credential":"must-not-leak"})
+        await self.provider.store.save_resource({"resource_id":"done","spec_id":"sku","state":"released"})
+        original = self.provider.store.load_occupied_resources
+        async def transition():
+            snapshot = await original()
+            # An independently changing Runtime fact can cross this read.
+            await self.provider.store.save_resource({"resource_id":"late","spec_id":"sku","state":"starting"})
+            return snapshot
+        self.provider.store.load_occupied_resources = transition
+        result = await self.wire.call("get_cluster_supply", {"linked_resource_ids":["busy","done","late","missing"]})
+        self.assertEqual([r["resource_id"] for r in result["occupied"]], ["busy"])
+        self.assertEqual(result["specs"][0]["active_count"], 1)
+        self.assertEqual((result["pools"][0]["active"], result["pools"][0]["reserved"]), (1, 0))
+        self.assertEqual(set(result["linked"]), {"done", "late"})
+        self.assertEqual(result["linked"]["late"]["state"], "starting")
+        self.assertNotIn("credential", result["occupied"][0])
+        await self.rejected("get_cluster_supply", {}, "unauthorized", source="web")
+
     async def test_web_quota_uses_the_same_unit_for_bar_and_card(self):
         from unittest.mock import AsyncMock
         self.provider.store.load_quota = AsyncMock(return_value=({
@@ -189,7 +210,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_wire_contract_and_recovery_without_host_files(self):
         w, api = self.wire, self.external
         self.assertEqual(set(w.handlers), {
-            "get_web_view", "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
+            "get_cluster_supply", "get_web_view", "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
             "acquire_access", "start_resource", "stop_resource", "release_resource", "reconcile",
         })
         self.assertEqual(await w.call("get_config_schema"), {"title": "Remote"})

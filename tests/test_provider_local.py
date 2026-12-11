@@ -52,6 +52,8 @@ class FakeSdk:
             rows = [r for r in rows if r["record_id"] == record_id]
         if category is not None:
             rows = [r for r in rows if r["category"] == category]
+        if filter:
+            rows = [r for r in rows if all(r["data"].get(key) == value for key, value in filter.items())]
         return {"records": deepcopy(rows[:limit])}
 
     async def notify(self, level, message, title="", details=None):

@@ -27,3 +27,12 @@ paint, or reruns on a normal push. Above 10,000 completed records this
 version reports an explicit limit instead of labeling a truncated sample
 as recent. OS/architecture and missing release facts use exact keys only.
 Raw kernel logs are not part of the user-facing console.
+
+
+Cluster receives scheduling supply through the shared Provider
+`get_cluster_supply` handler. The owner projects spec and pool counts from one
+indexed occupied-resource read. Optional linked resources are display facts and
+do not change that sample's occupancy. Cluster decodes the contract and applies
+scheduling policy; it does not cross-check counts against separately read Provider
+tables. Resource ownership still has to match before Cluster controls or reclaims
+an allocation.

@@ -19,6 +19,26 @@ from .peer_link import create_provider_peer_link
 from .store import FULL_QUERY_LIMIT, ProviderStore, StorageReadError, indexed_rows
 
 
+def cluster_spec_view(row: dict) -> dict:
+    keys = ("spec_id", "os", "arch", "enabled", "allocatable", "supply_stage", "capacity", "active_count", "pool_id")
+    return {**{key: row[key] for key in keys if key in row},
+            "managed_runner": row.get("capabilities", {}).get("runner_lifecycle_version") == VERSION,
+            "gpu": row.get("hardware", {}).get("gpu")}
+
+
+def cluster_resource_view(row: dict) -> dict:
+    runtime = row.get("runner_runtime") or {}
+    ops = runtime.get("operations") or {}
+    create = ops.get("create") or {}
+    return {**{key: row.get(key) for key in ("resource_id", "spec_id", "client_ref", "runner_contract",
+                                             "state", "lifecycle_mode")},
+            "runner_runtime": {**{key: runtime.get(key) for key in ("phase", "cleanup", "registration_accepted",
+                                                                     "gitea_runner_id")},
+                               "operations": {"create": {"id": create.get("id")},
+                                              "stop": True if ops.get("stop") is not None else None,
+                                              "release": True if ops.get("release") is not None else None}}}
+
+
 def fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
     raise DomainExecutionFailed(
         {
@@ -156,6 +176,40 @@ class ProviderDomain:
                 quota=quota,
                 specs=specs,
             )
+
+    async def get_cluster_supply(self, data: dict[str, Any]) -> dict:
+        linked = data.get("linked_resource_ids", []) if isinstance(data, dict) else None
+        if not isinstance(linked, list) or any(not isinstance(rid, str) or not rid for rid in linked):
+            fail("invalid_request", "Expected linked_resource_ids", retryable=False)
+        try:
+            async with self.lock:
+                config, _ = await self.store.load_config(self.default_config)
+                specs, _ = await self.store.load_specs(self.default_specs)
+                occupied = await self.store.load_occupied_resources()
+                if any(row.get("spec_id") not in specs for row in occupied.values()):
+                    fail("invalid_supply_snapshot", "An occupied resource refers to a missing spec", retryable=True)
+                # Counts and rows come from the SAME indexed read, not separate
+                # published generations. Linked reads are display-only; a row
+                # found here cannot retroactively change this occupancy sample.
+                meta, quota = self.project(config, specs, occupied)
+                extra = {}
+                for rid in dict.fromkeys(linked):
+                    if rid not in occupied:
+                        row = await self.store.load_resource(rid)
+                        if row is not None:
+                            extra[rid] = cluster_resource_view(row)
+        except StorageReadError as exc:
+            fail("storage_error", str(exc), retryable=True)
+        quota_keys = ("spec_id", "spec_ids", "limit", "remaining", "hard_limit_remaining", "reset_at")
+        return {"version":1, "provider_id":self.store.provider_id,
+                "display_name":meta["display_name"], "enabled":meta["enabled"],
+                "pools":meta["shared_pools"],
+                "specs":[cluster_spec_view(row) for row in specs.values()],
+                "occupied":[cluster_resource_view(row) for row in occupied.values()],
+                "linked":extra,
+                "quota":{"status":quota.get("status"),
+                         "dimensions":[{key:row[key] for key in quota_keys if key in row}
+                                       for row in quota.get("dimensions", [])]}}
 
     async def get_web_view(self, source: str) -> dict:
         if source == "web":

@@ -135,6 +135,11 @@ class ProviderStore:
             validate_resource_state(row)
         return rows
 
+    async def load_occupied_resources(self) -> dict[str, dict[str, Any]]:
+        reply = await self.sdk.storage_query(category="resource", filter={"resource_occupied": True},
+                                             limit=FULL_QUERY_LIMIT)
+        return indexed_rows(reply, f"{self.provider_id}.load_occupied_resources", "resource_id", "res")
+
     async def lookup_op_dedup(
         self,
         op_id: str,

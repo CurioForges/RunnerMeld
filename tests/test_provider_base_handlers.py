@@ -36,6 +36,7 @@ class WireContractTests(unittest.IsolatedAsyncioTestCase):
         self.sdk = FakeDomain()
         self.backend = SimpleNamespace(
             get_web_view=AsyncMock(return_value={"version":1}),
+            get_cluster_supply=AsyncMock(return_value={"version":1}),
             get_config_schema=Mock(return_value={"schema": "v1"}),
             get_redacted_config=AsyncMock(return_value={"values": {}}),
             **{name: AsyncMock(return_value={"action": name}) for name in PAYLOAD_ACTIONS},
@@ -43,7 +44,7 @@ class WireContractTests(unittest.IsolatedAsyncioTestCase):
         register_handlers(self.sdk, self.backend)
 
     async def test_ten_handlers_and_payloads(self):
-        self.assertEqual(set(self.sdk.handlers), {"get_web_view", "get_config_schema", "get_config", *PAYLOAD_ACTIONS})
+        self.assertEqual(set(self.sdk.handlers), {"get_cluster_supply", "get_web_view", "get_config_schema", "get_config", *PAYLOAD_ACTIONS})
         msg = SimpleNamespace(data={"spec_id": "test"}, source_domain="web")
         self.assertEqual(await self.sdk.handlers["get_config_schema"](msg), {"schema": "v1"})
         self.assertEqual(await self.sdk.handlers["get_config"](msg), {"values": {}})
