@@ -54,7 +54,7 @@ test("SSR and overview are immediate; SSE delivers owner values, history is expl
   const root = "http://127.0.0.1:" + port;
   let reader;
   try {
-    assert.match(await (await fetch(root)).text(), /RUNNERMELD/);
+    assert.match(await (await fetch(root)).text(), /<strong>RunnerMeld<\/strong>/);
     assert.equal((await (await fetch(root + "/api/overview")).json()).view_status, "incomplete");
     const sse = await fetch(root + "/api/events");
     reader = sse.body.getReader();

@@ -6,7 +6,7 @@ use crate::resource_jobs::{lifecycle_phase, ResourceRef};
 use crate::service::{fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn owned_job<'a>(a: &AllocationRecord, jobs: &'a [Value]) -> Option<&'a Value> {
     let resource_id = a.resource_id.as_deref()?;
@@ -112,6 +112,38 @@ fn project(
     json!({"runners": runners, "matrix_slots": matrix_slots})
 }
 
+fn project_web_tasks(
+    runners: &[Value],
+    allocations: &[AllocationRecord],
+    jobs: &[Value],
+) -> (Vec<Value>, HashMap<&'static str, usize>) {
+    let mut phases = HashMap::from([("creating", 0), ("busy", 0), ("releasing", 0)]);
+    let mut resources = HashSet::new();
+    let mut active = Vec::with_capacity(runners.len());
+    for runner in runners {
+        let id = &runner["active_allocation_id"];
+        let allocation = allocations.iter().find(|a| Some(a.allocation_id.as_str()) == id.as_str());
+        let job = jobs.iter().find(|job| job["allocation_id"] == *id);
+        let mut card = job.cloned().unwrap_or_else(|| json!({}));
+        card["allocation_id"] = id.clone();
+        for key in ["provider_id", "spec_id", "os", "arch"] {
+            card[key] = runner[key].clone();
+        }
+        card["runner_name"] = runner["display_name"].clone();
+        card["phase"] = runner["matrix_state"].clone();
+        card["allocation_started_at"] = json!(allocation.map(|a| &a.started_at));
+        if let Some(count) = card["phase"].as_str().and_then(|phase| phases.get_mut(phase)) {
+            // Before provisioning succeeds, the distinct allocation is the resource identity.
+            let resource = allocation.and_then(|a| a.resource_id.as_deref().map(|id| (a.provider_id.as_str(), id)));
+            if resource.is_none_or(|key| resources.insert(key)) {
+                *count += 1;
+            }
+        }
+        active.push(card);
+    }
+    (active, phases)
+}
+
 impl ClusterService {
     pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
@@ -145,25 +177,16 @@ impl ClusterService {
                 Err(_) => json!({"jobs": [], "history_unavailable": true}),
             }
         };
-        let mut view = project(&allocations, &supply,
-            jobs["jobs"].as_array().map_or(&[], Vec::as_slice));
+        let job_rows: &[Value] = jobs["jobs"].as_array().map_or(&[], Vec::as_slice);
+        let mut view = project(&allocations, &supply, job_rows);
         view["unavailable_supply"] = json!(supply.unavailable_providers);
         view["resource_jobs"] = jobs["jobs"].clone();
         view["history_unavailable"] = json!(jobs["history_unavailable"] == true);
         if input["web_view"] == true {
-            let active: Vec<Value> = view["runners"].as_array().into_iter().flatten().map(|r| {
-                let id = &r["active_allocation_id"];
-                let a = allocations.iter().find(|a| Some(a.allocation_id.as_str()) == id.as_str());
-                let j = jobs["jobs"].as_array().into_iter().flatten().find(|j| j["allocation_id"] == *id);
-                let mut card = j.cloned().unwrap_or_else(|| json!({}));
-                card["allocation_id"] = id.clone();
-                for key in ["provider_id", "spec_id", "os", "arch"] { card[key] = r[key].clone(); }
-                card["runner_name"] = r["display_name"].clone();
-                card["phase"] = r["matrix_state"].clone();
-                card["allocation_started_at"] = json!(a.map(|a| &a.started_at));
-                card
-            }).collect();
+            let runners: &[Value] = view["runners"].as_array().map_or(&[], Vec::as_slice);
+            let (active, phases) = project_web_tasks(runners, &allocations, job_rows);
             view["active_tasks"] = json!(active);
+            view["active_task_counts"] = json!(phases);
         }
         Ok(view)
     }
@@ -173,6 +196,27 @@ impl ClusterService {
 mod tests {
     use super::*;
     use crate::reconciler::{SharedPoolSnapshot, SpecSupply};
+
+    #[test]
+    fn web_metrics_count_live_resources_and_keep_unbound_creations() {
+        let allocation = |id: &str, resource: Option<&str>, phase: &str| -> AllocationRecord {
+            serde_json::from_value(json!({
+                "allocation_id":id,"runner_id":id,"provider_id":"provider_local","spec_id":"debian-docker",
+                "resource_id":resource,"gitea_runner_id":7,"gitea_runner_name":id,
+                "labels":[],"create_op_id":"c","create_authorized":true,"start_authorized":true,
+                "cleanup_pending":false,"session_phase":phase,"started_at":"2026-12-08T03:00:00Z"
+            })).unwrap()
+        };
+        let allocations = [allocation("a", None, "requesting"), allocation("b", Some("shared"), "requesting"),
+            allocation("c", Some("shared"), "requesting"), allocation("d", Some("busy"), "executing"),
+            allocation("e", Some("reclaim"), "releasing"), allocation("f", Some("closed"), "closed")];
+        let jobs = [json!({"allocation_id":"d","provider_id":"provider_local","resource_id":"busy","runner_id":7,
+            "runner_name":"d","job_id":19,"status":"in_progress"})];
+        let matrix = project(&allocations, &LiveSupplySnapshot::default(), &jobs);
+        let (tasks, counts) = project_web_tasks(matrix["runners"].as_array().unwrap(), &allocations, &jobs);
+        assert_eq!(tasks.len(), 5);
+        assert_eq!(counts, HashMap::from([("creating", 2), ("busy", 1), ("releasing", 1)]));
+    }
 
     #[test]
     fn allocated_lifecycle_follows_only_owned_facts_and_never_conflates_result() {

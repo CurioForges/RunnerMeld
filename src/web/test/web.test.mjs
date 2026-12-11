@@ -112,24 +112,32 @@ test("Gitea webhook returns 202 only when Cluster accepts the wrapped request", 
   }
 });
 
-test("dashboard paints first and automatically loads one recent-history page", async () => {
-  const content = {innerHTML:""};
-  const element = { className:"", textContent:"", innerHTML:"", classList:{toggle(){}} };
+function dashboardRuntime(fetch) {
+  const painted = {};
   const events = new Map();
+  let click;
   class EventSource { addEventListener(name, fn) { events.set(name, fn); } }
+  const elements = new Map();
   const document = {
-    querySelector(id) { return id === "#content" ? content : element; },
-    querySelectorAll() { return []; },
-    addEventListener() {},
+    querySelector(id) {
+      if (!elements.has(id)) elements.set(id, {contains:()=>false,classList:{toggle(){}},style:{}});
+      return elements.get(id);
+    },
+    addEventListener(name, fn) { if (name === "click") click = fn; },
   };
+  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
+    capture(data, history) { Object.assign(painted, {data, history}); },
+    setTimeout(){},clearTimeout(){},setInterval(){}});
+  const script = INDEX_HTML.split("<script>").at(-1).split("</script>")[0];
+  vm.runInContext(script.replace("paintDashboard(overview, historyJobs);", "capture(overview, historyJobs);"), ctx);
+  return {painted, events, document, ctx, click: id => click({target:{closest:()=>({id,dataset:{}})}})};
+}
+
+test("dashboard paints first and automatically loads one recent-history page", async () => {
   const requests = [];
   let reply;
   const pending = new Promise(resolve => { reply = resolve; });
-  const fetch = url => { requests.push(url); return pending; };
-  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
-    setTimeout(){},clearTimeout(){},setInterval(){}});
-  const script = INDEX_HTML.split("<script>").at(-1).split("</script>")[0];
-  vm.runInContext(script, ctx);
+  const {painted, events, ctx} = dashboardRuntime(url => { requests.push(url); return pending; });
   events.get("dashboard")({data:JSON.stringify({kernel_connected:true,cluster:{online:false}})});
   assert.deepEqual(requests, []);
   const dashboard = {data:JSON.stringify({kernel_connected:true,view_status:"complete", providers:[],
@@ -137,44 +145,35 @@ test("dashboard paints first and automatically loads one recent-history page", a
       active_tasks:[{job_id:1,name:"<img onerror=alert(1)>",url:"javascript:alert(1)",phase:"busy",arch:"x64"}]}})};
   events.get("dashboard")(dashboard);
   events.get("dashboard")(dashboard);
-  assert.match(content.innerHTML,/class="runner-matrix"/);
-  assert.match(content.innerHTML,/&lt;img/);
-  assert.doesNotMatch(content.innerHTML,/href="javascript/);
-  assert.match(content.innerHTML,/正在加载任务/);
+  assert.equal(painted.data.cluster.matrix_slots[0].matrix_state, "busy");
+  const title = vm.runInContext("renderTask(overview.cluster.active_tasks[0], false).title", ctx);
+  assert.match(title,/&lt;img/);
+  assert.doesNotMatch(title,/href="javascript/);
+  assert.equal(vm.runInContext("historyLoading", ctx), true);
   assert.deepEqual(requests, ["/api/history"]);
   reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",phase:"released",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_cursor:"page-20"})});
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(content.innerHTML,/Automatically loaded/);
-  assert.match(content.innerHTML,/<div class="panel-head"><h3>任务<\/h3>/);
-  assert.match(content.innerHTML,/id="task-feed-more"/);
-  const historyMarkup = content.innerHTML.split('data-task-mode="history"')[1];
-  assert.match(historyMarkup,/linux \/ x64/);
-  assert.match(historyMarkup,/厂商计量/);
-  assert.match(historyMarkup,/st-released" aria-current="step"/);
-  assert.doesNotMatch(historyMarkup,/data-stage="upcoming"/);
-  const ended = vm.runInContext('renderTask({allocation_id:"pending",conclusion:"success",phase:"releasing",resource_state:"recycling"}, true)',ctx);
+  assert.equal(painted.history[0].name, "Automatically loaded");
+  assert.equal(vm.runInContext("historyNext", ctx), "page-20");
+  const historyCard = vm.runInContext("renderTask(historyJobs[0], true)", ctx);
+  assert.match(historyCard.facts,/linux \/ x64/);
+  assert.match(historyCard.facts,/厂商计量/);
+  assert.match(historyCard.lifecycle,/st-released" aria-current="step"/);
+  assert.doesNotMatch(historyCard.lifecycle,/data-stage="upcoming"/);
+  const ended = vm.runInContext('renderTask({allocation_id:"pending",conclusion:"success",phase:"releasing",resource_state:"recycling"}, true).lifecycle',ctx);
   assert.match(ended,/st-releasing" aria-current="step"/);
   assert.match(ended,/st-released" data-stage="upcoming"/);
-  const unconfirmed = vm.runInContext('renderTask({allocation_id:"unconfirmed",conclusion:"success"}, true)',ctx);
-  assert.doesNotMatch(unconfirmed,/回收状态待确认|未知|resource-lifecycle/);
-  assert.doesNotMatch(unconfirmed,/st-released/);
+  const unconfirmed = vm.runInContext('renderTask({allocation_id:"unconfirmed",conclusion:"success"}, true).lifecycle',ctx);
+  assert.equal(unconfirmed, "");
   events.get("history_task")({data:JSON.stringify({allocation_id:"released",name:"Updated via push"})});
-  assert.match(content.innerHTML,/Updated via push/);
+  assert.equal(painted.history[0].name, "Updated via push");
   events.get("dashboard")(dashboard);
   assert.deepEqual(requests, ["/api/history"]);
 });
 
-test("one task feed can append past 100 and deduplicates owner updates", async () => {
-  const content = {innerHTML:""};
-  const element = {className:"",textContent:"",innerHTML:"",classList:{toggle(){}}};
+test("history merges overlapping cursors and keeps loaded work during catch-up", async () => {
   const calls = [];
-  const document = {
-    querySelector(id) { return id === "#content" ? content : element; },
-    querySelectorAll() { return []; },
-    addEventListener() {},
-  };
-  class EventSource { addEventListener() {} }
-  const fetch = async url => {
+  const {ctx, painted} = dashboardRuntime(async url => {
     const cursor = new URL(url, "http://localhost").searchParams.get("cursor");
     const offset = cursor ? Number(cursor.slice(5)) : 0;
     calls.push(offset);
@@ -183,35 +182,26 @@ test("one task feed can append past 100 and deduplicates owner updates", async (
       allocation_id:"job-" + (first + index), history_order_ms:1000 - first - index
     }));
     return {ok:true,json:async()=>({jobs,next_cursor:offset === 100 ? null : "page-" + (offset + 20)})};
-  };
-  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
-    setTimeout(){},clearTimeout(){},setInterval(){}});
-  vm.runInContext(INDEX_HTML.split("<script>").at(-1).split("</script>")[0], ctx);
+  });
   await vm.runInContext("loadHistory()", ctx);
   for (let n = 0; n < 5; n++) await vm.runInContext("loadHistory(historyNext)", ctx);
   assert.deepEqual(calls,[0,20,40,60,80,100]);
-  assert.equal((content.innerHTML.match(/data-task-mode="history"/g)||[]).length,119);
-  assert.doesNotMatch(content.innerHTML,/id="task-feed-more"/);
-  vm.runInContext('showDashboard({cluster:{online:true,active_tasks:[{allocation_id:"job-0",name:"Still active"}]}})',ctx);
-  assert.equal((content.innerHTML.match(/data-task-key="job-0"/g)||[]).length,1);
-  assert.match(content.innerHTML,/Still active/);
+  assert.equal(painted.history.length,119);
+  assert.equal(vm.runInContext("moreHistoryAvailable()",ctx), false);
+  await vm.runInContext("loadHistory()", ctx);
+  assert.equal(painted.history.length,119);
+  assert.equal(vm.runInContext("historyNext",ctx), "page-20");
 });
 
 test("reconnect is not complete until Cluster view arrives and a pending read settles", async () => {
-  const element={innerHTML:"",classList:{toggle(){}}};
-  const callbacks=new Map(),requests=[];
+  const requests=[];
   let resolve;
   const inflight=new Promise(done=>{resolve=done});
-  const document={querySelector:()=>element,querySelectorAll:()=>[],addEventListener(){}};
-  const ctx=vm.createContext({
-    document, EventSource:class {addEventListener(name, fn){callbacks.set(name,fn)}},
-    URL, AbortSignal, fetch:async url=>{
+  const {events:callbacks}=dashboardRuntime(async url=>{
       requests.push(url);
       if (requests.length===1) await inflight;
       return {ok:true,json:async()=>({jobs:[],next_cursor:null})};
-    },setTimeout(){},clearTimeout(){},setInterval(){}
   });
-  vm.runInContext(INDEX_HTML.split("<script>").at(-1).split("</script>")[0],ctx);
   const emit=online=>callbacks.get("dashboard")({data:JSON.stringify({cluster:{online}})});
   emit(true);
   callbacks.get("error")();
@@ -229,14 +219,54 @@ test("reconnect is not complete until Cluster view arrives and a pending read se
   emit(true);
   await new Promise(setImmediate);
   assert.equal(requests.length,3);
-  for (const [phase,mode,resource_state] of [["creating",false,null],["busy",false,null],
-    ["releasing",true,"recycling"],["released",true,"released"]]) {
-    const markup=vm.runInContext("renderTask(" + JSON.stringify({allocation_id:"same",phase,resource_state,
-      name:"Task",runner_name:"rm-alloc-noisy",spec_id:"debian-docker",conclusion:mode?"success":null}) + "," + mode + ")",ctx);
-    assert.match(markup,/class="resource-card task-card"/);
-    assert.match(markup,/class="task-result"/);
-    assert.match(markup,/class="task-facts"/);
-    assert.match(markup,new RegExp("st-" + phase + '" aria-current="step"'));
-    assert.doesNotMatch(markup,/rm-alloc-noisy/);
-  }
+});
+
+test("history retry works without a next cursor and retries the failed page", async () => {
+  const requests = [];
+  const {ctx, click} = dashboardRuntime(async url => {
+    requests.push(url);
+    const ok = requests.length % 2 === 0;
+    return {ok,status:ok ? 200 : 503,json:async()=>({jobs:[],next_cursor:"page+/="})};
+  });
+  await vm.runInContext("loadHistory()", ctx);
+  await click("task-feed-more");
+  await vm.runInContext("loadHistory(historyNext)", ctx);
+  await click("task-feed-more");
+  assert.deepEqual(requests,["/api/history","/api/history","/api/history?cursor=page%2B%2F%3D","/api/history?cursor=page%2B%2F%3D"]);
+});
+
+test("timestamps, task lifecycle, elapsed execution and provider usage are independent", () => {
+  const {ctx} = dashboardRuntime(() => {});
+  const creation = "2026-12-12T01:00:00.000Z";
+  const start = Date.parse("2026-12-12T01:02:00Z");
+  const task = {allocation_id:"same",name:"Task",runner_name:"rm-alloc-noisy",spec_id:"debian-docker",
+    allocation_started_at:creation,history_order_ms:start+999999,url:"https://user:secret@jobs.invalid"};
+  const card = (fields, history = false) => vm.runInContext("renderTask(" + JSON.stringify({...task,...fields}) + "," + history + ")",ctx);
+  const waiting = card({phase:"creating"});
+  assert.match(waiting.facts,/已等待/);
+  assert.doesNotMatch(waiting.facts,/执行耗时|rm-alloc-noisy/);
+  assert.doesNotMatch(waiting.title,/href=/);
+  assert.match(waiting.times, new RegExp(creation.replaceAll(".","\\.")));
+  assert.match(waiting.times, /<dt>开跑<\/dt><dd><\/dd>/);
+  assert.doesNotMatch(card({phase:"busy"}).facts,/data-resource-started/);
+  assert.match(card({phase:"busy",started_at_ms:start}).facts,new RegExp('执行耗时 <span data-resource-started="' + start));
+  const released = card({phase:"released",conclusion:"failure",started_at_ms:start,completed_at_ms:start+8000,
+    duration_ms:8000,compute_usage:{duration_ms:10000},release_confirmed_at:"2026-12-12T01:03:00Z"},true);
+  assert.match(released.lifecycle,/st-released" aria-current="step"/);
+  assert.match(released.result,/失败/);
+  assert.match(released.facts,/执行耗时 8 秒.*厂商计量 10 秒/);
+  assert.equal((released.times.match(/<time datetime=/g)||[]).length,4);
+});
+
+test("workload metrics use owner counts even when active cards differ, and clear when disconnected", () => {
+  const {document, ctx} = dashboardRuntime(() => {});
+  const data = {kernel_connected:true,view_status:"complete",cluster:{online:true,active_tasks:[],
+    active_task_counts:{creating:2,busy:0,releasing:1}}};
+  vm.runInContext("renderMetrics(" + JSON.stringify(data) + ")",ctx);
+  assert.equal(document.querySelector("#count-creating").textContent,"2");
+  assert.equal(document.querySelector("#count-busy").textContent,"0");
+  assert.equal(document.querySelector("#overview-notice").hidden,true);
+  vm.runInContext("overviewStale = true; renderMetrics(" + JSON.stringify(data) + ")",ctx);
+  assert.equal(document.querySelector("#count-busy").textContent,"—");
+  assert.equal(document.querySelector("#overview-notice").hidden,false);
 });
