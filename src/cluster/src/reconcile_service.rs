@@ -3,7 +3,7 @@
 //! Consumes the Provider-owned supply contract and Cluster allocation ledger
 //! without shadowing Provider execution or Gitea task facts.
 
-use crate::allocation::ReleaseCause;
+use crate::allocation::{AllocationRecord, ReleaseCause};
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
@@ -183,15 +183,26 @@ pub(crate) async fn read_gitea_capacity(
 
 /// Names are hints for protecting possible assignments, never proof of ownership or
 /// execution. A valid explicit ID does not depend on a globally unique name.
-struct GiteaAssignments<'a> {
+pub(crate) struct GiteaAssignments<'a> {
     by_id: HashMap<u64, &'a GiteaRunner>,
+    runner_names: HashSet<&'a str>,
     busy_ids: HashSet<u64>,
     unresolved: Vec<(&'a GiteaActionJob, HashSet<u64>)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AllocationCapacity {
+    Executing,
+    Idle,
+    Starting,
+    Releasing,
+    Uncertain,
+}
+
 impl<'a> GiteaAssignments<'a> {
-    fn new(running: &'a [GiteaActionJob], runners: &'a [GiteaRunner]) -> Self {
+    pub(crate) fn new(running: &'a [GiteaActionJob], runners: &'a [GiteaRunner]) -> Self {
         let by_id: HashMap<_, _> = runners.iter().map(|r| (r.id, r)).collect();
+        let runner_names = runners.iter().map(|r| r.name.as_str()).collect();
         let mut busy_ids = HashSet::new();
         let mut unresolved = Vec::new();
         for job in running {
@@ -207,10 +218,10 @@ impl<'a> GiteaAssignments<'a> {
                 .map(|r| r.id).collect();
             unresolved.push((job, candidates));
         }
-        Self { by_id, busy_ids, unresolved }
+        Self { by_id, runner_names, busy_ids, unresolved }
     }
 
-    fn observed(&self, a: &crate::allocation::AllocationRecord, instance: &str) -> Option<&'a GiteaRunner> {
+    fn observed(&self, a: &AllocationRecord, instance: &str) -> Option<&'a GiteaRunner> {
         if a.gitea_url.as_deref() != Some(instance) {
             return None;
         }
@@ -218,14 +229,51 @@ impl<'a> GiteaAssignments<'a> {
             .filter(|r| a.gitea_runner_name.as_deref() == Some(r.name.as_str()))
     }
 
-    fn missing_owned_runner(&self, a: &crate::allocation::AllocationRecord, instance: &str) -> bool {
+    pub(crate) fn capacity(&self, a: &AllocationRecord, instance: &str) -> AllocationCapacity {
+        use AllocationCapacity::*;
+
+        match a.session_phase.as_str() {
+            "requesting" => return Starting,
+            "releasing" => return Releasing,
+            "executing" if a.start_authorized && a.resource_id.is_some() => {}
+            _ => return Uncertain,
+        }
+
+        let observed = self.observed(a, instance);
+        if observed.is_some_and(|runner| self.busy(runner)) {
+            return Executing;
+        }
+        if self.protects(a.gitea_runner_id, &a.labels) {
+            return Uncertain;
+        }
+
+        match observed {
+            Some(runner) if runner.ephemeral && !runner.disabled => match runner.status.as_str() {
+                "online" => Idle,
+                "offline" => Starting,
+                _ => Uncertain,
+            },
+            // Without a native ID, an observed name or claim may be a lost
+            // registration receipt. It cannot supply another queued job.
+            None if a.gitea_runner_id.is_none()
+                && a.gitea_url.as_deref() == Some(instance)
+                && a.gitea_runner_name.as_deref().is_some_and(|name| {
+                    !name.is_empty()
+                        && !self.runner_names.contains(name)
+                        && !self.unresolved.iter().any(|(job, _)| job.runner_name.as_deref() == Some(name))
+                }) => Starting,
+            _ => Uncertain,
+        }
+    }
+
+    fn missing_owned_runner(&self, a: &AllocationRecord, instance: &str) -> bool {
         a.session_phase == "executing"
             && a.start_authorized
             && a.resource_id.is_some()
             && a.gitea_url.as_deref() == Some(instance)
             && a.gitea_runner_id.is_some_and(|id| id > 0 && !self.by_id.contains_key(&id))
             && a.gitea_runner_name.as_deref().is_some_and(|name|
-                !name.is_empty() && !self.by_id.values().any(|r| r.name == name))
+                !name.is_empty() && !self.runner_names.contains(name))
             && !self.unresolved.iter().any(|(j, _)|
                 j.runner_id == a.gitea_runner_id
                 || j.runner_name.as_deref().is_some_and(|n| Some(n) == a.gitea_runner_name.as_deref()))
@@ -423,8 +471,9 @@ impl ClusterService {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
                 let mut open_allocs = self.load_open_allocations().await?;
-                if let Some((_, jobs, runners)) = &gitea_authority {
-                    let assignments = GiteaAssignments::new(jobs, runners);
+                let gitea = gitea_authority.as_ref().map(|(queued, running, runners)|
+                    (queued, running, GiteaAssignments::new(running, runners)));
+                if let Some((_, _, assignments)) = &gitea {
                     for a in &mut open_allocs {
                         if !assignments.missing_owned_runner(a, &gitea_url) { continue; }
                         match self.plan_terminal_host_stop(a).await {
@@ -436,8 +485,7 @@ impl ClusterService {
                 // Retain observations before exposing them to readers. A later
                 // snapshot that omits the job leaves its durable evidence intact.
                 let mut observed_runners = serde_json::Map::new();
-                if let Some((_, jobs, runners)) = &gitea_authority {
-                    let assignments = GiteaAssignments::new(jobs, runners);
+                if let Some((_, jobs, assignments)) = &gitea {
                     for a in &open_allocs {
                         if let Some(r) = assignments.observed(a, &gitea_url) {
                             let state = if assignments.busy(r) { "busy" }
@@ -487,8 +535,7 @@ impl ClusterService {
 
 
                 // A01: Solve global capacity targets when authoritative Gitea snapshot is available.
-                if let Some((queued_jobs, in_progress_jobs, gitea_runners)) = &gitea_authority {
-                    let assignments = GiteaAssignments::new(in_progress_jobs, gitea_runners);
+                if let Some((queued_jobs, _, assignments)) = &gitea {
                     if !assignments.unresolved.is_empty() {
                         incomplete_actions.push("gitea_job_assignment_unknown".into());
                     }
@@ -523,15 +570,12 @@ impl ClusterService {
                         let mut uncertain = 0usize;
 
                         for a in open_allocs.iter().filter(|a| a.provider_id == *pid && a.spec_id == *sid) {
-                            let observed = assignments.observed(a, &gitea_url);
-                            match a.session_phase.as_str() {
-                                "executing" if observed.is_some_and(|r| assignments.busy(r)) => executing += 1,
-                                "executing" if assignments.protects(a.gitea_runner_id, &labels) => uncertain += 1,
-                                "requesting" => starting += 1,
-                                "executing" if observed.is_some_and(|r| r.ephemeral && r.status == "online" && !r.disabled) => idle += 1,
-                                "executing" => starting += 1,
-                                "releasing" => releasing += 1,
-                                _ => uncertain += 1,
+                            match assignments.capacity(a, &gitea_url) {
+                                AllocationCapacity::Executing => executing += 1,
+                                AllocationCapacity::Idle => idle += 1,
+                                AllocationCapacity::Starting => starting += 1,
+                                AllocationCapacity::Releasing => releasing += 1,
+                                AllocationCapacity::Uncertain => uncertain += 1,
                             }
                         }
                         if starting > 0 {
@@ -870,6 +914,48 @@ mod tests {
         let observed = GiteaAssignments::new(&conflict, &runners);
         assert!(observed.busy_ids.is_empty());
         assert!(observed.protects(Some(5), &[]));
+    }
+
+    #[test]
+    fn submitted_capacity_uses_the_native_id_and_excludes_unverified_claims() {
+        use AllocationCapacity::*;
+
+        let url = "https://gitea.example";
+        let mut allocation: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"a", "runner_id":"a", "provider_id":"provider_circleci",
+            "spec_id":"linux-x64", "labels":["linux-x64"], "resource_id":"resource-a",
+            "gitea_url":url, "gitea_runner_id":7, "gitea_runner_name":"rm-a",
+            "create_op_id":"op-cr-a", "create_authorized":true, "start_authorized":true,
+            "cleanup_pending":false, "session_phase":"executing", "started_at":"2026-12-10T21:16:08Z"
+        })).unwrap();
+        let mut runners = [8, 7].map(|id| GiteaRunner {
+            id, name: "rm-a".into(), status: "offline".into(), busy: false,
+            disabled: false, ephemeral: true,
+        });
+        let mut job = GiteaActionJob {
+            id: 1, runner_id: Some(8), runner_name: Some("rm-a".into()), status: "in_progress".into(),
+            labels: vec!["unrelated".into()], display: None, name: String::new(),
+        };
+        let with_claim = |job: &GiteaActionJob, runners: &[GiteaRunner], allocation: &AllocationRecord| {
+            GiteaAssignments::new(std::slice::from_ref(job), runners).capacity(allocation, url)
+        };
+        assert_eq!(with_claim(&job, &runners, &allocation), Starting);
+        runners[1].status = "online".into();
+        assert_eq!(with_claim(&job, &runners, &allocation), Idle);
+        job.runner_id = Some(7);
+        job.runner_name = None;
+        assert_eq!(with_claim(&job, &runners, &allocation), Executing);
+        assert_eq!(GiteaAssignments::new(&[], &runners[..1]).capacity(&allocation, url), Uncertain);
+
+        allocation.gitea_runner_id = None;
+        job.runner_name = Some("rm-a".into());
+        assert_eq!(with_claim(&job, &runners, &allocation), Uncertain);
+        assert_eq!(with_claim(&job, &[], &allocation), Uncertain);
+        assert_eq!(GiteaAssignments::new(&[], &[]).capacity(&allocation, url), Starting);
+        allocation.session_phase = "releasing".into();
+        assert_eq!(GiteaAssignments::new(&[], &[]).capacity(&allocation, url), Releasing);
+        allocation.session_phase = "closed".into();
+        assert_eq!(GiteaAssignments::new(&[], &[]).capacity(&allocation, url), Uncertain);
     }
 
 }
