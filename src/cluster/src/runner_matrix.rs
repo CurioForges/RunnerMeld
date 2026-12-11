@@ -47,6 +47,12 @@ fn runner_state(a: &AllocationRecord, resource: Option<&Value>, evidence: &Value
             && a.gitea_runner_id.is_none())
         || (lifecycle == Some("ready") && daemon == Some("start_authorized")
             && a.start_authorized && gitea_state == "unknown")
+        // An owned, running host can become ready before Cluster commits the
+        // one-shot identity. That is still startup, not missing runtime evidence.
+        || (lifecycle == Some("ready") && daemon == Some("running")
+            && row["lifecycle_mode"] == "ephemeral"
+            && a.session_phase == "executing" && a.start_authorized
+            && a.resource_id.is_some() && a.gitea_runner_id.is_none())
     {
         return "creating";
     }
@@ -309,6 +315,41 @@ mod tests {
             "a":{"runner_id":7,"runner_name":"rm-a","state":"busy"}
         }});
         assert_eq!(state(resource, busy, &[job]), "busy");
+    }
+
+    #[test]
+    fn running_owned_one_shot_is_still_starting_until_identity_is_bound() {
+        let mut a: AllocationRecord = serde_json::from_value(json!({
+            "allocation_id":"a", "runner_id":"a", "provider_id":"provider_local", "spec_id":"debian-docker",
+            "resource_id":"res", "gitea_url":"https://gitea.example","gitea_runner_name":"rm-a",
+            "labels":[], "create_op_id":"c", "create_authorized":true,
+            "start_authorized":true, "cleanup_pending":false, "session_phase":"executing",
+            "started_at":"2026-12-08T03:00:00Z"
+        })).unwrap();
+        let row = json!({"resource_id":"res","spec_id":"debian-docker","client_ref":"a","runner_contract":1,
+            "state":"ready","lifecycle_mode":"ephemeral",
+            "runner_runtime":{"phase":"running","operations":{"create":{"id":"c"}}}});
+        let resolve = |a: &AllocationRecord, row: Value, evidence: &Value| {
+            project(std::slice::from_ref(a), &LiveSupplySnapshot::default(),
+                    &HashMap::from([("a".into(), row)]), evidence, &[])
+                ["runners"][0]["matrix_state"].clone()
+        };
+        assert_eq!(resolve(&a, row.clone(), &Value::Null), "creating");
+        let mut foreign = row.clone();
+        foreign["client_ref"] = json!("different");
+        assert_eq!(resolve(&a, foreign, &Value::Null), "unknown");
+        let mut stopped = row.clone();
+        stopped["runner_runtime"]["phase"] = json!("exited");
+        assert_eq!(resolve(&a, stopped, &Value::Null), "releasing");
+        a.session_phase = "uncertain".into();
+        assert_eq!(resolve(&a, row.clone(), &Value::Null), "unknown");
+        a.session_phase = "executing".into();
+        a.gitea_runner_id = Some(7);
+        assert_eq!(resolve(&a, row.clone(), &Value::Null), "unknown");
+        let busy = json!({"gitea_url":"https://gitea.example","runners":{
+            "a":{"runner_id":7,"runner_name":"rm-a","state":"busy"}
+        }});
+        assert_eq!(resolve(&a, row, &busy), "busy");
     }
 
     #[test]
