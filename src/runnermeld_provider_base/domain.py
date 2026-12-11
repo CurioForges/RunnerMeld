@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from weakref import WeakValueDictionary
@@ -65,10 +66,13 @@ class ProviderDomain:
         self._runtime_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._web_enabled = False
+        self._web_dirty = asyncio.Event()
+        self._web_revision = 0
 
     async def start_domain(self, *background) -> None:
         await self.bootstrap()
-        for task in (self.observe_managed, *background, self.register_settings_with_ui):
+        for task in (self.observe_managed, *background, self.register_settings_with_ui, self._push_web_views):
             self._spawn(task())
 
     async def close_domain(self) -> None:
@@ -153,9 +157,53 @@ class ProviderDomain:
                 specs=specs,
             )
 
+    async def get_web_view(self, source: str) -> dict:
+        if source == "web":
+            self._web_enabled = True
+        async with self.lock:
+            meta = await self.store.read_one("state")
+            quota, _ = await self.store.load_quota(lambda: {"status":"unknown", "dimensions":[]})
+            specs, _ = await self.store.load_specs(dict)
+            if not meta:
+                fail("provider_unavailable", "Provider view has not been published", retryable=True)
+            self._web_revision = max(self._web_revision + 1, time.time_ns() // 1000)
+            visible = {key: meta.get(key) for key in
+                       ("provider_id", "display_name", "enabled", "status", "status_reason",
+                        "shared_pools", "updated_at")}
+            for pool in visible["shared_pools"] or ():
+                pool["occupied"] = pool.get("active", 0) + pool.get("reserved", 0)
+            for dim in quota.get("dimensions", ()):
+                if not isinstance(dim.get("display"), dict):
+                    dim["display"] = {}
+                show = dim["display"]
+                view_dim = {**dim, **show}
+                used, limit = view_dim.get("used"), view_dim.get("limit")
+                if "occupied_percent" not in show and type(used) in (int,float) and type(limit) in (int,float) and limit > 0:
+                    show["occupied_percent"] = min(100, max(0, used / limit * 100))
+                remaining, floor = dim.get("remaining"), dim.get("soft_limit_remaining")
+                dim["low"] = type(remaining) in (int,float) and type(floor) in (int,float) and remaining <= floor
+                if "spec_ids" not in show and dim.get("scope") == "spec" and dim.get("spec_id"):
+                    show["spec_ids"] = [dim["spec_id"]]
+            visible.update(online=True, specs=[specs[k] for k in sorted(specs)], quota=quota,
+                           specs_status="complete", has_settings=True)
+            return {"version": 1, "revision": self._web_revision, "view": visible}
+
+    async def _push_web_views(self) -> None:
+        while True:
+            await self._web_dirty.wait()
+            await asyncio.sleep(.12)
+            self._web_dirty.clear()
+            try:
+                view = await self.get_web_view("web")
+                await self.sdk.request("web.accept_view", "PushDashboardView", {}, view, timeout=3)
+            except Exception:  # Web is optional; its next startup or refresh can request this snapshot.
+                pass
+
     async def _notify_changed(
         self, category: str, record_id: str | None = None, *, history_changed: bool | None = None,
     ) -> None:
+        if self._web_enabled:
+            self._web_dirty.set()
         try:
             await self.sdk.notify(
                 "info",

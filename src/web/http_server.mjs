@@ -74,14 +74,6 @@ function isSameOriginMutation(req) {
   return origin === `http://${host}` || origin === `https://${host}`;
 }
 
-export function needsArchiveRefresh({ source, reason, category, history_changed }) {
-  if (reason !== "StateChanged" || typeof source !== "string"
-    || (source !== "cluster" && !source.startsWith("provider_"))) return true;
-  if (typeof history_changed === "boolean") return history_changed;
-  return !(source === "cluster" ? ["runner_observations", "allocation", "cluster_meta"].includes(category)
-    : ["quota", "spec"].includes(category));
-}
-
 export class WebHttpServer {
   constructor(bridge, { host = "127.0.0.1", port = 8795, logger = null } = {}) {
     this.bridge = bridge;
@@ -89,23 +81,26 @@ export class WebHttpServer {
     this.port = port;
     this.logger = logger;
     this.clients = new Set();
+    this.eventId = 0;
     this.server = null;
     this.heartbeat = null;
   }
 
-  broadcastInvalidate(payload = {}) {
-    const frame = `event: invalidate\ndata: ${JSON.stringify({
-      ts: new Date().toISOString(),
-      ...payload,
-      include_archive: needsArchiveRefresh(payload),
-    })}\n\n`;
+  broadcast(event, data) {
+    const frame = `id: ${++this.eventId}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of this.clients) {
-      try {
-        res.write(frame);
-      } catch {
+      // A stalled client reconnects for a fresh snapshot instead of buffering unbounded updates.
+      if (res.writableLength > 1024 * 1024) {
         this.clients.delete(res);
+        res.destroy();
+        continue;
       }
+      try { res.write(frame); } catch { this.clients.delete(res); }
     }
+  }
+
+  broadcastInvalidate(payload = {}) {
+    this.broadcast("settings_changed", payload);
   }
 
   async _handle(req, res) {
@@ -125,8 +120,19 @@ export class WebHttpServer {
         sendJson(res, 400, { error: { code: "invalid_request", message: "Invalid overview scope" } });
         return;
       }
-      const data = await this.bridge.getOverview({ includeArchive: scope !== "live" });
-      sendJson(res, 200, data);
+      if (url.searchParams.get("refresh") === "1") this.bridge.resyncViews?.(true)?.catch(() => {});
+      sendJson(res, 200, this.bridge.getOverview());
+      return;
+    }
+
+    if (method === "GET" && path === "/api/history") {
+      const offset = url.searchParams.get("offset") ?? "0";
+      if (!/^[0-9]{1,5}$/.test(offset)) {
+        sendJson(res, 400, {error:{code:"invalid_request",message:"Invalid history offset"}});
+        return;
+      }
+      const out = await this.bridge.getHistory(Number(offset));
+      sendJson(res, out.status, out.status === 200 ? out.body.result : out.body);
       return;
     }
 
@@ -144,8 +150,9 @@ export class WebHttpServer {
       });
       res.flushHeaders();
       this.clients.add(res);
-      res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
+      res.write(`id: ${++this.eventId}\nevent: dashboard\ndata: ${JSON.stringify(this.bridge.getOverview())}\n\n`);
       req.on("close", () => this.clients.delete(res));
+      if (req.headers["last-event-id"]) this.bridge.resyncViews?.(true)?.catch(() => {});
       return;
     }
 

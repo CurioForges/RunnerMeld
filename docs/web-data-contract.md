@@ -1,0 +1,28 @@
+# Web data and delivery contract
+
+The Web domain is a presentation adapter. It never reads Cluster or Provider
+storage and does not derive available capacity, job state, or quota balances.
+
+| Section | Owner | Initial/reconnect | Live |
+| --- | --- | --- | --- |
+| Gitea and scheduling health, slots, active task cards | Cluster | `cluster.get_web_view` | addressed `web.accept_view` |
+| Vendor readiness, specs, shared pools, quota and reset date | Each Provider through the common package | `provider_*.get_web_view` | addressed `web.accept_view` |
+| Terminal tasks, execution duration and Provider release/usage | Cluster | `cluster.get_web_history` when the user opens history | addressed `web.accept_history` |
+| Settings, secret configured flags, action receipts | Owning domain | existing schema/config and action handlers | schema registration and explicit edits |
+| Process presence | Kernel runtime | startup and reconnect | Kernel lifecycle observation, not business-data invalidation |
+
+Owners publish versioned views after changes. Web keeps only the latest
+in-memory view per running owner and streams it over SSE. A normal push never
+causes a browser or Web database read. The first HTTP response does not wait
+for any owner, history, or logs; missing views are marked incomplete rather
+than reported as zero. Gitea's webhook URL and same-origin protections stay
+unchanged. Settings never return secret values or secret hints.
+
+History is a separate page request with Cluster-owned ordering and bounded
+output. Kernel 0.0.6 cannot order by task completion time or paginate by a
+cursor, so an explicit history request sorts one bounded scan of Cluster's
+completed-task records. It never scans Provider history, runs during first
+paint, or reruns on a normal push. Above 10,000 completed records this
+version reports an explicit limit instead of labeling a truncated sample
+as recent. OS/architecture and missing release facts use exact keys only.
+Raw kernel logs are not part of the user-facing console.

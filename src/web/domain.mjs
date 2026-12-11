@@ -1,23 +1,21 @@
-/**
- * RunnerMeld `web` domain entry point (Node.js ESM + official Atelier Node SDK).
- *
- * Responsibilities:
- * - Hosts the sidebar-free single-page CurioForge console over `domain.bindings.http`
- * - Accepts declarative settings widget schemas via `web.register_settings_schema`
- * - Reads all business state directly from authoritative `store_cluster` and
- *   `store_provider_*` tables via `kernel.storage` (`storageQuery`) — zero replicas
- * - Passes settings edits and management commands straight through to owning domains
- */
+/** RunnerMeld Web: addressed owner snapshots, HTTP/SSE, and pass-through controls. */
 
 import { AtelierDomain, DomainExecutionFailed } from "atelier-sdk";
 import { WebHttpServer } from "./http_server.mjs";
 import { KernelBridge } from "./kernel_bridge.mjs";
+import { OwnerViews } from "./owner_views.mjs";
 import { SchemaValidationError, SettingsSchemaRegistry } from "./schema_registry.mjs";
 
 const domain = new AtelierDomain("web");
 const schemaRegistry = new SettingsSchemaRegistry();
-const bridge = new KernelBridge(domain, schemaRegistry);
 let httpServer = null;
+const views = new OwnerViews(domain, (event, data) => httpServer?.broadcast(event, data));
+const bridge = new KernelBridge(domain, schemaRegistry, views);
+
+domain.handler("accept_view", (msg) => ({ accepted: views.accept(msg.source_domain, msg.data) }),
+  "Accept a versioned view from its owning domain");
+domain.handler("accept_history", (msg) => ({ accepted: views.acceptHistory(msg.source_domain, msg.data) }),
+  "Accept a completed task update only from Cluster");
 
 domain.handler(
   "get_info",
@@ -65,28 +63,11 @@ domain.handler(
   "Register or update declarative UI settings widget schema for msg.source_domain"
 );
 
-domain.onNotify((payload) => {
-  if (httpServer) {
-    // NotifyEvent wraps the writer's original payload in details.
-    const body = payload?.details;
-    const fields = body?.details;
-    httpServer.broadcastInvalidate({
-      source: payload?.source_domain || "kernel",
-      reason: payload?.notification_type || body?.title || "state_changed",
-      category: fields?.category,
-      history_changed: fields?.history_changed,
-    });
-  }
-});
-
 domain.onObservation((payload) => {
-  // Only invalidate UI on domain lifecycle changes (never on ordinary StorageQuery/QueryRuntime messages)
-  const msgType = payload?.message_type || payload?.event_type || "";
-  if (httpServer && (msgType === "DomainStatusChanged" || msgType === "DomainStateSnapshot")) {
-    httpServer.broadcastInvalidate({
-      source: payload?.domain_id || "kernel",
-      reason: msgType,
-    });
+  const type = payload?.message_type || payload?.event_type || "";
+  if (type === "DomainStatusChanged" || type === "DomainStateSnapshot") {
+    if (payload?.domain_id === "web") return;
+    bridge.resyncViews()?.catch(() => {});
   }
 });
 
@@ -110,12 +91,13 @@ await domain.runAsync({
     // immediately and the kernel activates managed port forwarding without deadlocking.
     setImmediate(async () => {
       try {
-        await domain.subscribeNotify();
         await domain.subscribeObserver();
       } catch (err) {
         domain.logger.warn(`Failed to subscribe kernel event streams: ${err?.message || err}`, {
           component: "web",
         });
+      } finally {
+        bridge.resyncViews(true)?.catch(() => {});
       }
     });
   },

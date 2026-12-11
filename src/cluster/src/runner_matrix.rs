@@ -209,10 +209,11 @@ impl ClusterService {
             if refs.len() >= 50 {
                 break;
             }
-            let Some(row) = resources.get(&a.allocation_id) else { continue; };
-            if !awaits_recycle_confirmation(a, row, &evidence) {
+            if input["web_view"] != true && !resources.get(&a.allocation_id)
+                .is_some_and(|row| awaits_recycle_confirmation(a, row, &evidence)) {
                 continue;
             }
+            if a.resource_id.is_none() { continue; }
             let reference = json!({"provider_id": a.provider_id, "resource_id": a.resource_id,
                                    "allocation_id": a.allocation_id});
             if !refs.contains(&reference) {
@@ -233,6 +234,24 @@ impl ClusterService {
         view["unavailable_supply"] = json!(supply.unavailable_providers);
         view["resource_jobs"] = jobs["jobs"].clone();
         view["history_unavailable"] = json!(jobs["history_unavailable"] == true);
+        if input["web_view"] == true {
+            let active: Vec<Value> = view["runners"].as_array().into_iter().flatten().map(|r| {
+                let id = &r["active_allocation_id"];
+                let a = allocations.iter().find(|a| Some(a.allocation_id.as_str()) == id.as_str());
+                let j = jobs["jobs"].as_array().into_iter().flatten().find(|j| {
+                    j["allocation_id"] == *id || a.is_some_and(|a|
+                        j["provider_id"] == a.provider_id && j["resource_id"].as_str() == a.resource_id.as_deref())
+                });
+                let mut card = j.cloned().unwrap_or_else(|| json!({}));
+                card["allocation_id"] = id.clone();
+                for key in ["provider_id", "spec_id", "os", "arch"] { card[key] = r[key].clone(); }
+                card["runner_name"] = r["display_name"].clone();
+                card["phase"] = r["matrix_state"].clone();
+                card["allocation_started_at"] = json!(a.map(|a| &a.started_at));
+                card
+            }).collect();
+            view["active_tasks"] = json!(active);
+        }
         Ok(view)
     }
 }

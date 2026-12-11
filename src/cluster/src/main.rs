@@ -17,6 +17,7 @@ mod runner_matrix;
 mod resource_jobs;
 mod reconciler;
 mod service;
+mod web_view;
 
 use atelier_sdk::AtelierDomain;
 use reconciler::build_settings_schema;
@@ -92,6 +93,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    {
+        let s = svc.clone();
+        domain.handler("get_web_view", "Read Cluster dashboard snapshot", move |msg| {
+            let s = s.clone();
+            async move { s.get_web_view(&msg.source_domain).await }
+        });
+    }
+    {
+        let s = svc.clone();
+        domain.handler("get_web_history", "Read a page of completed tasks owned by Cluster", move |msg| {
+            let s = s.clone();
+            async move { s.get_web_history(msg.data).await }
+        });
+    }
+
     // Watch KernelObserver domain lifecycle events serially through a bounded/unbounded channel
     // so stream_id + revision ordering is strictly preserved (fixes R05).
     {
@@ -114,6 +130,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 svc_start.bootstrap().await?;
                 let worker = svc_start.clone();
                 tokio::spawn(async move { worker.run_reconcile_worker().await; });
+                let web = svc_start.clone();
+                tokio::spawn(async move { web.push_web_views().await; });
                 let s_bg = svc_start.clone();
                 tokio::spawn(async move {
                     let _ = s_bg.ensure_observer_subscribed().await;

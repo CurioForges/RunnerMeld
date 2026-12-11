@@ -169,7 +169,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_wire_contract_and_recovery_without_host_files(self):
         w, api = self.wire, self.external
         self.assertEqual(set(w.handlers), {
-            "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
+            "get_web_view", "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
             "acquire_access", "start_resource", "stop_resource", "release_resource", "reconcile",
         })
         self.assertEqual(await w.call("get_config_schema"), {"title": "Remote"})

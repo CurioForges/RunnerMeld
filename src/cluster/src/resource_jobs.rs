@@ -358,6 +358,71 @@ impl ClusterService {
         Ok(())
     }
 
+    async fn web_task_platform(&self, a: &AllocationRecord) -> Option<(Value, Value)> {
+        let result = self.sdk.storage_query(json!({
+            "domain":a.provider_id, "record_id":format!("spec:{}",a.spec_id), "category":"spec", "limit":2,
+        })).await.ok()?;
+        let rows = extract_rows_strict(&result,"task platform",true).ok()?;
+        let row = rows.first().filter(|row| rows.len() == 1 && row["spec_id"] == a.spec_id)?;
+        Some((row["os"].clone(), row["arch"].clone()))
+    }
+
+    pub(crate) async fn web_history_patch(&self, key: &str) -> Result<Option<Value>, DomainExecutionFailed> {
+        let Some(id) = key.strip_prefix("resource-job:") else { return Ok(None); };
+        let Some(a) = self.load_allocation(id).await? else { return Ok(None); };
+        let Some(job) = self.resource_job(id).await? else { return Ok(None); };
+        if job.status != "completed" { return Ok(None); }
+        let Some(mut view) = job.view(&a) else { return Ok(None); };
+        if let Some((os, arch)) = self.web_task_platform(&a).await {
+            view["os"] = os;
+            view["arch"] = arch;
+        }
+        Ok(Some(view))
+    }
+
+    pub(crate) async fn get_web_history(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
+        const MAX_ROWS: usize = 10_001;
+        let offset = input["offset"].as_u64().unwrap_or(0).min(MAX_ROWS as u64) as usize;
+        let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+        // Kernel 0.0.6 cannot sort by completed_at_ms or apply a cursor. This
+        // owner's explicit history-only operation never runs in a live refresh.
+        let response = self.sdk.storage_query(json!({
+            "category": "resource_jobs", "filter": {"status":"completed"}, "limit": MAX_ROWS,
+        })).await.map_err(|err| fail("storage_error", err.to_string(), true))?;
+        let rows = extract_rows_strict(&response, "Cluster history", true)
+            .map_err(|err| fail("storage_error", err, true))?;
+        if rows.len() >= MAX_ROWS {
+            return Err(fail("history_limit", "History exceeds the current Kernel paging limit", false));
+        }
+        let mut rows: Vec<ResourceJob> = rows.into_iter().map(serde_json::from_value)
+            .collect::<Result<_, _>>().map_err(|err| fail("storage_error", err.to_string(), true))?;
+        rows.sort_by(|a,b| b.completed_at_ms.or(b.started_at_ms).cmp(&a.completed_at_ms.or(a.started_at_ms))
+            .then_with(|| a.allocation_id.cmp(&b.allocation_id)));
+        let next = (offset + limit < rows.len()).then_some(offset + limit);
+        let mut jobs = Vec::new();
+        let mut platforms = std::collections::HashMap::new();
+        for mut job in rows.into_iter().skip(offset).take(limit) {
+            let Some(a) = self.load_allocation(&job.allocation_id).await? else { continue; };
+            if job.release.is_none() {
+                if let Ok(Some(evidence)) = self.recover_resource_release(&a).await {
+                    job.merge_release(evidence);
+                }
+            }
+            if let Some(mut row) = job.view(&a) {
+                let key = (a.provider_id.clone(), a.spec_id.clone());
+                if !platforms.contains_key(&key) {
+                    platforms.insert(key.clone(), self.web_task_platform(&a).await);
+                }
+                if let Some((os, arch)) = &platforms[&key] {
+                    row["os"] = os.clone();
+                    row["arch"] = arch.clone();
+                }
+                jobs.push(row);
+            }
+        }
+        Ok(json!({"jobs":jobs, "next_offset":next}))
+    }
+
     pub(crate) async fn get_resource_jobs(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let refs: Vec<ResourceRef> = serde_json::from_value(input["resources"].clone())
             .map_err(|_| fail("invalid_request", "Expected resource references", false))?;

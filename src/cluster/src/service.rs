@@ -199,6 +199,10 @@ pub struct ClusterService {
     pub peers: Mutex<PeerRegistrationTracker>,
     // Terminal observation deduplication is independent of the capacity state lock.
     pub(crate) resource_job_write_lock: Mutex<()>,
+    pub(crate) web_enabled: AtomicBool,
+    pub(crate) web_dirty: Notify,
+    pub(crate) web_revision: Mutex<i64>,
+    pub(crate) web_task_patch: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl ClusterService {
@@ -217,6 +221,10 @@ impl ClusterService {
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
                 resource_job_write_lock: Mutex::new(()),
+                web_enabled: AtomicBool::new(false),
+                web_dirty: Notify::new(),
+                web_revision: Mutex::new(0),
+                web_task_patch: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -669,6 +677,18 @@ impl ClusterService {
     }
 
     pub(crate) async fn notify_view_changed(&self, category: &str, record_id: Option<&str>, history_changed: Option<bool>) {
+        if self.web_enabled.load(Ordering::Acquire) {
+            if category == "resource_jobs" && history_changed == Some(true) {
+                if let Some(key) = record_id {
+                    let mut pending = self.web_task_patch.lock().await;
+                    // Bound the delivery queue. Reconnecting clients reload the explicit history page.
+                    if pending.len() < 128 { pending.insert(key.to_owned()); }
+                }
+            } else {
+                self.web_dirty.notify_one();
+            }
+            if category == "resource_jobs" { self.web_dirty.notify_one(); }
+        }
         let _ = self
             .sdk
             .notify(
@@ -853,6 +873,9 @@ impl ClusterService {
             return Err(fail("unauthorized", "Resource facts must come from their owning Provider", false));
         }
         self.request_reconcile();
+        if self.web_enabled.load(Ordering::Acquire) {
+            self.web_dirty.notify_one();
+        }
         let result = if has_fact {
             Some(self.record_provider_resource_fact(&provider_id, &data).await?)
         } else {

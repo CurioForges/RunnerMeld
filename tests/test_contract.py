@@ -15,6 +15,8 @@ SRC = ROOT / "src"
 WEB_HANDLERS = {
     "get_info",
     "register_settings_schema",
+    "accept_view",
+    "accept_history",
 }
 
 CLUSTER_HANDLERS = {
@@ -27,9 +29,12 @@ CLUSTER_HANDLERS = {
     "handle_gitea_webhook",
     "get_runner_matrix",
     "get_resource_jobs",
+    "get_web_view",
+    "get_web_history",
 }
 
 PROVIDER_HANDLERS = {
+    "get_web_view",
     "get_config_schema",
     "get_config",
     "set_config",
