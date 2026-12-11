@@ -2,11 +2,13 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from runnermeld_provider_base.admission import AdmissionDenied, require_capacity
-from runnermeld_provider_base.publication import project_supply
+from runnermeld_provider_base.publication import project_supply, publish_changed
 
 
 class SupplyProjectionTests(unittest.TestCase):
@@ -55,3 +57,19 @@ class SupplyProjectionTests(unittest.TestCase):
                 self.assertEqual(specs["a"]["allocatable_reason"], "invalid_shared_pools")
                 self.assertFalse(specs["a"]["allocatable"])
                 self.assertEqual(meta["shared_pools"], [])
+
+
+class PublishDeltaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publishes_changed_spec_only_and_preserves_noop(self):
+        meta, quota = {"status": "ready"}, {"status": "authoritative"}
+        store = SimpleNamespace(read_one=AsyncMock(return_value=meta),
+                                load_quota=AsyncMock(return_value=(quota, True)),
+                                publish_supply=AsyncMock())
+        saved = {"x64": {"capacity": 1, "updated_at": "before"}, "arm64": {"capacity": 1}}
+        current = {"x64": {"capacity": 1, "updated_at": "after"}, "arm64": {"capacity": 2}}
+        self.assertTrue(await publish_changed(store, saved, current, (meta, quota)))
+        store.publish_supply.assert_awaited_once_with(config=None, meta=meta, quota=quota,
+                                                     specs={"arm64": current["arm64"]})
+        store.publish_supply.reset_mock()
+        self.assertFalse(await publish_changed(store, current, current, (meta, quota)))
+        store.publish_supply.assert_not_called()

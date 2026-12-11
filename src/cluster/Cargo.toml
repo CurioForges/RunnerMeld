@@ -5,7 +5,7 @@ edition = "2021"
 description = "RunnerMeld Cluster domain — per-(provider, spec) runner availability reconciler"
 
 [dependencies]
-atelier-sdk = { path = "../../.runtime/sdk/rust/atelier-sdk-0.0.6" }
+atelier-sdk = { path = "../../.runtime/sdk/rust/atelier-sdk-0.0.7" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fnv = "1.0"
 hex = "0.4"

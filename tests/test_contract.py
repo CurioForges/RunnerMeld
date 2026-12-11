@@ -15,6 +15,8 @@ SRC = ROOT / "src"
 WEB_HANDLERS = {
     "get_info",
     "register_settings_schema",
+    "accept_view",
+    "accept_history",
 }
 
 CLUSTER_HANDLERS = {
@@ -27,9 +29,13 @@ CLUSTER_HANDLERS = {
     "handle_gitea_webhook",
     "get_runner_matrix",
     "get_resource_jobs",
+    "get_web_view",
+    "get_web_history",
 }
 
 PROVIDER_HANDLERS = {
+    "get_cluster_supply",
+    "get_web_view",
     "get_config_schema",
     "get_config",
     "set_config",
@@ -47,7 +53,7 @@ def iter_domain_dirs() -> list[Path]:
     return sorted(
         path
         for path in SRC.iterdir()
-        if path.is_dir() and path.name != "runnermeld_provider_base"
+        if path.is_dir() and path.name not in {"runnermeld_provider_base", "runnermeld_cli"}
         and not path.name.startswith((".", "__"))
     )
 

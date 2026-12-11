@@ -40,160 +40,6 @@ const SAMPLE_PROVIDER_SCHEMA = {
   ],
 };
 
-function createFakeDomain() {
-  const requests = [];
-  const storage = {
-    provider_cnb: {
-      provider_meta: [{ data: { provider_id: "provider_cnb", display_name: "CNB Cloud", enabled: true, status: "ready" } }],
-      spec: [
-        {
-          data: {
-            spec_id: "linux-x64",
-            enabled: true,
-            allocatable: true,
-            supply_stage: "healthy",
-            capacity: 4,
-            active_count: 1,
-            lifecycle_mode: "ephemeral",
-          },
-        },
-      ],
-      resource: [
-        {
-          data: {
-            resource_id: "res-01",
-            spec_id: "linux-x64",
-            lifecycle_mode: "ephemeral",
-            state: "ready",
-            client_ref: "alloc-01",
-          },
-        },
-      ],
-      quota: [
-        {
-          data: {
-            status: "authoritative",
-            dimensions: [{ name: "free_core_hours", scope: "provider", unit: "core_hour", limit: 1000, used: 220, remaining: 780 }],
-          },
-        },
-      ],
-    },
-    provider_offline: {
-      provider_meta: [{ data: { provider_id: "provider_offline", display_name: "Offline Cloud", enabled: true, status: "ready" } }],
-      spec: [{ data: { spec_id: "linux-x64", enabled: true, allocatable: true, capacity: 2 } }],
-      resource: [{ data: { resource_id: "res-off-01", spec_id: "linux-x64", state: "ready" } }],
-      quota: [{ data: { status: "unknown", dimensions: [] } }],
-    },
-    cluster: {
-      cluster_meta: [{ data: { cluster_status: "ready", gitea_url: "https://git.curioforge.top" } }],
-      runner: [
-        {
-          data: {
-            runner_id: "runner-cnb-01",
-            provider_id: "provider_cnb",
-            spec_id: "linux-x64",
-            display_name: "CNB Linux #1",
-            labels: ["linux", "linux-x64"],
-            admin_enabled: true,
-            daemon_state: "online_idle",
-          },
-        },
-        {
-          data: {
-            runner_id: "runner-offline-01",
-            provider_id: "provider_offline",
-            spec_id: "linux-x64",
-            display_name: "Offline #1",
-            labels: ["linux"],
-            admin_enabled: true,
-            daemon_state: "offline_supply",
-          },
-        },
-      ],
-      allocation: [{ data: {
-        allocation_id: "alloc-01", runner_id: "runner-cnb-01", provider_id: "provider_cnb",
-        spec_id: "linux-x64", session_phase: "executing", resource_id: "res-01",
-      } }],
-    },
-  };
-
-  let providerConfig = {
-    enabled: true,
-    endpoint: "https://api.cnb.cool",
-    api_token: "",
-    api_token_configured: true,
-    api_token_hint: "••••9876",
-    policy: "strict",
-    soft_limit: 50,
-    notes: "",
-    specs: [{ spec_id: "linux-x64", capacity: 4 }],
-  };
-
-  const domain = {
-    requests,
-    async queryRuntime() {
-      return {
-        domains: [
-          { domain_id: "web", status: "active" },
-          { domain_id: "cluster", status: "active" },
-          { domain_id: "provider_cnb", status: "active" },
-          { domain_id: "provider_offline", status: "offline" },
-        ],
-      };
-    },
-    async storageQuery({ domain: targetDomain, category, record_id, filter, limit }) {
-      const table = storage[targetDomain];
-      if (!table) return { records: [] };
-      if (category) return { records: (table[category] || []).filter((row) =>
-        !filter || Object.entries(filter).every(([k, v]) => row.data?.[k] === v)).slice(0, limit) };
-      if (record_id?.startsWith("res:")) return { records: (table.resource || [])
-        .filter((row) => "res:" + row.data.resource_id === record_id) };
-      if (record_id === "state") return { records: table.provider_meta || table.cluster_meta || [] };
-      if (record_id === "current") return { records: table.quota || [] };
-      return { records: [] };
-    },
-    async queryLogs() {
-      return {
-        logs: [
-          { source_domain: "provider_cnb", level: "INFO", message: "Quota refreshed", timestamp: "2026-12-03T02:00:00Z" },
-          { source_domain: "provider_offline", level: "WARN", message: "Offline log should be hidden", timestamp: "2026-12-03T02:00:01Z" },
-        ],
-      };
-    },
-    async request(target, messageType, params, data) {
-      requests.push({ target, messageType, params, data });
-      if (target === "cluster.get_resource_jobs") throw new Error("Overview must not fetch a second job snapshot");
-      if (target === "cluster.get_runner_matrix") {
-        assert.deepEqual(data.resources, [{provider_id:"provider_cnb", resource_id:"res-01", allocation_id:"alloc-01"}]);
-        const runners = [{runner_id:"runner-cnb-01",matrix_state:"creating"}];
-        const resource_jobs = [{provider_id:"provider_cnb",resource_id:"res-01",job_id:509,name:"smoke"}];
-        return {status:"completed",data:{runners,matrix_slots:runners,resource_jobs}};
-      }
-      if (target === "provider_cnb.get_config") {
-        return { status: "completed", data: { values: structuredClone(providerConfig) } };
-      }
-      if (target === "provider_cnb.set_config") {
-        if (data?.values?.soft_limit < 0) {
-          const err = new Error("invalid soft_limit");
-          err.status = "execution_failed";
-          err.data = { error: { code: "invalid_request", message: "soft_limit 不能为负数" } };
-          throw err;
-        }
-        providerConfig = { ...providerConfig, ...data.values };
-        return { status: "completed", data: { updated: true } };
-      }
-      if (target === "cluster.get_config_schema") {
-        const err = new Error("not implemented");
-        err.status = "execution_failed";
-        err.data = { error: { code: "not_implemented", message: "not yet" } };
-        throw err;
-      }
-      return { status: "completed", data: { ok: true, echo: data } };
-    },
-  };
-  return domain;
-}
-
 test("SettingsSchemaRegistry validates all 7 widgets and rejects invalid schemas", () => {
   const registry = new SettingsSchemaRegistry();
   const saved = registry.register("provider_cnb", SAMPLE_PROVIDER_SCHEMA);
@@ -227,110 +73,6 @@ test("SettingsSchemaRegistry validates all 7 widgets and rejects invalid schemas
     SchemaValidationError
   );
 });
-
-test("WebHttpServer serves sidebar-free CurioForge UI, stateless overview, settings pass-through, and SSE", async () => {
-  const fakeDomain = createFakeDomain();
-  const registry = new SettingsSchemaRegistry();
-  registry.register("provider_cnb", SAMPLE_PROVIDER_SCHEMA);
-  registry.register("provider_offline", { ...SAMPLE_PROVIDER_SCHEMA, group_title: "Offline Cloud" });
-
-  const bridge = new KernelBridge(fakeDomain, registry);
-  const server = new WebHttpServer(bridge, { host: "127.0.0.1", port: 0 });
-  const { port } = await server.start();
-  const base = `http://127.0.0.1:${port}`;
-
-  try {
-    // 1. Single-page HTML without sidebar & with canonical CurioForge SVG + settings toggle
-    const htmlRes = await fetch(`${base}/`);
-    assert.equal(htmlRes.status, 200);
-    assert.equal(htmlRes.headers.get("x-content-type-options"), "nosniff");
-    const html = await htmlRes.text();
-    assert.ok(html.includes('viewBox="0 0 200 200"'), "Canonical CurioForge SVG must be present");
-    assert.ok(html.includes('id="btn-settings"'), "Compact settings toggle button must be present");
-    assert.ok(!html.includes('class="sidebar"'), "Left dark sidebar must not exist");
-    assert.ok(!html.includes("btn-toggle-offline-providers"), "Offline domain toggle button must not exist");
-    assert.ok(!html.includes('id="btn-register-runner"'), "Manual register runner button must be removed");
-    assert.ok(html.includes("runner-matrix"), "OS-grouped runner status matrix must be present");
-    assert.ok(html.includes("st-constrained"), "matrix styles must be present");
-
-    // 2. Stateless overview reads directly from authoritative tables
-    const ovRes = await fetch(`${base}/api/overview`);
-    assert.equal(ovRes.status, 200);
-    const ov = await ovRes.json();
-    assert.equal(ov.view_status, "complete");
-    assert.equal(ov.providers.length, 1);
-    assert.equal(ov.providers[0].provider_id, "provider_cnb");
-    assert.equal(ov.providers[0].specs[0].capacity, 4);
-    assert.equal(ov.cluster.runners.length, 1);
-    assert.equal(ov.resources.length, 1);
-    assert.equal(ov.logs.length, 1);
-
-    // 3. Settings groups fetch live redacted values from owning domain
-    const sgRes = await fetch(`${base}/api/settings/groups`);
-    assert.equal(sgRes.status, 200);
-    const sg = await sgRes.json();
-    assert.equal(sg.groups.length, 1);
-    assert.equal(sg.groups[0].domain_id, "provider_cnb");
-    assert.equal(sg.groups[0].values.api_token, "");
-    assert.equal(sg.groups[0].values.api_token_configured, true);
-
-    // 4. Settings save passes straight through to provider_cnb.set_config
-    const saveRes = await fetch(`${base}/api/settings/provider_cnb`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values: { soft_limit: 120 } }),
-    });
-    assert.equal(saveRes.status, 200);
-    const setCall = fakeDomain.requests.find((r) => r.target === "provider_cnb.set_config");
-    assert.ok(setCall);
-    assert.equal(setCall.data.values.soft_limit, 120);
-    assert.ok(setCall.data.operation_id.startsWith("web-cfg-"));
-
-    // 5. Domain validation errors bubble straight back with 400
-    const badSave = await fetch(`${base}/api/settings/provider_cnb`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values: { soft_limit: -5 } }),
-    });
-    assert.equal(badSave.status, 400);
-    const badBody = await badSave.json();
-    assert.equal(badBody.error.code, "invalid_request");
-
-    // 6. Manual runner commands are gone; reconcile still uses the Cluster ingress.
-    const requestCount = fakeDomain.requests.length;
-    for (const [method, path] of [
-      ["POST", "/api/cluster/runners"],
-      ["POST", "/api/cluster/runners/enabled"],
-      ["PATCH", "/api/cluster/runners/runner-cnb-01"],
-      ["DELETE", "/api/cluster/runners/runner-cnb-01"],
-    ]) {
-      const removed = await fetch(`${base}${path}`, { method });
-      assert.equal(removed.status, 404, `${method} ${path}`);
-    }
-    assert.equal(fakeDomain.requests.length, requestCount);
-    const reconcile = await fetch(`${base}/api/cluster/reconcile`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-    });
-    assert.equal(reconcile.status, 200);
-    assert.ok(fakeDomain.requests.some((r) => r.target === "cluster.reconcile"));
-
-    // 7. SSE stream delivers connected + invalidate hints
-    const controller = new AbortController();
-    const sseRes = await fetch(`${base}/api/events`, { signal: controller.signal });
-    assert.equal(sseRes.status, 200);
-    const reader = sseRes.body.getReader();
-    const first = new TextDecoder().decode((await reader.read()).value);
-    assert.ok(first.includes("event: connected"));
-    server.broadcastInvalidate({ source: "provider_cnb", reason: "StateChanged" });
-    const second = new TextDecoder().decode((await reader.read()).value);
-    assert.ok(second.includes("event: invalidate"));
-    assert.ok(second.includes("provider_cnb"));
-    controller.abort();
-  } finally {
-    await server.stop();
-  }
-});
-
 
 test("Gitea webhook returns 202 only when Cluster accepts the wrapped request", async () => {
   const calls = [];
@@ -370,335 +112,131 @@ test("Gitea webhook returns 202 only when Cluster accepts the wrapped request", 
   }
 });
 
-test("long ledgers cannot hide active allocations; incomplete views render as unknown", async () => {
-  const provider = "provider_local";
-  const current = { allocation_id:"active", resource_id:"active-slot", session_phase:"executing",
-    create_op_id:"create-active", provider_id:provider, spec_id:"windows-x64" };
-  const resource = { resource_id:"active-slot", client_ref:"active", state:"ready", provider_id:provider,
-    spec_id:"windows-x64", runner_contract:1,
-    runner_runtime:{ phase:"running", operations:{ create:{ id:"create-active" } } } };
-  const resources = Array.from({length: 501}, (_, i) => ({
-    resource_id:"retired-" + i, spec_id:"windows-x64", state:"released", provider_id:provider
-  })).concat(resource);
-  const allocs = Array.from({length: 501}, (_, i) => ({
-    allocation_id:"closed-" + i, session_phase:"closed"
-  })).concat(current, {
-    allocation_id:"await-cleanup", session_phase:"closed", cleanup_pending:true,
-    provider_id:provider, resource_id:"retired-0"
-  });
-  let input = "long";
-  const domain = {
-    queryRuntime: async () => {
-      if (input === "runtime") throw new Error("disconnected");
-      return {domains:[{domain_id:provider,status:"active"},{domain_id:"cluster",status:"active"}]};
-    },
-    queryLogs: async () => ({ logs:[] }),
-    async request(target) {
-      assert.equal(target, "cluster.get_runner_matrix");
-      if (input === "matrix-unavailable") throw new Error("Cluster matrix unavailable");
-      const runners = input === "empty" ? [] : [{runner_id:"r",daemon_state:"running",matrix_state:"creating"}];
-      return {data:{runners, matrix_slots:runners}};
-    },
-    async storageQuery({domain, category, record_id, filter, limit}) {
-      let selected;
-      if (record_id === "state") {
-        selected = input === "missing-meta" ? [] : domain === "cluster" ?
-          [{cluster_status:"ready"}] : [{status:"ready",enabled:true}];
-      } else if (record_id === "current") selected = [{status:"unknown"}];
-      else if (record_id?.startsWith("res:")) selected = resources.filter((r) => "res:"+r.resource_id === record_id);
-      else if (category === "spec") selected = [{spec_id:"windows-x64",os:"windows",capacity:1}];
-      else {
-        if (input === "failure" && category === "resource" && filter?.state === "ready")
-          throw new Error("storage unavailable");
-        if (input === "truncated" && category === "allocation" && filter?.session_phase === "executing")
-          return { items:[], count:0, has_more:true };
-        if (input === "empty") selected = [];
-        else if (category === "resource") selected = resources;
-        else selected = allocs;
-      }
-      selected = selected.filter((row) => !filter ||
-        Object.entries(filter).every(([key, value]) => row[key] === value)).slice(0, limit);
-      return { items:selected.map((data) => ({data})), count:selected.length };
-    }
-  };
-  const bridge = new KernelBridge(domain, new SettingsSchemaRegistry());
-  let view = await bridge.getOverview();
-  assert.equal(view.view_status, "complete");
-  assert.equal(view.cluster.runners[0].daemon_state, "running");
-  assert.equal(view.cluster.runners.length, 1);
-  assert.equal(view.cluster.cleanup_obligations.length, 1);
-  assert.equal(view.resources.length, 50);
-  assert.equal(view.active_resource_count, 1);
-  assert.equal(view.resources[0].resource_id, "active-slot");
-  assert.equal(view.cluster.matrix_slots[0].matrix_state, "creating");
-  input = "matrix-unavailable";
-  view = await bridge.getOverview();
-  assert.ok(view.unavailable_sources.includes("cluster.matrix"));
-  assert.deepEqual(view.cluster.matrix_slots, []);
-
-  input = "failure";
-  view = await bridge.getOverview();
-  assert.equal(view.view_status, "incomplete");
-  assert.equal(view.active_resource_count, null);
-  assert.ok(view.unavailable_sources.includes(provider + ".resources"));
-  // Render the actual inline dashboard with a minimal DOM. Skip network/SSE startup.
-  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const content = { innerHTML: "", addEventListener() {}, classList:{toggle(){}} };
-  const document = { querySelector: () => content, addEventListener() {} };
-  const ctx = vm.createContext({ document, stateFromTest:view });
-  vm.runInContext(script + "\n;overview = stateFromTest; renderObserve();", ctx);
-  assert.match(content.innerHTML, /data-view-status="incomplete"/);
-  assert.match(content.innerHTML, /class="kpi-val">\?/);
-
-  input = "truncated";
-  assert.ok((await bridge.getOverview()).unavailable_sources.includes("cluster.allocations"));
-  input = "missing-meta";
-  view = await bridge.getOverview();
-  assert.equal(view.cluster.cluster_status, "unknown");
-  assert.equal(view.providers[0].status, "unknown");
-  input = "runtime";
-  view = await bridge.getOverview();
-  assert.equal(view.kernel_connected, false);
-  assert.equal(view.cluster.runtime_status, "unknown");
-  input = "empty";
-  view = await bridge.getOverview();
-  assert.equal(view.view_status, "complete");
-  assert.equal(view.active_resource_count, 0);
-  assert.equal(view.cluster.runners.length, 0);
-});
-
-test("original matrix displays slots without adding them to Runner counts", async () => {
-  const {INDEX_HTML} = await import("../ui.mjs");
-  const vm = await import("node:vm");
-  const specs = ["linux","windows","macos"].map(os => ({
-    spec_id: os + "-x64", os, arch: "x64", enabled:true, allocatable:true,
-  }));
-  const provider = {provider_id:"azure", enabled:true, online:true, specs};
-  const runners = [{runner_id:"r", provider_id:"azure", spec_id:"linux-x64", os:"linux", arch:"x64", matrix_state:"creating"}];
-  const matrix_slots = [...runners, ...specs.slice(1).map(s => ({...s, provider_id:"azure",
-    runner_id:s.spec_id, slot_only:true, matrix_state:"constrained"}))];
-  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
+test("dashboard paints first and automatically loads one recent-history page", async () => {
   const content = {innerHTML:""};
-  const document = {querySelector:()=>content, addEventListener(){}};
-  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {
-    document, fixture:{providers:[provider],cluster:{online:true,runners,matrix_slots}},
-  });
-  assert.equal((content.innerHTML.match(/data-runner-detail=/g)||[]).length,3);
-  assert.equal((content.innerHTML.match(/runner-tile st-constrained/g)||[]).length,2);
-  assert.match(content.innerHTML,/runner-tile st-creating/);
-  assert.doesNotMatch(content.innerHTML,/matrix-specs/);
-  assert.match(content.innerHTML, /创建中/);
-  runners[0].matrix_state = "releasing";
-  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {
-    document, fixture:{providers:[provider],cluster:{online:true,runners,matrix_slots}},
-  });
-  assert.match(content.innerHTML, /runner-tile st-releasing/);
-  assert.match(content.innerHTML, /回收中/);
+  const element = { className:"", textContent:"", innerHTML:"", classList:{toggle(){}} };
+  const events = new Map();
+  class EventSource { addEventListener(name, fn) { events.set(name, fn); } }
+  const document = {
+    querySelector(id) { return id === "#content" ? content : element; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  const requests = [];
+  let reply;
+  const pending = new Promise(resolve => { reply = resolve; });
+  const fetch = url => { requests.push(url); return pending; };
+  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
+    setTimeout(){},clearTimeout(){},setInterval(){}});
+  const script = INDEX_HTML.split("<script>").at(-1).split("</script>")[0];
+  vm.runInContext(script, ctx);
+  events.get("dashboard")({data:JSON.stringify({kernel_connected:true,cluster:{online:false}})});
+  assert.deepEqual(requests, []);
+  const dashboard = {data:JSON.stringify({kernel_connected:true,view_status:"complete", providers:[],
+    cluster:{online:true, matrix_slots:[{provider_id:"provider_local",os:"linux",arch:"x64",matrix_state:"busy"}],
+      active_tasks:[{job_id:1,name:"<img onerror=alert(1)>",url:"javascript:alert(1)",phase:"busy",arch:"x64"}]}})};
+  events.get("dashboard")(dashboard);
+  events.get("dashboard")(dashboard);
+  assert.match(content.innerHTML,/class="runner-matrix"/);
+  assert.match(content.innerHTML,/&lt;img/);
+  assert.doesNotMatch(content.innerHTML,/href="javascript/);
+  assert.match(content.innerHTML,/正在加载任务/);
+  assert.deepEqual(requests, ["/api/history"]);
+  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",phase:"released",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_cursor:"page-20"})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(content.innerHTML,/Automatically loaded/);
+  assert.match(content.innerHTML,/<div class="panel-head"><h3>任务<\/h3>/);
+  assert.match(content.innerHTML,/id="task-feed-more"/);
+  const historyMarkup = content.innerHTML.split('data-task-mode="history"')[1];
+  assert.match(historyMarkup,/linux \/ x64/);
+  assert.match(historyMarkup,/厂商计量/);
+  assert.match(historyMarkup,/st-released" aria-current="step"/);
+  assert.doesNotMatch(historyMarkup,/data-stage="upcoming"/);
+  const ended = vm.runInContext('renderTask({allocation_id:"pending",conclusion:"success",phase:"releasing",resource_state:"recycling"}, true)',ctx);
+  assert.match(ended,/st-releasing" aria-current="step"/);
+  assert.match(ended,/st-released" data-stage="upcoming"/);
+  const unconfirmed = vm.runInContext('renderTask({allocation_id:"unconfirmed",conclusion:"success"}, true)',ctx);
+  assert.doesNotMatch(unconfirmed,/回收状态待确认|未知|resource-lifecycle/);
+  assert.doesNotMatch(unconfirmed,/st-released/);
+  events.get("history_task")({data:JSON.stringify({allocation_id:"released",name:"Updated via push"})});
+  assert.match(content.innerHTML,/Updated via push/);
+  events.get("dashboard")(dashboard);
+  assert.deepEqual(requests, ["/api/history"]);
 });
 
-
-test("resource cards show the confirmed task, link, runner, architecture and actual execution time", () => {
+test("one task feed can append past 100 and deduplicates owner updates", async () => {
   const content = {innerHTML:""};
-  const document = {querySelector:()=>content, addEventListener(){}};
-  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const resource = {provider_id:"provider_cnb",resource_id:"res-01",spec_id:"linux-x64",state:"released",compute_usage:{duration_ms:109460}};
-  const provider = {provider_id:"provider_cnb",display_name:"CNB",online:true,specs:[{spec_id:"linux-x64",os:"linux",arch:"x64"}]};
-  const job = {provider_id:"provider_cnb",resource_id:"res-01",job_id:509,name:"<smoke>",runner_name:"Runner 380",
-    status:"completed",duration_ms:11000,url:"https://forge.example/org/repo/actions/runs/295/jobs/509"};
-  const fixture = {providers:[provider],cluster:{online:true,runners:[]},resources:[resource],resource_jobs:[job]};
-  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {document,fixture,URL});
-  assert.match(content.innerHTML, /resource-card-title.*href="https:\/\/forge\.example\/org\/repo\/actions\/runs\/295\/jobs\/509"/);
-  assert.match(content.innerHTML, /&lt;smoke&gt;/);
-  assert.match(content.innerHTML, /Runner 380/);
-  assert.match(content.innerHTML, /linux \/ X64/);
-  assert.match(content.innerHTML, /11 秒/);
-  assert.match(content.innerHTML, /1 分 49 秒/);
-  assert.doesNotMatch(content.innerHTML, /data-resource-started=/);
-  job.url = "javascript:alert(1)";
-  vm.runInNewContext(script + "\n;overview = fixture; renderObserve();", {document,fixture,URL});
-  assert.doesNotMatch(content.innerHTML, /javascript:alert/);
-});
-
-test("resource lifecycle uses the matching matrix allocation, and clocks yield to authoritative durations", () => {
-  const content = {innerHTML:""};
-  const liveNodes = [];
-  const document = {querySelector:()=>content, querySelectorAll:()=>liveNodes, addEventListener(){}};
-  const provider = {provider_id:"azure",online:true,specs:[{spec_id:"windows-x64",os:"windows",arch:"x64"}]};
-  const resource = {provider_id:"azure",resource_id:"r1",client_ref:"a1",spec_id:"windows-x64",
-    state:"creating",created_at:"2026-12-08T21:00:00Z"};
-  const current = {provider_id:"azure",runner_id:"managed",active_allocation_id:"a1",spec_id:"windows-x64",
-    os:"windows",arch:"x64",matrix_state:"creating"};
-  const misleading = {...current, runner_id:"other", active_allocation_id:"a2", matrix_state:"busy"};
-  const placeholder = {...current, runner_id:"slot", slot_only:true, matrix_state:"offline"};
-  const fixture = {providers:[provider],cluster:{online:true,runners:[current,misleading],
-    matrix_slots:[current,misleading,placeholder]},resources:[resource],resource_jobs:[]};
-  const now = Date.parse(resource.created_at) + 8000;
-  class BrowserDate extends Date { static now() { return now; } }
-  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const ctx = vm.createContext({document,fixture,URL,Date:BrowserDate});
-  vm.runInContext(script + "\n;overview = fixture;", ctx);
-  const render = () => {
-    vm.runInContext("renderObserve();", ctx);
-    return content.innerHTML.match(/<article class="resource-card">[\s\S]*?<\/article>/)[0];
+  const element = {className:"",textContent:"",innerHTML:"",classList:{toggle(){}}};
+  const calls = [];
+  const document = {
+    querySelector(id) { return id === "#content" ? content : element; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
   };
-  let card = render();
-  assert.match(card, /st-creating" aria-current="step">创建中/);
-  assert.match(card, /st-busy" data-stage="upcoming">执行中/);
-  assert.match(card, /已用时<\/dt><dd data-resource-started="\d+">8 秒/);
-  assert.match(card, /任务执行<\/dt><dd>—/);
-  const clock = {dataset:{resourceStarted:String(now - 8000)},textContent:""};
-  liveNodes.push(clock);
-  vm.runInContext("updateResourceClocks(Date.now() + 2000)", ctx);
-  assert.equal(clock.textContent, "10 秒");
-
-  current.matrix_state = "busy";
-  resource.state = "ready";
-  const job = {provider_id:"azure",resource_id:"r1",job_id:510,name:"smoke",status:"in_progress",started_at_ms:now - 3000};
-  fixture.resource_jobs.push(job);
-  card = render();
-  assert.match(card, /st-busy" aria-current="step">执行中/);
-  assert.match(card, /任务执行<\/dt><dd data-resource-started="\d+">3 秒/);
-  current.matrix_state = "releasing";
-  job.status = "completed";
-  job.duration_ms = 4000;
-  card = render();
-  assert.match(card, /st-releasing" aria-current="step">回收中/);
-  assert.match(card, /st-busy" data-stage="past">执行中/);
-  assert.match(card, /st-released" data-stage="upcoming">已释放/);
-  assert.match(card, /任务执行<\/dt><dd>4 秒/);
-  assert.equal((card.match(/data-resource-started/g) || []).length, 1);
-
-  resource.state = "released";
-  card = render();
-  assert.match(card, /st-released" aria-current="step">已释放/);
-  assert.doesNotMatch(card, /data-stage="upcoming"/);
-  assert.doesNotMatch(card, /data-resource-started/);
-  assert.match(card, /云占用<\/dt><dd>待确认/);
-  resource.compute_usage = {duration_ms:102644};
-  card = render();
-  assert.match(card, /云占用<\/dt><dd>1 分 42 秒/);
-  assert.match(card, /任务执行<\/dt><dd>4 秒/);
-  assert.doesNotMatch(card, /data-resource-started/);
-
-  resource.state = "ready";
-  resource.client_ref = "not-owned";
-  delete resource.compute_usage;
-  assert.match(render(), /st-unknown" aria-current="step">未知/);
-});
-
-test("Gitea settings render only declared inputs and report setup on the overview", async () => {
-  const registry = new SettingsSchemaRegistry();
-  registry.register("cluster", {group_title:"Runner Cluster",sections:[{
-    section_id:"gitea",title:"Gitea 接入配置",fields:[
-      {key:"gitea_url",widget:"text",label:"Gitea 实例地址",required:true},
-      {key:"webhook_callback_url",widget:"text",label:"任务通知地址"},
-      {key:"admin_api_token",widget:"secret",label:"管理员令牌",required:true},
-    ],
-  }]});
-  const fake = createFakeDomain();
-  const getRuntime = fake.queryRuntime.bind(fake);
-  fake.queryRuntime = async () => ({domains:(await getRuntime()).domains.filter((row) => row.domain_id === "cluster")});
-  const getRequest = fake.request.bind(fake);
-  fake.request = async (target, ...args) => {
-    if (target === "cluster.get_config") return { data:{gitea_url:"https://gitea.example",
-      webhook_callback_url:"https://runner.example/api/webhooks/gitea",admin_api_token:"",
-      admin_api_token_configured:true,default_registration_token:"",webhook_secret_hint:"hidden",
-      gitea_hook_status:"verified",allow_instance_token_lookup:true} };
-    return getRequest(target, ...args);
+  class EventSource { addEventListener() {} }
+  const fetch = async url => {
+    const cursor = new URL(url, "http://localhost").searchParams.get("cursor");
+    const offset = cursor ? Number(cursor.slice(5)) : 0;
+    calls.push(offset);
+    const first = offset === 20 ? 19 : offset; // One duplicate after the queue changed.
+    const jobs = Array.from({length:20}, (_, index) => ({
+      allocation_id:"job-" + (first + index), history_order_ms:1000 - first - index
+    }));
+    return {ok:true,json:async()=>({jobs,next_cursor:offset === 100 ? null : "page-" + (offset + 20)})};
   };
-  const {groups} = await new KernelBridge(fake, registry).getSettingsGroups();
-  assert.deepEqual(Object.keys(groups[0].values).sort(), [
-    "admin_api_token", "admin_api_token_configured", "gitea_url", "webhook_callback_url"
-  ]);
-  const content = {innerHTML:"", addEventListener(){}};
-  const document = {querySelector:()=>content, addEventListener(){}};
-  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const ctx = vm.createContext({document,structuredClone,groups,URL});
-  vm.runInContext(script + "\n;settingsData={groups};renderSettings();",ctx);
-  assert.deepEqual(Array.from(content.innerHTML.matchAll(/data-field="([^"]+)"/g), m=>m[1]),
-    ["gitea_url","webhook_callback_url","admin_api_token"]);
-  assert.doesNotMatch(content.innerHTML,/任务通知状态|注册令牌状态|接入提示|hidden/);
-  const payload = vm.runInContext("JSON.stringify(editableSettingsValues(groups[0].schema, {...groups[0].values, gitea_hook_status:'verified', webhook_secret:'never resend'}))",ctx);
-  assert.deepEqual(Object.keys(JSON.parse(payload)).sort(), ["admin_api_token","gitea_url","webhook_callback_url"]);
-  vm.runInContext("overview={cluster:{online:true,gitea_url:'https://gitea.example',gitea_setup:{registration:'configured',webhook:'verified',diagnostic:''}}}; renderObserve();",ctx);
-  assert.match(content.innerHTML,/注册令牌：已配置 · 任务通知：已验证/);
+  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
+    setTimeout(){},clearTimeout(){},setInterval(){}});
+  vm.runInContext(INDEX_HTML.split("<script>").at(-1).split("</script>")[0], ctx);
+  await vm.runInContext("loadHistory()", ctx);
+  for (let n = 0; n < 5; n++) await vm.runInContext("loadHistory(historyNext)", ctx);
+  assert.deepEqual(calls,[0,20,40,60,80,100]);
+  assert.equal((content.innerHTML.match(/data-task-mode="history"/g)||[]).length,119);
+  assert.doesNotMatch(content.innerHTML,/id="task-feed-more"/);
+  vm.runInContext('showDashboard({cluster:{online:true,active_tasks:[{allocation_id:"job-0",name:"Still active"}]}})',ctx);
+  assert.equal((content.innerHTML.match(/data-task-key="job-0"/g)||[]).length,1);
+  assert.match(content.innerHTML,/Still active/);
 });
 
-test("quota cards use provider-declared dimensions and presentation for any provider ID", () => {
-  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const p = {provider_id:"another_provider", shared_pools:[{pool_id:"unrelated",limit:9,spec_ids:["other"]},
-    {pool_id:"mine",limit:1,active:0,spec_ids:["build-x64","build-arm64"]}], quota:{status:"authoritative",
-    label:"测试免费额度",dimensions:[
-      {name:"build_core_hours",label:"测试免费额度",unit:"core_hour",limit:160,remaining:125.4,
-       spec_ids:["build-x64","build-arm64"],reset_date:"2027-01-01",
-       display:{unit:"minute",limit:3200,remaining:2508,note:"双平台共享 · 按 3 核换算",occupied_percent:21.625}},
-      {name:"credit",label:"点数额度",unit:"credit",limit:25,remaining:20}
-    ]}};
-  const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},p});
-  const html = vm.runInContext(script + "\n;renderQuotaDimensions(p, []);", ctx);
-  assert.match(html,/剩余 2,508 \/ 3,200 分钟/);
-  assert.match(html,/双平台共享 · 按 3 核换算/);
-  assert.match(html,/共享并发 0\/1/);
-  assert.match(html,/build-arm64/);
-  assert.match(html,/重置 2027-01-01/);
-  assert.match(html,/剩余 20 \/ 25 点/);
-  assert.doesNotMatch(html,/0\/9|160 核时/);
-  p.quota.status = "unknown";
-  p.quota.dimensions = [];
-  assert.match(vm.runInContext("renderQuotaDimensions(p, [])",ctx),/测试免费额度.*暂未获取/);
-});
-
-test("quota card does not calculate a reset date or infer a balance", () => {
-  const script = INDEX_HTML.split("<script>")[1].split("</script>")[0].split("// Connect SSE")[0];
-  const p = {provider_id:"provider_azure_pipelines",quota:{dimensions:[
-    {name:"azure_hosted_minutes", label:"每月免费托管额度", unit:"minute", limit:1800, remaining:null,
-     reset_at:null, display:{note:"共享范围由厂商提供"}}
-  ]}};
-  const ctx = vm.createContext({document:{querySelector:()=>({addEventListener(){}}),addEventListener(){}},p});
-  const html = vm.runInContext(script + "\n;renderQuotaDimensions(p, []);", ctx);
-  assert.match(html,/每月免费托管额度.*暂未获取/);
-  assert.match(html,/共享范围由厂商提供/);
-  assert.match(html,/重置 —/);
-  p.quota.dimensions[0].reset_at = "2027-01-03T11:00:00Z";
-  assert.match(vm.runInContext("renderQuotaDimensions(p, [])",ctx),/>重置 2027-01-03</);
-});
-
-test("Overview selects the newest history before truncating and queries jobs only for visible cards", async () => {
-  const resource = (provider_id, n, state = "released") => ({
-    record_id: `res:${provider_id}-${n}`,
-    data: { provider_id, resource_id: `${provider_id}-${n}`, client_ref: `alloc-${provider_id}-${n}`,
-      state, updated_at: new Date(Date.UTC(2026, 0, 1) + n * 60_000).toISOString() },
+test("reconnect is not complete until Cluster view arrives and a pending read settles", async () => {
+  const element={innerHTML:"",classList:{toggle(){}}};
+  const callbacks=new Map(),requests=[];
+  let resolve;
+  const inflight=new Promise(done=>{resolve=done});
+  const document={querySelector:()=>element,querySelectorAll:()=>[],addEventListener(){}};
+  const ctx=vm.createContext({
+    document, EventSource:class {addEventListener(name, fn){callbacks.set(name,fn)}},
+    URL, AbortSignal, fetch:async url=>{
+      requests.push(url);
+      if (requests.length===1) await inflight;
+      return {ok:true,json:async()=>({jobs:[],next_cursor:null})};
+    },setTimeout(){},clearTimeout(){},setInterval(){}
   });
-  const older = Array.from({ length: 55 }, (_, i) => resource("provider_azure", i + 1));
-  const live = resource("provider_azure", 0, "ready");
-  const latest = resource("provider_circleci", 56, "failed");
-  const rows = { provider_azure: [live, ...older], provider_circleci: [latest] };
-  let refs;
-  const domain = {
-    async queryRuntime() {
-      return { domains: ["web", "cluster", ...Object.keys(rows)]
-        .map((domain_id) => ({ domain_id, status: "active" })) };
-    },
-    async storageQuery({ domain, category, record_id, filter, limit }) {
-      if (record_id === "state") return { records: [{ record_id,
-        data: domain === "cluster" ? { cluster_status: "ready" } : { status: "ready" } }] };
-      if (category !== "resource") return { records: [] };
-      // Match the current kernel: storage returns creation-ascending rows.
-      return { records: (rows[domain] || []).filter((row) => row.data.state === filter.state).slice(0, limit) };
-    },
-    async request(target, _messageType, _params, data) {
-      assert.equal(target, "cluster.get_runner_matrix");
-      refs = data.resources;
-      return { data: { runners: [], matrix_slots: [], resource_jobs: [] } };
-    },
-  };
-  const overview = await new KernelBridge(domain, new SettingsSchemaRegistry()).getOverview();
-  assert.equal(overview.view_status, "complete");
-  assert.equal(overview.active_resource_count, 1);
-  assert.equal(overview.resources.length, 50);
-  assert.deepEqual(overview.resources.slice(0, 3).map((r) => r.resource_id),
-    ["provider_azure-0", "provider_circleci-56", "provider_azure-55"]);
-  assert.equal(overview.resources.at(-1).resource_id, "provider_azure-8");
-  assert.equal(refs.length, 30);
-  assert.deepEqual(refs.map((r) => r.resource_id), overview.resources.slice(0, 30).map((r) => r.resource_id));
+  vm.runInContext(INDEX_HTML.split("<script>").at(-1).split("</script>")[0],ctx);
+  const emit=online=>callbacks.get("dashboard")({data:JSON.stringify({cluster:{online}})});
+  emit(true);
+  callbacks.get("error")();
+  emit(false);
+  emit(true);
+  assert.equal(requests.length,1);
+  resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests,["/api/history","/api/history"]);
+  callbacks.get("error")();
+  emit(false);
+  await new Promise(setImmediate);
+  assert.equal(requests.length,2);
+  emit(true);
+  emit(true);
+  await new Promise(setImmediate);
+  assert.equal(requests.length,3);
+  for (const [phase,mode,resource_state] of [["creating",false,null],["busy",false,null],
+    ["releasing",true,"recycling"],["released",true,"released"]]) {
+    const markup=vm.runInContext("renderTask(" + JSON.stringify({allocation_id:"same",phase,resource_state,
+      name:"Task",runner_name:"rm-alloc-noisy",spec_id:"debian-docker",conclusion:mode?"success":null}) + "," + mode + ")",ctx);
+    assert.match(markup,/class="resource-card task-card"/);
+    assert.match(markup,/class="task-result"/);
+    assert.match(markup,/class="task-facts"/);
+    assert.match(markup,new RegExp("st-" + phase + '" aria-current="step"'));
+    assert.doesNotMatch(markup,/rm-alloc-noisy/);
+  }
 });

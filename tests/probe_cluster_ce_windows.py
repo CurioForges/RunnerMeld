@@ -57,6 +57,14 @@ options.add_argument("--hold-racing-claim", action="store_true",
                      help="In ordinary shrink, hold Gitea's committed FetchTask response instead of starting its body")
 options.add_argument("--sdk-node", type=pathlib.Path,
                      help="Also verify real Gitea-to-Web webhook delivery using this matching SDK tarball")
+options.add_argument("--matrix-supply-error", action="store_true",
+                     help="Verify an invalid provider cannot erase another provider from the read-only Web matrix")
+options.add_argument("--burst20", action="store_true",
+                     help="After the one-job setup, run 20 light jobs through the signed Web ingress")
+options.add_argument("--drop-completion", action="store_true",
+                     help="In the native burst, drop the failed job's signed completion event")
+options.add_argument("--overview-split", choices=["events", "benchmark", "indexed", "ledger"],
+                     help="Record real SSE hints; benchmark measures 100/1,000/10,000 rows; indexed rebuilds the disposable 10,000-row ledger; ledger adds 10,000 closed allocations")
 options.add_argument("--observe-pending", choices=["baseline", "fixed"],
                      help="Count activity during pending Gitea identity cleanup without manual wakes")
 options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
@@ -74,6 +82,14 @@ if args.sdk_node and (args.t23 or args.withdraw_before_start):
     options.error("--sdk-node runs in the two-successive-jobs scenario")
 if args.automatic_gitea_setup and (not args.sdk_node or args.t23 or args.registration_contract):
     options.error("--automatic-gitea-setup requires the normal --sdk-node two-job scenario")
+if (args.burst20 or args.matrix_supply_error) and (not args.sdk_node or args.automatic_gitea_setup):
+    options.error("matrix and burst probes require the ordinary --sdk-node fixture")
+if args.overview_split and not args.burst20:
+    options.error("--overview-split requires --burst20")
+if args.drop_completion and not args.burst20:
+    options.error("--drop-completion requires --burst20")
+if args.burst20 and args.matrix_supply_error:
+    options.error("matrix fault and burst probes are independent samples")
 is_windows = os.name == "nt"
 if not is_windows and not sys.platform.startswith("linux"):
     options.error("this fixture supports Windows and Linux")
@@ -186,6 +202,7 @@ class Gate(http.server.BaseHTTPRequestHandler):
     hook_posts = 0
     version_reads = 0
     callback_upstream = None
+    dropped_job_id = None
     """Stage native FetchTask before it reaches only the disposable loopback CE."""
     def log_message(self, *_):
         pass
@@ -232,6 +249,15 @@ class Gate(http.server.BaseHTTPRequestHandler):
             self.__class__.fetch_allowed += 1
         destination = url + self.path
         if self.path.startswith("/api/webhooks/gitea?") and Gate.callback_upstream:
+            if args.drop_completion and self.headers.get("X-Gitea-Event") == "workflow_job":
+                event = json.loads(body)
+                job = event.get("workflow_job", {})
+                if event.get("action") == "completed" and job.get("name") == "local-00":
+                    Gate.dropped_job_id = job["id"]
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             destination = Gate.callback_upstream + "?" + urllib.parse.urlsplit(self.path).query
             headers = {k:v for k,v in self.headers.items() if k.lower().startswith("x-gitea-")
                        or k.lower() == "content-type"}
@@ -293,8 +319,10 @@ domain = AtelierDomain("probe_driver")
 async def call(handler, data):
     return (await domain.request(handler, "SmokeProbe", data=data, timeout=25))["data"]
 
-async def rows(owner, category):
-    response = await domain.storage_query(domain=owner, category=category, limit=20)
+async def rows(owner, category, **kwargs):
+    if owner == "cluster" and category == "allocation" and Path("allocation-history-ready").exists():
+        kwargs.setdefault("filter", {"provider_id": "provider_local"})
+    response = await domain.storage_query(domain=owner, category=category, limit=100, **kwargs)
     return [x.get("data", x) for x in response["items"]]
 
 async def test():
@@ -338,8 +366,8 @@ async def test():
                     assert view["gitea_hook_status"] == "awaiting_signed_event", view["gitea_hook_status"]
                     assert view["gitea_token_status"] == "configured"
                     assert not any(view[k] for k in ("admin_api_token","default_registration_token","webhook_secret"))
-                if Path("t23").exists() or Path("registration-contract").exists():
-                    capacity = 4 if Path("t23").exists() else 1
+                if any(Path(p).exists() for p in ("t23", "registration-contract", "burst20")):
+                    capacity = 4 if not Path("registration-contract").exists() else 1
                     await call("provider_local.set_config", {"values":{"spec_capacities":[
                         {"spec_id":os.environ["RM_LABEL"],"host":"localhost","capacity":capacity,"enabled":True}
                     ]}})
@@ -468,7 +496,10 @@ async def test():
                 await asyncio.sleep(.15)
             gid, jid = map(int, Path(marker).read_text().split(","))
             for _ in range(220):
-                allocations = await rows("cluster", "allocation")
+                if Path("allocation-history-ready").exists():
+                    allocations = await rows("cluster", "allocation", filter={"gitea_runner_id": gid})
+                else:
+                    allocations = await rows("cluster", "allocation")
                 resources = await rows("provider_local", "resource")
                 allocation = next((a for a in allocations if a.get("gitea_runner_id") == gid), None)
                 if allocation and allocation["session_phase"] == "closed":
@@ -502,6 +533,9 @@ async def test():
                 }))["jobs"]
 
             Path(f"ledger-{ordinal}-closed").touch()
+            if ordinal == 1 and any(Path(p).exists() for p in ("burst20", "matrix-supply-error")):
+                os._exit(0)  # Burst only observes real requests; no background driver left.
+
         result.write_text("passed")
     except Exception as exc:
         result.write_text(type(exc).__name__ + ": " + str(exc))
@@ -581,10 +615,14 @@ try:
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
-    if args.automatic_gitea_setup:
+    if args.automatic_gitea_setup or args.drop_completion:
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
+    if args.burst20:
+        (root / "burst20").touch()
+    if args.matrix_supply_error:
+        (root / "matrix-supply-error").touch()
     hook_secret = secrets.token_hex(32)
     driver_env = dict(RM_LABEL=native_label, RM_REAL_WEBHOOK=str(int(bool(args.sdk_node))), RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=hook_secret)
@@ -592,6 +630,82 @@ try:
         d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
     ]
+    if args.overview_split in ("benchmark", "indexed", "ledger"):
+        seeder = root / "provider_history.py"
+        seeder.write_text("""
+import asyncio
+from pathlib import Path
+from atelier_sdk import AtelierDomain
+
+domain = AtelierDomain("provider_history")
+
+@domain.handler("get_config")
+async def get_config(_msg):
+    return {"values": {}}
+
+async def seed():
+    await domain.storage_insert("state", "provider_meta", {
+        "status": "ready", "enabled": False, "resource_state_contract": 2,
+    })
+    await domain.storage_insert("current", "quota", {"status": "unknown"})
+    found = 0
+    for target in (100, 1000, 10000):
+        if Path(f"history-ready-{target}").exists():
+            found = target
+            continue
+        while not Path(f"history-target-{target}").exists():
+            await asyncio.sleep(.1)
+        async def insert(n):
+            rid = f"hist-{n:05d}"
+            await domain.storage_insert("res:" + rid, "resource", {
+                "resource_id": rid,
+                "state": ("released", "stopped", "failed")[n % 3] if Path("indexed-history").exists() else "released",
+                "spec_id": "retired-spec",
+                "resource_occupied": False,
+                "updated_at": f"2026-01-01T{n // 3600:02d}:{n // 60 % 60:02d}:{n % 60:02d}Z",
+                "fixture_payload": "x" * 160,
+            })
+        for start in range(found, target, 20):
+            await asyncio.gather(*(insert(n) for n in range(start, min(start + 20, target))))
+        found = target
+        Path(f"history-ready-{target}").touch()
+
+async def start():
+    asyncio.create_task(seed())
+
+asyncio.run(domain.run_async(on_start=start))
+""", encoding="utf-8")
+        domains.append(d("provider_history", sys.executable, [str(seeder)], {"PYTHONPATH": sdk_path}))
+    if args.matrix_supply_error:
+        broken = root / "provider_broken.py"
+        broken.write_text("""
+import asyncio
+from pathlib import Path
+from atelier_sdk import AtelierDomain
+
+domain = AtelierDomain("provider_broken")
+
+@domain.handler("get_config")
+async def get_config(_msg):
+    return {"values": {}}
+
+async def fault():
+    await domain.storage_insert("state", "provider_meta", {"status":"ready","enabled":True})
+    await domain.storage_insert("current", "quota", {"status":"unknown"})
+    while not Path("inject-supply-error").exists():
+        await asyncio.sleep(.1)
+    await domain.storage_insert("res:broken", "resource", {"resource_id":"broken", "state":"invalid"})
+    Path("supply-error-injected").touch()
+    while not Path("done-with-supply-error").exists():
+        await asyncio.sleep(.1)
+    await domain.storage_delete(record_id="res:broken")
+
+async def start():
+    asyncio.create_task(fault())
+
+asyncio.run(domain.run_async(on_start=start))
+""")
+        domains.append(d("provider_broken", sys.executable, [str(broken)], {"PYTHONPATH": sdk_path}))
     src_dir = args.real_local_provider_src.resolve(strict=True)
     if not (src_dir/"provider_local"/"domain.py").is_file():
         raise ValueError("Expected the RunnerMeld src directory")
@@ -618,6 +732,7 @@ try:
         if args.automatic_gitea_setup:
             # d() stores this dictionary by reference until the boot JSON is written.
             driver_env["RM_AUTO_CALLBACK"] = web_url
+        if args.automatic_gitea_setup or args.drop_completion:
             Gate.callback_upstream = web_url
         web_domain = d("web", shutil.which("node"), [str(web_src / "domain.mjs")], {})
         web_domain["ports"] = [{"name":"http", "listen":f"127.0.0.1:{web_port}"}]
@@ -692,10 +807,10 @@ def count(name):
 
 if Path("observe-pending").exists():
     notify_changed = local.provider._notify_changed
-    async def track_notice(category, record_id=None):
+    async def track_notice(category, record_id=None, **kwargs):
         if category == "resource":
             count("resource-notices")
-        return await notify_changed(category, record_id)
+        return await notify_changed(category, record_id, **kwargs)
     local.provider._notify_changed = track_notice
 
 @local.domain.handler("release_resource")
@@ -724,6 +839,81 @@ asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_
                          if args.registration_contract == "resume" else {})}))
     boot.write_text(json.dumps({"db_path": str(storage/"test.db"), "project_root": str(storage),
                                 "domains": domains}), encoding="utf-8")
+    if args.overview_split in ("indexed", "ledger"):
+        (root / "indexed-history").touch()
+        for h in (100, 1000, 10000):
+            (root / f"history-target-{h}").touch()
+        seed_boot = root / "seed-only.json"
+        seed_domains = [info for info in domains if info["domain_id"] == "provider_history"]
+        if args.overview_split == "ledger":
+            cluster_seed = root / "cluster_history.py"
+            cluster_seed.write_text("""
+import asyncio
+from pathlib import Path
+from atelier_sdk import AtelierDomain
+
+domain = AtelierDomain("cluster")
+
+@domain.handler("fixture_noop")
+async def fixture_noop(_msg):
+    return {}
+
+async def seed():
+    await domain.storage_insert("runtime_schema", "cluster_runtime", {"version": 3})
+    async def insert(n):
+        id = f"alloc-history-{n:05d}"
+        await domain.storage_insert("alloc:" + id, "allocation", {
+            "allocation_id": id, "runner_id": id, "provider_id": "provider_history", "spec_id": "retired-spec",
+            "labels": [], "create_op_id": "old-" + id, "create_authorized": True, "start_authorized": True,
+            "session_phase": "closed", "cleanup_pending": False, "started_at": "2026-01-01T00:00:00Z",
+        })
+    for start in range(0, 10000, 20):
+        await asyncio.gather(*(insert(n) for n in range(start, start + 20)))
+    Path("allocation-history-ready").touch()
+
+async def start():
+    asyncio.create_task(seed())
+
+asyncio.run(domain.run_async(on_start=start))
+""", encoding="utf-8")
+            seed_domains.append(d("cluster", sys.executable, [str(cluster_seed)], {"PYTHONPATH": sdk_path}))
+        seed_boot.write_text(json.dumps({"db_path": str(storage/"test.db"), "project_root": str(storage),
+            "domains": seed_domains}), encoding="utf-8")
+        kernel_bin = str(args.kernel.resolve(strict=True))
+        with (root / "seed-only.log").open("wb") as seed_log:
+            seed_process = subprocess.Popen([kernel_bin, "--config", str(seed_boot), "--headless"],
+                                            cwd=root, stdout=seed_log, stderr=seed_log)
+            try:
+                deadline = time.monotonic() + 360
+                while True:
+                    ready = (root / "history-ready-10000").exists()
+                    if args.overview_split == "ledger":
+                        ready = ready and (root / "allocation-history-ready").exists()
+                    if ready:
+                        break
+                    if seed_process.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError("disposable history seed failed")
+                    time.sleep(.25)
+            finally:
+                shutdown_kernel(seed_process)
+        subprocess.run([kernel_bin, "--config", str(seed_boot), "--rebuild-storage-indexes"],
+                       cwd=root, check=True, capture_output=True, timeout=60)
+        with closing(sqlite3.connect((storage/"test.db").as_uri()+"?mode=ro", uri=True)) as verify_db:
+            ddl = [r[0] for r in verify_db.execute(
+                "SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='store_provider_history' AND sql IS NOT NULL")]
+            assert all(any("json_extract(data" in sql and field in sql for sql in ddl)
+                       for field in ("state", "resource_occupied")), ddl
+            # Equivalent to v0.0.6's SQL predicate for a single indexed data key
+            # and no matching key discovered in params for this isolated table.
+            state = """json_extract(data, '$."state"')"""
+            present = """json_type(data, '$."state"') IS NOT NULL"""
+            plan = [r[3] for r in verify_db.execute(
+                f"EXPLAIN QUERY PLAN SELECT record_id,message_id,category,message_type,params,data,created_at,updated_at "
+                f"FROM store_provider_history WHERE category=?1 AND ({present} AND {state} IS ?2) "
+                f"ORDER BY created_at ASC,record_id ASC", ("resource", "ready"))]
+        print(json.dumps({"verified_state_index": True, "verified_occupied_expression_index": True,
+                          "equivalent_state_query_plan": plan,
+                          "seeded_closed_allocations": 10000 if args.overview_split == "ledger" else 0}), flush=True)
     log = root/"cluster.log"
     with log.open("wb") as out:
         kernel = subprocess.Popen([str(args.kernel.resolve(strict=True)),"--config",str(boot),"--headless"],
@@ -1068,10 +1258,197 @@ jobs:
     elif args.sdk_node:
         status, hook = request("/api/v1/admin/hooks", "POST", {
             "type": "gitea", "active": True, "events": ["workflow_job", "workflow_run"],
-            "config": {"url":web_url, "content_type":"json", "secret":hook_secret, "is_system_webhook":"true"},
+            "config": {"url": runner_url + "/api/webhooks/gitea?fault=complete" if args.drop_completion else web_url,
+                       "content_type":"json", "secret":hook_secret, "is_system_webhook":"true"},
         })
         assert status == 201 and hook.get("id"), (status, {k:v for k,v in hook.items() if k != "config"})
         hook_id = hook["id"]
+    if args.matrix_supply_error:
+        (root / "inject-supply-error").touch()
+        wait_for(lambda: marker("supply-error-injected"))
+        overview_url = web_url.removesuffix("/webhooks/gitea") + "/overview"
+        last_sources = []
+        for _ in range(20):
+            with urllib.request.urlopen(overview_url, timeout=30) as response:
+                overview = json.load(response)
+            last_sources = overview["unavailable_sources"]
+            slots = overview["cluster"]["matrix_slots"]
+            if ("cluster.supply.provider_broken" in last_sources
+                and any(r["provider_id"] == "provider_local" for r in slots)):
+                break
+            time.sleep(.25)
+        else:
+            raise AssertionError({"unavailable": last_sources,
+                                  "online_providers": [p["provider_id"] for p in overview["providers"]]})
+        assert not any(r["provider_id"] == "provider_broken" for r in slots), slots
+        (root / "done-with-supply-error").touch()
+        print("Faulty provider was excluded; valid Local matrix and independent facts remained visible",
+              flush=True)
+        raise SystemExit(0)
+    if args.burst20:
+        base = web_url.removesuffix("/webhooks/gitea")
+        overview_url = base + "/overview"
+        gathered = []
+        connected = threading.Event()
+        if args.overview_split:
+            def read_sse():
+                with urllib.request.urlopen(base + "/events", timeout=35) as stream:
+                    kind = ""
+                    for raw in stream:
+                        line = raw.decode().strip()
+                        if line.startswith("event: "):
+                            kind = line[7:]
+                            if kind == "connected":
+                                connected.set()
+                        elif kind == "invalidate" and line.startswith("data: "):
+                            event = json.loads(line[6:])
+                            gathered.append((event.get("source"), event.get("category"),
+                                             event.get("history_changed"), event.get("include_archive")))
+            threading.Thread(target=read_sse, daemon=True).start()
+            assert connected.wait(10)
+            sizes = {"benchmark": (100, 1000, 10000), "indexed": (10000,), "ledger": (10000,)}
+            for size in sizes.get(args.overview_split, ()):
+                (root / f"history-target-{size}").touch()
+                wait_for(lambda: marker(f"history-ready-{size}"))
+                samples = {"full": [], "live": []}
+                for _ in range(7):
+                    for scope in samples:
+                        tick = time.monotonic()
+                        with urllib.request.urlopen(overview_url + ("?scope=live" if scope == "live" else ""), timeout=35) as response:
+                            body = response.read()
+                        elapsed = (time.monotonic() - tick) * 1000
+                        view = json.loads(body)
+                        assert view["view_status"] == "complete", view["unavailable_sources"]
+                        history = [r for r in view["resources"] if r["provider_id"] == "provider_history"]
+                        if scope == "full":
+                            assert 49 <= len(history) <= 50 and history[0]["resource_id"] == f"hist-{size - 1:05d}", {
+                                "size": size, "history_rows": len(history),
+                                "first": [r["resource_id"] for r in history[:3]],
+                                "providers": [p["provider_id"] for p in view["providers"]],
+                            }
+                            assert "logs" in view
+                        else:
+                            assert not history and "logs" not in view
+                        samples[scope].append((round(elapsed, 1), len(body)))
+                print(json.dumps({"history_rows": size, "state_index_built": args.overview_split in ("indexed", "ledger"), "http_views": {
+                    k: {"p50_ms": sorted(x[0] for x in v)[3], "max_ms": max(x[0] for x in v),
+                        "max_bytes": max(x[1] for x in v)} for k, v in samples.items()
+                }}), flush=True)
+            overview_url += "?scope=live"
+        blocks = ["name: RunnerMeld 20-job baseline", "on: [push]", "jobs:"]
+        for n in range(20):
+            command = sleep_step(10)
+            if args.drop_completion and n == 0:
+                command += "; exit 1"
+            blocks += [f"  local-{n:02d}:", f"    runs-on: {native_label}", "    steps:",
+                       f"      - shell: {step_shell}", f"        run: {command}"]
+        (workflow / "acceptance.yml").write_text("\n".join(blocks) + "\n", encoding="ascii")
+        run(git + ["add", "."])
+        run(git + ["-c", "user.name=RunnerMeld lab", "-c", "user.email=runner@example.invalid",
+                   "commit", "-qm", "twenty synthetic native jobs"])
+        started = time.monotonic()
+        run(git + ["push", url + "/rmprobe/rmprobe.git", "master"], env=env)
+        counts = {}
+        maximum_in_progress = maximum_occupied = 0
+        observation_samples = incomplete = 0
+        phase_order = {phase: index for index, phase in enumerate(("creating", "busy", "releasing", "released"))}
+        phases = {}
+        busy_samples = set()
+        overview_ms = []
+        completed = set()
+        began = time.monotonic()
+        while time.monotonic() - began < 900:
+            running = request(jobs + "?status=in_progress&limit=50")[1].get("jobs", [])
+            success = request(jobs + "?status=success&limit=50")[1].get("jobs", [])
+            failed = request(jobs + "?status=failure&limit=50")[1].get("jobs", []) if args.drop_completion else []
+            conclusions = {j["id"]: ("success", j["runner_id"]) for j in success if j["id"] != finished["id"]}
+            conclusions.update({j["id"]: ("failure", j["runner_id"]) for j in failed})
+            completed = {runner for _, runner in conclusions.values()}
+            maximum_in_progress = max(maximum_in_progress, len(running))
+            read_started = time.monotonic()
+            with urllib.request.urlopen(overview_url, timeout=35) as response:
+                overview = json.load(response)
+            overview_ms.append(round((time.monotonic() - read_started) * 1000, 1))
+            incomplete += overview.get("view_status") == "incomplete"
+            observation_samples += 1
+            for row in overview.get("cluster", {}).get("runners", []):
+                phase = row.get("matrix_state")
+                allocation_id = row.get("active_allocation_id")
+                assert phase in phase_order and phase_order[phase] >= phases.get(allocation_id, 0), row
+                phases[allocation_id] = phase_order[phase]
+                if phase == "busy":
+                    busy_samples.add(allocation_id)
+            # Inspect only the disposable fixture, never write SQL or use it
+            # to take scheduling decisions. State comes from the actual domains.
+            with closing(sqlite3.connect(root/"cluster-data"/"test.db")) as ledger:
+                allocs = [json.loads(r[0]) for r in ledger.execute(
+                    "SELECT data FROM store_cluster WHERE category='allocation' AND record_id NOT LIKE 'alloc:alloc-history-%'")]
+                resources = [json.loads(r[0]) for r in ledger.execute(
+                    "SELECT data FROM store_provider_local WHERE category='resource'")]
+            counts = {"closed": sum(a["session_phase"] == "closed" for a in allocs),
+                      "allocations": len(allocs), "resources": len(resources),
+                      "released": sum(r["state"] == "released" for r in resources),
+                      "cleanup_pending": sum(bool(a.get("cleanup_pending")) for a in allocs)}
+            maximum_occupied = max(maximum_occupied, counts["allocations"] - counts["closed"])
+            if (len(completed) == 20 and counts["closed"] == counts["allocations"]
+                and counts["released"] == counts["resources"] and not counts["cleanup_pending"]):
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError({"successful": len(completed), **counts})
+        assert counts == dict(closed=21, allocations=21, resources=21, released=21, cleanup_pending=0), counts
+        assert maximum_occupied <= 4
+        for rid in completed:
+            assert request(f"/api/v1/admin/actions/runners/{rid}")[0] == 404
+        with closing(sqlite3.connect(root/"lab.sqlite")) as db:
+            signed = db.execute("SELECT count(*) FROM hook_task WHERE hook_id=? AND is_succeed=1",
+                                (hook_id,)).fetchone()[0]
+            started_assignments = db.execute(
+                "SELECT count(*) FROM hook_task WHERE hook_id=? AND is_succeed=1 "
+                "AND event_type='workflow_job' AND json_extract(payload_content,'$.action')='in_progress' "
+                "AND json_extract(payload_content,'$.workflow_job.runner_id')>0", (hook_id,)).fetchone()[0]
+        assert signed > 0
+        if args.drop_completion:
+            assert Gate.dropped_job_id in conclusions, (Gate.dropped_job_id, conclusions)
+            assert conclusions[Gate.dropped_job_id][0] == "failure"
+        def released_history():
+            cursor = None
+            observed = {}
+            while True:
+                suffix = "?" + urllib.parse.urlencode({"cursor":cursor}) if cursor else ""
+                with urllib.request.urlopen(base + "/history" + suffix, timeout=10) as response:
+                    page = json.load(response)
+                for row in page["jobs"]:
+                    if row["job_id"] in conclusions:
+                        observed[row["job_id"]] = (row["conclusion"], row["runner_id"], row["phase"])
+                cursor = page["next_cursor"]
+                if cursor is None:
+                    break
+            return len(observed) == 20 and all(
+                observed[jid] == (conclusion, runner, "released")
+                for jid, (conclusion, runner) in conclusions.items())
+        wait_for(released_history)
+        if args.overview_split:
+            for essential in (("provider_local", "resource", False, False), ("provider_local", "resource", True, True),
+                              ("cluster", "resource_jobs", False, False), ("cluster", "resource_jobs", True, True)):
+                assert essential in gathered, (essential, sorted(set(map(str, gathered))))
+            print(json.dumps({"observed_sse_history_hints": len([
+                hint for hint in gathered if isinstance(hint[2], bool)
+            ])}), flush=True)
+        ordered = sorted(overview_ms)
+        print(json.dumps({"scenario": "isolated_native_burst20", "successful": sum(outcome == "success" for outcome, _ in conclusions.values()),
+            "failed": sum(outcome == "failure" for outcome, _ in conclusions.values()),
+            "dropped_completion_job_id": Gate.dropped_job_id,
+            "released_history_rows": len(conclusions),
+            "elapsed_s": round(time.monotonic() - started, 1), "peak_running_sampled": maximum_in_progress,
+            "peak_occupied_sampled": maximum_occupied, "signed_deliveries": signed,
+            "signed_start_events_with_runner_id": started_assignments,
+            "overview_samples": observation_samples, "incomplete_overview_samples": incomplete,
+            "allocation_ids_seen": len(phases), "allocation_ids_seen_busy": len(busy_samples),
+            "overview_p50_ms": ordered[len(ordered)//2],
+            "overview_p95_ms": ordered[(95 * len(ordered) - 1)//100],
+            "temporary_gitea_identities_removed": len(completed)}, indent=2), flush=True)
+        raise SystemExit(0)
     run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
              "commit","--allow-empty","-qm","second synthetic native job"])
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)

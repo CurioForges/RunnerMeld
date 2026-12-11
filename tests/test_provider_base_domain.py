@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 from atelier_sdk import DomainExecutionFailed
 from runnermeld_provider_base.domain import ProviderDomain
@@ -18,6 +20,13 @@ class Wire(FakeSdk):
     def __init__(self):
         super().__init__()
         self.handlers = {}
+        self.resource_events = []
+
+    async def request(self, target, message_type, params=None, data=None, timeout=None):
+        if target == "cluster.notify_provider_changed" and data.get("category") == "resource":
+            row = self.store.get(data["record_id"])
+            self.resource_events.append((deepcopy(data), deepcopy(row)))
+        return await super().request(target, message_type, params, data, timeout)
 
     def handler(self, name):
         def bind(callback):
@@ -148,6 +157,47 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         register_handlers(self.wire, self.provider)
         await self.provider.bootstrap()
 
+    async def test_cluster_supply_uses_one_index_sample_and_separates_linked_reads(self):
+        await self.provider._refresh_supply()
+        await self.provider.store.save_resource({"resource_id":"busy","spec_id":"sku","state":"ready",
+            "credential":"must-not-leak"})
+        await self.provider.store.save_resource({"resource_id":"done","spec_id":"sku","state":"released"})
+        original = self.provider.store.load_occupied_resources
+        async def transition():
+            snapshot = await original()
+            # An independently changing Runtime fact can cross this read.
+            await self.provider.store.save_resource({"resource_id":"late","spec_id":"sku","state":"starting"})
+            return snapshot
+        self.provider.store.load_occupied_resources = transition
+        result = await self.wire.call("get_cluster_supply", {"linked_resource_ids":["busy","done","late","missing"]})
+        self.assertEqual([r["resource_id"] for r in result["occupied"]], ["busy"])
+        self.assertEqual(result["specs"][0]["active_count"], 1)
+        self.assertEqual((result["pools"][0]["active"], result["pools"][0]["reserved"]), (1, 0))
+        self.assertEqual(set(result["linked"]), {"done", "late"})
+        self.assertEqual(result["linked"]["late"]["state"], "starting")
+        self.assertNotIn("credential", result["occupied"][0])
+        await self.rejected("get_cluster_supply", {}, "unauthorized", source="web")
+
+    async def test_web_quota_uses_the_same_unit_for_bar_and_card(self):
+        from unittest.mock import AsyncMock
+        self.provider.store.load_quota = AsyncMock(return_value=({
+            "dimensions": [
+                {"unit":"credit","used":18986,"limit":30000,"remaining":11014,
+                 "display":{"unit":"minute","limit":3000,"remaining":1101}},
+                {"unit":"count","used":1,"limit":4},
+                {"unit":"credit","used":18986,"limit":30000,
+                 "display":{"unit":"minute","limit":3000}},
+                {"unit":"credit","used":18986,"limit":30000,
+                 "display":{"unit":"minute","limit":3000,"occupied_percent":42}},
+            ]
+        }, True))
+        view = await self.wire.call("get_web_view")
+        dims = view["view"]["quota"]["dimensions"]
+        self.assertAlmostEqual(dims[0]["display"]["occupied_percent"], 63.3)
+        self.assertEqual(dims[1]["display"]["occupied_percent"], 25)
+        self.assertNotIn("occupied_percent", dims[2]["display"])
+        self.assertEqual(dims[3]["display"]["occupied_percent"], 42)
+
     async def rejected(self, action, payload, code, **kwargs):
         with self.assertRaises(DomainExecutionFailed) as caught:
             await self.wire.call(action, payload, **kwargs)
@@ -161,7 +211,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_wire_contract_and_recovery_without_host_files(self):
         w, api = self.wire, self.external
         self.assertEqual(set(w.handlers), {
-            "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
+            "get_cluster_supply", "get_web_view", "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
             "acquire_access", "start_resource", "stop_resource", "release_resource", "reconcile",
         })
         self.assertEqual(await w.call("get_config_schema"), {"title": "Remote"})
@@ -244,8 +294,39 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         closed = await w.call("release_resource", release)
         self.assertEqual((closed["state"], closed["runner_runtime"]["cleanup"]), ("released", "complete"))
         self.assertEqual(api.releases, ["release", "release"])
+        reports = [(event, row) for event, row in w.resource_events
+                   if event.get("resource_fact", {}).get("state") == "released"]
+        self.assertEqual(len(reports), 1)
+        event, persisted = reports[0]
+        timestamp = persisted["data"]["release_confirmed_at"]
+        self.assertTrue(timestamp.endswith("Z"))
+        self.assertEqual(event["resource_fact"], {
+            "version": 1, "allocation_id": c["client_ref"], "resource_id": "ext-1",
+            "state": "released", "release_confirmed_at": timestamp,
+        })
         self.assertFalse(api.runner_exists)
         self.assertEqual(self.spec()["active_count"], 0)
+
+    async def test_history_report_can_add_late_vendor_usage_without_leaking_receipts(self):
+        w = self.wire
+        row = {"runner_contract": 1, "client_ref": "alloc-test", "resource_id": "ext-1",
+               "state": "released", "updated_at": utc_now(), "vendor_receipt": {"token": "hidden"},
+               "compute_usage": {"duration_ms": 0, "source": "vendor_metric", "credential": "hidden"}}
+        await self.provider.store.save_resource(row)
+        await self.provider._notify_changed("resource", "res:ext-1")
+        data, _ = w.resource_events[-1]
+        self.assertEqual(data["resource_fact"], {
+            "version": 1, "allocation_id": "alloc-test", "resource_id": "ext-1", "state": "released",
+            "compute_usage": {"duration_ms": 0, "source": "vendor_metric"},
+        })
+        self.assertNotIn("resource_fact", w.notifications[-1]["details"])
+        self.assertNotIn("hidden", repr(data))
+        row["compute_usage"]["duration_ms"] = True
+        await self.provider.store.save_resource(row)
+        await self.provider._notify_changed("resource", "res:ext-1")
+        self.assertNotIn("compute_usage", w.resource_events[-1][0]["resource_fact"])
+        await self.provider._notify_changed("resource", "res:missing")
+        self.assertNotIn("resource_fact", w.resource_events[-1][0])
 
     async def test_slow_supply_does_not_hold_domain_lock_or_publish_obsolete_config(self):
         w, api = self.wire, self.external
@@ -270,3 +351,42 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         previous = len(w.notifications)
         await w.call("reconcile")
         self.assertEqual(len(w.notifications), previous)
+
+
+class WebDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_view_retries_past_four_failures_and_sleeps_after_ack(self):
+        dirty = asyncio.Event()
+        acked = asyncio.Event()
+        attempts = []
+        delays = []
+
+        async def sleep(delay):
+            delays.append(delay)
+
+        async def build_view():
+            return {"version": 1, "view": {}}
+
+        async def request(*args, **kwargs):
+            attempts.append(args[0])
+            n = len(attempts)
+            if n in (2, 4):
+                raise TimeoutError
+            if n == 6:
+                acked.set()
+            return {"data": {"accepted": n >= 6}}
+
+        owner = SimpleNamespace(_web_dirty=dirty, _web_pending=False,
+                                _build_web_view=build_view, sdk=SimpleNamespace(request=request))
+        with patch("runnermeld_provider_base.domain.asyncio", SimpleNamespace(sleep=sleep)):
+            worker = asyncio.create_task(ProviderDomain._push_web_views(owner))
+            try:
+                dirty.set()
+                await asyncio.wait_for(acked.wait(), timeout=1)
+                await asyncio.sleep(0)
+                self.assertEqual(attempts, ["web.accept_view"] * 6)
+                self.assertEqual(delays, [.12, .25, 1, 4, 4, 4])
+                self.assertFalse(owner._web_pending)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker

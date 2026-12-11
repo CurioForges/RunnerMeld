@@ -10,11 +10,12 @@ use crate::peer_watcher::{
     extract_observation_envelope, extract_observed_domain_states, PeerRegistrationTracker, PeerTransition,
 };
 use crate::reconciler::{build_settings_schema, gitea_setup_status, ClusterConfig};
+use crate::web_view::HistoryDelivery;
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -23,7 +24,7 @@ use std::{
 };
 use tokio::sync::{
     oneshot,
-    Mutex, Notify,
+    Mutex, Notify, OnceCell, RwLock,
 };
 
 pub fn now_iso() -> String {
@@ -52,19 +53,12 @@ pub fn extract_rows_strict(val: &Value, context: &str, require_complete: bool) -
         .and_then(Value::as_array)
         .ok_or_else(|| format!("{context}: 存储查询响应缺少记录数组"))?;
     if require_complete {
-        if val.get("truncated").and_then(Value::as_bool) == Some(true)
-            || val.get("has_more").and_then(Value::as_bool) == Some(true)
+        if ["truncated", "has_more"].iter().any(|key|
+            val.get(*key).is_some_and(|flag| flag.as_bool() != Some(false)))
+            || ["total", "count"].iter().any(|key|
+                val.get(*key).is_some_and(|count| count.as_u64() != Some(arr.len() as u64)))
         {
-            return Err(format!("{context}: 存储查询响应被截断，拒绝按不完整快照决策"));
-        }
-        if let Some(total) = val.get("total").and_then(Value::as_u64) {
-            if (arr.len() as u64) < total {
-                return Err(format!(
-                    "{context}: 存储查询仅返回 {}/{} 条记录，拒绝按不完整快照决策",
-                    arr.len(),
-                    total
-                ));
-            }
+            return Err(format!("{context}: 存储响应不完整或计数不一致"));
         }
     }
     let mut rows = Vec::with_capacity(arr.len());
@@ -97,6 +91,64 @@ pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
         out.push(parsed);
     }
     Ok(out)
+}
+
+const OPEN_PHASES: &[&str] = &["requesting", "uncertain", "unresolved_uncertain", "executing", "releasing"];
+
+fn valid_allocation_phase(phase: &str) -> bool {
+    phase == "closed" || OPEN_PHASES.contains(&phase)
+}
+
+fn decode_allocation_rows(response: &Value, scope: &str) -> Result<Vec<(i64, AllocationRecord)>, String> {
+    let rows = parse_rows_strict::<AllocationRecord>(response, scope, true)?;
+    let envelopes = response.get("records").or_else(|| response.get("rows"))
+        .or_else(|| response.get("items")).and_then(Value::as_array).ok_or("missing allocation envelopes")?;
+    let mut seen = HashSet::new();
+    rows.into_iter().zip(envelopes).map(|(record, envelope)| {
+        let id = record.allocation_id.as_str();
+        let created_at = envelope["created_at"].as_i64()
+            .ok_or_else(|| format!("{scope}: missing native allocation timestamp"))?;
+        if id.is_empty() || id.trim() != id || envelope["record_id"].as_str() != Some(format!("alloc:{id}").as_str())
+            || !valid_allocation_phase(&record.session_phase) || !seen.insert(id.to_owned())
+        {
+            return Err(format!("{scope}: invalid allocation identity or phase"));
+        }
+        Ok((created_at, record))
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocationReadMode {
+    NeedsAudit,
+    Scoped,
+    // A lost/cancelled write may complete after its local guard drops.
+    // Use atomic whole-ledger reads for this generation after such a failure.
+    WholeLedger,
+}
+
+#[cfg(test)]
+mod allocation_audit_tests {
+    use super::*;
+
+    fn row(id: &str, phase: &str) -> Value {
+        json!({"record_id":format!("alloc:{id}"), "created_at":1, "data":{
+            "allocation_id":id, "runner_id":id, "provider_id":"provider_local", "spec_id":"linux-x64",
+            "labels":[], "create_op_id":"op", "create_authorized":false, "start_authorized":false,
+            "cleanup_pending":false, "session_phase":phase, "started_at":"2026-12-11T00:00:00Z"
+        }})
+    }
+
+    #[test]
+    fn audit_must_prove_unknown_phases_and_duplicate_or_aliased_ids_are_not_hidden() {
+        let correct = [row("a", "unresolved_uncertain"), row("b", "closed")];
+        assert_eq!(decode_allocation_rows(&json!({"items": correct}), "audit").unwrap().len(), 2);
+        for bad in [row("bad", "future_active"), row("a", "closed")] {
+            assert!(decode_allocation_rows(&json!({"items":[correct[0], bad]}), "audit").is_err());
+        }
+        let mut wrong = row("a", "executing");
+        wrong["record_id"] = json!("alloc:other");
+        assert!(decode_allocation_rows(&json!({"items":[wrong]}), "audit").is_err());
+    }
 }
 
 /// Pure non-persistable runtime objects (never a second copy of business state).
@@ -136,6 +188,9 @@ pub struct ClusterService {
     pub runtime: Mutex<ClusterRuntime>,
     /// Serializes read-modify-write mutations against `store_cluster`.
     pub state_lock: Mutex<()>,
+    /// Tracks only whether this generation can prove scoped reads. The gate
+    /// serializes allocation I/O, never Gitea or Provider RPCs.
+    allocation_ledger: RwLock<AllocationReadMode>,
     pub reconcile_lock: Mutex<()>,
     pub reconcile_dirty: AtomicBool,
     reconcile_waiters: ReconcileWaiters,
@@ -145,6 +200,13 @@ pub struct ClusterService {
     pub peers: Mutex<PeerRegistrationTracker>,
     // Terminal observation deduplication is independent of the capacity state lock.
     pub(crate) resource_job_write_lock: Mutex<()>,
+    pub(crate) history_order_ready: OnceCell<()>,
+    pub(crate) web_enabled: AtomicBool,
+    pub(crate) web_dirty: Notify,
+    pub(crate) web_view_pending: AtomicBool,
+    pub(crate) web_revision: Mutex<i64>,
+    pub(crate) web_task_patch: Mutex<HistoryDelivery>,
+    pub(crate) supply_errors: Mutex<HashMap<String, String>>,
 }
 
 impl ClusterService {
@@ -155,6 +217,7 @@ impl ClusterService {
                     spec_failure_cooldowns: HashMap::new(),
                 }),
                 state_lock: Mutex::new(()),
+                allocation_ledger: RwLock::new(AllocationReadMode::NeedsAudit),
                 reconcile_lock: Mutex::new(()),
                 reconcile_dirty: AtomicBool::new(false),
                 reconcile_waiters: ReconcileWaiters::default(),
@@ -162,6 +225,13 @@ impl ClusterService {
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
                 resource_job_write_lock: Mutex::new(()),
+                history_order_ready: OnceCell::new(),
+                web_enabled: AtomicBool::new(false),
+                web_dirty: Notify::new(),
+                web_view_pending: AtomicBool::new(false),
+                web_revision: Mutex::new(0),
+                web_task_patch: Mutex::new(HistoryDelivery::default()),
+                supply_errors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -339,6 +409,7 @@ impl ClusterService {
         if !has_saved_config {
             self.sdk.storage_insert("global", "config", json!(cfg), true).await?;
         }
+        self.prepare_history_order().await?;
         self.persist_meta(&cfg).await.map_err(|e| to_err(e.0.to_string()))?;
         Ok(())
     }
@@ -374,6 +445,7 @@ impl ClusterService {
         phases: &[&str],
     ) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for phase in phases {
             let res = self
                 .sdk
@@ -384,24 +456,54 @@ impl ClusterService {
                 }))
                 .await
                 .map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
-            let records = parse_rows_strict::<AllocationRecord>(
-                &res,
-                &format!("load_allocations_by_phases({phase})"),
-                true,
-            )
-            .map_err(|e| fail("storage_error", e, false))?;
-            out.extend(records);
+            let records = decode_allocation_rows(&res, &format!("allocation phase {phase}"))
+                .map_err(|e| fail("storage_error", e, true))?;
+            for (created_at, record) in records {
+                // Kernel can match top-level params or data. This reader owns
+                // decisions about persisted data, never a params-only match.
+                if record.session_phase != *phase || !seen.insert(record.allocation_id.clone()) {
+                    return Err(fail("storage_error", "分配阶段查询不一致，等待重新读取", true));
+                }
+                out.push((created_at, record));
+            }
         }
-        Ok(out)
+        // Preserve the order of a single native category scan across phases.
+        out.sort_unstable_by(|(ta, a), (tb, b)| ta.cmp(tb).then(a.allocation_id.cmp(&b.allocation_id)));
+        Ok(out.into_iter().map(|(_, record)| record).collect())
     }
 
     pub async fn load_open_allocations(&self) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        self.load_allocation_snapshot(OPEN_PHASES).await
+    }
+
+    pub(crate) async fn load_allocation_snapshot(&self, phases: &[&str]) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        let guard = self.allocation_ledger.read().await;
+        match *guard {
+            AllocationReadMode::Scoped => return self.load_allocations_by_phases(phases).await,
+            AllocationReadMode::WholeLedger => return self.load_whole_allocation_snapshot(phases).await,
+            AllocationReadMode::NeedsAudit => {}
+        }
+        drop(guard);
+        let mut audit = self.allocation_ledger.write().await;
+        match *audit {
+            AllocationReadMode::Scoped => self.load_allocations_by_phases(phases).await,
+            AllocationReadMode::WholeLedger => self.load_whole_allocation_snapshot(phases).await,
+            AllocationReadMode::NeedsAudit => {
+                let rows = self.load_whole_allocation_snapshot(phases).await?;
+                *audit = AllocationReadMode::Scoped;
+                Ok(rows)
+            }
+        }
+    }
+
+    async fn load_whole_allocation_snapshot(&self, phases: &[&str]) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
+        // Verify all persisted identities and phases before relying on an
+        // equality allow-list. A bad existing row never enables scoped reads.
         let res = self.sdk.storage_query(json!({ "category": "allocation", "limit": u32::MAX }))
             .await.map_err(|e| fail("storage_error", e.to_string(), true))?;
-        let mut allocations = parse_rows_strict::<AllocationRecord>(&res, "open allocation evidence", true)
+        let rows = decode_allocation_rows(&res, "allocation ledger audit")
             .map_err(|e| fail("storage_error", e, true))?;
-        allocations.retain(|row| row.session_phase != "closed");
-        Ok(allocations)
+        Ok(rows.into_iter().filter_map(|(_, row)| phases.contains(&row.session_phase.as_str()).then_some(row)).collect())
     }
 
     pub async fn persist_meta(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
@@ -427,6 +529,10 @@ impl ClusterService {
     }
 
     pub async fn persist_allocation(&self, allocation: &AllocationRecord) -> bool {
+        if allocation.allocation_id.is_empty() || allocation.allocation_id.trim() != allocation.allocation_id
+            || !valid_allocation_phase(&allocation.session_phase) { return false; }
+        let mut writer = self.allocation_ledger.write().await;
+        let previous = std::mem::replace(&mut *writer, AllocationReadMode::WholeLedger);
         match self
             .sdk
             .storage_insert(
@@ -437,7 +543,10 @@ impl ClusterService {
             )
             .await
         {
-            Ok(_) => true,
+            Ok(_) => {
+                *writer = previous;
+                true
+            }
             Err(err) => {
                 let _ = self
                     .sdk
@@ -572,13 +681,25 @@ impl ClusterService {
     }
 
     pub async fn notify_changed(&self, category: &str, record_id: Option<&str>) {
+        self.notify_view_changed(category, record_id, None).await;
+    }
+
+    pub(crate) async fn notify_view_changed(&self, category: &str, record_id: Option<&str>, history_changed: Option<bool>) {
+        if self.web_enabled.load(Ordering::Acquire) {
+            if category == "resource_jobs" && history_changed == Some(true) {
+                if let Some(key) = record_id {
+                    self.web_task_patch.lock().await.insert(key.to_owned());
+                }
+            }
+            self.mark_web_view_pending();
+        }
         let _ = self
             .sdk
             .notify(
                 "info",
                 &format!("cluster {category} updated"),
                 "StateChanged",
-                json!({ "category": category, "record_id": record_id }),
+                json!({ "category": category, "record_id": record_id, "history_changed": history_changed }),
             )
             .await;
     }
@@ -703,6 +824,9 @@ impl ClusterService {
             }
         }
         if let Some(gen) = need_web_register {
+            if self.web_enabled.load(Ordering::Acquire) {
+                self.mark_web_view_pending();
+            }
             let _ = self.register_settings_with_ui(Some(gen)).await;
         }
         if need_reconcile {
@@ -741,7 +865,7 @@ impl ClusterService {
         }))
     }
 
-    pub async fn notify_provider_changed(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
+    pub async fn notify_provider_changed(&self, source_domain: &str, data: Value) -> Result<Value, DomainExecutionFailed> {
         let provider_id = data
             .get("provider_id")
             .and_then(Value::as_str)
@@ -751,12 +875,25 @@ impl ClusterService {
         if !provider_id.starts_with("provider_") {
             return Err(fail("invalid_request", "notify_provider_changed 必须提供合法的 provider_id", false));
         }
+        let has_fact = data.get("resource_fact").is_some();
+        if has_fact && source_domain != provider_id {
+            return Err(fail("unauthorized", "Resource facts must come from their owning Provider", false));
+        }
         self.request_reconcile();
+        if self.web_enabled.load(Ordering::Acquire) {
+            self.mark_web_view_pending();
+        }
+        let result = if has_fact {
+            Some(self.record_provider_resource_fact(&provider_id, &data).await?)
+        } else {
+            None
+        };
         Ok(json!({
             "accepted": true,
             "acknowledged": true,
             "reconcile_queued": true,
             "provider_id": provider_id,
+            "resource_fact_status": result,
         }))
     }
 }
@@ -782,6 +919,9 @@ mod tests {
         assert!(extract_rows_strict(&json!({"records": [], "truncated": true}), "trunc", true).is_err());
         assert!(extract_rows_strict(&json!({"records": [], "has_more": true}), "more", true).is_err());
         assert!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "short", true).is_err());
+        assert!(extract_rows_strict(&json!({"items": [], "count": 1}), "bad count", true).is_err());
+        assert!(extract_rows_strict(&json!({"items": [], "has_more": null}), "bad flag", true).is_err());
+        assert!(extract_rows_strict(&json!({"items": [], "count": 0}), "empty actual", true).is_ok());
         // Single-record lookup (require_complete = false) allows total > 1
         assert_eq!(extract_rows_strict(&json!({"records": [{"a": 1}], "total": 2}), "one", false).unwrap().len(), 1);
 

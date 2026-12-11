@@ -10,6 +10,8 @@ from atelier_sdk import DomainExecutionFailed
 class ProviderHandlers(Protocol):
     """Domain logic called by the wire layer; not the resource adapter interface."""
 
+    async def get_web_view(self, source: str) -> dict[str, Any]: ...
+    async def get_cluster_supply(self, data: dict[str, Any]) -> dict[str, Any]: ...
     def get_config_schema(self) -> dict[str, Any]: ...
     async def get_redacted_config(self) -> dict[str, Any]: ...
     async def set_config(self, data: dict[str, Any]) -> dict[str, Any]: ...
@@ -24,6 +26,17 @@ class ProviderHandlers(Protocol):
 
 def register_handlers(domain: Any, provider: ProviderHandlers) -> None:
     """Use the original message envelope and gate managed actions on its sender."""
+
+    @domain.handler("get_web_view")
+    async def get_web_view(msg: Any) -> dict[str, Any]:
+        return await provider.get_web_view(getattr(msg, "source_domain", ""))
+
+    @domain.handler("get_cluster_supply")
+    async def get_cluster_supply(msg: Any) -> dict[str, Any]:
+        if msg.source_domain != "cluster":
+            raise DomainExecutionFailed({"error": {"code": "unauthorized",
+                "message": "Only Cluster can request scheduling supply", "retryable": False, "details": {}}})
+        return await provider.get_cluster_supply(msg.data)
 
     @domain.handler("get_config_schema")
     async def get_config_schema(_msg: Any) -> dict[str, Any]:

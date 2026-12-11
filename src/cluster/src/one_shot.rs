@@ -1,8 +1,8 @@
 //! Uniform one-shot capacity coordination. No host or vendor execution.
-use crate::allocation::{AllocationRecord, ReleaseCause};
+use crate::allocation::{AllocationPlatform, AllocationRecord, ReleaseCause};
 use crate::capacity_solver::{solve_capacity, QueuedJobDemand, SpecCapacityInput};
-use crate::gitea_client::{get_gitea_runner, list_gitea_actions_jobs, list_gitea_runners, normalize_gitea_url};
-use crate::reconcile_service::validate_gitea_capacity_snapshot;
+use crate::gitea_client::{get_gitea_runner, normalize_gitea_url};
+use crate::reconcile_service::read_gitea_capacity;
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{now_iso, ClusterService};
 use std::collections::HashSet;
@@ -61,6 +61,7 @@ impl ClusterService {
         let a = AllocationRecord {
             allocation_id: id.clone(), runner_id: id.clone(), provider_id: spec.provider_id.clone(),
             spec_id: spec.spec_id.clone(), resource_id: None,
+            platform: Some(AllocationPlatform { os: spec.os.clone(), arch: spec.arch.clone() }),
             gitea_runner_name: Some(format!("rm-{id}")), gitea_url: Some(url.clone()), gitea_runner_id: None,
             labels: derive_runner_labels(&spec.os, &spec.arch, spec.gpu.as_deref()),
             create_op_id: format!("op-cr-{id}"), create_authorized: false, start_authorized: false,
@@ -96,20 +97,15 @@ impl ClusterService {
             return Err("allocation_create_pending");
         }
         let token = &expected.admin_api_token;
-        let jobs = list_gitea_actions_jobs(&url, token, Some("queued")).await
-            .map_err(|_| "allocation_demand_unverified")?;
-        let running = list_gitea_actions_jobs(&url, token, Some("in_progress")).await
-            .map_err(|_| "allocation_demand_unverified")?;
-        let runners = list_gitea_runners(&url, token).await.map_err(|_| "allocation_demand_unverified")?;
-        validate_gitea_capacity_snapshot(&jobs, &running, &runners)
+        let (jobs, running, runners) = read_gitea_capacity(&url, token).await
             .map_err(|_| "allocation_demand_unverified")?;
 
         // Count only submitted and retained supply. Untouched reservations must not
         // shadow each other, and the quota plan may intentionally withdraw old idle supply.
-        let allocations = self.load_open_allocations().await.map_err(|_| "allocation_demand_unverified")?;
+        let allocations = self.load_allocation_snapshot(&["executing"]).await.map_err(|_| "allocation_demand_unverified")?;
         let available = allocations.iter().filter(|other| {
             if other.allocation_id == a.allocation_id || other.gitea_url != a.gitea_url
-                || other.session_phase != "executing" || !other.start_authorized
+                || !other.start_authorized
                 || planned_withdrawals.contains(other.allocation_id.as_str())
             {
                 return false;

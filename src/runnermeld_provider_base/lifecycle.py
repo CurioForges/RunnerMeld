@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from .publication import utc_now
 from .runner import parameters
 from .store import fingerprint_payload
 
@@ -335,6 +336,7 @@ class ManagedRunner:
             except AdapterUnavailable:
                 return result(res)
             res["state"] = "released"
+            res["release_confirmed_at"] = utc_now()
             await self.store.save_resource(res)
         if runtime["phase"] not in TERMINAL or runtime["cleanup"] != "pending":
             return result(res)

@@ -11,6 +11,7 @@ export const INDEX_HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CurioForge · RunnerMeld</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2210%22%20fill%3D%22%23163b31%22%2F%3E%3Cpath%20d%3D%22M19%2045V19h26v6H26v6h15v6H26v8z%22%20fill%3D%22%23f4eddd%22%2F%3E%3C%2Fsvg%3E">
 <style>
 :root{
   color-scheme:light;
@@ -175,6 +176,17 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .panel{background:var(--paper);border:1px solid var(--border);border-radius:5px;overflow:hidden}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .panel-head h3{margin:0;font-size:13px}
+.task-feed{margin-top:24px}
+.task-feed .resource-card-list{overflow:visible}
+.task-feed-status{display:flex;align-items:center;justify-content:center;gap:8px;padding:8px;color:var(--muted);font-size:11px}
+.resource-card.task-card{min-height:0;align-content:start;gap:6px;padding:9px 10px}
+.task-card .resource-card-head{align-items:flex-start}
+.task-card .resource-card-title{flex:1}
+.task-card .resource-lifecycle{width:min(100%,320px)}
+.task-result{display:flex;gap:6px;justify-content:flex-end;min-height:18px}
+.task-facts{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;color:var(--muted);font-size:11px;line-height:16px;min-height:16px}
+.task-facts span{min-width:0;overflow-wrap:anywhere}
+.task-facts .task-duration{white-space:nowrap;font-variant-numeric:tabular-nums}
 .panel-body{padding:14px 16px}
 .filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .input,select,textarea{
@@ -366,6 +378,13 @@ const ico = (name) => \`<svg class="ico" viewBox="0 0 24 24" fill="none" stroke=
 
 let view = "observe";
 let overview = null;
+let overviewStale = false;
+let dashboardVersion = 0;
+const RECENT_PATCH_LIMIT = 100;
+let historyJobs = [], historyNext = null, historyError = false, historyStarted = false, historyLoading = false;
+let historyObserver, historyCatchupPending = false;
+let recentHistoryPatches = new Map();
+
 let settingsData = null;
 let selectedDomain = null;
 let draftValues = {};
@@ -403,21 +422,118 @@ async function apiJson(url, opts = {}) {
   return body;
 }
 
-async function loadOverview() {
-  overview = await apiJson("/api/overview");
-  updateTopbar();
-  if (view === "observe") renderObserve();
+// Invalidation means "read again", not "start a competing request".
+function singleFlightRefresh(read) {
+  let pending = false;
+  let flight;
+  return function refresh() {
+    pending = true;
+    return flight ??= (async () => {
+      try {
+        do {
+          pending = false;
+          try { await read(); }
+          catch (err) {
+            if (!pending) throw err;
+          }
+        } while (pending);
+      } finally {
+        flight = undefined;
+      }
+    })();
+  };
 }
 
-async function loadSettings() {
-  settingsData = await apiJson("/api/settings/groups");
+function showDashboard(next) {
+  overview = next;
+  overviewStale = false;
+  updateTopbar();
+  if (view === "observe") renderObserve();
+  if (next.cluster?.online && !historyStarted) {
+    historyCatchupPending = false;
+    void loadHistory();
+  } else refreshHistoryAfterReconnect();
+}
+
+async function loadOverview(refresh = true) {
+  const before = dashboardVersion;
+  const next = await apiJson(refresh ? "/api/overview?refresh=1" : "/api/overview", {signal:AbortSignal.timeout(5000)});
+  if (before === dashboardVersion) showDashboard(next);
+}
+
+function historyOrder(a, b) {
+  const idA = a.allocation_id, idB = b.allocation_id;
+  return b.history_order_ms - a.history_order_ms || (idA < idB ? 1 : idA > idB ? -1 : 0);
+}
+
+function joinHistory(base, incoming) {
+  const rows = new Map(base.map(job => [job.allocation_id, job]));
+  for (const job of incoming) rows.set(job.allocation_id, job);
+  return Array.from(rows.values()).sort(historyOrder);
+}
+
+async function loadHistory(cursor = null) {
+  if (historyLoading) return;
+  historyStarted = true;
+  historyLoading = true;
+  historyError = false;
+  if (view === "observe") renderObserve();
+  try {
+    const url = cursor == null ? "/api/history" : "/api/history?cursor=" + encodeURIComponent(cursor);
+    const result = await apiJson(url, {signal:AbortSignal.timeout(25000)});
+    const rows = result.jobs.map(job => recentHistoryPatches.get(job.allocation_id) || job);
+    if (cursor == null) {
+      const last = rows.at(-1);
+      const updates = Array.from(recentHistoryPatches.values()).filter(job => !last || historyOrder(job, last) <= 0);
+      historyJobs = joinHistory(rows, updates);
+    } else {
+      historyJobs = joinHistory(historyJobs, rows);
+    }
+    historyNext = result.next_cursor;
+  } catch (_) {
+    historyError = true;
+  }
+  historyLoading = false;
+  if (view === "observe") renderObserve();
+  refreshHistoryAfterReconnect();
+}
+
+function refreshHistoryAfterReconnect() {
+  if (!historyCatchupPending || overviewStale || !overview?.cluster?.online || historyLoading) return;
+  historyCatchupPending = false;
+  recentHistoryPatches.clear();
+  void loadHistory();
+}
+
+function moreHistoryAvailable() {
+  return historyNext != null;
+}
+
+function watchHistoryEnd() {
+  historyObserver?.disconnect();
+  const end = $("#task-feed-more");
+  if (!end || typeof IntersectionObserver !== "function") return;
+  historyObserver = new IntersectionObserver(entries => {
+    if (view === "observe" && !historyError && !historyLoading && moreHistoryAvailable()
+      && entries.some(entry => entry.isIntersecting && entry.target === $("#task-feed-more"))) {
+      void loadHistory(historyNext);
+    }
+  });
+  historyObserver.observe(end);
+}
+
+const loadSettings = singleFlightRefresh(async () => {
+  if (view !== "settings" || dirty) return;
+  const next = await apiJson("/api/settings/groups", { signal: AbortSignal.timeout(30000) });
+  if (view !== "settings" || dirty) return;
+  settingsData = next;
   const groups = settingsData.groups || [];
   if (!selectedDomain || !groups.some((g) => g.domain_id === selectedDomain)) {
     selectedDomain = groups[0]?.domain_id || null;
   }
   resetDraftForSelected();
-  if (view === "settings") renderSettings();
-}
+  renderSettings();
+});
 
 function resetDraftForSelected() {
   const g = (settingsData?.groups || []).find((x) => x.domain_id === selectedDomain);
@@ -428,7 +544,10 @@ function resetDraftForSelected() {
 function updateTopbar() {
   $("#view-pill").textContent = view === "observe" ? "算力总览" : "设置";
   const pill = $("#conn-pill");
-  if (overview?.kernel_connected) {
+  if (overviewStale) {
+    pill.className = "conn-pill warn";
+    pill.innerHTML = '<span class="dot"></span>状态未刷新';
+  } else if (overview?.kernel_connected) {
     pill.className = "conn-pill ok";
     pill.innerHTML = '<span class="dot"></span>服务在线';
   } else {
@@ -537,40 +656,10 @@ const GITEA_SETUP_HELP = {
   gitea_manual_webhook_preserved:"已保留现有手动任务通知。",
 };
 
-function operationCopy(log, level, providerMap) {
-  const component = String(log.component || log.source_domain || "");
-  const raw = String(log.message || log.msg || "");
-  const source = raw.includes("provider_azure_pipelines") ? "Azure Pipelines"
-    : providerMap.get(component)?.display_name || GROUP_TEXT[component]?.[0]
-      || ({cluster:"运行器", web:"控制台", http_server:"控制台", settings_registry:"设置"})[component] || "服务";
-  const severity = ({INFO:"信息", WARN:"提醒", WARNING:"提醒", ERROR:"错误", DEBUG:"调试"})[level] || "信息";
-  let message;
-  if (/web HTTP server listening/i.test(raw)) message = "控制台已就绪";
-  else if (/Registered declarative settings schema|Registered cluster settings schema/i.test(raw)) message = "设置已可用";
-  else if (/Provider .+ registered with cluster/i.test(raw)) message = "云厂商已接入";
-  else if (/Gitea authority snapshot failed/i.test(raw)) message = "暂时无法获取 Gitea 任务状态";
-  else if (/webhook.+(fail|reject)|(?:fail|reject).+webhook/i.test(raw)) message = "未能接收 Gitea 任务通知";
-  else message = level === "ERROR" ? "操作失败，请检查连接和设置"
-    : level === "WARN" || level === "WARNING" ? "部分状态未能确认" : "收到一条运行记录";
-  return {source, severity, message};
-}
-
-function renderQuotaDimensions(provider, runners) {
+function renderQuotaDimensions(provider) {
   const quota = provider?.quota;
   const dims = Array.isArray(quota?.dimensions) ? quota.dimensions : [];
   const pools = Array.isArray(provider?.shared_pools) ? provider.shared_pools : [];
-
-  const specState = (sid) => {
-    const list = (runners || []).filter((r) => r.provider_id === provider.provider_id && r.spec_id === sid);
-    const states = list.map(normalizeMatrixState);
-    if (states.includes("busy")) return "busy";
-    if (states.includes("creating")) return "creating";
-    if (states.includes("releasing")) return "releasing";
-    if (states.includes("constrained")) return "constrained";
-    if (states.includes("idle")) return "idle";
-    return "offline";
-  };
-
   if (!dims.length) {
     const label = quota?.label || "配额状态";
     const status = ({authoritative:"已获取", unavailable:"暂不可用", unconfigured:"待配置"})[quota?.status]
@@ -579,32 +668,11 @@ function renderQuotaDimensions(provider, runners) {
   }
   return \`<div class="quota-block">\${dims.map((d, idx) => {
     const shown = {...d, ...d.display};
-    const limit = Number(d.limit || 0);
-    const used = Number(d.used || 0);
-    const occupied = Number.isFinite(shown.occupied_percent) ? shown.occupied_percent : limit > 0 ? used / limit * 100 : 0;
-    const pct = Math.min(100, Math.max(0, occupied));
-    const low = Number.isFinite(d.remaining) && Number.isFinite(d.soft_limit_remaining)
-      && d.remaining <= d.soft_limit_remaining;
-    const boundSpecs = Array.isArray(shown.spec_ids) && shown.spec_ids.length ? shown.spec_ids
-      : d.scope === "spec" && d.spec_id ? [d.spec_id] : [];
-    const pool = boundSpecs.length
-      ? pools.find(p => boundSpecs.some(id => p.spec_ids?.includes(id)))
-      : idx === 0 ? pools[0] : null;
-    const poolSpecSet = new Set(pool?.spec_ids || []);
-    const poolOccupied = Number(pool?.active || 0) + Number(pool?.reserved || 0);
-    const poolPill = pool
-      ? \`<span class="pool-badge" title="\${esc(pool.name || pool.pool_id)}">共享并发 \${poolOccupied}/\${Number(pool.limit || 0)}</span>\`
-      : "";
-    const specPills = boundSpecs.map((s) => {
-      if (poolSpecSet.has(s)) {
-        const st = specState(s);
-        return \`<span class="pool-chip st-\${st}" title="\${esc(s)}：\${esc(MATRIX_LABELS[st])}">\${esc(s)}</span>\`;
-      }
-      return \`<span class="quota-spec-pill">\${esc(s)}</span>\`;
-    }).join("");
-    const specsRow = (poolPill || specPills)
-      ? \`<div class="quota-specs">\${poolPill}\${specPills}</div>\`
-      : "";
+    const pct = Number.isFinite(shown.occupied_percent) ? Math.min(100, Math.max(0, shown.occupied_percent)) : 0;
+    const low = d.low === true;
+    const boundSpecs = Array.isArray(shown.spec_ids) ? shown.spec_ids : [];
+    const specsRow = boundSpecs.length ? '<div class="quota-specs">' + boundSpecs.map(id =>
+      '<span class="quota-spec-pill">' + esc(id) + '</span>').join("") + '</div>' : "";
     const reset = "重置 " + (d.reset_at?.slice(0, 10) || d.reset_date || "—");
     const usageNote = shown.note || (Number.isFinite(d.used) ? "已用 " + fmtNum(d.used) : "");
     const balance = Number.isFinite(shown.remaining) && Number.isFinite(shown.limit)
@@ -619,48 +687,11 @@ function renderQuotaDimensions(provider, runners) {
   }).join("")}</div>\`;
 }
 
-function vendorShortLabel(providerId, displayName) {
-  const slug = String(providerId || "").replace(/^provider_/, "");
-  if (slug === "azure_pipelines") return "AZURE";
-  if (slug === "local") return "LOCAL";
-  if (slug) return slug.replace(/_/g, "-").toUpperCase();
-  return String(displayName || "VENDOR").slice(0, 10).toUpperCase();
-}
-
 function normalizeMatrixState(r) {
   const ms = String(r?.matrix_state || "").toLowerCase();
   if (ms === "idle" || ms === "busy" || ms === "creating" || ms === "releasing" || ms === "constrained" || ms === "offline" || ms === "unknown") return ms;
   return "unknown";
 }
-
-function computeEffectiveCapacity(providers) {
-  let total = 0;
-  for (const p of providers) {
-    if (!p.enabled) continue;
-    const healthySpecs = (p.specs || []).filter((s) => s.enabled && s.allocatable);
-    const pooledSpecIds = new Set();
-    for (const pool of p.shared_pools || []) {
-      const specIds = Array.isArray(pool.spec_ids) ? pool.spec_ids : [];
-      let sumInPool = 0;
-      for (const s of healthySpecs) {
-        if (specIds.includes(s.spec_id)) {
-          pooledSpecIds.add(s.spec_id);
-          sumInPool += Number(s.capacity || 0);
-        }
-      }
-      if (sumInPool > 0) {
-        total += Math.min(sumInPool, Number(pool.limit || 0));
-      }
-    }
-    for (const s of healthySpecs) {
-      if (!pooledSpecIds.has(s.spec_id)) {
-        total += Number(s.capacity || 0);
-      }
-    }
-  }
-  return total;
-}
-
 
 function resourceDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return "—";
@@ -677,22 +708,16 @@ function resourceJobUrl(value) {
   } catch { return null; }
 }
 
-// Placeholder slots describe capacity, not a particular resource.
-function resourcePhase(resource, runner) {
-  if (resource.state === "released") return "released";
-  if (runner && runner.spec_id === resource.spec_id) return normalizeMatrixState(runner);
-  if (["creating", "starting"].includes(resource.state)) return "creating";
-  if (["stopping", "stopped", "releasing"].includes(resource.state)) return "releasing";
-  return resource.state === "failed" ? "failed" : "unknown";
-}
-
 function resourceLifecycle(phase) {
-  const labels = { ...MATRIX_LABELS, released: "已释放", failed: "失败" };
-  const phases = ["creating", phase === "idle" ? "idle" : "busy", "releasing", "released"];
+  const labels = { ...MATRIX_LABELS, released: "已释放" };
+  const phases = ["creating", "busy", "releasing", "released"];
   const currentIndex = phases.indexOf(phase);
-  const segments = (currentIndex >= 0 ? phases : [phase]).map((step) =>
-    \`<span class="resource-phase st-\${step}"\${step === phase ? ' aria-current="step"' : phases.indexOf(step) > currentIndex ? ' data-stage="upcoming"' : ' data-stage="past"'}>\${esc(labels[step])}</span>\`);
-  return \`<div class="resource-lifecycle" role="group" aria-label="当前状态：\${esc(labels[phase])}">\${segments.join("")}</div>\`;
+  if (currentIndex < 0) return "";
+  const segments = phases.map((step, index) => '<span class="resource-phase st-' + step + '"'
+    + (index === currentIndex ? ' aria-current="step"' : index > currentIndex ? ' data-stage="upcoming"' : ' data-stage="past"')
+    + '>' + esc(labels[step]) + '</span>');
+  return '<div class="resource-lifecycle" role="group" aria-label="当前状态：'
+    + esc(labels[phase]) + '">' + segments.join("") + '</div>';
 }
 
 function tickingDuration(start, now) {
@@ -705,261 +730,99 @@ function updateResourceClocks(now = Date.now()) {
   });
 }
 
-function resourceCards(resources, overview, providerMap, incomplete) {
-  if (!resources.length) return '<div class="empty">' +
-    (incomplete ? '暂时无法获取计算资源' : '暂无计算资源记录') + '</div>';
-  const key = (row) => JSON.stringify([row.provider_id, row.resource_id]);
-  const jobs = new Map((overview.resource_jobs || []).map((row) => [key(row), row]));
-  const allocationKey = (provider, allocation) => JSON.stringify([provider, allocation]);
-  const runners = new Map((overview.cluster?.online ?
-    (overview.cluster.matrix_slots ?? overview.cluster.runners ?? []) : [])
-    .filter((row) => !row.slot_only && row.active_allocation_id)
-    .map((row) => [allocationKey(row.provider_id, row.active_allocation_id), row]));
-  const now = Date.now();
-  return resources.slice(0, 30).map((resource) => {
-    const job = jobs.get(key(resource));
-    const provider = providerMap.get(resource.provider_id);
-    const spec = provider?.specs?.find((s) => s.spec_id === resource.spec_id);
-    const platform = [spec?.os, spec?.arch && String(spec.arch).toUpperCase()]
-      .filter((value) => value && value !== "unknown" && value !== "UNKNOWN").join(" / ");
-    const title = job?.name || (job ? "任务 #" + job.job_id :
-      overview.resource_jobs_status === "unavailable" ? "任务信息暂不可用" : "暂无已确认的任务");
-    const href = resourceJobUrl(job?.url);
-    const titleHtml = href ? \`<a href="\${esc(href)}" target="_blank" rel="noopener noreferrer">\${esc(title)}</a>\` : esc(title);
-    const phase = resourcePhase(resource, runners.get(allocationKey(resource.provider_id, resource.client_ref)));
-    const terminal = ["released", "failed"].includes(resource.state);
-    const began = job?.started_at_ms;
-    const taskElapsed = tickingDuration(began, now);
-    const jobLive = job?.status === "in_progress" && !terminal && taskElapsed !== null;
-    const time = resourceDuration(jobLive ? taskElapsed : job?.duration_ms);
-    const providerDuration = resource.compute_usage?.duration_ms;
-    const hasProviderDuration = Number.isFinite(providerDuration) && providerDuration >= 0;
-    const createdAt = Date.parse(resource.created_at);
-    const creationElapsed = tickingDuration(createdAt, now);
-    const cardLive = !terminal && !hasProviderDuration && creationElapsed !== null;
-    const cloudTime = resource.state === "released" && !hasProviderDuration ? "待确认" :
-      resourceDuration(hasProviderDuration ? providerDuration : cardLive ? creationElapsed : null);
-    const runner = job?.runner_id ? "#" + job.runner_id : job?.runner_name || "—";
-    return \`<article class="resource-card">
-      <div class="resource-card-head"><div class="resource-card-title">\${titleHtml}</div>\${resourceLifecycle(phase)}</div>
-      <dl class="resource-card-facts">
-        <div><dt>运行器</dt><dd title="\${esc(job?.runner_name || runner)}">\${esc(runner)}</dd></div>
-        <div><dt>架构</dt><dd title="\${esc(platform || resource.spec_id || "—")}">\${esc(platform || resource.spec_id || "—")}</dd></div>
-        <div class="resource-card-times">
-          <div><dt title="\${cardLive ? '从资源创建开始计时，包含创建及回收等待，不等于云占用时间' : '云厂商记录的资源占用时间，不含排队，也不代表费用'}">\${cardLive ? "已用时" : "云占用"}</dt><dd\${cardLive ? ' data-resource-started="' + createdAt + '"' : ''}>\${esc(cloudTime)}</dd></div>
-          <div><dt>任务执行</dt><dd\${jobLive ? ' data-resource-started="' + began + '"' : ''}>\${esc(time)}</dd></div>
-        </div>
-      </dl>
-      <code class="resource-card-id">\${esc(provider?.display_name || "云厂商")} · \${esc(resource.spec_id || "规格待确认")}</code>
-    </article>\`;
-  }).join("");
+
+function renderTask(task, historical) {
+  const phase = task.phase;
+  const link = resourceJobUrl(task.url);
+  const name = esc(task.name || (task.job_id ? "任务 #" + task.job_id : "等待任务分配"));
+  const title = link ? '<a href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">' + name + '</a>' : name;
+  const result = ({success:"成功",failure:"失败",cancelled:"已取消",skipped:"已跳过"})[task.conclusion];
+  const tone = task.conclusion === "success" ? "good" : task.conclusion === "failure" ? "warn" : "muted";
+  const start = Date.parse(task.allocation_started_at);
+  const timer = !historical && !Number.isFinite(task.duration_ms) && Number.isFinite(start);
+  const elapsed = '<span class="task-duration">执行 <span' + (timer ? ' data-resource-started="' + start + '"' : '') + '>'
+    + resourceDuration(timer ? tickingDuration(start, Date.now()) : task.duration_ms) + '</span></span>';
+  const runner = task.runner_name && !task.runner_name.startsWith("rm-alloc-") ? task.runner_name : task.spec_id;
+  const scope = [runner, [task.os, task.arch].filter(Boolean).join(" / ")].filter(Boolean);
+  const usage = task.compute_usage?.duration_ms;
+  return '<article class="resource-card task-card" data-task-mode="' + (historical ? "history" : "active")
+    + '" data-task-key="' + esc(task.allocation_id || "") + '">'
+    + '<div class="resource-card-head"><div class="resource-card-title">' + title + '</div><div class="task-result">'
+    + (result ? badge(result, tone) : "") + '</div></div>'
+    + '<div class="task-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
+    + elapsed + (Number.isFinite(usage) ? '<span class="task-duration">厂商计量 ' + resourceDuration(usage) + '</span>' : '')
+    + '</div>' + resourceLifecycle(phase) + '</article>';
 }
 
 function renderObserve() {
-  const o = overview || { providers: [], resources: [], logs: [], cluster: { runners: [], allocations: [] } };
-  const incomplete = o.view_status === "incomplete";
-  const kpiNumber = (n) => incomplete ? "?" : n;
-  const gitea = o.cluster?.gitea_setup;
-  const giteaDiagnostic = gitea?.diagnostic
-    ? GITEA_SETUP_HELP[gitea.diagnostic] || "接入未完成，请检查连接和任务通知地址。" : "";
-  const providers = (o.providers || []).filter((p) => p.online);
-  const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
-  const clusterOnline = Boolean(o.cluster?.online);
-  const runners = clusterOnline ? (o.cluster?.runners || []) : [];
-  const matrixSlots = clusterOnline ? (o.cluster?.matrix_slots ?? runners) : [];
-  const allocations = clusterOnline ? (o.cluster?.allocations || []) : [];
-  const resources = o.resources || [];
-
-  const allSpecs = providers.flatMap((p) => (p.specs || []).map((s) => ({ ...s, _provider_enabled: p.enabled })));
-  const healthySpecs = allSpecs.filter((s) => s._provider_enabled && s.enabled && s.allocatable).length;
-  const targetRunners = allSpecs.reduce((a, s) => a + Number(s.capacity || 0), 0);
-  const effectiveCap = computeEffectiveCapacity(providers);
-  const idleRunners = runners.filter((r) => normalizeMatrixState(r) === "idle").length;
-  const busyRunners = runners.filter((r) => normalizeMatrixState(r) === "busy").length;
-  const constrainedRunners = runners.filter((r) => normalizeMatrixState(r) === "constrained").length;
-  const activeResources = o.active_resource_count ?? "?";
-  const releasingResources = resources.filter((r) => ["stopping", "releasing"].includes(r.state)).length;
-  const runningDaemons = runners.filter((r) => r.daemon_state === "running").length;
-  const uncertainResources = resources.filter((r) => r.state === "uncertain").length;
-
-  const osSections = [
-    { key: "linux", label: "Linux" },
-    { key: "windows", label: "Windows" },
-    { key: "macos", label: "macOS" },
-  ];
-  const knownOs = new Set(osSections.map((s) => s.key));
-  if (matrixSlots.some((r) => !knownOs.has(String(r.os || "").toLowerCase())))
-    osSections.push({ key: "unknown", label: "平台未知" });
-
-  const archRank = (a) => (String(a || "").toLowerCase() === "x64" ? 0 : 1);
-
-  $("#content").innerHTML = \`
-    <div class="page-head">
-      <div>
-        <div class="eyebrow">RUNNERMELD</div>
-        <h1>算力与任务总览</h1>
-        <p>查看可用算力、运行器状态和任务用时。</p>
-      </div>
-      <div class="timestamp">更新时间<b>\${esc(fmtTime(o.observed_at))}</b></div>
-    </div>
-
-    \${incomplete ? '<div class="card empty" role="status" data-view-status="incomplete">部分状态暂未获取，问号不代表没有资源。</div>' : ""}
-    <section class="kpis">
-      <div class="kpi"><div class="kpi-top">可用规格 / 全部规格</div><div class="kpi-val">\${kpiNumber(healthySpecs)}<span> / \${kpiNumber(allSpecs.length)}</span></div><div class="kpi-sub">跨 \${providers.length} 个在线厂商 · 最多同时运行 \${kpiNumber(effectiveCap)}</div></div>
-      <div class="kpi"><div class="kpi-top">运行器（当前 / 目标）</div><div class="kpi-val">\${kpiNumber(runners.length)}<span> / \${kpiNumber(targetRunners)}</span></div><div class="kpi-sub">空闲 \${kpiNumber(idleRunners)} · 执行中 \${kpiNumber(busyRunners)} · 受限 \${kpiNumber(constrainedRunners)}</div></div>
-      <div class="kpi"><div class="kpi-top">在用资源 / 已启动运行器</div><div class="kpi-val">\${activeResources}<span> / \${kpiNumber(runningDaemons)}</span></div><div class="kpi-sub">正在回收 \${kpiNumber(releasingResources)} · 状态待确认 \${kpiNumber(uncertainResources)}</div></div>
-      <div class="kpi"><div class="kpi-top">Gitea 接入</div><div class="kpi-val"><span class="kpi-status">\${!clusterOnline ? "待确认" : o.cluster?.gitea_url ? "已配置" : "未配置"}</span></div><div class="kpi-sub">\${esc(clusterOnline ? (o.cluster?.gitea_url || "在设置中配置 Gitea 地址") : "暂时无法读取连接设置")}</div>
-        \${clusterOnline && gitea ? \`<div class="kpi-sub">注册令牌：\${esc(REG_TEXT[gitea.registration] || "待确认")} · 任务通知：\${esc(REG_TEXT[gitea.webhook] || "待确认")}</div>
-          \${giteaDiagnostic ? \`<div class="kpi-sub">\${esc(giteaDiagnostic)}</div>\` : ""}\` : ""}
-      </div>
-    </section>
-
-    <div class="sec-head">
-      <h2>云厂商与可用额度</h2>
-      <div class="sec-meta">
-        <span>额度和并发上限按厂商分别显示。</span>
-      </div>
-    </div>
-    <section class="providers-grid">
-      \${providers.length ? providers.map((p) => \`
-        <article class="card">
-          <div class="card-top">
-            <div>
-              <div class="card-title">\${esc(p.display_name)}</div>
-              <div class="card-sub">\${esc(p.online ? "服务在线" : "服务离线")}</div>
-            </div>
-            \${p.status === "unknown" ? badge("状态未知", "warn") : !p.enabled ? badge("已停用", "muted") : badge(PROVIDER_STATUS_TEXT[p.status] || "暂不可用", p.status === "ready" ? "good" : "warn")}
-          </div>
-          \${renderQuotaDimensions(p, matrixSlots)}
-          <div class="spec-list">
-            \${(p.specs || []).length ? p.specs.map((s) => \`
-              <div class="spec-item">
-                <div>
-                  <code>\${esc(s.spec_id)}</code>
-                  <div class="spec-meta">并发目标 \${fmtNum(s.capacity)} · 活跃 \${fmtNum(s.active_count || 0)} · \${esc(({ephemeral:"按需启动", persistent:"常驻"})[s.lifecycle_mode] || "方式待确认")}</div>
-                </div>
-                <div style="display:flex;align-items:center;gap:8px">
-                  \${s.enabled && s.allocatable ? badge("可分配", "good") : badge(!s.enabled ? "已停用" : s.supply_stage === "blocked" ? "暂不可用" : "不可分配", "warn")}
-                  <input type="checkbox" class="switch" data-spec-toggle="\${esc(p.provider_id)}|\${esc(s.spec_id)}" \${s.enabled ? "checked" : ""} aria-label="启用或停用此规格">
-                </div>
-              </div>
-            \`).join("") : p.specs_status === "unknown" ? '<div class="empty">暂时无法获取规格</div>' : '<div class="empty" style="padding:12px">暂无规格</div>'}
-          </div>
-          <div class="card-actions">
-            <button class="btn sm" type="button" data-provider-reconcile="\${esc(p.provider_id)}">\${ico("refresh")}刷新额度与状态</button>
-            <button class="btn sm" type="button" data-open-domain-settings="\${esc(p.provider_id)}">\${ico("settings")}厂商设置</button>
-          </div>
-        </article>
-      \`).join("") : incomplete ? '<div class="empty">暂时无法获取厂商状态</div>' : '<div class="card empty">暂无在线厂商</div>'}
-    </section>
-
-    \${clusterOnline ? \`
-    <div class="sec-head">
-      <h2>运行器槽位</h2>
-      <div class="filters">
-        <div class="matrix-legend">
-          <span class="legend-item"><i class="legend-swatch st-idle"></i>空闲待命</span>
-          <span class="legend-item"><i class="legend-swatch st-busy"></i>执行中</span>
-          <span class="legend-item"><i class="legend-swatch st-creating"></i>创建中</span>
-          <span class="legend-item"><i class="legend-swatch st-releasing"></i>回收中</span>
-          <span class="legend-item"><i class="legend-swatch st-constrained"></i>并发受限</span>
-          <span class="legend-item"><i class="legend-swatch st-offline"></i>离线</span>
-        </div>
-        <button class="btn sm" type="button" id="btn-cluster-reconcile">\${ico("refresh")}检查运行器状态</button>
-      </div>
-    </div>
-    <section class="matrix-groups">
-      \${osSections.map((sec) => {
-        const list = matrixSlots
-          .filter((r) => {
-            const os = String(r.os || "").toLowerCase();
-            return knownOs.has(os) ? os === sec.key : sec.key === "unknown";
-          })
-          .sort((a, b) =>
-            archRank(a.arch) - archRank(b.arch) ||
-            String(a.provider_id || "").localeCompare(String(b.provider_id || "")) ||
-            Number(a.index || 0) - Number(b.index || 0) ||
-            String(a.runner_id || "").localeCompare(String(b.runner_id || ""))
-          );
-        const cIdle = list.filter((r) => normalizeMatrixState(r) === "idle").length;
-        const cBusy = list.filter((r) => normalizeMatrixState(r) === "busy").length;
-        const cCon = list.filter((r) => normalizeMatrixState(r) === "constrained").length;
-        const cOff = list.filter((r) => normalizeMatrixState(r) === "offline").length;
-        const cCreating = list.filter((r) => normalizeMatrixState(r) === "creating").length;
-        const cReleasing = list.filter((r) => normalizeMatrixState(r) === "releasing").length;
-        const cUnknown = list.length - cIdle - cBusy - cCon - cOff - cCreating - cReleasing;
-        return \`<div class="os-group">
-          <div class="os-head">
-            <div class="os-title">\${esc(sec.label)}</div>
-            <div class="os-stats">
-              <span>总数 <b>\${list.length}</b></span>
-              <span>空闲 <b>\${cIdle}</b></span>
-              <span>执行中 <b>\${cBusy}</b></span>
-              \${cCreating ? \`<span>创建中 <b>\${cCreating}</b></span>\` : ""}
-              \${cReleasing ? \`<span>回收中 <b>\${cReleasing}</b></span>\` : ""}
-              <span>受限 <b>\${cCon}</b></span>
-              <span>离线 <b>\${cOff}</b></span>
-              \${cUnknown ? \`<span>未知 <b>\${cUnknown}</b></span>\` : ""}
-            </div>
-          </div>
-          \${list.length ? \`<div class="runner-matrix">\${list.map((r) => {
-            const st = normalizeMatrixState(r);
-            const p = providerMap.get(r.provider_id);
-            const vendor = vendorShortLabel(r.provider_id, p?.display_name);
-            const archText = String(r.arch || "x64").toUpperCase();
-            const idxText = "#" + String(r.index || 1).padStart(2, "0");
-            const tip = [
-              r.slot_only ? "此槽位尚未启动运行器" : \`Runner ID: \${r.runner_id}\`,
-              \`厂商: \${p?.display_name || r.provider_id}\`,
-              \`规格: \${r.spec_id}\`,
-              \`平台: \${sec.label} / \${archText}\`,
-              \`状态: \${MATRIX_LABELS[st]}\`,
-              r.constrained_reason ? \`受限原因: \${r.constrained_reason}\` : "",
-            ].filter(Boolean).join("\\n");
-            return \`<button type="button" class="runner-tile st-\${st}" data-runner-detail="\${esc(r.runner_id)}" title="\${esc(tip)}">
-              <div class="tile-top"><span class="tile-vendor">\${esc(vendor)}</span><span class="tile-idx">\${esc(idxText)}</span></div>
-              <div class="tile-arch">\${esc(archText)}</div>
-            </button>\`;
-          }).join("")}</div>\` : incomplete ? '<div class="empty">暂时无法获取运行器状态</div>' : '<div class="empty" style="padding:14px">此平台暂无运行器槽位</div>'}
-        </div>\`;
-      }).join("")}
-    </section>
-    \` : ""}
-
-    <section class="lower-grid">
-      <div class="panel">
-        <div class="panel-head"><h3>计算资源与任务</h3><small class="sec-meta">\${resources.length} 条近期记录</small></div>
-        <div class="resource-card-list">\${resourceCards(resources, o, providerMap, incomplete)}</div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head"><h3>运行动态</h3><small class="sec-meta">\${(o.logs || []).length} 条</small></div>
-        <div class="panel-body logs">
-          \${(o.logs || []).length ? o.logs.map((l) => {
-            const lvl = String(l.level || "INFO").toUpperCase();
-            const dotColor = lvl === "ERROR" ? "var(--red)" : (lvl === "WARN" || lvl === "WARNING") ? "var(--orange)" : "var(--gray)";
-            const event = operationCopy(l, lvl, providerMap);
-            const tsText = typeof l.ts === "number" && Number.isFinite(l.ts)
-              ? new Date(l.ts * 1000).toTimeString().slice(0, 8)
-              : String(l.timestamp || "").slice(11, 19);
-            return \`
-            <div class="log-row">
-              <span class="dot" style="margin-top:6px;color:\${dotColor}"></span>
-              <div>\${esc(event.message)}<small>\${esc(event.source)} · \${esc(event.severity)}</small></div>
-              <time>\${esc(tsText)}</time>
-            </div>
-          \`;
-          }).join("") : '<div class="empty">暂无运行动态</div>'}
-        </div>
-      </div>
-    </section>
-
-    <footer class="footer">
-      <span>CURIOFORGE · RUNNERMELD</span>
-      <span>按需启用云端运行器</span>
-    </footer>
-  \`;
+  const o = overview || {providers:[],cluster:{}};
+  const c = o.cluster;
+  const providers = o.providers || [];
+  const slots = c.matrix_slots || [];
+  const tasks = c.active_tasks || [];
+  const setup = c.gitea_setup;
+  const section = (title, content) => '<div class="sec-head"><h2>' + title + '</h2></div>' + content;
+  const empty = (text) => '<div class="empty">' + esc(text) + '</div>';
+  const quotaCards = providers.map(p => '<article class="card"><div class="card-top"><div class="card-title">'
+    + esc(p.display_name || p.provider_id) + '</div>'
+    + badge(PROVIDER_STATUS_TEXT[p.status] || "状态未确认", p.status === "ready" ? "good" : "muted") + '</div>'
+    + renderQuotaDimensions(p) + (p.shared_pools || []).map(pool => '<div class="quota-specs"><span class="pool-badge">'
+      + esc(pool.name || "共享并发") + ' ' + fmtNum(pool.occupied) + ' / ' + fmtNum(pool.limit) + '</span></div>').join("") + '<div class="spec-list">' + (p.specs || []).map(s =>
+      '<div class="spec-item"><div><code>' + esc(s.spec_id) + '</code><div class="spec-meta">'
+      + esc((s.os || "") + " / " + (s.arch || "")) + ' · 并发上限 ' + fmtNum(s.capacity)
+      + '</div></div><label>' + badge(s.enabled && s.allocatable ? "可分配" : "不可分配", s.allocatable ? "good" : "muted")
+      + '<input type="checkbox" class="switch" data-spec-toggle="' + esc(p.provider_id + "|" + s.spec_id) + '"'
+      + (s.enabled ? ' checked' : '') + ' aria-label="启用此规格"></label></div>').join("")
+    + '</div><div class="card-actions"><button class="btn sm" data-provider-reconcile="' + esc(p.provider_id)
+    + '">刷新额度和状态</button><button class="btn sm" data-open-domain-settings="' + esc(p.provider_id)
+    + '">设置</button></div></article>').join("");
+  const systems = [["linux","Linux"],["windows","Windows"],["macos","macOS"],["other","其他"]];
+  const matrix = systems.map(([key, label]) => {
+    const rows = slots.filter(row => (["linux","windows","macos"].includes(row.os) ? row.os : "other") === key);
+    if (!rows.length) return "";
+    return '<div class="os-group"><div class="os-head"><div class="os-title">' + label + '</div></div><div class="runner-matrix">' + rows.map(row => {
+      const state = normalizeMatrixState(row);
+      const title = [row.display_name || row.spec_id, MATRIX_LABELS[state], row.constrained_reason].filter(Boolean).join(" · ");
+      const name = providers.find(p => p.provider_id === row.provider_id)?.display_name || row.provider_id || "";
+      return '<div class="runner-tile st-' + state + '" title="' + esc(title) + '" aria-label="' + esc(title) + '">'
+        + '<div class="tile-top"><span class="tile-vendor">' + esc(name) + '</span><span class="tile-idx">'
+        + esc(row.index || "") + '</span></div><div class="tile-arch">' + esc(String(row.arch || "—").toUpperCase())
+        + '</div></div>';
+    }).join("") + '</div></div>';
+  }).join("");
+  const activeKeys = new Set(tasks.map(job => job.allocation_id));
+  const finished = historyJobs.filter(job => !activeKeys.has(job.allocation_id));
+  const canLoad = moreHistoryAvailable();
+  const more = historyLoading ? "正在加载任务…" : historyError
+    ? '暂时无法加载任务 <button type="button" class="btn sm" id="task-feed-retry">重试</button>'
+    : canLoad && historyStarted ? '<button type="button" class="btn sm" id="task-feed-more">加载更多</button>'
+    : !historyStarted ? "正在等待 Cluster" : "";
+  const anchor = Array.from(document.querySelectorAll(".task-feed [data-task-key]")).find(node => {
+    const rect = node.getBoundingClientRect();
+    return node.dataset.taskKey && rect.top <= 85 && rect.bottom > 85;
+  });
+  const anchorTop = anchor?.getBoundingClientRect().top;
+  $("#content").innerHTML = '<div class="page-head"><div><div class="eyebrow">RUNNERMELD</div><h1>运行总览</h1></div>'
+    + '<div class="timestamp">更新时间<b>' + esc(fmtTime(o.observed_at)) + '</b></div></div>'
+    + (!overview || o.view_status === "incomplete" || overviewStale ? '<div class="card empty" role="status">部分状态尚未收到，不代表没有资源。</div>' : '')
+    + '<div class="card"><div class="card-top"><div><div class="card-title">Gitea</div><div class="card-sub">'
+    + esc(c.gitea_url || "连接状态待确认") + (setup ? ' · 通知 ' + esc(REG_TEXT[setup.webhook] || "待确认") : '')
+    + '</div></div><button type="button" class="btn sm" id="btn-cluster-reconcile">刷新调度状态</button></div></div>'
+    + section("厂商与可用额度", '<section class="providers-grid">' + (quotaCards || empty("等待厂商上报")) + '</section>')
+    + section("运行器矩阵", '<section class="matrix-groups">' + (matrix || empty("暂无已确认的运行器槽位")) + '</section>')
+    + '<section class="panel task-feed"><div class="panel-head"><h3>任务</h3></div><div class="resource-card-list">'
+    + tasks.map(t => renderTask(t, false)).join("")
+    + finished.map(t => renderTask(t, true)).join("")
+    + (!tasks.length && !finished.length && historyStarted && !historyLoading && !historyError ? empty("暂无任务") : "")
+    + (more ? '<div class="task-feed-status">' + more + '</div>' : '') + '</div></section>';
+  if (anchor) {
+    const next = Array.from(document.querySelectorAll(".task-feed [data-task-key]"))
+      .find(node => node.dataset.taskKey === anchor.dataset.taskKey);
+    if (next) window.scrollBy(0, next.getBoundingClientRect().top - anchorTop);
+  }
+  watchHistoryEnd();
 }
+
 
 function renderWidget(field, value, disabled, allValues) {
   const id = \`f-\${field.key}\`;
@@ -1185,57 +1048,6 @@ function renderSettings() {
   }
 }
 
-function openRunnerDetailModal(runnerId) {
-  const runners = overview?.cluster?.matrix_slots ?? overview?.cluster?.runners ?? [];
-  const allocations = overview?.cluster?.allocations || [];
-  const resources = overview?.resources || [];
-  const providers = overview?.providers || [];
-
-  const r = runners.find((x) => x.runner_id === runnerId);
-  if (!r) return;
-  const p = providers.find((x) => x.provider_id === r.provider_id);
-  const alloc = r.active_allocation_id
-    ? allocations.find((a) => a.allocation_id === r.active_allocation_id)
-    : null;
-  const res = alloc?.resource_id
-    ? resources.find((x) => x.resource_id === alloc.resource_id)
-    : null;
-  const pool = r.pool_id
-    ? (p?.shared_pools || []).find((pl) => pl.pool_id === r.pool_id)
-    : null;
-  const st = normalizeMatrixState(r);
-  const [daemonLbl] = DAEMON_LABELS[r.daemon_state] || [RUN_STATE_TEXT[r.daemon_state] || "待确认"];
-
-  const dlg = $("#modal");
-  dlg.innerHTML = \`
-    <div class="panel-head">
-      <h3>运行器详情 · \${esc(r.slot_only ? r.spec_id : r.display_name || "运行器")}</h3>
-      <button class="dlg-close" type="button" id="dlg-close">×</button>
-    </div>
-    <div class="panel-body">
-      <dl class="detail-grid">
-        <dt>可用状态</dt><dd><span class="pool-chip st-\${st}">\${esc(MATRIX_LABELS[st])}</span>\${r.constrained_reason ? \` <span style="color:var(--muted)">（\${esc(r.constrained_reason)}）</span>\` : ""}</dd>
-        <dt>Gitea 运行器</dt><dd><code>\${esc(r.gitea_runner_name || "—")}</code> · \${esc(REG_TEXT[r.registration_state] || "—")}</dd>
-        <dt>运行状态</dt><dd>\${esc(daemonLbl)}</dd>
-        <dt>厂商与规格</dt><dd>\${esc(p?.display_name || r.provider_id)} / <code>\${esc(r.spec_id)}</code></dd>
-        <dt>平台与架构</dt><dd>\${esc(String(r.os || "—").toUpperCase())} / \${esc(String(r.arch || "—").toUpperCase())}</dd>
-        <dt>Gitea 标签</dt><dd>\${(r.labels || []).map((l) => \`<span class="tag">\${esc(l)}</span>\`).join("") || "—"}</dd>
-        <dt>当前分配</dt><dd>\${alloc ? \`<code>\${esc(alloc.spec_id || r.spec_id)}</code>（\${esc(RUN_STATE_TEXT[alloc.session_phase] || "待确认")}）\` : "暂无计算资源分配"}</dd>
-        <dt>关联计算资源</dt><dd>\${res ? \`<code>\${esc(res.spec_id || r.spec_id)}</code> · \${esc(RES_LABELS[res.state]?.[0] || "待确认")}\` : (alloc?.resource_id ? \`<code>\${esc(alloc.resource_id)}</code>\` : "—")}</dd>
-        <dt>共享并发</dt><dd>\${pool ? \`\${esc(pool.name || pool.pool_id)}（\${Number(pool.active || 0) + Number(pool.reserved || 0)} / \${Number(pool.limit || 0)}）\` : "不受共享并发限制"}</dd>
-        <dt>最近更新时间</dt><dd>\${esc(fmtTime(r.updated_at))}</dd>
-        \${r.last_error ? \`<dt>最近错误</dt><dd style="color:var(--red)">\${esc(r.last_error)}</dd>\` : ""}
-      </dl>
-      <div style="display:flex;justify-content:flex-end;margin-top:16px">
-        <button type="button" class="btn" id="dlg-cancel">关闭</button>
-      </div>
-    </div>
-  \`;
-  $("#dlg-close").onclick = () => dlg.close();
-  $("#dlg-cancel").onclick = () => dlg.close();
-  dlg.showModal();
-}
-
 $("#btn-settings").onclick = async () => {
   if (view === "observe") {
     view = "settings";
@@ -1304,8 +1116,8 @@ document.addEventListener("click", async (e) => {
       } catch (err) { toast(err.message); }
       return;
     }
-    if (btn.dataset.runnerDetail) {
-      openRunnerDetailModal(btn.dataset.runnerDetail);
+    if ((btn.id === "task-feed-more" || btn.id === "task-feed-retry") && moreHistoryAvailable()) {
+      await loadHistory(historyNext);
       return;
     }
     if (btn.dataset.kvAdd) {
@@ -1344,17 +1156,42 @@ document.addEventListener("click", async (e) => {
   }
 });
 
-// Connect SSE for stateless invalidation hints
 const es = new EventSource("/api/events");
-es.addEventListener("invalidate", () => {
-  if (view === "observe") loadOverview().catch(() => {});
-  else if (!dirty) loadSettings().catch(() => {});
+const initialRead = setTimeout(() => loadOverview(false).catch(() => {}), 1200);
+es.addEventListener("dashboard", (event) => {
+  clearTimeout(initialRead);
+  try {
+    const data = JSON.parse(event.data);
+    dashboardVersion++;
+    showDashboard(data);
+  } catch {}
 });
-
+es.addEventListener("error", () => {
+  historyCatchupPending = true;
+  overviewStale = overview !== null;
+  updateTopbar();
+});
+es.addEventListener("history_reload", () => {
+  historyCatchupPending = true;
+  refreshHistoryAfterReconnect();
+});
+es.addEventListener("history_task", (event) => {
+  try {
+    const job = JSON.parse(event.data);
+    if (!job.allocation_id) return;
+    recentHistoryPatches.delete(job.allocation_id);
+    recentHistoryPatches.set(job.allocation_id, job);
+    if (recentHistoryPatches.size > RECENT_PATCH_LIMIT) recentHistoryPatches.delete(recentHistoryPatches.keys().next().value);
+    const last = historyJobs.at(-1);
+    if (last && historyOrder(job, last) > 0 && !historyJobs.some(row => row.allocation_id === job.allocation_id)) return;
+    historyJobs = joinHistory(historyJobs, [job]);
+    if (view === "observe") renderObserve();
+  } catch {}
+});
+es.addEventListener("settings_changed", () => {
+  if (view === "settings" && !dirty) loadSettings().catch(() => {});
+});
 updateTopbar();
-loadOverview().catch((err) => {
-  $("#content").innerHTML = \`<div class="card empty">暂时无法加载：\${esc(err.message)}</div>\`;
-});
 setInterval(updateResourceClocks, 1000);
 </script>
 </body>

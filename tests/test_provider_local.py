@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from atelier_sdk import DomainExecutionFailed  # noqa: E402
 from provider_local.domain import LocalComputeProvider  # noqa: E402
+from runnermeld_provider_base.store import StorageReadError  # noqa: E402
 
 
 class FakeLogger:
@@ -51,6 +52,8 @@ class FakeSdk:
             rows = [r for r in rows if r["record_id"] == record_id]
         if category is not None:
             rows = [r for r in rows if r["category"] == category]
+        if filter:
+            rows = [r for r in rows if all(r["data"].get(key) == value for key, value in filter.items())]
         return {"records": deepcopy(rows[:limit])}
 
     async def notify(self, level, message, title="", details=None):
@@ -66,6 +69,28 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
         self.sdk = FakeSdk()
         self.provider = LocalComputeProvider(self.sdk)
         await self.provider.bootstrap()
+
+    async def test_matrix_state_contract_refuses_unrecognized_storage_states(self):
+        self.assertEqual(self.sdk.store["state"]["data"]["resource_state_contract"], 2)
+        for state in (None, {}, "future-active"):
+            row = {"resource_id": "unverified", "state": state}
+            with self.assertRaises(StorageReadError):
+                await self.provider.store.save_resource(row)
+        self.assertNotIn("res:unverified", self.sdk.store)
+        await self.sdk.storage_insert("res:foreign", "resource", {"resource_id": "foreign", "state": "future-active"})
+        with self.assertRaises(StorageReadError):
+            await self.provider.store.load_resources()
+
+    async def test_bootstrap_backfills_only_legacy_occupying_resource_records(self):
+        await self.sdk.storage_insert("res:legacy-live", "resource", {"resource_id": "legacy-live", "state": "ready"})
+        await self.sdk.storage_insert("res:legacy-old", "resource", {"resource_id": "legacy-old", "state": "released"})
+        await self.provider.bootstrap()
+        row = await self.provider.store.load_resource("legacy-live")
+        self.assertIs(row["resource_occupied"], True)
+        self.assertNotIn("resource_occupied", await self.provider.store.load_resource("legacy-old"))
+        row["state"] = "released"
+        await self.provider.store.save_resource(row)
+        self.assertIs((await self.provider.store.load_resource("legacy-live"))["resource_occupied"], False)
 
     async def test_managed_release_uses_exact_exit_and_keeps_cleanup_independent(self):
         with TemporaryDirectory() as tmp:
@@ -250,7 +275,7 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.sdk.store[f"spec:{sid}"]["data"]["active_count"], 1)
                 self.assertEqual(self.sdk.store["state"]["data"]["shared_pools"][0]["active"], 1)
                 await self.provider.create_resource(data)
-                notify.assert_awaited_once_with("resource", f"res:{retried['resource_id']}")
+                notify.assert_awaited_once_with("resource", f"res:{retried['resource_id']}", history_changed=False)
             self.assertEqual(len(await self.provider.store.load_resources()), 1)
 
     async def test_auto_detects_local_host_and_enforces_slot_capacity(self):

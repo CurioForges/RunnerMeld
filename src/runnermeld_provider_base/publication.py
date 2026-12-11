@@ -107,10 +107,12 @@ async def publish_changed(store: ProviderStore, saved_specs: dict, specs: dict, 
     meta, quota = projection
     prior_meta = await store.read_one("state")
     prior_quota, _ = await store.load_quota(dict)
-    if (without_time(prior_meta or {}) == without_time(meta)
-        and without_time(prior_quota) == without_time(quota)
-        and {sid: without_time(row) for sid, row in saved_specs.items()}
-            == {sid: without_time(row) for sid, row in specs.items()}):
+    changed_specs = {sid: row for sid, row in specs.items()
+                     if without_time(row) != without_time(saved_specs.get(sid, {}))}
+    if (not changed_specs and without_time(prior_meta or {}) == without_time(meta)
+        and without_time(prior_quota) == without_time(quota)):
         return False
-    await store.publish_supply(config=None, meta=meta, quota=quota, specs=specs)
+    # Don't republish unaffected specs merely because another lane changed.
+    # The canonical rows still live in Kernel, and metadata still commits last.
+    await store.publish_supply(config=None, meta=meta, quota=quota, specs=changed_specs)
     return True

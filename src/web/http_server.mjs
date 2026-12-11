@@ -81,22 +81,26 @@ export class WebHttpServer {
     this.port = port;
     this.logger = logger;
     this.clients = new Set();
+    this.eventId = 0;
     this.server = null;
     this.heartbeat = null;
   }
 
-  broadcastInvalidate(payload = {}) {
-    const frame = `event: invalidate\ndata: ${JSON.stringify({
-      ts: new Date().toISOString(),
-      ...payload,
-    })}\n\n`;
+  broadcast(event, data) {
+    const frame = `id: ${++this.eventId}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of this.clients) {
-      try {
-        res.write(frame);
-      } catch {
+      // A stalled client reconnects for a fresh snapshot instead of buffering unbounded updates.
+      if (res.writableLength > 1024 * 1024) {
         this.clients.delete(res);
+        res.destroy();
+        continue;
       }
+      try { res.write(frame); } catch { this.clients.delete(res); }
     }
+  }
+
+  broadcastInvalidate(payload = {}) {
+    this.broadcast("settings_changed", payload);
   }
 
   async _handle(req, res) {
@@ -111,8 +115,19 @@ export class WebHttpServer {
     }
 
     if (method === "GET" && path === "/api/overview") {
-      const data = await this.bridge.getOverview();
-      sendJson(res, 200, data);
+      const scope = url.searchParams.get("scope");
+      if (scope !== null && scope !== "live") {
+        sendJson(res, 400, { error: { code: "invalid_request", message: "Invalid overview scope" } });
+        return;
+      }
+      if (url.searchParams.get("refresh") === "1") this.bridge.resyncViews?.(true)?.catch(() => {});
+      sendJson(res, 200, this.bridge.getOverview());
+      return;
+    }
+
+    if (method === "GET" && path === "/api/history") {
+      const out = await this.bridge.getHistory(url.searchParams.get("cursor"));
+      sendJson(res, out.status, out.status === 200 ? out.body.result : out.body);
       return;
     }
 
@@ -130,8 +145,9 @@ export class WebHttpServer {
       });
       res.flushHeaders();
       this.clients.add(res);
-      res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
+      res.write(`id: ${++this.eventId}\nevent: dashboard\ndata: ${JSON.stringify(this.bridge.getOverview())}\n\n`);
       req.on("close", () => this.clients.delete(res));
+      if (req.headers["last-event-id"]) this.bridge.resyncViews?.(true)?.catch(() => {});
       return;
     }
 

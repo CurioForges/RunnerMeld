@@ -1,53 +1,8 @@
-/**
- * Stateless kernel query and command pass-through bridge for `web`.
- *
- * Every read pulls authoritative state directly from each owning domain's
- * `store_<domain_id>` table via `domain.storageQuery({ domain, ... })`.
- * Management commands and settings edits are forwarded verbatim to owning
- * domain handlers without storing business state replicas in `web`.
- */
+/** HTTP-to-owner command bridge. Web uses no direct business-store reads. */
 
 import crypto from "node:crypto";
 
-const FULL_LIMIT = 2 ** 32 - 1;
-const OPEN_ALLOCATIONS = ["requesting", "uncertain", "unresolved_uncertain", "executing", "releasing"];
-const ACTIVE_RESOURCES = ["creating", "starting", "ready", "stopping", "releasing", "uncertain"];
-const RESOURCE_HISTORY = ["released", "stopped", "failed"];
-
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-
-function extractRows(result, { limit, complete, record_id, filter }) {
-  const raw = result?.records ?? result?.rows ?? result?.items;
-  if (!Array.isArray(raw) || raw.length > limit
-    || (result.count !== undefined && result.count !== raw.length)) throw new Error("invalid rows");
-  if (complete && (raw.length >= limit || ["truncated", "has_more"].some(
-    (key) => key in result && result[key] !== false
-  ) || ("total" in result && result.total !== raw.length))) throw new Error("incomplete rows");
-  const seen = new Set();
-  return raw.map((row) => {
-    if (!isObject(row)) throw new Error("invalid record");
-    const data = "data" in row ? row.data : row;
-    if (!isObject(data)) throw new Error("invalid record data");
-    if ("record_id" in row) {
-      if (typeof row.record_id !== "string" || !row.record_id || seen.has(row.record_id)
-        || (record_id && row.record_id !== record_id)) throw new Error("invalid record identity");
-      seen.add(row.record_id);
-    }
-    if (filter && Object.entries(filter).some(([key, value]) => data[key] !== value))
-      throw new Error("row does not match authoritative filter");
-    return data;
-  });
-}
-
-function uniqueRows(groups, identity) {
-  const seen = new Map();
-  for (const group of groups) for (const row of group) {
-    const id = row[identity];
-    if (typeof id !== "string" || !id.trim() || seen.has(id)) throw new Error("invalid business identity");
-    seen.set(id, row);
-  }
-  return [...seen.values()];
-}
 
 function extractDomains(runtimePayload) {
   const result = {};
@@ -127,200 +82,37 @@ function nextOpId(prefix) {
 }
 
 export class KernelBridge {
-  constructor(domain, schemaRegistry) {
+  constructor(domain, schemaRegistry, views = null) {
     this.domain = domain;
     this.schemaRegistry = schemaRegistry;
-  }
-
-  async readView(options, { limit = FULL_LIMIT, complete = true, identity = null } = {}) {
-    const rows = extractRows(await this.domain.storageQuery({ limit, ...options }),
-      { ...options, limit, complete });
-    if (options.record_id && rows.length > 1) throw new Error("duplicate singleton");
-    return identity ? uniqueRows([rows], identity) : rows;
-  }
-
-  async readByState(domain, category, field, states, identity, settings) {
-    const groups = await Promise.all(states.map((state) =>
-      this.readView({ domain, category, filter: { [field]: state } }, settings)));
-    return uniqueRows(groups, identity);
+    this.views = views;
   }
 
   async getRuntimeDomains() {
     try {
       const runtime = await this.domain.queryRuntime();
+      if (!(Array.isArray(runtime?.domains) || isObject(runtime?.domains))) return null;
       return extractDomains(runtime);
     } catch {
-      return {};
+      return null;
     }
   }
 
-  async getOverview() {
-    const unavailable = [];
-    const read = async (name, operation) => {
-      try { return await operation(); }
-      catch { unavailable.push(name); return null; }
-    };
-    const discovered = await read("runtime", async () => {
-      const payload = await this.domain.queryRuntime();
-      if (!(Array.isArray(payload?.domains) || isObject(payload?.domains))) throw new Error("invalid runtime");
-      return extractDomains(payload);
-    });
-    const runtimeDomains = discovered ?? {};
-    const providerIds = Object.entries(runtimeDomains)
-      .filter(([did, rt]) => did.startsWith("provider_") && rt.active)
-      .map(([did]) => did).sort();
+  resyncViews(force = false) {
+    return this.views?.sync(() => this.getRuntimeDomains(), { force });
+  }
 
-    const providers = [];
-    const activeResources = [];
-    const historyRows = [];
-    const resourceProvider = (pid, rows) => rows.map((row) => {
-      if (row.provider_id !== undefined && row.provider_id !== pid) throw new Error("resource owner mismatch");
-      return { ...row, provider_id: pid };
-    });
+  getOverview() {
+    return this.views?.snapshot() ?? { kernel_connected: false, cluster: { online:false }, providers: [] };
+  }
 
-    for (const pid of providerIds) {
-      const rt = runtimeDomains[pid];
-      const [metaRows, specs, resources, history, quotaRows] = await Promise.all([
-        read(pid + ".meta", () => this.readView({ domain: pid, record_id: "state" }, { limit: 2 })),
-        read(pid + ".specs", () => this.readView({ domain: pid, category: "spec" }, { identity: "spec_id" })),
-        read(pid + ".resources", async () => resourceProvider(pid, await this.readByState(
-          pid, "resource", "state", ACTIVE_RESOURCES, "resource_id"))),
-        read(pid + ".history", async () => resourceProvider(pid, await this.readByState(
-          pid, "resource", "state", RESOURCE_HISTORY, "resource_id"))),
-        read(pid + ".quota", () => this.readView({ domain: pid, record_id: "current" }, { limit: 2 })),
-      ]);
-      const meta = metaRows?.[0];
-      if (metaRows && !meta?.status) unavailable.push(pid + ".meta");
-      const quota = quotaRows?.[0] ?? { status: "unknown", dimensions: [], observed_at: null };
-      specs?.sort((a, b) => a.spec_id.localeCompare(b.spec_id));
-      activeResources.push(...(resources ?? []));
-      historyRows.push(...(history ?? []));
-
-      providers.push({
-        provider_id: pid,
-        display_name: meta?.display_name || pid,
-        runtime_status: rt.status,
-        online: true,
-        enabled: typeof meta?.enabled === "boolean" ? meta.enabled : null,
-        status: meta?.status || "unknown",
-        status_reason: meta?.status_reason ?? null,
-        shared_pools: Array.isArray(meta?.shared_pools) ? meta.shared_pools : [],
-        updated_at: meta?.updated_at ?? null,
-        specs: specs ?? [],
-        specs_status: specs === null ? "unknown" : "complete",
-        quota,
-        has_settings: this.schemaRegistry.get(pid) !== null,
-      });
-    }
-
-    const resourceTime = (resource) => {
-      const updated = Date.parse(resource.updated_at);
-      return Number.isFinite(updated) ? updated : Date.parse(resource.created_at) || 0;
-    };
-    const newestFirst = (a, b) => resourceTime(b) - resourceTime(a)
-      || a.provider_id.localeCompare(b.provider_id) || a.resource_id.localeCompare(b.resource_id);
-    // This Kernel returns rows in ascending creation order and cannot sort by
-    // provider timestamps. Limit the display only after ranking the local rows.
-    const activeKeys = new Set(activeResources.map((r) => JSON.stringify([r.provider_id, r.resource_id])));
-    const visibleResources = [
-      ...activeResources.sort(newestFirst),
-      ...historyRows.filter((r) => !activeKeys.has(JSON.stringify([r.provider_id, r.resource_id]))).sort(newestFirst),
-    ].slice(0, 50);
-
-    // Job identity is owned by Cluster; the Web bridge forwards only visible resource references.
-    const resourceRefs = visibleResources.slice(0, 30)
-      .filter((r) => typeof r.client_ref === "string" && r.client_ref.startsWith("alloc-"))
-      .map((r) => ({ provider_id: r.provider_id, resource_id: r.resource_id, allocation_id: r.client_ref }));
-    const clusterRt = runtimeDomains.cluster || { status: discovered ? "offline" : "unknown", active: false };
-    let clusterMeta = null;
-    let runners = [];
-    let allocations = [];
-    let cleanupObligations = [];
-    let matrixSlots = [];
-    let resourceJobs = [];
-    let resourceJobsStatus = "not_linked";
-    if (clusterRt.active) {
-      const [clusterMetaRows, open, cleanup, matrix] = await Promise.all([
-        read("cluster.meta", () => this.readView({ domain: "cluster", record_id: "state" }, { limit: 2 })),
-        read("cluster.allocations", () => this.readByState(
-          "cluster", "allocation", "session_phase", OPEN_ALLOCATIONS, "allocation_id")),
-        read("cluster.cleanup", () => this.readView({
-          domain: "cluster", category: "allocation", filter: { session_phase: "closed", cleanup_pending: true },
-        }, { identity: "allocation_id" })),
-        read("cluster.matrix", async () => {
-          const receipt = await this.domain.request("cluster.get_runner_matrix", "GetRunnerMatrix", {}, { resources: resourceRefs }, { timeout: 10000 });
-          const result = receipt?.data;
-          if (!Array.isArray(result?.runners) || !Array.isArray(result?.matrix_slots)) throw new Error("invalid Cluster matrix");
-          return result;
-        }),
-      ]);
-      clusterMeta = clusterMetaRows?.[0];
-      if (clusterMetaRows && !clusterMeta?.cluster_status) unavailable.push("cluster.meta");
-      allocations = open ?? [];
-      cleanupObligations = cleanup ?? [];
-      runners = matrix?.runners ?? [];
-      matrixSlots = matrix?.matrix_slots ?? [];
-      if (resourceRefs.length) {
-        resourceJobs = Array.isArray(matrix?.resource_jobs) ? matrix.resource_jobs : [];
-        resourceJobsStatus = Array.isArray(matrix?.resource_jobs) && !matrix.history_unavailable
-          ? "available" : "unavailable";
-      }
-    }
-
-    let logs = [];
-    try {
-      const logRes = await this.domain.queryLogs({ limit: 200 });
-      if (logRes && Array.isArray(logRes.logs)) {
-        const activeLogs = logRes.logs.filter((l) => {
-          const dom = l?.component || l?.source_domain;
-          if (!dom || dom === "kernel" || dom === "settings_registry") return true;
-          const rt = runtimeDomains[dom];
-          return !rt || rt.active;
-        });
-        const opLogs = activeLogs.filter((l) => {
-          const layer = String(l?.layer || "").toUpperCase();
-          const lvl = String(l?.level || "INFO").toUpperCase();
-          if (layer === "NOTIFY" && lvl !== "WARN" && lvl !== "WARNING" && lvl !== "ERROR") {
-            return false;
-          }
-          return true;
-        });
-        logs = (opLogs.length ? opLogs : activeLogs).slice(0, 40);
-      }
-    } catch {
-      logs = [];
-    }
-
-    return {
-      observed_at: new Date().toISOString(),
-      kernel_connected: discovered !== null,
-      view_status: unavailable.length ? "incomplete" : "complete",
-      unavailable_sources: [...new Set(unavailable)].sort(),
-      active_resource_count: discovered !== null && !unavailable.some((name) => name.endsWith(".resources") && name !== "cluster.linked_resources")
-        ? activeResources.length : null,
-      cluster: {
-        domain_id: "cluster",
-        runtime_status: clusterRt.status,
-        online: clusterRt.active,
-        cluster_status: clusterRt.active ? clusterMeta?.cluster_status || "unknown" : clusterRt.status,
-        gitea_url: clusterRt.active ? clusterMeta?.gitea_url ?? null : null,
-        gitea_setup: clusterRt.active ? clusterMeta?.gitea_setup ?? null : null,
-        updated_at: clusterRt.active ? clusterMeta?.updated_at ?? null : null,
-        runners,
-        matrix_slots: matrixSlots,
-        allocations,
-        cleanup_obligations: cleanupObligations,
-      },
-      providers,
-      resources: visibleResources,
-      resource_jobs: resourceJobs,
-      resource_jobs_status: resourceJobsStatus,
-      logs,
-    };
+  async getHistory(cursor) {
+    return this.forwardCommand("cluster.get_web_history", "GetWebHistory", { cursor, limit:20 },
+      { injectOperationId:false });
   }
 
   async getSettingsGroups() {
-    const runtimeDomains = await this.getRuntimeDomains();
+    const runtimeDomains = await this.getRuntimeDomains() ?? {};
 
     // Fallback discovery for active domains that booted before `web`
     const candidates = Object.entries(runtimeDomains)
@@ -366,7 +158,7 @@ export class KernelBridge {
         const data = receipt?.data && typeof receipt.data === "object" ? receipt.data : {};
         const supplied = isObject(data.values) ? data.values : data;
         for (const field of schema.sections.flatMap((section) => section.fields)) {
-          const keys = field.widget === "secret" ? [field.key, field.key + "_configured", field.key + "_hint"] : [field.key];
+          const keys = field.widget === "secret" ? [field.key + "_configured"] : [field.key];
           for (const key of keys) {
             if (Object.hasOwn(supplied, key)) values[key] = supplied[key];
           }

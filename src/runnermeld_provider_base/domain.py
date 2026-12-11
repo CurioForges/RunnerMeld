@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from itertools import chain, repeat
 from weakref import WeakValueDictionary
 from typing import Any
 
@@ -12,9 +14,30 @@ from atelier_sdk import DomainExecutionFailed
 from .admission import AdmissionDenied
 from .lifecycle import AdapterUnavailable, ManagedError, ManagedRunner, VERSION
 from .publication import SupplyFacts, publish_changed, unknown_supply, utc_now, without_time
+from .resource_facts import resource_history_fact
 from .reservation import reserve_resource
 from .peer_link import create_provider_peer_link
 from .store import FULL_QUERY_LIMIT, ProviderStore, StorageReadError, indexed_rows
+
+
+def cluster_spec_view(row: dict) -> dict:
+    keys = ("spec_id", "os", "arch", "enabled", "allocatable", "supply_stage", "capacity", "active_count", "pool_id")
+    return {**{key: row[key] for key in keys if key in row},
+            "managed_runner": row.get("capabilities", {}).get("runner_lifecycle_version") == VERSION,
+            "gpu": row.get("hardware", {}).get("gpu")}
+
+
+def cluster_resource_view(row: dict) -> dict:
+    runtime = row.get("runner_runtime") or {}
+    ops = runtime.get("operations") or {}
+    create = ops.get("create") or {}
+    return {**{key: row.get(key) for key in ("resource_id", "spec_id", "client_ref", "runner_contract",
+                                             "state", "lifecycle_mode")},
+            "runner_runtime": {**{key: runtime.get(key) for key in ("phase", "cleanup", "registration_accepted",
+                                                                     "gitea_runner_id")},
+                               "operations": {"create": {"id": create.get("id")},
+                                              "stop": True if ops.get("stop") is not None else None,
+                                              "release": True if ops.get("release") is not None else None}}}
 
 
 def fail(code: str, message: str, *, retryable: bool = False, details: dict[str, Any] | None = None) -> None:
@@ -64,10 +87,14 @@ class ProviderDomain:
         self._runtime_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._web_enabled = False
+        self._web_dirty = asyncio.Event()
+        self._web_pending = False
+        self._web_revision = 0
 
     async def start_domain(self, *background) -> None:
         await self.bootstrap()
-        for task in (self.observe_managed, *background, self.register_settings_with_ui):
+        for task in (self.observe_managed, *background, self.register_settings_with_ui, self._push_web_views):
             self._spawn(task())
 
     async def close_domain(self) -> None:
@@ -111,7 +138,10 @@ class ProviderDomain:
 
     def project(self, config, specs, resources):
         snapshot = self.supply_facts(config, specs, resources)
-        return snapshot.project(config, specs, resources, self.store.provider_id)
+        meta, quota = snapshot.project(config, specs, resources, self.store.provider_id)
+        # Bootstrap proves coverage before becoming ready. The shared writer
+        # updates the phase and the native selector in the same record write.
+        return {**meta, "resource_state_contract": 2}, quota
 
     def _invalidate_supply_locked(self):
         if self.fetch_supply is not None:
@@ -140,6 +170,7 @@ class ProviderDomain:
             config, has_cfg = await self.store.load_config(self.default_config)
             specs, _ = await self.store.load_specs(self.default_specs)
             resources = await self.store.load_resources()
+            await self.store.prepare_occupied_filter(resources)
             meta, quota = self.project(config, specs, resources)
             await self.store.publish_supply(
                 config=config if not has_cfg else None,
@@ -148,21 +179,136 @@ class ProviderDomain:
                 specs=specs,
             )
 
-    async def _notify_changed(self, category: str, record_id: str | None = None) -> None:
+    async def get_cluster_supply(self, data: dict[str, Any]) -> dict:
+        linked = data.get("linked_resource_ids", []) if isinstance(data, dict) else None
+        if not isinstance(linked, list) or any(not isinstance(rid, str) or not rid for rid in linked):
+            fail("invalid_request", "Expected linked_resource_ids", retryable=False)
+        try:
+            async with self.lock:
+                config, _ = await self.store.load_config(self.default_config)
+                specs, _ = await self.store.load_specs(self.default_specs)
+                occupied = await self.store.load_occupied_resources()
+                if any(row.get("spec_id") not in specs for row in occupied.values()):
+                    fail("invalid_supply_snapshot", "An occupied resource refers to a missing spec", retryable=True)
+                # Counts and rows come from the SAME indexed read, not separate
+                # published generations. Linked reads are display-only; a row
+                # found here cannot retroactively change this occupancy sample.
+                meta, quota = self.project(config, specs, occupied)
+                extra = {}
+                for rid in dict.fromkeys(linked):
+                    if rid not in occupied:
+                        row = await self.store.load_resource(rid)
+                        if row is not None:
+                            extra[rid] = cluster_resource_view(row)
+        except StorageReadError as exc:
+            fail("storage_error", str(exc), retryable=True)
+        quota_keys = ("spec_id", "spec_ids", "limit", "remaining", "hard_limit_remaining", "reset_at")
+        return {"version":1, "provider_id":self.store.provider_id,
+                "display_name":meta["display_name"], "enabled":meta["enabled"],
+                "pools":meta["shared_pools"],
+                "specs":[cluster_spec_view(row) for row in specs.values()],
+                "occupied":[cluster_resource_view(row) for row in occupied.values()],
+                "linked":extra,
+                "quota":{"status":quota.get("status"),
+                         "dimensions":[{key:row[key] for key in quota_keys if key in row}
+                                       for row in quota.get("dimensions", [])]}}
+
+    async def get_web_view(self, source: str) -> dict:
+        if source == "web":
+            self._web_enabled = True
+            if self._web_pending:
+                self._web_dirty.set()
+        return await self._build_web_view()
+
+    async def _build_web_view(self) -> dict:
+        async with self.lock:
+            meta = await self.store.read_one("state")
+            quota, _ = await self.store.load_quota(lambda: {"status":"unknown", "dimensions":[]})
+            specs, _ = await self.store.load_specs(dict)
+            if not meta:
+                fail("provider_unavailable", "Provider view has not been published", retryable=True)
+            self._web_revision = max(self._web_revision + 1, time.time_ns() // 1000)
+            visible = {key: meta.get(key) for key in
+                       ("provider_id", "display_name", "enabled", "status", "status_reason",
+                        "shared_pools", "updated_at")}
+            for pool in visible["shared_pools"] or ():
+                pool["occupied"] = pool.get("active", 0) + pool.get("reserved", 0)
+            for dim in quota.get("dimensions", ()):
+                if not isinstance(dim.get("display"), dict):
+                    dim["display"] = {}
+                show = dim["display"]
+                # Numerator and denominator must come from the same unit.
+                # Display limits may be converted (credits -> minutes).
+                if "occupied_percent" not in show:
+                    if "limit" in show or "unit" in show or "remaining" in show or "used" in show:
+                        limit = show.get("limit")
+                        used, free = show.get("used"), show.get("remaining")
+                        if limit is None and show.get("unit", dim.get("unit")) == dim.get("unit"):
+                            limit = dim.get("limit")
+                    else:
+                        limit, used, free = dim.get("limit"), dim.get("used"), dim.get("remaining")
+                    if type(limit) in (int, float) and limit > 0:
+                        if type(free) in (int, float):
+                            used = limit - free
+                        if type(used) in (int, float):
+                            show["occupied_percent"] = min(100, max(0, used / limit * 100))
+                remaining, floor = dim.get("remaining"), dim.get("soft_limit_remaining")
+                dim["low"] = type(remaining) in (int,float) and type(floor) in (int,float) and remaining <= floor
+                if "spec_ids" not in show and dim.get("scope") == "spec" and dim.get("spec_id"):
+                    show["spec_ids"] = [dim["spec_id"]]
+            visible.update(online=True, specs=[specs[k] for k in sorted(specs)], quota=quota,
+                           specs_status="complete", has_settings=True)
+            return {"version": 1, "revision": self._web_revision, "view": visible}
+
+    async def _push_web_views(self) -> None:
+        while True:
+            await self._web_dirty.wait()
+            self._web_pending = True
+            # Keep retrying only the outstanding delivery; success returns to waiting.
+            for delay in chain((.12, .25, 1), repeat(4)):
+                await asyncio.sleep(delay)
+                self._web_dirty.clear()
+                try:
+                    view = await self._build_web_view()
+                    receipt = await self.sdk.request("web.accept_view", "PushDashboardView", {}, view, timeout=3)
+                    if receipt["data"].get("accepted") is True:
+                        self._web_pending = False
+                        break
+                except Exception:  # An active Web can time out before accepting the view.
+                    continue
+
+    async def _notify_changed(
+        self, category: str, record_id: str | None = None, *, history_changed: bool | None = None,
+    ) -> None:
+        if self._web_enabled:
+            self._web_dirty.set()
         try:
             await self.sdk.notify(
                 "info",
                 f"{self.store.provider_id} {category} updated",
                 title="StateChanged",
-                details={"category": category, "record_id": record_id},
+                details={
+                    "category": category, "record_id": record_id,
+                    "history_changed": history_changed,
+                },
             )
         except Exception:  # noqa: BLE001
             pass
+        payload = {"provider_id": self.store.provider_id, "category": category, "record_id": record_id}
+        if category == "resource" and history_changed is not False and record_id and record_id.startswith("res:"):
+            try:
+                resource = await self.store.load_resource(record_id[len("res:"):])
+            except (StorageReadError, DomainExecutionFailed):
+                resource = None  # Preserve the original invalidation, never synthesize facts.
+            if resource is not None:
+                fact = resource_history_fact(resource)
+                if fact is not None:
+                    payload["resource_fact"] = fact
         await self.peer_link.notify_peer(
             "cluster",
             "cluster.notify_provider_changed",
             "NotifyProviderChanged",
-            {"provider_id": self.store.provider_id, "category": category, "record_id": record_id},
+            payload,
         )
 
     async def register_settings_with_ui(self) -> None:
@@ -276,7 +422,7 @@ class ProviderDomain:
         except StorageReadError as exc:
             fail("storage_error", str(exc), retryable=True)
         if changed:
-            await self._notify_changed("resource", f"res:{changed}")
+            await self._notify_changed("resource", f"res:{changed}", history_changed=False)
         return response
 
     async def acquire_access(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -349,7 +495,9 @@ class ProviderDomain:
             except ManagedError as exc:
                 fail(exc.code, "Managed Runner operation was not applied")
         if supply_changed or before != managed_facts(output):
-            await self._notify_changed("resource", f"res:{res_id}")
+            await self._notify_changed("resource", f"res:{res_id}",
+                                       history_changed=any(state in ("released", "stopped", "failed")
+                                                           for state in (before[0], output["state"])))
         return output
 
     async def start_resource(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -363,7 +511,7 @@ class ProviderDomain:
         fail("invalid_request", "stop_resource requires a managed Runner allocation")
 
     async def _observe_managed_once(self, *, recover=False) -> list[str]:
-        changed = []
+        changed = {}
         resources = {}
         for state in ("ready", "creating", "starting"):
             rows = await self.sdk.storage_query(category="resource",
@@ -395,10 +543,10 @@ class ProviderDomain:
                     if current["state"] != prior_state:
                         async with self.lock:
                             await self._publish_runtime_supply_locked()
-                    changed.append(rid)
-        for rid in changed:
-            await self._notify_changed("resource", f"res:{rid}")
-        return changed
+                    changed[rid] = current["state"] in ("released", "stopped", "failed")
+        for rid, history_changed in changed.items():
+            await self._notify_changed("resource", f"res:{rid}", history_changed=history_changed)
+        return list(changed)
 
     async def observe_managed(self) -> None:
         recovery = True
@@ -446,7 +594,7 @@ class ProviderDomain:
             result = {"resource_id": res_id, "state": "released"}
             await self.store.record_op_dedup(op_id, "release_resource", data, result)
 
-        await self._notify_changed("resource", f"res:{res_id}")
+        await self._notify_changed("resource", f"res:{res_id}", history_changed=True)
         return result
 
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
