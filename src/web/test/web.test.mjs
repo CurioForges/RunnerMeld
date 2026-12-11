@@ -140,13 +140,13 @@ test("dashboard paints first and automatically loads one recent-history page", a
   assert.match(content.innerHTML,/class="runner-matrix"/);
   assert.match(content.innerHTML,/&lt;img/);
   assert.doesNotMatch(content.innerHTML,/href="javascript/);
-  assert.match(content.innerHTML,/正在加载最近 20 条任务/);
+  assert.match(content.innerHTML,/正在加载任务/);
   assert.deepEqual(requests, ["/api/history?offset=0"]);
   reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_offset:20})});
   await new Promise(resolve => setImmediate(resolve));
   assert.match(content.innerHTML,/Automatically loaded/);
-  assert.match(content.innerHTML,/<div class="panel-head"><h3>历史任务<\/h3><div class="history-controls"/);
-  assert.match(content.innerHTML,/id="history-next"/);
+  assert.match(content.innerHTML,/<div class="panel-head"><h3>任务<\/h3>/);
+  assert.match(content.innerHTML,/id="task-feed-more"/);
   const historyMarkup = content.innerHTML.split('class="resource-card history-card"')[1];
   assert.match(historyMarkup,/linux \/ x64/);
   assert.match(historyMarkup,/厂商计量/);
@@ -155,4 +155,35 @@ test("dashboard paints first and automatically loads one recent-history page", a
   assert.match(content.innerHTML,/Updated via push/);
   events.get("dashboard")(dashboard);
   assert.deepEqual(requests, ["/api/history?offset=0"]);
+});
+
+test("one task feed can append past 100 and deduplicates owner updates", async () => {
+  const content = {innerHTML:""};
+  const element = {className:"",textContent:"",innerHTML:"",classList:{toggle(){}}};
+  const calls = [];
+  const document = {
+    querySelector(id) { return id === "#content" ? content : element; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  class EventSource { addEventListener() {} }
+  const fetch = async url => {
+    const offset = Number(url.split("=").at(-1));
+    calls.push(offset);
+    const first = offset === 20 ? 19 : offset; // One duplicate after the queue changed.
+    const jobs = Array.from({length:20}, (_, index) => ({
+      allocation_id:"job-" + (first + index), completed_at_ms:1000 - first - index
+    }));
+    return {ok:true,json:async()=>({jobs,next_offset:offset === 100 ? null : offset + 20})};
+  };
+  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
+    setTimeout(){},clearTimeout(){},setInterval(){}});
+  vm.runInContext(INDEX_HTML.split("<script>").at(-1).split("</script>")[0], ctx);
+  for (let offset=0; offset<=100; offset+=20) await vm.runInContext("loadHistory(" + offset + ")", ctx);
+  assert.deepEqual(calls,[0,20,40,60,80,100]);
+  assert.equal((content.innerHTML.match(/class="resource-card history-card"/g)||[]).length,119);
+  assert.doesNotMatch(content.innerHTML,/id="task-feed-more"/);
+  vm.runInContext('showDashboard({cluster:{online:true,active_tasks:[{allocation_id:"job-0",name:"Still active"}]}})',ctx);
+  assert.equal((content.innerHTML.match(/data-task-key="job-0"/g)||[]).length,1);
+  assert.match(content.innerHTML,/Still active/);
 });

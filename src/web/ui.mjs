@@ -176,7 +176,10 @@ button:disabled{cursor:not-allowed;opacity:.5}
 .panel{background:var(--paper);border:1px solid var(--border);border-radius:5px;overflow:hidden}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .panel-head h3{margin:0;font-size:13px}
-.history-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.task-feed{margin-top:24px}
+.task-feed .resource-card-list{overflow:visible}
+.task-feed-status{display:flex;align-items:center;justify-content:center;gap:8px;padding:8px;color:var(--muted);font-size:11px}
+.task-feed-active .resource-card{background:var(--surface)}
 .resource-card.history-card{min-height:0;align-content:start;gap:5px;padding:9px 10px}
 .history-card .resource-card-head{align-items:flex-start}
 .history-card .resource-card-title{flex:1}
@@ -377,8 +380,9 @@ let view = "observe";
 let overview = null;
 let overviewStale = false;
 let dashboardVersion = 0;
-let historyPage = null, historyOffset = 0, historyError = null, historyNew = false, historyFlight = 0;
-let historyStarted = false, historyLoading = false;
+const RECENT_PATCH_LIMIT = 100;
+let historyJobs = [], historyNext = 0, historyError = false, historyStarted = false, historyLoading = false;
+let historyObserver;
 let recentHistoryPatches = new Map();
 
 let settingsData = null;
@@ -454,25 +458,57 @@ async function loadOverview(refresh = true) {
   if (before === dashboardVersion) showDashboard(next);
 }
 
+function historyOrder(a, b) {
+  const time = job => job.completed_at_ms ?? job.started_at_ms ?? -1;
+  const idA = a.allocation_id, idB = b.allocation_id;
+  return time(b) - time(a) || (idA < idB ? -1 : idA > idB ? 1 : 0);
+}
+
+function joinHistory(base, incoming) {
+  const rows = new Map(base.map(job => [job.allocation_id, job]));
+  for (const job of incoming) rows.set(job.allocation_id, job);
+  return Array.from(rows.values()).sort(historyOrder);
+}
+
 async function loadHistory(offset = 0) {
+  if (historyLoading) return;
   historyStarted = true;
   historyLoading = true;
-  historyError = null;
-  const flight = ++historyFlight;
+  historyError = false;
   if (view === "observe") renderObserve();
   try {
     const result = await apiJson("/api/history?offset=" + offset, {signal:AbortSignal.timeout(25000)});
-    if (flight !== historyFlight) return;
-    historyPage = {...result, jobs:result.jobs.map(job => recentHistoryPatches.get(job.allocation_id) || job)};
-    historyNew = false;
-    historyError = null;
-    historyOffset = offset;
+    const rows = result.jobs.map(job => recentHistoryPatches.get(job.allocation_id) || job);
+    if (offset === 0) {
+      const last = rows.at(-1);
+      const updates = Array.from(recentHistoryPatches.values()).filter(job => !last || historyOrder(job, last) <= 0);
+      historyJobs = joinHistory(rows, updates);
+    } else {
+      historyJobs = joinHistory(historyJobs, rows);
+    }
+    historyNext = result.next_offset ?? null;
   } catch (_) {
-    if (flight !== historyFlight) return;
-    historyError = "暂时无法取得历史任务，可以稍后重试。";
+    historyError = true;
   }
   historyLoading = false;
   if (view === "observe") renderObserve();
+}
+
+function moreHistoryAvailable() {
+  return historyNext != null;
+}
+
+function watchHistoryEnd() {
+  historyObserver?.disconnect();
+  const end = $("#task-feed-more");
+  if (!end || typeof IntersectionObserver !== "function") return;
+  historyObserver = new IntersectionObserver(entries => {
+    if (view === "observe" && !historyError && !historyLoading && moreHistoryAvailable()
+      && entries.some(entry => entry.isIntersecting && entry.target === $("#task-feed-more"))) {
+      void loadHistory(historyNext);
+    }
+  });
+  historyObserver.observe(end);
 }
 
 const loadSettings = singleFlightRefresh(async () => {
@@ -690,7 +726,7 @@ function renderTask(task, historical) {
     const result = ({success:"成功",failure:"失败",cancelled:"已取消",skipped:"已跳过"})[task.conclusion] || "已结束";
     const tone = task.conclusion === "success" ? "good" : task.conclusion === "failure" ? "warn" : "muted";
     const scope = [task.runner_name, [task.os, task.arch].filter(Boolean).join(" / ")].filter(Boolean);
-    return '<article class="resource-card history-card"><div class="resource-card-head">'
+    return '<article class="resource-card history-card" data-task-key="' + esc(task.allocation_id) + '"><div class="resource-card-head">'
       + '<div class="resource-card-title">' + title + '</div><div class="history-result">' + badge(result, tone)
       + (task.resource_state === "recycling" ? badge("回收中", "muted") : '') + '</div></div>'
       + '<div class="history-facts">' + scope.map(value => '<span>' + esc(value) + '</span>').join("")
@@ -703,7 +739,7 @@ function renderTask(task, historical) {
   const timer = !Number.isFinite(task.duration_ms) && Number.isFinite(start);
   const elapsed = '<span' + (timer ? ' data-resource-started="' + start + '"' : '') + '>'
     + resourceDuration(timer ? tickingDuration(start, Date.now()) : task.duration_ms) + '</span>';
-  return '<article class="resource-card"><div class="card-top"><strong>' + title + '</strong></div>'
+  return '<article class="resource-card" data-task-key="' + esc(task.allocation_id || "") + '"><div class="card-top"><strong>' + title + '</strong></div>'
     + '<div class="spec-meta">' + esc([task.runner_name, task.os, task.arch, task.spec_id].filter(Boolean).join(" · ")) + '</div>'
     + resourceLifecycle(phase) + '<div class="spec-meta">执行 ' + elapsed
     + (Number.isFinite(task.compute_usage?.duration_ms) ? ' · 厂商计量 ' + resourceDuration(task.compute_usage.duration_ms) : '')
@@ -746,12 +782,18 @@ function renderObserve() {
         + '</div></div>';
     }).join("") + '</div></div>';
   }).join("");
-  const hist = historyPage?.jobs;
-  const historyControls = (!hist && !historyError ? "" : '<div class="history-controls" role="group" aria-label="历史任务翻页"><button type="button" class="btn sm" id="history-open"'
-    + (historyLoading ? " disabled" : "") + '>'
-    + (hist ? "刷新历史" : "重试") + '</button>'
-    + (historyOffset > 0 ? '<button type="button" class="btn sm" id="history-prev">上一页</button>' : '')
-    + (historyPage?.next_offset != null ? '<button type="button" class="btn sm" id="history-next">下一页</button>' : '') + '</div>');
+  const activeKeys = new Set(tasks.map(job => job.allocation_id));
+  const finished = historyJobs.filter(job => !activeKeys.has(job.allocation_id));
+  const canLoad = moreHistoryAvailable();
+  const more = historyLoading ? "正在加载任务…" : historyError
+    ? '暂时无法加载任务 <button type="button" class="btn sm" id="task-feed-retry">重试</button>'
+    : canLoad && historyStarted ? '<button type="button" class="btn sm" id="task-feed-more">加载更多</button>'
+    : !historyStarted ? "正在等待 Cluster" : "";
+  const anchor = Array.from(document.querySelectorAll(".task-feed [data-task-key]")).find(node => {
+    const rect = node.getBoundingClientRect();
+    return node.dataset.taskKey && rect.top <= 85 && rect.bottom > 85;
+  });
+  const anchorTop = anchor?.getBoundingClientRect().top;
   $("#content").innerHTML = '<div class="page-head"><div><div class="eyebrow">RUNNERMELD</div><h1>运行总览</h1></div>'
     + '<div class="timestamp">更新时间<b>' + esc(fmtTime(o.observed_at)) + '</b></div></div>'
     + (!overview || o.view_status === "incomplete" || overviewStale ? '<div class="card empty" role="status">部分状态尚未收到，不代表没有资源。</div>' : '')
@@ -760,13 +802,17 @@ function renderObserve() {
     + '</div></div><button type="button" class="btn sm" id="btn-cluster-reconcile">刷新调度状态</button></div></div>'
     + section("厂商与可用额度", '<section class="providers-grid">' + (quotaCards || empty("等待厂商上报")) + '</section>')
     + section("运行器矩阵", '<section class="matrix-groups">' + (matrix || empty("暂无已确认的运行器槽位")) + '</section>')
-    + '<section class="lower-grid"><div class="panel"><div class="panel-head"><h3>当前任务</h3></div><div class="resource-card-list">'
-    + (tasks.map(t => renderTask(t, false)).join("") || empty(c.online ? "没有活动任务" : "正在等待 Cluster"))
-    + '</div></div><div class="panel"><div class="panel-head"><h3>历史任务</h3>' + historyControls + '</div>'
-    + '<div class="resource-card-list">' + (historyError ? empty(historyError) : historyNew ? empty("有新的历史任务，可刷新查看") : "")
-    + (hist ? hist.map(t => renderTask(t, true)).join("") || empty("本页没有已确认的任务")
-      : historyError ? "" : empty(historyLoading ? "正在加载最近 20 条任务…" : "正在等待 Cluster"))
-    + '</div></div></section>';
+    + '<section class="panel task-feed"><div class="panel-head"><h3>任务</h3></div><div class="resource-card-list">'
+    + (tasks.length ? '<div class="resource-card-list task-feed-active">' + tasks.map(t => renderTask(t, false)).join("") + '</div>' : '')
+    + finished.map(t => renderTask(t, true)).join("")
+    + (!tasks.length && !finished.length && historyStarted && !historyLoading && !historyError ? empty("暂无任务") : "")
+    + (more ? '<div class="task-feed-status">' + more + '</div>' : '') + '</div></section>';
+  if (anchor) {
+    const next = Array.from(document.querySelectorAll(".task-feed [data-task-key]"))
+      .find(node => node.dataset.taskKey === anchor.dataset.taskKey);
+    if (next) window.scrollBy(0, next.getBoundingClientRect().top - anchorTop);
+  }
+  watchHistoryEnd();
 }
 
 
@@ -1062,9 +1108,10 @@ document.addEventListener("click", async (e) => {
       } catch (err) { toast(err.message); }
       return;
     }
-    if (btn.id === "history-open") { await loadHistory(); return; }
-    if (btn.id === "history-prev") { await loadHistory(Math.max(0, historyOffset - 20)); return; }
-    if (btn.id === "history-next" && historyPage?.next_offset != null) { await loadHistory(historyPage.next_offset); return; }
+    if ((btn.id === "task-feed-more" || btn.id === "task-feed-retry") && moreHistoryAvailable()) {
+      await loadHistory(historyNext);
+      return;
+    }
     if (btn.dataset.kvAdd) {
       const key = btn.dataset.kvAdd;
       if (!Array.isArray(draftValues[key])) draftValues[key] = [];
@@ -1110,7 +1157,10 @@ es.addEventListener("dashboard", (event) => {
     const data = JSON.parse(event.data);
     dashboardVersion++;
     showDashboard(data);
-    if (streamInterrupted && data.cluster?.online && historyStarted && !historyLoading) void loadHistory(historyOffset);
+    if (streamInterrupted && data.cluster?.online && historyStarted && !historyLoading) {
+      recentHistoryPatches.clear();
+      void loadHistory();
+    }
     streamInterrupted = false;
   } catch {}
 });
@@ -1122,12 +1172,13 @@ es.addEventListener("error", () => {
 es.addEventListener("history_task", (event) => {
   try {
     const job = JSON.parse(event.data);
-    if (recentHistoryPatches.size >= 100) recentHistoryPatches.delete(recentHistoryPatches.keys().next().value);
+    if (!job.allocation_id) return;
+    recentHistoryPatches.delete(job.allocation_id);
     recentHistoryPatches.set(job.allocation_id, job);
-    if (!historyPage) return;
-    const index = historyPage.jobs.findIndex(old => old.allocation_id === job.allocation_id);
-    if (index < 0) historyNew = true;
-    else historyPage.jobs[index] = job;
+    if (recentHistoryPatches.size > RECENT_PATCH_LIMIT) recentHistoryPatches.delete(recentHistoryPatches.keys().next().value);
+    const last = historyJobs.at(-1);
+    if (last && historyOrder(job, last) > 0 && !historyJobs.some(row => row.allocation_id === job.allocation_id)) return;
+    historyJobs = joinHistory(historyJobs, [job]);
     if (view === "observe") renderObserve();
   } catch {}
 });
