@@ -1184,23 +1184,29 @@ jobs:
                       "released": sum(r["state"] == "released" for r in resources),
                       "cleanup_pending": sum(bool(a.get("cleanup_pending")) for a in allocs)}
             maximum_occupied = max(maximum_occupied, counts["allocations"] - counts["closed"])
-            if len(completed) == 20 and counts == dict(closed=21, allocations=21, resources=21,
-                                                       released=21, cleanup_pending=0):
+            if (len(completed) == 20 and counts["closed"] == counts["allocations"]
+                and counts["released"] == counts["resources"] and not counts["cleanup_pending"]):
                 break
             time.sleep(1)
         else:
             raise AssertionError({"successful": len(completed), **counts})
+        assert counts == dict(closed=21, allocations=21, resources=21, released=21, cleanup_pending=0), counts
         assert maximum_occupied <= 4
         for rid in completed:
             assert request(f"/api/v1/admin/actions/runners/{rid}")[0] == 404
         with closing(sqlite3.connect(root/"lab.sqlite")) as db:
             signed = db.execute("SELECT count(*) FROM hook_task WHERE hook_id=? AND is_succeed=1",
                                 (hook_id,)).fetchone()[0]
+            started_assignments = db.execute(
+                "SELECT count(*) FROM hook_task WHERE hook_id=? AND is_succeed=1 "
+                "AND event_type='workflow_job' AND json_extract(payload_content,'$.action')='in_progress' "
+                "AND json_extract(payload_content,'$.workflow_job.runner_id')>0", (hook_id,)).fetchone()[0]
         assert signed > 0
         ordered = sorted(overview_ms)
         print(json.dumps({"scenario": "isolated_native_burst20", "successful": len(completed),
             "elapsed_s": round(time.monotonic() - started, 1), "peak_running_sampled": maximum_in_progress,
             "peak_occupied_sampled": maximum_occupied, "signed_deliveries": signed,
+            "signed_start_events_with_runner_id": started_assignments,
             "overview_samples": observation_samples, "incomplete_overview_samples": incomplete,
             "allocation_ids_seen_unknown": len(unknown_samples),
             "overview_p50_ms": ordered[len(ordered)//2],

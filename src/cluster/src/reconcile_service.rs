@@ -138,6 +138,40 @@ pub(crate) fn validate_gitea_capacity_snapshot(
     Ok(())
 }
 
+type GiteaCapacitySnapshot = (Vec<GiteaActionJob>, Vec<GiteaActionJob>, Vec<GiteaRunner>);
+
+async fn read_consistent_gitea_capacity<F, Fut>(mut read: F) -> Result<GiteaCapacitySnapshot, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<GiteaCapacitySnapshot, String>>,
+{
+    let first = read().await?;
+    let Some(error) = validate_gitea_capacity_snapshot(&first.0, &first.1, &first.2).err() else {
+        return Ok(first);
+    };
+    let running: HashSet<_> = first.1.iter().map(|job| job.id).collect();
+    if !first.0.iter().any(|job| running.contains(&job.id)) {
+        return Err(error);
+    }
+    // A claim can land between the two list reads. Read every source again
+    // exactly once, never drop or rewrite conflicting rows to make it pass.
+    let refreshed = tokio::time::timeout(std::time::Duration::from_secs(3), read())
+        .await.map_err(|_| "Gitea capacity reread timed out".to_owned())??;
+    validate_gitea_capacity_snapshot(&refreshed.0, &refreshed.1, &refreshed.2)?;
+    Ok(refreshed)
+}
+
+pub(crate) async fn read_gitea_capacity(
+    url: &str, token: &str,
+) -> Result<GiteaCapacitySnapshot, String> {
+    read_consistent_gitea_capacity(|| async {
+        let queued = list_gitea_actions_jobs(url, token, Some("queued")).await?;
+        let running = list_gitea_actions_jobs(url, token, Some("in_progress")).await?;
+        let runners = list_gitea_runners(url, token).await?;
+        Ok((queued, running, runners))
+    }).await
+}
+
 /// Names are hints for protecting possible assignments, never proof of ownership or
 /// execution. A valid explicit ID does not depend on a globally unique name.
 struct GiteaAssignments<'a> {
@@ -513,36 +547,11 @@ impl ClusterService {
             let gitea_authority = if !cfg_phase1.admin_api_token.trim().is_empty()
                 && !gitea_url.trim().is_empty()
             {
-                let admin_tok = &cfg_phase1.admin_api_token;
-                let q_res = list_gitea_actions_jobs(&gitea_url, admin_tok, Some("queued")).await;
-                let p_res = list_gitea_actions_jobs(&gitea_url, admin_tok, Some("in_progress")).await;
-                let r_res = list_gitea_runners(&gitea_url, admin_tok).await;
-                match (q_res, p_res, r_res) {
-                    (Ok(queued_jobs), Ok(in_progress_jobs), Ok(gitea_runners)) => {
-                        if let Err(err) = validate_gitea_capacity_snapshot(&queued_jobs, &in_progress_jobs, &gitea_runners) {
-                            incomplete_actions.push("gitea_authority_snapshot_failed".to_string());
-                            let _ = self.sdk.log("WARN", &err, json!({})).await;
-                            None
-                        } else {
-                            Some((queued_jobs, in_progress_jobs, gitea_runners))
-                        }
-                    }
-                    (q_r, p_r, r_r) => {
-                        let err_msg = format!(
-                            "queued={:?} in_progress={:?} runners={:?}",
-                            q_r.err(),
-                            p_r.err(),
-                            r_r.err()
-                        );
+                match read_gitea_capacity(&gitea_url, &cfg_phase1.admin_api_token).await {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
                         incomplete_actions.push("gitea_authority_snapshot_failed".to_string());
-                        let _ = self
-                            .sdk
-                            .log(
-                                "WARN",
-                                &format!("Gitea authority snapshot failed (skipping capacity delta): {err_msg}"),
-                                json!({}),
-                            )
-                            .await;
+                        let _ = self.sdk.log("WARN", &format!("Gitea authority snapshot failed: {error}"), json!({})).await;
                         None
                     }
                 }
@@ -956,6 +965,32 @@ mod tests {
         let rows = json!({"records":[{"spec_id":"x","pool_id":"a","active_count":0}]});
         let specs = parse_provider_specs("p", "P", true, &membership, &rows).unwrap();
         assert_eq!(specs[0].1.pool_id.as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn claim_between_gitea_reads_retries_once_without_sanitizing_conflicts() {
+        let job = |status: &str| GiteaActionJob {
+            id: 7, status: status.into(), labels: vec!["linux".into()], runner_id: Some(3),
+            runner_name: None, display: None, name: String::new(),
+        };
+        let mixed = || (vec![job("queued")], vec![job("in_progress")], vec![]);
+        let mut reads = 0;
+        let snapshot = read_consistent_gitea_capacity(|| {
+            reads += 1;
+            std::future::ready(Ok(if reads == 1 { mixed() } else {
+                (vec![], vec![job("in_progress")], vec![])
+            }))
+        }).await.unwrap();
+        assert_eq!(reads, 2);
+        assert!(snapshot.0.is_empty());
+        assert_eq!(snapshot.1[0].id, 7);
+
+        reads = 0;
+        assert!(read_consistent_gitea_capacity(|| {
+            reads += 1;
+            std::future::ready(Ok(mixed()))
+        }).await.is_err());
+        assert_eq!(reads, 2);
     }
 
     #[test]

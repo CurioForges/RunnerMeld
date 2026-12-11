@@ -1,8 +1,8 @@
 //! Uniform one-shot capacity coordination. No host or vendor execution.
 use crate::allocation::{AllocationRecord, ReleaseCause};
 use crate::capacity_solver::{solve_capacity, QueuedJobDemand, SpecCapacityInput};
-use crate::gitea_client::{get_gitea_runner, list_gitea_actions_jobs, list_gitea_runners, normalize_gitea_url};
-use crate::reconcile_service::validate_gitea_capacity_snapshot;
+use crate::gitea_client::{get_gitea_runner, normalize_gitea_url};
+use crate::reconcile_service::read_gitea_capacity;
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{now_iso, ClusterService};
 use std::collections::HashSet;
@@ -96,12 +96,7 @@ impl ClusterService {
             return Err("allocation_create_pending");
         }
         let token = &expected.admin_api_token;
-        let jobs = list_gitea_actions_jobs(&url, token, Some("queued")).await
-            .map_err(|_| "allocation_demand_unverified")?;
-        let running = list_gitea_actions_jobs(&url, token, Some("in_progress")).await
-            .map_err(|_| "allocation_demand_unverified")?;
-        let runners = list_gitea_runners(&url, token).await.map_err(|_| "allocation_demand_unverified")?;
-        validate_gitea_capacity_snapshot(&jobs, &running, &runners)
+        let (jobs, running, runners) = read_gitea_capacity(&url, token).await
             .map_err(|_| "allocation_demand_unverified")?;
 
         // Count only submitted and retained supply. Untouched reservations must not

@@ -46,3 +46,11 @@ For 10,000 / 20 the full-read p50 was 1,758.05 ms before and 1,759.23 ms after. 
 - Rust Cluster: 38 tests passed. Web: 15 tests passed. Python with published SDK and declared dependencies: 161 passed, 1 skipped, 546 subtests. The Python fixture now correctly excludes the CLI package, which is not a mounted domain.
 
 - A real Kernel/Gitea lifecycle followed by a deliberately malformed second provider showed only that provider as unavailable; the independently validated Local slots stayed visible. Only the allocator now reads quota for ranking; the matrix no longer fetches the quota Web already obtains directly.
+
+## Burst race found after 691266b
+
+One isolated candidate run completed all 20 jobs and had no orphaned Runner, but failed the stricter allocation check: after the warm-up, **23 allocations for 20 jobs**. Two extra reservations had never authorized create; the third created a Local resource and withdrew it before starting a Runner. The exact status was `allocation_demand_unverified` during the first batch. From the signed Gitea deliveries, all 20 `workflow_job.in_progress` events carried a positive Runner ID.
+
+A job can appear in both separately read queue and in-progress lists when it is claimed between the reads. The retry test reproduces this interleaving deterministically; repeated conflicts still fail closed. Main reconciliation and pre-start now use the same strict read helper. Only a cross-list overlap gets one complete reread; no filter is loosened, no rows are silently removed, and there is no new polling. Without instrumentation on the original responses, the exact reason for the one live pre-start failure remains unproven. The 20-job fixture now fails promptly on extra already-returned allocations instead of waiting 15 minutes.
+
+The revised reading path passed the deterministic transition test and a fresh isolated 20-job run: exactly 20 allocations / 20 resources after warm-up, all 20 jobs succeeded and all 20 temporary native identities were automatically removed, with peak sampled running and occupied both four. Time through cleanup was 85.1 s. Of 53 Overview samples, six were incomplete and 12 allocations still appeared unknown at least once. Overview p50/p95: 387.4 / 559.1 ms. The verified admission regression is distinct from the remaining publication/display gaps. Rust Cluster: 39 passed.
