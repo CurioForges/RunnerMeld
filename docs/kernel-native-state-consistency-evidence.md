@@ -112,3 +112,21 @@ With an additional **10,000 closed Cluster allocation rows**, the next native tr
 Cluster Rust: 42 passed. Python: 163 passed, one skipped, 546 subtests.
 
 Native T23 (cancel the fourth queued job and restart Cluster and Local with the three claimed jobs still running) passed: all four allocations closed, and the idle Runner exited via SIGTERM. The native warm-up/malformed legacy Provider isolation smoke also passed on the final order-preserving build.
+
+### Provider resource history facts (producer only)
+
+The common Provider package extends the existing addressed
+`NotifyProviderChanged` message to Cluster with an optional `resource_fact` v1.
+It is read from the exact resource record after persistence, not from task
+events or vendor control receipts. The fields are `version`, `allocation_id`
+(the managed resource's `client_ref`), `resource_id`, `state`, an optional
+`release_confirmed_at` (when the common lifecycle confirmed release, not
+the vendor's billing end), and optional `compute_usage` (`duration_ms` and
+`source`). Missing measurements are omitted. A later vendor usage update can
+send the same allocation again. No facts are added to global Observer messages.
+
+This retains the existing coalescing and reconnection behavior; it is not a
+durable stream of distinct resource events. A future Cluster history consumer
+must verify the Provider/resource/allocation binding, merge repeated or late
+facts without regressing state, and recover missed facts from authoritative
+records by key. This producer change does not add that consumer or change Web.

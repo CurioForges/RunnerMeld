@@ -12,6 +12,7 @@ from atelier_sdk import DomainExecutionFailed
 from .admission import AdmissionDenied
 from .lifecycle import AdapterUnavailable, ManagedError, ManagedRunner, VERSION
 from .publication import SupplyFacts, publish_changed, unknown_supply, utc_now, without_time
+from .resource_facts import resource_history_fact
 from .reservation import reserve_resource
 from .peer_link import create_provider_peer_link
 from .store import FULL_QUERY_LIMIT, ProviderStore, StorageReadError, indexed_rows
@@ -167,11 +168,21 @@ class ProviderDomain:
             )
         except Exception:  # noqa: BLE001
             pass
+        payload = {"provider_id": self.store.provider_id, "category": category, "record_id": record_id}
+        if category == "resource" and history_changed is not False and record_id and record_id.startswith("res:"):
+            try:
+                resource = await self.store.load_resource(record_id[len("res:"):])
+            except (StorageReadError, DomainExecutionFailed):
+                resource = None  # Preserve the original invalidation, never synthesize facts.
+            if resource is not None:
+                fact = resource_history_fact(resource)
+                if fact is not None:
+                    payload["resource_fact"] = fact
         await self.peer_link.notify_peer(
             "cluster",
             "cluster.notify_provider_changed",
             "NotifyProviderChanged",
-            {"provider_id": self.store.provider_id, "category": category, "record_id": record_id},
+            payload,
         )
 
     async def register_settings_with_ui(self) -> None:

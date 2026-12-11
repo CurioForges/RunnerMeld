@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from copy import deepcopy
 import unittest
 
 from atelier_sdk import DomainExecutionFailed
@@ -18,6 +19,13 @@ class Wire(FakeSdk):
     def __init__(self):
         super().__init__()
         self.handlers = {}
+        self.resource_events = []
+
+    async def request(self, target, message_type, params=None, data=None, timeout=None):
+        if target == "cluster.notify_provider_changed" and data.get("category") == "resource":
+            row = self.store.get(data["record_id"])
+            self.resource_events.append((deepcopy(data), deepcopy(row)))
+        return await super().request(target, message_type, params, data, timeout)
 
     def handler(self, name):
         def bind(callback):
@@ -244,8 +252,39 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         closed = await w.call("release_resource", release)
         self.assertEqual((closed["state"], closed["runner_runtime"]["cleanup"]), ("released", "complete"))
         self.assertEqual(api.releases, ["release", "release"])
+        reports = [(event, row) for event, row in w.resource_events
+                   if event.get("resource_fact", {}).get("state") == "released"]
+        self.assertEqual(len(reports), 1)
+        event, persisted = reports[0]
+        timestamp = persisted["data"]["release_confirmed_at"]
+        self.assertTrue(timestamp.endswith("Z"))
+        self.assertEqual(event["resource_fact"], {
+            "version": 1, "allocation_id": c["client_ref"], "resource_id": "ext-1",
+            "state": "released", "release_confirmed_at": timestamp,
+        })
         self.assertFalse(api.runner_exists)
         self.assertEqual(self.spec()["active_count"], 0)
+
+    async def test_history_report_can_add_late_vendor_usage_without_leaking_receipts(self):
+        w = self.wire
+        row = {"runner_contract": 1, "client_ref": "alloc-test", "resource_id": "ext-1",
+               "state": "released", "updated_at": utc_now(), "vendor_receipt": {"token": "hidden"},
+               "compute_usage": {"duration_ms": 0, "source": "vendor_metric", "credential": "hidden"}}
+        await self.provider.store.save_resource(row)
+        await self.provider._notify_changed("resource", "res:ext-1")
+        data, _ = w.resource_events[-1]
+        self.assertEqual(data["resource_fact"], {
+            "version": 1, "allocation_id": "alloc-test", "resource_id": "ext-1", "state": "released",
+            "compute_usage": {"duration_ms": 0, "source": "vendor_metric"},
+        })
+        self.assertNotIn("resource_fact", w.notifications[-1]["details"])
+        self.assertNotIn("hidden", repr(data))
+        row["compute_usage"]["duration_ms"] = True
+        await self.provider.store.save_resource(row)
+        await self.provider._notify_changed("resource", "res:ext-1")
+        self.assertNotIn("compute_usage", w.resource_events[-1][0]["resource_fact"])
+        await self.provider._notify_changed("resource", "res:missing")
+        self.assertNotIn("resource_fact", w.resource_events[-1][0])
 
     async def test_slow_supply_does_not_hold_domain_lock_or_publish_obsolete_config(self):
         w, api = self.wire, self.external
