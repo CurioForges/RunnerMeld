@@ -267,6 +267,7 @@ impl ClusterService {
             let old = a.gitea_runner_id;
             if !a.project_identity(&row) { continue; }
             if Self::close_if_released(&mut a, &row) {
+                let _ = self.retain_confirmed_release(&a, &row).await;
                 if self.persist_allocation(&a).await {
                     // The release receipt may never have arrived. The durable
                     // provider fact closed the slot; recalculate capacity once.
@@ -335,6 +336,7 @@ impl ClusterService {
                 && (!was_closed || pending != a.cleanup_pending || runner_id != a.gitea_runner_id)
                 && self.persist_allocation(&a).await
             {
+                let _ = self.retain_confirmed_release(&a, &result).await;
                 self.notify_changed("allocation", Some(&format!("alloc:{}", a.allocation_id))).await;
                 if !was_closed { self.request_reconcile(); }
             }

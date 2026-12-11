@@ -24,26 +24,16 @@ fn owned_job<'a>(a: &AllocationRecord, jobs: &'a [Value]) -> Option<&'a Value> {
 fn project(
     allocations: &[AllocationRecord],
     supply: &LiveSupplySnapshot,
-    resources: &HashMap<String, Value>,
     jobs: &[Value],
 ) -> Value {
     let mut runners = Vec::new();
     for a in allocations.iter().filter(|a| a.session_phase != "closed") {
         let key = (a.provider_id.clone(), a.spec_id.clone());
         let spec = supply.supply_map.get(&key);
-        let resource = resources.get(&a.allocation_id).filter(|row| a.owns(row));
-        if resource.is_some_and(|row| {
-            row["state"] == "released" && row["runner_runtime"]["cleanup"] == "complete"
-        }) {
-            continue;
-        }
         let job = owned_job(a, jobs).unwrap_or(&Value::Null);
-        let host = resource.unwrap_or(&Value::Null);
         let state = lifecycle_phase(
-            job["phase"] == "released" || host["state"] == "released",
-            job["status"] == "completed" || a.session_phase == "releasing"
-                || matches!(host["state"].as_str(), Some("stopping" | "releasing" | "stopped"))
-                || matches!(host["runner_runtime"]["phase"].as_str(), Some("exited" | "never_started")),
+            job["phase"] == "released",
+            job["status"] == "completed" || a.session_phase == "releasing",
             job["status"] == "in_progress",
         );
         runners.push(json!({
@@ -53,8 +43,6 @@ fn project(
             "display_name": a.gitea_runner_name.as_deref().unwrap_or(&a.allocation_id),
             "gitea_runner_name": a.gitea_runner_name,
             "active_allocation_id": a.allocation_id,
-            "registration_state": if a.gitea_runner_id.is_some() { "registered" } else { "unknown" },
-            "daemon_state": resource.and_then(|row| row["runner_runtime"]["phase"].as_str()).unwrap_or("unknown"),
             "matrix_state": state,
             "os": a.platform.as_ref().map(|p| &p.os).or_else(|| spec.map(|s| &s.os)),
             "arch": a.platform.as_ref().map(|p| &p.arch).or_else(|| spec.map(|s| &s.arch)),
@@ -127,13 +115,11 @@ fn project(
 impl ClusterService {
     pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
-        let supply = self.read_live_supply(Some(&allocations)).await.unwrap_or_else(|_| {
+        let supply = self.read_live_supply(true).await.unwrap_or_else(|_| {
             let mut unknown = LiveSupplySnapshot::default();
             unknown.unavailable_providers.push("runtime".into());
             unknown
         });
-        let evidence = self.read_runner_observations().await;
-        let resources = &supply.matrix_resources;
         let visible = match input.get("resources") {
             Some(Value::Array(items)) if items.len() <= 50 => items.as_slice(),
             Some(_) => return Err(fail("invalid_request", "Expected no more than 50 resource references", false)),
@@ -154,12 +140,12 @@ impl ClusterService {
             json!({"jobs": []})
         } else {
             match serde_json::from_value::<Vec<ResourceRef>>(json!(refs)) {
-                Ok(refs) => self.read_resource_jobs(refs, &evidence, &allocations, false).await
+                Ok(refs) => self.read_resource_jobs(refs, &Value::Null, &allocations, false).await
                     .unwrap_or_else(|_| json!({"jobs": [], "history_unavailable": true})),
                 Err(_) => json!({"jobs": [], "history_unavailable": true}),
             }
         };
-        let mut view = project(&allocations, &supply, resources,
+        let mut view = project(&allocations, &supply,
             jobs["jobs"].as_array().map_or(&[], Vec::as_slice));
         view["unavailable_supply"] = json!(supply.unavailable_providers);
         view["resource_jobs"] = jobs["jobs"].clone();
@@ -190,37 +176,33 @@ mod tests {
 
     #[test]
     fn allocated_lifecycle_follows_only_owned_facts_and_never_conflates_result() {
-        let a: AllocationRecord = serde_json::from_value(json!({
+        let mut a: AllocationRecord = serde_json::from_value(json!({
             "allocation_id":"a","runner_id":"a","provider_id":"provider_local","spec_id":"debian-docker",
             "resource_id":"res","gitea_runner_id":7,"gitea_runner_name":"rm-a",
             "gitea_url":"https://gitea.example","labels":[],"create_op_id":"c",
             "create_authorized":true,"start_authorized":true,"cleanup_pending":false,
             "session_phase":"executing","started_at":"2026-12-08T03:00:00Z"
         })).unwrap();
-        let host = json!({"resource_id":"res","spec_id":"debian-docker","client_ref":"a","runner_contract":1,
-            "state":"ready","runner_runtime":{"phase":"running","operations":{"create":{"id":"c"}}}});
         let mut job = json!({"provider_id":"provider_local","resource_id":"res","runner_id":7,"runner_name":"rm-a",
             "job_id":19,"status":"in_progress"});
-        let resolve = |host: Value, jobs: &[Value]| {
-            project(std::slice::from_ref(&a), &LiveSupplySnapshot::default(),
-                    &HashMap::from([("a".into(), host)]), jobs)["runners"][0]["matrix_state"].clone()
+        let phase = |a: &AllocationRecord, jobs: &[Value]| {
+            project(std::slice::from_ref(a), &LiveSupplySnapshot::default(), jobs)
+                ["runners"][0]["matrix_state"].clone()
         };
-        assert_eq!(resolve(host.clone(), &[]), "creating");
-        assert_eq!(resolve(Value::Null, &[job.clone()]), "busy");
-        let mut other = job.clone();
-        other["runner_id"] = json!(99);
-        assert_eq!(resolve(host.clone(), &[other]), "creating");
+        assert_eq!(phase(&a, &[]), "creating");
+        assert_eq!(phase(&a, &[job.clone()]), "busy");
+        let mut foreign = job.clone();
+        foreign["runner_id"] = json!(99);
+        assert_eq!(phase(&a, &[foreign]), "creating");
+
+        a.session_phase = "releasing".into();
+        assert_eq!(phase(&a, &[]), "releasing");
+        assert_eq!(phase(&a, &[job.clone()]), "releasing");
         job["status"] = json!("completed");
         job["conclusion"] = json!("failure");
-        assert_eq!(resolve(host.clone(), &[job.clone()]), "releasing");
-        let mut freed = host.clone();
-        freed["state"] = json!("released");
-        freed["runner_runtime"]["cleanup"] = json!("pending");
-        assert_eq!(resolve(freed, &[job]), "released");
-        let mut foreign = host;
-        foreign["client_ref"] = json!("other");
-        foreign["state"] = json!("released");
-        assert_eq!(resolve(foreign, &[]), "creating");
+        assert_eq!(phase(&a, &[job.clone()]), "releasing");
+        job["phase"] = json!("released");
+        assert_eq!(phase(&a, &[job]), "released");
     }
 
     #[test]
@@ -233,7 +215,7 @@ mod tests {
         })).unwrap();
         let mut supply = LiveSupplySnapshot::default();
         let row = |a: &AllocationRecord, supply: &LiveSupplySnapshot| {
-            project(std::slice::from_ref(a), supply, &HashMap::new(), &[])["runners"][0].clone()
+            project(std::slice::from_ref(a), supply, &[])["runners"][0].clone()
         };
         assert_eq!(row(&a, &supply)["os"], "linux");
         a.session_phase = "releasing".into();
@@ -296,14 +278,7 @@ mod tests {
             "start_authorized":true, "cleanup_pending":false, "session_phase":"executing",
             "started_at":"2026-12-08T03:00:00Z",
         })).unwrap();
-        let mut resources = HashMap::from([(
-            "a".into(),
-            json!({
-                "resource_id":"res","spec_id":"linux-x64","client_ref":"a","runner_contract":1,
-                "state":"creating","runner_runtime":{"phase":"registering","operations":{"create":{"id":"create-a"}}},
-            }),
-        )]);
-        let view = project(std::slice::from_ref(&a), &supply, &resources, &[]);
+        let view = project(std::slice::from_ref(&a), &supply, &[]);
         assert_eq!(view["runners"].as_array().unwrap().len(), 1);
         assert_eq!(view["runners"][0]["matrix_state"], "creating");
         let slots = view["matrix_slots"].as_array().unwrap();
@@ -313,42 +288,13 @@ mod tests {
             .skip(1)
             .all(|r| r["slot_only"] == true && r["matrix_state"] == "constrained"));
 
-        resources.get_mut("a").unwrap()["runner_runtime"]["operations"]["create"]["id"] =
-            json!("other");
-        assert_eq!(
-            project(std::slice::from_ref(&a), &supply, &resources, &[])["runners"][0]
-                ["matrix_state"],
-            "creating"
-        );
-        a.gitea_runner_id = Some(7);
-        let mut returning = resources.clone();
-        let returned = returning.get_mut("a").unwrap();
-        returned["runner_runtime"]["operations"]["create"]["id"] = json!("create-a");
-        returned["state"] = json!("ready");
-        returned["runner_runtime"]["phase"] = json!("exited");
-        returned["runner_runtime"]["cleanup"] = json!("pending");
-        assert_eq!(
-            project(std::slice::from_ref(&a), &supply, &returning, &[])["runners"][0]
-                ["matrix_state"],
-            "releasing"
-        );
-        let returned = returning.get_mut("a").unwrap();
-        returned["state"] = json!("released");
-        returned["runner_runtime"]["cleanup"] = json!("complete");
-        let returned_view = project(std::slice::from_ref(&a), &supply, &returning, &[]);
-        assert!(returned_view["runners"].as_array().unwrap().is_empty());
-        assert!(returned_view["matrix_slots"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["slot_only"] == true));
         supply
             .shared_pools
             .get_mut(&("azure".into(), "free".into()))
             .unwrap()
             .reserved = 0;
         a.session_phase = "closed".into();
-        let view = project(&[a], &supply, &resources, &[]);
+        let view = project(&[a], &supply, &[]);
         assert!(view["runners"].as_array().unwrap().is_empty());
         assert!(view["matrix_slots"]
             .as_array()
@@ -362,7 +308,7 @@ mod tests {
         let pool = supply.shared_pools.get_mut(&("azure".into(), "free".into())).unwrap();
         pool.limit = 3;
         pool.reserved = 2;
-        let view = project(&[], &supply, &resources, &[]);
+        let view = project(&[], &supply, &[]);
         let slots = view["matrix_slots"].as_array().unwrap();
         assert_eq!(slots.len(), 7);
         assert_eq!(slots.iter().filter(|r| r["matrix_state"] == "idle").count(), 3);

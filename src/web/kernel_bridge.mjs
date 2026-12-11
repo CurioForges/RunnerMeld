@@ -67,7 +67,6 @@ export function formatDomainError(err) {
     target_invalid: 503,
     not_implemented: 501,
     timeout: 504,
-    history_limit: 503,
   };
 
   return {
@@ -107,8 +106,8 @@ export class KernelBridge {
     return this.views?.snapshot() ?? { kernel_connected: false, cluster: { online:false }, providers: [] };
   }
 
-  async getHistory(offset) {
-    return this.forwardCommand("cluster.get_web_history", "GetWebHistory", { offset, limit:20 },
+  async getHistory(cursor) {
+    return this.forwardCommand("cluster.get_web_history", "GetWebHistory", { cursor, limit:20 },
       { injectOperationId:false });
   }
 

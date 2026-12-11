@@ -15,7 +15,8 @@ test("owner patches cannot claim another domain or roll backward", async () => {
   const model = new OwnerViews({}, (kind, data) => events.push({kind,data}));
   assert.equal(model.accept("provider_other", envelope(local)), false);
   assert.equal(model.accept("provider_local", envelope(local, 5)), true);
-  assert.equal(model.accept("provider_local", envelope({...local, online:false}, 4)), false);
+  assert.equal(model.accept("provider_local", envelope({...local, online:false}, 4)), true);
+  assert.equal(events.length, 1);
   assert.equal(model.snapshot().providers[0].online, true);
   assert.equal(model.acceptHistory("provider_local", {version:1,job:{allocation_id:"a"}}), false);
   assert.equal(model.acceptHistory("cluster", {version:1,job:{allocation_id:"a"}}), true);
@@ -43,7 +44,7 @@ test("owner restart requests only missing snapshots; a regular push does not que
 test("SSR and overview are immediate; SSE delivers owner values, history is explicit", async () => {
   const calls = [];
   const domain = { async request(target, type, p, data) {
-    calls.push({target,data}); return {data:{jobs:[{allocation_id:"a", duration_ms:123}], next_offset:40}};
+    calls.push({target,data}); return {data:{jobs:[{allocation_id:"a", duration_ms:123}], next_cursor:"next-page"}};
   }};
   let server;
   const view = new OwnerViews(domain, (event, data) => server.broadcast(event, data));
@@ -63,10 +64,11 @@ test("SSR and overview are immediate; SSE delivers owner values, history is expl
     assert.deepEqual(calls, []);
     view.acceptHistory("cluster", {version:1,job:{allocation_id:"a", resource_state:"released"}});
     assert.match(new TextDecoder().decode((await reader.read()).value), /event: history_task/);
-    assert.equal((await fetch(root + "/api/history?offset=-1")).status, 400);
-    const response = await (await fetch(root + "/api/history?offset=20")).json();
+    assert.equal(view.acceptHistory("cluster", {version:1,reload:true}), true);
+    assert.match(new TextDecoder().decode((await reader.read()).value), /event: history_reload/);
+    const response = await (await fetch(root + "/api/history?cursor=page%2B%2F%3D")).json();
     assert.equal(response.jobs[0].duration_ms, 123);
-    assert.deepEqual(calls, [{target:"cluster.get_web_history",data:{offset:20,limit:20}}]);
+    assert.deepEqual(calls, [{target:"cluster.get_web_history",data:{cursor:"page+/=",limit:20}}]);
   } finally {
     await reader?.cancel();
     await server.stop();

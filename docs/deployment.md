@@ -23,14 +23,14 @@ Run `runnermeld --help` or `runnermeld deploy --help` for built-in help. Deploy 
 
 ## Local-cache alternative
 
-Put the files below in `.runtime/deploy-assets/github-v0.0.6/` or pass `--assets /path/to/files`. All five files (one platform-specific runtime, three SDKs and one provider wheel) are checked against pinned SHA-256 hashes. A complete cache skips the release downloads, not the initial toolchain dependency downloads.
+Put the files below in `.runtime/deploy-assets/github-v0.0.7/` or pass `--assets /path/to/files`. All five files (one platform-specific runtime, three SDKs and one provider wheel) are checked against pinned SHA-256 hashes. A complete cache skips the release downloads, not the initial toolchain dependency downloads.
 
 | File | Source |
 | --- | --- |
-| `Atelier-Kernel-runtime-<target>-v0.0.6.zip` or `.tar.gz` | [Kernel v0.0.6](https://github.com/CurioForges/Kernel/releases/tag/v0.0.6); use the archive for the controller OS/arch |
-| `atelier_sdk-0.0.6-py3-none-any.whl` | Same public release |
-| `atelier-sdk-0.0.6.tgz` | Same public release |
-| `atelier-sdk-0.0.6.crate` | Same public release; matches the locked controller Cluster dependency |
+| `Atelier-Kernel-runtime-<target>-v0.0.7.zip` or `.tar.gz` | [Kernel v0.0.7](https://github.com/CurioForges/Kernel/releases/tag/v0.0.7); use the archive for the controller OS/arch |
+| `atelier_sdk-0.0.7-py3-none-any.whl` | Same public release |
+| `atelier-sdk-0.0.7.tgz` | Same public release |
+| `atelier-sdk-0.0.7.crate` | Same public release; matches the locked controller Cluster dependency |
 | `atelier_provider_http-0.1.0-py3-none-any.whl` | [Provider HTTP wheel](https://github.com/CurioForges/RunnerMeld/releases/tag/provider-http-v0.1.0) |
 
 ## Where it runs

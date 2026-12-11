@@ -10,6 +10,7 @@ use crate::peer_watcher::{
     extract_observation_envelope, extract_observed_domain_states, PeerRegistrationTracker, PeerTransition,
 };
 use crate::reconciler::{build_settings_schema, gitea_setup_status, ClusterConfig};
+use crate::web_view::HistoryDelivery;
 use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -201,8 +202,9 @@ pub struct ClusterService {
     pub(crate) resource_job_write_lock: Mutex<()>,
     pub(crate) web_enabled: AtomicBool,
     pub(crate) web_dirty: Notify,
+    pub(crate) web_view_pending: AtomicBool,
     pub(crate) web_revision: Mutex<i64>,
-    pub(crate) web_task_patch: Mutex<std::collections::BTreeSet<String>>,
+    pub(crate) web_task_patch: Mutex<HistoryDelivery>,
     pub(crate) supply_errors: Mutex<HashMap<String, String>>,
 }
 
@@ -224,8 +226,9 @@ impl ClusterService {
                 resource_job_write_lock: Mutex::new(()),
                 web_enabled: AtomicBool::new(false),
                 web_dirty: Notify::new(),
+                web_view_pending: AtomicBool::new(false),
                 web_revision: Mutex::new(0),
-                web_task_patch: Mutex::new(std::collections::BTreeSet::new()),
+                web_task_patch: Mutex::new(HistoryDelivery::default()),
                 supply_errors: Mutex::new(HashMap::new()),
         }
     }
@@ -404,6 +407,7 @@ impl ClusterService {
         if !has_saved_config {
             self.sdk.storage_insert("global", "config", json!(cfg), true).await?;
         }
+        self.prepare_history_order().await?;
         self.persist_meta(&cfg).await.map_err(|e| to_err(e.0.to_string()))?;
         Ok(())
     }
@@ -682,14 +686,10 @@ impl ClusterService {
         if self.web_enabled.load(Ordering::Acquire) {
             if category == "resource_jobs" && history_changed == Some(true) {
                 if let Some(key) = record_id {
-                    let mut pending = self.web_task_patch.lock().await;
-                    // Bound the delivery queue. Reconnecting clients reload the explicit history page.
-                    if pending.len() < 128 { pending.insert(key.to_owned()); }
+                    self.web_task_patch.lock().await.insert(key.to_owned());
                 }
-            } else {
-                self.web_dirty.notify_one();
             }
-            if category == "resource_jobs" { self.web_dirty.notify_one(); }
+            self.mark_web_view_pending();
         }
         let _ = self
             .sdk
@@ -822,6 +822,9 @@ impl ClusterService {
             }
         }
         if let Some(gen) = need_web_register {
+            if self.web_enabled.load(Ordering::Acquire) {
+                self.mark_web_view_pending();
+            }
             let _ = self.register_settings_with_ui(Some(gen)).await;
         }
         if need_reconcile {
@@ -876,7 +879,7 @@ impl ClusterService {
         }
         self.request_reconcile();
         if self.web_enabled.load(Ordering::Acquire) {
-            self.web_dirty.notify_one();
+            self.mark_web_view_pending();
         }
         let result = if has_fact {
             Some(self.record_provider_resource_fact(&provider_id, &data).await?)

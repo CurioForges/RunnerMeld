@@ -18,14 +18,19 @@ export class OwnerViews {
     if (!OwnerViews.allowed(owner) || version !== 1 || !Number.isSafeInteger(revision)
       || !view || (owner === "cluster" ? view.domain_id !== owner : view.provider_id !== owner)) return false;
     if (this.connected && !this.active.has(owner)) return false;
-    if ((this.views.get(owner)?.revision ?? 0) >= revision) return false;
+    if ((this.views.get(owner)?.revision ?? 0) >= revision) return true;
     this.views.set(owner, { revision, view });
     this.broadcast("dashboard", this.snapshot());
     return true;
   }
 
   acceptHistory(owner, payload) {
-    if (owner !== "cluster" || payload?.version !== 1 || typeof payload.job?.allocation_id !== "string") return false;
+    if (owner !== "cluster" || payload?.version !== 1) return false;
+    if (payload.reload === true) {
+      this.broadcast("history_reload", {});
+      return true;
+    }
+    if (typeof payload.job?.allocation_id !== "string") return false;
     this.broadcast("history_task", payload.job);
     return true;
   }

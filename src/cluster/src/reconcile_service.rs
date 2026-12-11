@@ -3,7 +3,7 @@
 //! Consumes the Provider-owned supply contract and Cluster allocation ledger
 //! without shadowing Provider execution or Gitea task facts.
 
-use crate::allocation::{AllocationRecord, ReleaseCause};
+use crate::allocation::ReleaseCause;
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
     quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
@@ -30,9 +30,6 @@ pub struct LiveSupplySnapshot {
     pub shared_pools: HashMap<(String, String), SharedPoolSnapshot>,
     pub spec_quotas: HashMap<(String, String), QuotaSupplyInfo>,
     occupied_resources: HashMap<String, Vec<OccupiedResource>>,
-    // Only the requested, owned rows from this read. Never persisted or
-    // separately fetched after the capacity checks.
-    pub(crate) matrix_resources: HashMap<String, Value>,
     pub(crate) unavailable_providers: Vec<String>,
 }
 
@@ -90,7 +87,6 @@ struct ProviderSupply {
     pools: Vec<SharedPoolSnapshot>,
     specs: Vec<ProviderSpec>,
     occupied: Vec<Value>,
-    linked: HashMap<String, Value>,
     quota: Value,
 }
 
@@ -253,8 +249,8 @@ impl<'a> GiteaAssignments<'a> {
 
 impl ClusterService {
     /// The Provider combines its facts in one response. Cluster only applies
-    /// scheduling policy and associates the optional facts with its own IDs.
-    pub async fn read_live_supply(&self, matrix_allocations: Option<&[AllocationRecord]>) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
+    /// scheduling policy for the current supply.
+    pub async fn read_live_supply(&self, for_matrix: bool) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
         let runtime = self.sdk.query_runtime(json!({})).await
             .map_err(|_| fail("runtime_unavailable", "Kernel runtime unavailable", true))?;
         let providers = parse_active_providers_from_runtime(&runtime)
@@ -262,12 +258,9 @@ impl ClusterService {
         let mut view = LiveSupplySnapshot::default();
         let now = Utc::now();
         for provider in providers {
-            let allocations: Vec<&AllocationRecord> = matrix_allocations.unwrap_or_default().iter()
-                .filter(|allocation| allocation.provider_id == provider).collect();
-            let refs: HashSet<&str> = allocations.iter().filter_map(|a| a.resource_id.as_deref()).collect();
             let response = self.sdk.request(
                 &format!("{provider}.get_cluster_supply"), "GetClusterSupply", json!({}),
-                json!({"linked_resource_ids": refs}), Some(std::time::Duration::from_secs(4)),
+                json!({}), Some(std::time::Duration::from_secs(4)),
             ).await
                 .map_err(|err| {
                     let code = err.data["error"]["code"].as_str()
@@ -296,7 +289,7 @@ impl ClusterService {
                     if changed {
                         let _ = self.sdk.log("WARN", &cause, error.0["error"]["details"].clone()).await;
                     }
-                    if matrix_allocations.is_none() { return Err(error); }
+                    if !for_matrix { return Err(error); }
                     view.unavailable_providers.push(provider);
                     continue;
                 }
@@ -317,16 +310,8 @@ impl ClusterService {
             for pool in snapshot.pools {
                 view.shared_pools.insert((provider.clone(), pool.pool_id.clone()), pool);
             }
-            for allocation in allocations {
-                let Some(id) = allocation.resource_id.as_deref() else { continue; };
-                let row = snapshot.occupied.iter().find(|row| row["resource_id"].as_str() == Some(id))
-                    .or_else(|| snapshot.linked.get(id));
-                if let Some(row) = row.filter(|row| allocation.owns(row)) {
-                    view.matrix_resources.insert(allocation.allocation_id.clone(), row.clone());
-                }
-            }
             view.occupied_resources.insert(provider.clone(), occupied);
-            if matrix_allocations.is_none() {
+            if !for_matrix {
                 let authoritative = snapshot.quota["status"] == "authoritative";
                 for dim in snapshot.quota["dimensions"].as_array().into_iter().flatten() {
                     let info = QuotaSupplyInfo {
@@ -408,7 +393,7 @@ impl ClusterService {
                 None
             };
 
-            let snapshot = self.read_live_supply(None).await?;
+            let snapshot = self.read_live_supply(false).await?;
             let active_providers = snapshot.active_providers;
             let supply = snapshot.supply_map;
             let shared_pools = snapshot.shared_pools;
@@ -432,17 +417,22 @@ impl ClusterService {
                 let mut open_allocs = self.load_open_allocations().await?;
                 if let Some((_, jobs, runners)) = &gitea_authority {
                     let assignments = GiteaAssignments::new(jobs, runners);
+                    if let Err(error) = self.recover_completed_jobs(
+                        &gitea_url, &cfg_snap.admin_api_token, jobs, &open_allocs,
+                    ).await {
+                        incomplete_actions.push("gitea_job_recovery_failed".into());
+                        let _ = self.sdk.log("WARN", "Could not recover completed jobs", json!({"code":error.0["error"]["code"]})).await;
+                    }
                     for a in &mut open_allocs {
-                        if !assignments.missing_owned_runner(a, &gitea_url) {
-                            continue;
-                        }
+                        if !assignments.missing_owned_runner(a, &gitea_url) { continue; }
                         match self.plan_terminal_host_stop(a).await {
                             Ok(_) => {}
                             Err(_) => incomplete_actions.push(format!("terminal_host_release_unverified:{}", a.allocation_id)),
                         }
                     }
                 }
-                // Publish the already-observed Gitea facts for the console; never plan from this view.
+                // Retain observations before exposing them to readers. A later
+                // snapshot that omits the job leaves its durable evidence intact.
                 let mut observed_runners = serde_json::Map::new();
                 if let Some((_, jobs, runners)) = &gitea_authority {
                     let assignments = GiteaAssignments::new(jobs, runners);
@@ -453,10 +443,9 @@ impl ClusterService {
                                 else if r.disabled || r.status == "offline" { "offline" }
                                 else if r.status == "online" { "idle" } else { "unknown" };
                             let job = crate::resource_jobs::project_job(a, &gitea_url, jobs);
-                            if let Some(job) = job.as_ref() {
-                                if self.retain_observed_job_start(a, &gitea_url, job).await.is_err() {
-                                    let _ = self.sdk.log("WARN", "Could not retain observed job start",
-                                        json!({"allocation_id":a.allocation_id,"job_id":job["job_id"]})).await;
+                            if let Some(job) = &job {
+                                if self.retain_observed_job(a, &gitea_url, job).await.is_err() {
+                                    incomplete_actions.push(format!("gitea_job_observation_unretained:{}", a.allocation_id));
                                 }
                             }
                             observed_runners.insert(a.allocation_id.clone(), json!({

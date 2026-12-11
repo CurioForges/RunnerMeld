@@ -1,4 +1,4 @@
-//! RunnerMeld `cluster` domain (Rust + packaged `atelier-sdk` 0.0.6).
+//! RunnerMeld `cluster` domain (Rust + packaged `atelier-sdk` 0.0.7).
 //!
 //! Owns global capacity decisions and
 //! execution session allocation ledgers in `store_cluster`. Reads provider specs

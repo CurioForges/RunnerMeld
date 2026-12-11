@@ -88,6 +88,7 @@ class ProviderDomain:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._web_enabled = False
         self._web_dirty = asyncio.Event()
+        self._web_pending = False
         self._web_revision = 0
 
     async def start_domain(self, *background) -> None:
@@ -214,6 +215,11 @@ class ProviderDomain:
     async def get_web_view(self, source: str) -> dict:
         if source == "web":
             self._web_enabled = True
+            if self._web_pending:
+                self._web_dirty.set()
+        return await self._build_web_view()
+
+    async def _build_web_view(self) -> dict:
         async with self.lock:
             meta = await self.store.read_one("state")
             quota, _ = await self.store.load_quota(lambda: {"status":"unknown", "dimensions":[]})
@@ -256,13 +262,18 @@ class ProviderDomain:
     async def _push_web_views(self) -> None:
         while True:
             await self._web_dirty.wait()
-            await asyncio.sleep(.12)
-            self._web_dirty.clear()
-            try:
-                view = await self.get_web_view("web")
-                await self.sdk.request("web.accept_view", "PushDashboardView", {}, view, timeout=3)
-            except Exception:  # Web is optional; its next startup or refresh can request this snapshot.
-                pass
+            self._web_pending = True
+            for delay in (.12, .25, 1, 4):
+                await asyncio.sleep(delay)
+                self._web_dirty.clear()
+                try:
+                    view = await self._build_web_view()
+                    receipt = await self.sdk.request("web.accept_view", "PushDashboardView", {}, view, timeout=3)
+                    if receipt["data"].get("accepted") is True:
+                        self._web_pending = False
+                        break
+                except Exception:  # An active Web can time out before accepting the view.
+                    continue
 
     async def _notify_changed(
         self, category: str, record_id: str | None = None, *, history_changed: bool | None = None,

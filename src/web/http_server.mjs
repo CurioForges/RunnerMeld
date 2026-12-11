@@ -126,12 +126,7 @@ export class WebHttpServer {
     }
 
     if (method === "GET" && path === "/api/history") {
-      const offset = url.searchParams.get("offset") ?? "0";
-      if (!/^[0-9]{1,5}$/.test(offset)) {
-        sendJson(res, 400, {error:{code:"invalid_request",message:"Invalid history offset"}});
-        return;
-      }
-      const out = await this.bridge.getHistory(Number(offset));
+      const out = await this.bridge.getHistory(url.searchParams.get("cursor"));
       sendJson(res, out.status, out.status === 200 ? out.body.result : out.body);
       return;
     }

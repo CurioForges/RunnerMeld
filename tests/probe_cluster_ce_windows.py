@@ -61,6 +61,8 @@ options.add_argument("--matrix-supply-error", action="store_true",
                      help="Verify an invalid provider cannot erase another provider from the read-only Web matrix")
 options.add_argument("--burst20", action="store_true",
                      help="After the one-job setup, run 20 light jobs through the signed Web ingress")
+options.add_argument("--drop-completion", action="store_true",
+                     help="In the native burst, drop the failed job's signed completion event")
 options.add_argument("--overview-split", choices=["events", "benchmark", "indexed", "ledger"],
                      help="Record real SSE hints; benchmark measures 100/1,000/10,000 rows; indexed rebuilds the disposable 10,000-row ledger; ledger adds 10,000 closed allocations")
 options.add_argument("--observe-pending", choices=["baseline", "fixed"],
@@ -84,6 +86,8 @@ if (args.burst20 or args.matrix_supply_error) and (not args.sdk_node or args.aut
     options.error("matrix and burst probes require the ordinary --sdk-node fixture")
 if args.overview_split and not args.burst20:
     options.error("--overview-split requires --burst20")
+if args.drop_completion and not args.burst20:
+    options.error("--drop-completion requires --burst20")
 if args.burst20 and args.matrix_supply_error:
     options.error("matrix fault and burst probes are independent samples")
 is_windows = os.name == "nt"
@@ -198,6 +202,7 @@ class Gate(http.server.BaseHTTPRequestHandler):
     hook_posts = 0
     version_reads = 0
     callback_upstream = None
+    dropped_job_id = None
     """Stage native FetchTask before it reaches only the disposable loopback CE."""
     def log_message(self, *_):
         pass
@@ -244,6 +249,15 @@ class Gate(http.server.BaseHTTPRequestHandler):
             self.__class__.fetch_allowed += 1
         destination = url + self.path
         if self.path.startswith("/api/webhooks/gitea?") and Gate.callback_upstream:
+            if args.drop_completion and self.headers.get("X-Gitea-Event") == "workflow_job":
+                event = json.loads(body)
+                job = event.get("workflow_job", {})
+                if event.get("action") == "completed" and job.get("name") == "local-00":
+                    Gate.dropped_job_id = job["id"]
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             destination = Gate.callback_upstream + "?" + urllib.parse.urlsplit(self.path).query
             headers = {k:v for k,v in self.headers.items() if k.lower().startswith("x-gitea-")
                        or k.lower() == "content-type"}
@@ -601,7 +615,7 @@ try:
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
-    if args.automatic_gitea_setup:
+    if args.automatic_gitea_setup or args.drop_completion:
         gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         runner_url = f"http://127.0.0.1:{gateway.server_port}"
@@ -718,6 +732,7 @@ asyncio.run(domain.run_async(on_start=start))
         if args.automatic_gitea_setup:
             # d() stores this dictionary by reference until the boot JSON is written.
             driver_env["RM_AUTO_CALLBACK"] = web_url
+        if args.automatic_gitea_setup or args.drop_completion:
             Gate.callback_upstream = web_url
         web_domain = d("web", shutil.which("node"), [str(web_src / "domain.mjs")], {})
         web_domain["ports"] = [{"name":"http", "listen":f"127.0.0.1:{web_port}"}]
@@ -1243,7 +1258,8 @@ jobs:
     elif args.sdk_node:
         status, hook = request("/api/v1/admin/hooks", "POST", {
             "type": "gitea", "active": True, "events": ["workflow_job", "workflow_run"],
-            "config": {"url":web_url, "content_type":"json", "secret":hook_secret, "is_system_webhook":"true"},
+            "config": {"url": runner_url + "/api/webhooks/gitea?fault=complete" if args.drop_completion else web_url,
+                       "content_type":"json", "secret":hook_secret, "is_system_webhook":"true"},
         })
         assert status == 201 and hook.get("id"), (status, {k:v for k,v in hook.items() if k != "config"})
         hook_id = hook["id"]
@@ -1321,8 +1337,11 @@ jobs:
             overview_url += "?scope=live"
         blocks = ["name: RunnerMeld 20-job baseline", "on: [push]", "jobs:"]
         for n in range(20):
+            command = sleep_step(10)
+            if args.drop_completion and n == 0:
+                command += "; exit 1"
             blocks += [f"  local-{n:02d}:", f"    runs-on: {native_label}", "    steps:",
-                       f"      - shell: {step_shell}", f"        run: {sleep_step(10)}"]
+                       f"      - shell: {step_shell}", f"        run: {command}"]
         (workflow / "acceptance.yml").write_text("\n".join(blocks) + "\n", encoding="ascii")
         run(git + ["add", "."])
         run(git + ["-c", "user.name=RunnerMeld lab", "-c", "user.email=runner@example.invalid",
@@ -1332,16 +1351,19 @@ jobs:
         counts = {}
         maximum_in_progress = maximum_occupied = 0
         observation_samples = incomplete = 0
-        unknown_samples = set()
+        phase_order = {phase: index for index, phase in enumerate(("creating", "busy", "releasing", "released"))}
+        phases = {}
         busy_samples = set()
-        unknown_by_phase = {}
         overview_ms = []
         completed = set()
         began = time.monotonic()
         while time.monotonic() - began < 900:
             running = request(jobs + "?status=in_progress&limit=50")[1].get("jobs", [])
             success = request(jobs + "?status=success&limit=50")[1].get("jobs", [])
-            completed = {j["runner_id"] for j in success if j["id"] != finished["id"]}
+            failed = request(jobs + "?status=failure&limit=50")[1].get("jobs", []) if args.drop_completion else []
+            conclusions = {j["id"]: ("success", j["runner_id"]) for j in success if j["id"] != finished["id"]}
+            conclusions.update({j["id"]: ("failure", j["runner_id"]) for j in failed})
+            completed = {runner for _, runner in conclusions.values()}
             maximum_in_progress = max(maximum_in_progress, len(running))
             read_started = time.monotonic()
             with urllib.request.urlopen(overview_url, timeout=35) as response:
@@ -1352,12 +1374,10 @@ jobs:
             for row in overview.get("cluster", {}).get("runners", []):
                 phase = row.get("matrix_state")
                 allocation_id = row.get("active_allocation_id")
+                assert phase in phase_order and phase_order[phase] >= phases.get(allocation_id, 0), row
+                phases[allocation_id] = phase_order[phase]
                 if phase == "busy":
                     busy_samples.add(allocation_id)
-                elif phase == "unknown":
-                    unknown_samples.add(allocation_id)
-                    detail = (row.get("registration_state"), row.get("daemon_state"))
-                    unknown_by_phase.setdefault("/".join(str(x) for x in detail), set()).add(allocation_id)
             # Inspect only the disposable fixture, never write SQL or use it
             # to take scheduling decisions. State comes from the actual domains.
             with closing(sqlite3.connect(root/"cluster-data"/"test.db")) as ledger:
@@ -1388,6 +1408,26 @@ jobs:
                 "AND event_type='workflow_job' AND json_extract(payload_content,'$.action')='in_progress' "
                 "AND json_extract(payload_content,'$.workflow_job.runner_id')>0", (hook_id,)).fetchone()[0]
         assert signed > 0
+        if args.drop_completion:
+            assert Gate.dropped_job_id in conclusions, (Gate.dropped_job_id, conclusions)
+            assert conclusions[Gate.dropped_job_id][0] == "failure"
+        def released_history():
+            cursor = None
+            observed = {}
+            while True:
+                suffix = "?" + urllib.parse.urlencode({"cursor":cursor}) if cursor else ""
+                with urllib.request.urlopen(base + "/history" + suffix, timeout=10) as response:
+                    page = json.load(response)
+                for row in page["jobs"]:
+                    if row["job_id"] in conclusions:
+                        observed[row["job_id"]] = (row["conclusion"], row["runner_id"], row["phase"])
+                cursor = page["next_cursor"]
+                if cursor is None:
+                    break
+            return len(observed) == 20 and all(
+                observed[jid] == (conclusion, runner, "released")
+                for jid, (conclusion, runner) in conclusions.items())
+        wait_for(released_history)
         if args.overview_split:
             for essential in (("provider_local", "resource", False, False), ("provider_local", "resource", True, True),
                               ("cluster", "resource_jobs", False, False), ("cluster", "resource_jobs", True, True)):
@@ -1396,14 +1436,15 @@ jobs:
                 hint for hint in gathered if isinstance(hint[2], bool)
             ])}), flush=True)
         ordered = sorted(overview_ms)
-        print(json.dumps({"scenario": "isolated_native_burst20", "successful": len(completed),
+        print(json.dumps({"scenario": "isolated_native_burst20", "successful": sum(outcome == "success" for outcome, _ in conclusions.values()),
+            "failed": sum(outcome == "failure" for outcome, _ in conclusions.values()),
+            "dropped_completion_job_id": Gate.dropped_job_id,
+            "released_history_rows": len(conclusions),
             "elapsed_s": round(time.monotonic() - started, 1), "peak_running_sampled": maximum_in_progress,
             "peak_occupied_sampled": maximum_occupied, "signed_deliveries": signed,
             "signed_start_events_with_runner_id": started_assignments,
             "overview_samples": observation_samples, "incomplete_overview_samples": incomplete,
-            "allocation_ids_seen_unknown": len(unknown_samples),
-            "allocation_ids_seen_busy": len(busy_samples),
-            "unknown_allocations_by_registration_and_daemon": {key: len(ids) for key, ids in unknown_by_phase.items()},
+            "allocation_ids_seen": len(phases), "allocation_ids_seen_busy": len(busy_samples),
             "overview_p50_ms": ordered[len(ordered)//2],
             "overview_p95_ms": ordered[(95 * len(ordered) - 1)//100],
             "temporary_gitea_identities_removed": len(completed)}, indent=2), flush=True)

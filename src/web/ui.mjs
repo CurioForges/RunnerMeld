@@ -381,7 +381,7 @@ let overview = null;
 let overviewStale = false;
 let dashboardVersion = 0;
 const RECENT_PATCH_LIMIT = 100;
-let historyJobs = [], historyNext = 0, historyError = false, historyStarted = false, historyLoading = false;
+let historyJobs = [], historyNext = null, historyError = false, historyStarted = false, historyLoading = false;
 let historyObserver, historyCatchupPending = false;
 let recentHistoryPatches = new Map();
 
@@ -462,9 +462,8 @@ async function loadOverview(refresh = true) {
 }
 
 function historyOrder(a, b) {
-  const time = job => job.completed_at_ms ?? job.started_at_ms ?? -1;
   const idA = a.allocation_id, idB = b.allocation_id;
-  return time(b) - time(a) || (idA < idB ? -1 : idA > idB ? 1 : 0);
+  return b.history_order_ms - a.history_order_ms || (idA < idB ? 1 : idA > idB ? -1 : 0);
 }
 
 function joinHistory(base, incoming) {
@@ -473,23 +472,24 @@ function joinHistory(base, incoming) {
   return Array.from(rows.values()).sort(historyOrder);
 }
 
-async function loadHistory(offset = 0) {
+async function loadHistory(cursor = null) {
   if (historyLoading) return;
   historyStarted = true;
   historyLoading = true;
   historyError = false;
   if (view === "observe") renderObserve();
   try {
-    const result = await apiJson("/api/history?offset=" + offset, {signal:AbortSignal.timeout(25000)});
+    const url = cursor == null ? "/api/history" : "/api/history?cursor=" + encodeURIComponent(cursor);
+    const result = await apiJson(url, {signal:AbortSignal.timeout(25000)});
     const rows = result.jobs.map(job => recentHistoryPatches.get(job.allocation_id) || job);
-    if (offset === 0) {
+    if (cursor == null) {
       const last = rows.at(-1);
       const updates = Array.from(recentHistoryPatches.values()).filter(job => !last || historyOrder(job, last) <= 0);
       historyJobs = joinHistory(rows, updates);
     } else {
       historyJobs = joinHistory(historyJobs, rows);
     }
-    historyNext = result.next_offset ?? null;
+    historyNext = result.next_cursor;
   } catch (_) {
     historyError = true;
   }
@@ -1170,6 +1170,10 @@ es.addEventListener("error", () => {
   historyCatchupPending = true;
   overviewStale = overview !== null;
   updateTopbar();
+});
+es.addEventListener("history_reload", () => {
+  historyCatchupPending = true;
+  refreshHistoryAfterReconnect();
 });
 es.addEventListener("history_task", (event) => {
   try {

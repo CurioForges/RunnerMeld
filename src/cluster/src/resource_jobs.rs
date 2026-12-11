@@ -46,7 +46,7 @@ impl ReleaseEvidence {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct ResourceJob {
     instance: String,
     allocation_id: String,
@@ -54,11 +54,15 @@ struct ResourceJob {
     runner_id: u64,
     name: Option<String>,
     url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<(String, String)>,
     #[serde(default = "completed_status")]
     status: String,
     conclusion: Option<String>,
     started_at_ms: Option<i64>,
     completed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_order_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release: Option<ReleaseEvidence>,
 }
@@ -69,8 +73,8 @@ fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
 }
 
-fn repository(value: &Value) -> Option<(&str, &str)> {
-    let (owner, repo) = nonempty(&value["repository"]["full_name"])?.split_once('/')?;
+fn repository(full_name: &str) -> Option<(&str, &str)> {
+    let (owner, repo) = full_name.split_once('/')?;
     let valid = |s: &str| !matches!(s, "" | "." | "..") &&
         s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
     (valid(owner) && valid(repo)).then_some((owner, repo))
@@ -101,12 +105,27 @@ impl ResourceJob {
             instance: instance.into(), allocation_id: a.allocation_id.clone(), job_id: id, runner_id: runner,
             name: nonempty(&event["name"]).map(str::to_owned),
             url: nonempty(&event["html_url"]).and_then(|link| safe_job_link(instance, link)),
+            repository: None,
             status: status.into(),
             conclusion: (status == "completed").then(|| nonempty(&event["conclusion"]).map(str::to_owned)).flatten(),
             started_at_ms: positive_time(nonempty(&event["started_at"])),
             completed_at_ms: (status == "completed").then(|| positive_time(nonempty(&event["completed_at"]))).flatten(),
-            release: None,
+            history_order_ms: None, release: None,
         }
+    }
+
+    fn set_history_order(&mut self) {
+        self.history_order_ms.get_or_insert(self.completed_at_ms.or(self.started_at_ms).unwrap_or(0));
+    }
+
+    fn repository_path(&self) -> Option<(&str, &str)> {
+        if let Some((owner, repo)) = &self.repository {
+            return Some((owner, repo));
+        }
+        let base = Url::parse(&self.instance).ok()?;
+        let path = self.url.as_deref()?.strip_prefix(&base[..url::Position::BeforePath])?;
+        let relative = path.strip_prefix(base.path().trim_end_matches('/'))?.strip_prefix('/')?;
+        repository(relative.split_once("/actions/runs/")?.0)
     }
 
     fn needs_details(&self) -> bool {
@@ -117,6 +136,7 @@ impl ResourceJob {
     fn fill_missing(&mut self, newer: Self) {
         self.name = self.name.take().or(newer.name);
         self.url = self.url.take().or(newer.url);
+        self.repository = self.repository.take().or(newer.repository);
         self.conclusion = self.conclusion.take().or(newer.conclusion);
         self.started_at_ms = self.started_at_ms.or(newer.started_at_ms);
         if self.completed_at_ms.zip(self.started_at_ms).is_none_or(|(end, start)| end < start) {
@@ -157,7 +177,8 @@ impl ResourceJob {
             "job_id": self.job_id, "name": self.name, "url": self.url,
             "runner_id": self.runner_id, "runner_name": a.gitea_runner_name, "status": self.status,
             "conclusion": self.conclusion, "started_at_ms": self.started_at_ms, "duration_ms": duration,
-            "completed_at_ms": self.completed_at_ms, "allocation_id": self.allocation_id, "spec_id": a.spec_id,
+            "completed_at_ms": self.completed_at_ms, "history_order_ms": self.history_order_ms,
+            "allocation_id": self.allocation_id, "spec_id": a.spec_id,
             "phase": lifecycle_phase(self.release.is_some(), self.status == "completed", self.status == "in_progress"),
             "resource_state": if self.release.is_some() { Some("released") }
                 else if self.status == "completed" && a.session_phase != "closed" { Some("recycling") }
@@ -218,6 +239,7 @@ pub(crate) fn project_job(a: &AllocationRecord, instance: &str, jobs: &[GiteaAct
         "runner_id": a.gitea_runner_id, "runner_name": a.gitea_runner_name,
         "status": job.status, "conclusion": (job.status == "completed").then(|| display.conclusion.as_deref()).flatten(),
         "started_at_ms": started_at_ms,
+        "completed_at_ms": (job.status == "completed").then_some(completed_at_ms).flatten(),
         "duration_ms": (job.status == "completed").then_some(completed_at_ms).flatten().map(|end| end - started_at_ms),
     }))
 }
@@ -262,11 +284,26 @@ impl ClusterService {
             return Ok("unbound");
         }
 
-        let key = format!("resource-job:{allocation_id}");
+        self.retain_resource_release(&a, release).await
+    }
+
+    pub(crate) async fn retain_confirmed_release(&self, a: &AllocationRecord, row: &Value)
+        -> Result<(), DomainExecutionFailed>
+    {
+        if let Some(release) = ReleaseEvidence::from_row(row) {
+            self.retain_resource_release(a, release).await?;
+        }
+        Ok(())
+    }
+
+    async fn retain_resource_release(&self, a: &AllocationRecord, release: ReleaseEvidence)
+        -> Result<&'static str, DomainExecutionFailed>
+    {
+        let key = format!("resource-job:{}", a.allocation_id);
         {
             let _guard = self.resource_job_write_lock.lock().await;
-            let Some(mut job) = self.resource_job(allocation_id).await? else { return Ok("no_job_yet"); };
-            if job.allocation_id != a.allocation_id || job.view(&a).is_none() { return Ok("unbound_job"); }
+            let Some(mut job) = self.resource_job(&a.allocation_id).await? else { return Ok("no_job_yet"); };
+            if job.allocation_id != a.allocation_id || job.view(a).is_none() { return Ok("unbound_job"); }
             if !job.merge_release(release) { return Ok("unchanged"); }
             self.sdk.storage_insert(&key, "resource_jobs", json!(job), true).await
                 .map_err(|e| fail("storage_error", e.to_string(), true))?;
@@ -275,29 +312,67 @@ impl ClusterService {
         Ok("applied")
     }
 
-    pub(crate) async fn retain_observed_job_start(
+    pub(crate) async fn retain_observed_job(
         &self, a: &AllocationRecord, instance: &str, job: &Value,
     ) -> Result<(), DomainExecutionFailed> {
         let Some(id) = job["job_id"].as_u64().filter(|id| *id > 0) else { return Ok(()); };
         let Some(runner) = a.gitea_runner_id else { return Ok(()); };
-        if job["status"] != "in_progress" || !owned_job(a, instance, runner, nonempty(&job["runner_name"])) {
-            return Ok(());
-        }
-        let _guard = self.resource_job_write_lock.lock().await;
-        if self.resource_job(&a.allocation_id).await?.is_some() { return Ok(()); }
+        let Some(status @ ("in_progress" | "completed")) = job["status"].as_str() else { return Ok(()); };
+        if !owned_job(a, instance, runner, nonempty(&job["runner_name"])) { return Ok(()); }
         let fact = ResourceJob {
             instance: instance.into(), allocation_id: a.allocation_id.clone(), job_id: id, runner_id: runner,
             name: nonempty(&job["name"]).map(str::to_owned), url: nonempty(&job["url"]).map(str::to_owned),
-            status: "in_progress".into(), conclusion: None,
-            started_at_ms: job["started_at_ms"].as_i64(), completed_at_ms: None, release: None,
+            repository: None, status: status.into(),
+            conclusion: nonempty(&job["conclusion"]).map(str::to_owned),
+            started_at_ms: job["started_at_ms"].as_i64(), completed_at_ms: job["completed_at_ms"].as_i64(),
+            history_order_ms: None, release: None,
         };
-        self.sdk.storage_insert(&format!("resource-job:{}", a.allocation_id), "resource_jobs",
-            json!(fact), true).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
-        Ok(())
+        self.retain_resource_job(a, fact).await
+    }
+
+    pub(crate) async fn recover_completed_jobs(
+        &self, instance: &str, token: &str, running: &[GiteaActionJob], open: &[AllocationRecord],
+    ) -> Result<(), DomainExecutionFailed> {
+        let response = self.sdk.storage_query(json!({
+            "category": "resource_jobs", "filter": {"status":"in_progress", "instance":instance}, "limit":u32::MAX,
+        })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+        let rows: Vec<ResourceJob> = crate::service::parse_rows_strict(&response, "unfinished jobs", true)
+            .map_err(|e| fail("storage_error", e, true))?;
+        let running: std::collections::HashSet<_> = running.iter()
+            .filter(|job| job.status == "in_progress").map(|job| job.id).collect();
+        let mut failed_read = None;
+        for saved in rows.into_iter().filter(|job| !running.contains(&job.job_id)) {
+            let Some((owner, repo)) = saved.repository_path() else { continue; };
+            let allocation;
+            let a = if let Some(a) = open.iter().find(|a| a.allocation_id == saved.allocation_id) {
+                a
+            } else {
+                allocation = self.load_allocation(&saved.allocation_id).await?;
+                let Some(a) = &allocation else { continue; };
+                a
+            };
+            if !owned_job(a, instance, saved.runner_id, None) { continue; }
+            let detail = match get_gitea_action_job(instance, token, owner, repo, saved.job_id).await {
+                Ok(detail) => detail,
+                Err(e) => {
+                    failed_read = Some(fail("gitea_job_detail_unavailable", e, true));
+                    continue;
+                }
+            };
+            if detail["id"].as_u64() == Some(saved.job_id)
+                && detail["runner_id"].as_u64() == Some(saved.runner_id)
+                && detail["status"] == "completed"
+                && owned_job(a, instance, saved.runner_id, nonempty(&detail["runner_name"]))
+            {
+                let fact = ResourceJob::from_event(a, instance, saved.job_id, saved.runner_id, "completed", &detail);
+                self.retain_resource_job(a, fact).await?;
+            }
+        }
+        failed_read.map_or(Ok(()), Err)
     }
 
     pub(crate) async fn has_owned_terminal_job(&self, a: &AllocationRecord) -> Result<bool, DomainExecutionFailed> {
-        // A completed row can only come from a verified completed event. Missing
+        // A completed row comes from a verified Gitea event or job read. Missing
         // display metadata (duration/conclusion) does not revoke that evidence.
         Ok(self.resource_job(&a.allocation_id).await?.is_some_and(|job| {
             job.status == "completed" && job.job_id > 0 && job.view(a).is_some()
@@ -354,8 +429,10 @@ impl ClusterService {
             || summary.started_at_ms.zip(positive_time(Some(&a.started_at))).is_none_or(|(start, since)| start < since)) {
             return Ok(());
         }
+        let repo = nonempty(&payload["repository"]["full_name"]).and_then(repository);
+        summary.repository = repo.map(|(owner, repo)| (owner.to_owned(), repo.to_owned()));
         if status == "completed" && (summary.needs_details() || summary.url.is_none()) && !cfg.admin_api_token.trim().is_empty() {
-            if let Some((owner, repo)) = repository(&payload) {
+            if let Some((owner, repo)) = repo {
                 if let Ok(Ok(detail)) = tokio::time::timeout(Duration::from_secs(2),
                     get_gitea_action_job(&instance, &cfg.admin_api_token, owner, repo, id)).await {
                     if detail["id"].as_u64() == Some(id) && detail["runner_id"].as_u64() == Some(runner)
@@ -366,27 +443,32 @@ impl ClusterService {
                 }
             }
         }
-        // A Provider may release before the terminal job event is handled, or its
-        // notification may have been missed. Recover only the bound primary key.
-        let release = if status == "completed" {
-            self.recover_resource_release(&a).await.ok().flatten()
-        } else { None };
-        let _guard = self.resource_job_write_lock.lock().await;
+        self.retain_resource_job(&a, summary).await
+    }
+
+    async fn retain_resource_job(&self, a: &AllocationRecord, mut job: ResourceJob)
+        -> Result<(), DomainExecutionFailed>
+    {
+        let terminal = job.status == "completed";
         let key = format!("resource-job:{}", a.allocation_id);
-        let output = if let Some(mut saved) = self.resource_job(&a.allocation_id).await? {
-            let old = json!(saved);
-            if !saved.merge_event(summary) { return Ok(()); }
-            if let Some(release) = release { saved.merge_release(release); }
-            let updated = json!(saved);
-            if old == updated { return Ok(()); }
-            updated
-        } else {
-            if let Some(release) = release { summary.merge_release(release); }
-            json!(summary)
-        };
-        self.sdk.storage_insert(&key, "resource_jobs", output, true).await
-            .map_err(|e| fail("storage_error", e.to_string(), true))?;
-        self.notify_view_changed("resource_jobs", Some(&key), Some(status == "completed")).await;
+        {
+            let _guard = self.resource_job_write_lock.lock().await;
+            let saved = self.resource_job(&a.allocation_id).await?;
+            if let Some(mut previous) = saved.clone() {
+                if !previous.merge_event(job) { return Ok(()); }
+                job = previous;
+            }
+            if terminal { job.set_history_order(); }
+            if terminal && job.release.is_none() {
+                if let Ok(Some(release)) = self.recover_resource_release(a).await {
+                    job.merge_release(release);
+                }
+            }
+            if saved.as_ref() == Some(&job) { return Ok(()); }
+            self.sdk.storage_insert(&key, "resource_jobs", json!(job), true).await
+                .map_err(|e| fail("storage_error", e.to_string(), true))?;
+        }
+        self.notify_view_changed("resource_jobs", Some(&key), Some(terminal)).await;
         Ok(())
     }
 
@@ -416,28 +498,53 @@ impl ClusterService {
         Ok(Some(view))
     }
 
-    pub(crate) async fn get_web_history(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
-        const MAX_ROWS: usize = 10_001;
-        let offset = input["offset"].as_u64().unwrap_or(0).min(MAX_ROWS as u64) as usize;
-        let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-        // Kernel 0.0.6 cannot sort by completed_at_ms or apply a cursor. This
-        // owner's explicit history-only operation never runs in a live refresh.
-        let response = self.sdk.storage_query(json!({
-            "category": "resource_jobs", "filter": {"status":"completed"}, "limit": MAX_ROWS,
-        })).await.map_err(|err| fail("storage_error", err.to_string(), true))?;
-        let rows = extract_rows_strict(&response, "Cluster history", true)
-            .map_err(|err| fail("storage_error", err, true))?;
-        if rows.len() >= MAX_ROWS {
-            return Err(fail("history_limit", "History exceeds the current Kernel paging limit", false));
+    pub(crate) async fn prepare_history_order(&self) -> Result<(), atelier_sdk::DomainRequestError> {
+        const KEY: &str = "resource_job_history_order";
+        if self.sdk.storage_query(json!({"record_id":KEY,"limit":1})).await?["count"] == 1 {
+            return Ok(());
         }
-        let mut rows: Vec<ResourceJob> = rows.into_iter().map(serde_json::from_value)
-            .collect::<Result<_, _>>().map_err(|err| fail("storage_error", err.to_string(), true))?;
-        rows.sort_by(|a,b| b.completed_at_ms.or(b.started_at_ms).cmp(&a.completed_at_ms.or(a.started_at_ms))
-            .then_with(|| a.allocation_id.cmp(&b.allocation_id)));
-        let next = (offset + limit < rows.len()).then_some(offset + limit);
+        // Only a pre-v0.0.7 ledger needs backfilling. Native creation order is
+        // stable while we add the sort key to the existing job records.
+        let mut cursor = Value::Null;
+        loop {
+            let page = self.sdk.storage_query(json!({
+                "category":"resource_jobs","filter":{"status":"completed"},
+                "page":true,"limit":200,"cursor":cursor,
+            })).await?;
+            let rows: Vec<ResourceJob> = crate::service::parse_rows_strict(&page, "history order backfill", false)
+                .map_err(|message| atelier_sdk::DomainRequestError {
+                    status: "storage_error".into(), data: json!({"error":message}), message_id: None,
+                })?;
+            for mut job in rows.into_iter().filter(|job| job.history_order_ms.is_none()) {
+                job.set_history_order();
+                let key = format!("resource-job:{}", job.allocation_id);
+                self.sdk.storage_insert(&key, "resource_jobs", json!(job), true).await?;
+            }
+            cursor = page["next_cursor"].clone();
+            if cursor.is_null() { break; }
+        }
+        self.sdk.storage_insert(KEY, "cluster_runtime", json!({"version":1}), true).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn get_web_history(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
+        let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 50);
+        let response = self.sdk.storage_query(json!({
+            "category": "resource_jobs", "filter": {"status":"completed"}, "limit": limit,
+            "page": true, "cursor": input["cursor"],
+            "order_by": {"column":"data", "key":"history_order_ms", "type":"integer", "direction":"desc"},
+        })).await.map_err(|err| {
+            if err.data["error"]["code"] == "invalid_storage_query" {
+                fail("invalid_request", "Invalid history cursor", false)
+            } else {
+                fail("storage_error", err.to_string(), true)
+            }
+        })?;
+        let rows: Vec<ResourceJob> = crate::service::parse_rows_strict(&response, "Cluster history page", false)
+            .map_err(|err| fail("storage_error", err, true))?;
         let mut jobs = Vec::new();
         let mut platforms = std::collections::HashMap::new();
-        for mut job in rows.into_iter().skip(offset).take(limit) {
+        for mut job in rows {
             let Some(a) = self.load_allocation(&job.allocation_id).await? else { continue; };
             if job.release.is_none() {
                 if let Ok(Some(evidence)) = self.recover_resource_release(&a).await {
@@ -456,7 +563,7 @@ impl ClusterService {
                 jobs.push(row);
             }
         }
-        Ok(json!({"jobs":jobs, "next_offset":next}))
+        Ok(json!({"jobs":jobs, "next_cursor":response["next_cursor"]}))
     }
 
     pub(crate) async fn get_resource_jobs(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
@@ -628,12 +735,16 @@ mod tests {
         let instance = "https://forge.example";
         let mut snapshot = ResourceJob::from_event(&a, instance, 2, 42, "completed", &json!({"conclusion":"cancelled"}));
         assert!(snapshot.needs_details());
+        snapshot.set_history_order();
+        let original_order = snapshot.history_order_ms;
         assert!(snapshot.view(&a).unwrap()["duration_ms"].is_null());
         snapshot.fill_missing(ResourceJob::from_event(&a, instance, 2, 42, "completed", &json!({
             "name":"Build", "conclusion":"success", "started_at":"2026-12-10T00:01:00Z",
             "completed_at":"2026-12-10T00:01:10Z"
         })));
         assert!(!snapshot.needs_details());
+        snapshot.set_history_order();
+        assert_eq!(snapshot.history_order_ms, original_order);
         assert_eq!(snapshot.view(&a).unwrap()["conclusion"], "cancelled");
         assert_eq!(snapshot.view(&a).unwrap()["duration_ms"], 10000);
     }
@@ -661,9 +772,9 @@ mod tests {
 
     #[test]
     fn job_detail_target_is_a_repository_pair_not_an_arbitrary_url() {
-        assert_eq!(repository(&json!({"repository":{"full_name":"Atelier/domain-web"}})), Some(("Atelier", "domain-web")));
-        assert!(repository(&json!({"repository":{"full_name":"https://other.example/repo"}})).is_none());
-        assert!(repository(&json!({"repository":{"full_name":"Atelier/.."}})).is_none());
+        assert_eq!(repository("Atelier/domain-web"), Some(("Atelier", "domain-web")));
+        assert!(repository("https://other.example/repo").is_none());
+        assert!(repository("Atelier/..").is_none());
     }
 
 }

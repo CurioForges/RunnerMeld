@@ -141,8 +141,8 @@ test("dashboard paints first and automatically loads one recent-history page", a
   assert.match(content.innerHTML,/&lt;img/);
   assert.doesNotMatch(content.innerHTML,/href="javascript/);
   assert.match(content.innerHTML,/正在加载任务/);
-  assert.deepEqual(requests, ["/api/history?offset=0"]);
-  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",phase:"released",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_offset:20})});
+  assert.deepEqual(requests, ["/api/history"]);
+  reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",phase:"released",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_cursor:"page-20"})});
   await new Promise(resolve => setImmediate(resolve));
   assert.match(content.innerHTML,/Automatically loaded/);
   assert.match(content.innerHTML,/<div class="panel-head"><h3>任务<\/h3>/);
@@ -161,7 +161,7 @@ test("dashboard paints first and automatically loads one recent-history page", a
   events.get("history_task")({data:JSON.stringify({allocation_id:"released",name:"Updated via push"})});
   assert.match(content.innerHTML,/Updated via push/);
   events.get("dashboard")(dashboard);
-  assert.deepEqual(requests, ["/api/history?offset=0"]);
+  assert.deepEqual(requests, ["/api/history"]);
 });
 
 test("one task feed can append past 100 and deduplicates owner updates", async () => {
@@ -175,18 +175,20 @@ test("one task feed can append past 100 and deduplicates owner updates", async (
   };
   class EventSource { addEventListener() {} }
   const fetch = async url => {
-    const offset = Number(url.split("=").at(-1));
+    const cursor = new URL(url, "http://localhost").searchParams.get("cursor");
+    const offset = cursor ? Number(cursor.slice(5)) : 0;
     calls.push(offset);
     const first = offset === 20 ? 19 : offset; // One duplicate after the queue changed.
     const jobs = Array.from({length:20}, (_, index) => ({
-      allocation_id:"job-" + (first + index), completed_at_ms:1000 - first - index
+      allocation_id:"job-" + (first + index), history_order_ms:1000 - first - index
     }));
-    return {ok:true,json:async()=>({jobs,next_offset:offset === 100 ? null : offset + 20})};
+    return {ok:true,json:async()=>({jobs,next_cursor:offset === 100 ? null : "page-" + (offset + 20)})};
   };
   const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
     setTimeout(){},clearTimeout(){},setInterval(){}});
   vm.runInContext(INDEX_HTML.split("<script>").at(-1).split("</script>")[0], ctx);
-  for (let offset=0; offset<=100; offset+=20) await vm.runInContext("loadHistory(" + offset + ")", ctx);
+  await vm.runInContext("loadHistory()", ctx);
+  for (let n = 0; n < 5; n++) await vm.runInContext("loadHistory(historyNext)", ctx);
   assert.deepEqual(calls,[0,20,40,60,80,100]);
   assert.equal((content.innerHTML.match(/data-task-mode="history"/g)||[]).length,119);
   assert.doesNotMatch(content.innerHTML,/id="task-feed-more"/);
@@ -206,7 +208,7 @@ test("reconnect is not complete until Cluster view arrives and a pending read se
     URL, AbortSignal, fetch:async url=>{
       requests.push(url);
       if (requests.length===1) await inflight;
-      return {ok:true,json:async()=>({jobs:[],next_offset:null})};
+      return {ok:true,json:async()=>({jobs:[],next_cursor:null})};
     },setTimeout(){},clearTimeout(){},setInterval(){}
   });
   vm.runInContext(INDEX_HTML.split("<script>").at(-1).split("</script>")[0],ctx);
@@ -218,7 +220,7 @@ test("reconnect is not complete until Cluster view arrives and a pending read se
   assert.equal(requests.length,1);
   resolve();
   await new Promise(setImmediate);
-  assert.deepEqual(requests,["/api/history?offset=0","/api/history?offset=0"]);
+  assert.deepEqual(requests,["/api/history","/api/history"]);
   callbacks.get("error")();
   emit(false);
   await new Promise(setImmediate);
