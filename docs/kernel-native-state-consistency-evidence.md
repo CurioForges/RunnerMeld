@@ -197,3 +197,21 @@ full four-provider acceptance matrix. The native host run used the `linux-x64` L
 The existing per-domain rollback procedure updates domain processes under the
 running Kernel. The Kernel upgrade and offline index maintenance are separate
 operations. Production rollout and PR merge were outside this validation.
+
+### Delivery retry after the initial backoff
+
+With the same isolated Kernel v0.0.7, Cluster and Local Provider snapshots
+each received explicit rejections on attempts 1, 3 and 5 and timeouts on
+attempts 2 and 4. The Web receiver stayed online; after the initial change,
+neither a new business event nor a reconnect/refresh was used to wake either
+sender. Both recovered on attempt 6 and sent nothing further during a
+five-second observation window after acknowledgement.
+
+A separate run used the actual Node Web domain with its history handler
+instrumented to inject the same rejection/timeout pattern. A 150-event
+burst overflowed Cluster's history patch queue. The existing SSE connection
+received the history reload on attempt 6, before the test made a subsequent
+read or reconnected; all 150 results were present and no seventh delivery
+was observed during five seconds of quiet. These tests used temporary
+ledgers, not 8796. Cluster unit tests: 45; Provider domain tests: 6;
+Web tests: 9.

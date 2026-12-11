@@ -110,8 +110,9 @@ impl ClusterService {
             self.web_dirty.notified().await;
             let mut view_pending = false;
             let mut pending = HistoryDelivery::default();
-            // Retry only delivery already triggered by an owner change.
-            for delay in [120, 250, 1_000, 4_000] {
+            // An unacknowledged delivery keeps this worker awake at a capped
+            // delay. Only new obligations can wake it after everything is ACKed.
+            for delay in [120, 250, 1_000].into_iter().chain(std::iter::repeat(4_000)) {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 view_pending |= self.web_view_pending.swap(false, Ordering::AcqRel);
                 pending.restore(std::mem::take(&mut *self.web_task_patch.lock().await));
@@ -127,10 +128,6 @@ impl ClusterService {
                     if !view_pending { break; }
                 }
             }
-            if view_pending {
-                self.web_view_pending.store(true, Ordering::Release);
-            }
-            self.web_task_patch.lock().await.restore(pending);
         }
     }
 }

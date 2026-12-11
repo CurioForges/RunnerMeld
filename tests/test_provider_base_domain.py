@@ -5,6 +5,7 @@ import asyncio
 from types import SimpleNamespace
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 from atelier_sdk import DomainExecutionFailed
 from runnermeld_provider_base.domain import ProviderDomain
@@ -350,3 +351,42 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         previous = len(w.notifications)
         await w.call("reconcile")
         self.assertEqual(len(w.notifications), previous)
+
+
+class WebDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_view_retries_past_four_failures_and_sleeps_after_ack(self):
+        dirty = asyncio.Event()
+        acked = asyncio.Event()
+        attempts = []
+        delays = []
+
+        async def sleep(delay):
+            delays.append(delay)
+
+        async def build_view():
+            return {"version": 1, "view": {}}
+
+        async def request(*args, **kwargs):
+            attempts.append(args[0])
+            n = len(attempts)
+            if n in (2, 4):
+                raise TimeoutError
+            if n == 6:
+                acked.set()
+            return {"data": {"accepted": n >= 6}}
+
+        owner = SimpleNamespace(_web_dirty=dirty, _web_pending=False,
+                                _build_web_view=build_view, sdk=SimpleNamespace(request=request))
+        with patch("runnermeld_provider_base.domain.asyncio", SimpleNamespace(sleep=sleep)):
+            worker = asyncio.create_task(ProviderDomain._push_web_views(owner))
+            try:
+                dirty.set()
+                await asyncio.wait_for(acked.wait(), timeout=1)
+                await asyncio.sleep(0)
+                self.assertEqual(attempts, ["web.accept_view"] * 6)
+                self.assertEqual(delays, [.12, .25, 1, 4, 4, 4])
+                self.assertFalse(owner._web_pending)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker

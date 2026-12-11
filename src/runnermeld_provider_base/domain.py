@@ -5,6 +5,7 @@ import asyncio
 import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from itertools import chain, repeat
 from weakref import WeakValueDictionary
 from typing import Any
 
@@ -263,7 +264,8 @@ class ProviderDomain:
         while True:
             await self._web_dirty.wait()
             self._web_pending = True
-            for delay in (.12, .25, 1, 4):
+            # Keep retrying only the outstanding delivery; success returns to waiting.
+            for delay in chain((.12, .25, 1), repeat(4)):
                 await asyncio.sleep(delay)
                 self._web_dirty.clear()
                 try:
