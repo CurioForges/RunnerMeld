@@ -23,13 +23,15 @@ const minuteQuota = (label, remaining, limit, occupied_percent) => ({
 });
 const task = (allocation_id, phase, details = {}) => ({allocation_id,phase,...details});
 
-const northLinux = spec("linux-standard","linux","x64",2,"northstar-hosted");
+const northLinux = spec("linux-standard","linux","x64",3,"northstar-hosted");
+const northArm = spec("linux-arm64","linux","arm64",2,"northstar-hosted");
+const northBurst = spec("linux-burst","linux","x64",1,"northstar-hosted");
 const northWin = spec("windows-standard","windows","x64",2,"northstar-hosted");
 const harborMac = spec("macos-builder","macos","arm64",2,"harbor-ci");
 const harborLinux = spec("linux-arm64","linux","arm64",2,"harbor-ci");
 const harborWin = spec("windows-lab","windows","x64",1,null,false);
 const providers = [
-  provider(north,"Northstar Cloud",[northLinux,northWin],
+  provider(north,"Northstar Cloud",[northLinux,northWin,northArm,northBurst],
     {pool_id:"northstar-hosted",name:"托管运行器",limit:2,occupied:2,active:1,reserved:1},minuteQuota("月度计算额度",1260,1800,30)),
   provider(harbor,"Harbor Actions",[harborMac,harborLinux,harborWin],
     {pool_id:"harbor-ci",name:"构建运行器",limit:3,occupied:1,active:1,reserved:0},minuteQuota("月度构建额度",480,600,20)),
@@ -37,6 +39,7 @@ const providers = [
 providers[0].quota.dimensions.push(minuteQuota("Windows 构建额度",210,300,30));
 const slots = [slot(north,northLinux,1,"busy","northstar-07"),slot(north,northLinux,2,"constrained"),
   slot(north,northWin,1,"creating","northstar-09"),slot(north,northWin,2,"constrained"),
+  slot(north,northArm,1,"constrained"),slot(north,northArm,2,"constrained"),slot(north,northBurst,1,"constrained"),
   slot(harbor,harborMac,1,"releasing","harbor-03"),slot(harbor,harborMac,2,"idle"),
   slot(harbor,harborLinux,1,"idle"),slot(harbor,harborLinux,2,"idle"),slot(harbor,harborWin,1,"offline")];
 const active = [
@@ -88,13 +91,6 @@ const bridge = {
   async saveDomainSettings() { return {status:403,body:{error:{message:"Fixture permission denied"}}}; },
   async forwardCommand(target, message, body) {
     calls.actions.push({target,message,body});
-    if (message === "SetProviderEnabled") {
-      const owner = overview.providers.find(provider => target === provider.provider_id + ".set_enabled");
-      const row = owner.specs.find(row => row.spec_id === body.spec_id);
-      row.enabled = row.allocatable = body.enabled;
-      row.allocatable_reason = row.enabled ? null : "spec_disabled";
-      emitDashboard();
-    }
     return {status:200,body:{result:{}}};
   },
 };
@@ -115,6 +111,11 @@ class FixtureServer extends WebHttpServer {
         const online = action === "empty";
         overview = {kernel_connected:true,view_status:online ? "complete" : "incomplete",providers:[],cluster:{online}};
         if (online) overview.cluster.active_task_counts = {creating:0,busy:0,releasing:0};
+        emitDashboard();
+      } else if (action === "capacity-change") {
+        overview.providers[0].specs.find(spec => spec.spec_id === northLinux.spec_id).capacity = 32;
+        delete overview.providers[0].specs.find(spec => spec.spec_id === northWin.spec_id).capacity;
+        overview.providers[1].shared_pools = [];
         emitDashboard();
       } else if (action === "repeat") emitDashboard();
       else if (action === "fail-history") failedHistory = true;

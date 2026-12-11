@@ -87,6 +87,7 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .providers-grid,.resource-card-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .resource-card-list{align-items:start}
 .provider-card,.resource-card,.panel,.card,.dashboard-empty{border:1px solid var(--border);border-radius:10px;background:var(--paper);min-width:0}
+.provider-card{position:relative;display:flex;flex-direction:column}
 .dashboard-empty,.empty{padding:18px 14px;text-align:center;color:var(--muted);font-size:12px}
 .provider-head{padding:12px 13px;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap}
 .provider-title{min-width:0}
@@ -111,7 +112,15 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .bar-fill{height:100%;background:#468ac4}
 .bar-fill.low{background:#a87320}
 .pool-row{display:grid;gap:2px}
-.pool-note{margin:0;color:var(--muted);font-size:11px}
+.pool-note{margin:0;color:var(--muted);font-size:11px;white-space:nowrap}
+.provider-card:has(.pool-note) .provider-usage{padding-bottom:0}
+.provider-foot{display:flex;align-items:center;gap:6px;margin-top:auto;padding:6px 12px 9px}
+.provider-foot:empty{display:none}
+.provider-foot:not(:has(.pool-note)){position:absolute;inset:auto 12px 1px;height:8px;padding:0}
+.provider-capacity{container-type:inline-size;width:min(calc(var(--capacity-columns) * 11px),53%);margin-left:auto}
+.capacity-groups{--pitch:min(11px,calc(100cqi / var(--capacity-columns)));display:flex;align-items:center;justify-content:flex-end;gap:calc(var(--pitch) * .5)}
+.capacity-group{display:flex;align-items:center;gap:calc(var(--pitch) * .28)}
+.capacity-square{width:calc(var(--pitch) * .72);aspect-ratio:1;flex:none;border-radius:min(2px,calc(var(--pitch) * .18));background:var(--capacity-color)}
 .runner-list{border:1px solid var(--border);border-radius:10px;background:var(--paper);min-width:0}
 .runner-group+.runner-group{border-top:1px solid var(--border)}
 .runner-group-title{margin:0;padding:8px 12px;background:var(--surface);font-size:12px;overflow-wrap:anywhere}
@@ -120,12 +129,7 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .spec-meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
 .spec-meta b{display:block;color:var(--ink);font:650 11px/1.35 var(--mono)}
 .spec-meta small{display:block;font-size:10px}
-.spec-settings{display:grid;justify-items:end;gap:1px}
-.spec-settings:has(.switch:not([hidden])){cursor:pointer}
-.spec-settings .switch{margin:0;width:33px;height:19px}
-.spec-settings .switch::before{width:13px;height:13px}
-.spec-settings .switch:checked::before{left:17px}
-.spec-state{min-height:13px;color:var(--muted);font-size:10px;white-space:nowrap}
+.spec-state{color:var(--muted);font-size:10px;text-align:right;max-width:105px;overflow-wrap:anywhere}
 .runner-matrix{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
 .runner-tile{display:inline-flex;align-items:center;gap:4px;padding:3px 5px;border-radius:5px;border:1px solid var(--border);font-size:10px;font-weight:650;line-height:1.4;transition:background-color .25s,border-color .25s,color .25s}
 .tile-idx{font:600 9px var(--mono);opacity:.88;white-space:nowrap}
@@ -237,7 +241,6 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
 
 
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
-.spec-state{text-align:right;max-width:105px;white-space:normal;overflow-wrap:anywhere}
 .provider-head,.resource-card-head{min-width:0}
 .task-result{flex:none}
 .task-facts:empty,.task-lifecycle:empty{display:none}
@@ -271,7 +274,7 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
   .metric dd{font-size:28px}
   .provider-actions .btn{min-height:32px}
   .spec-row{grid-template-columns:minmax(0,1fr) auto}
-  .spec-settings{grid-column:2;grid-row:1}
+  .spec-state{grid-column:2;grid-row:1}
   .runner-matrix{grid-column:1/-1}
   .runner-matrix:empty{display:none}
   .task-card dl{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -656,8 +659,32 @@ function renderPools(pools) {
   return pools.map(pool => \`<div class="pool-row"><div class="quota-hdr"><span>\${esc(pool.name || "共享池")}</span>
     \${Number.isFinite(pool.occupied) && Number.isFinite(pool.limit) ? \`<strong>占用 \${fmtNum(pool.occupied)} / \${fmtNum(pool.limit)}</strong>\` : ""}</div>
     <div class="quota-foot">\${Number.isFinite(pool.active) ? \`<span>使用中 \${fmtNum(pool.active)}</span>\` : ""}
-      \${Number.isFinite(pool.reserved) ? \`<span>已预留 \${fmtNum(pool.reserved)}</span>\` : ""}</div></div>\`).join("")
-    + '<p class="pool-note">同一共享池的规格互为备选，共用并发额度。</p>';
+      \${Number.isFinite(pool.reserved) ? \`<span>已预留 \${fmtNum(pool.reserved)}</span>\` : ""}</div></div>\`).join("");
+}
+
+function capacityColor(os, arch, specId) {
+  const platformHue = {linux:151, windows:215, macos:279}[os];
+  let hash = 0;
+  for (const character of os + "/" + arch + "/" + specId) {
+    hash = (Math.imul(31, hash) + character.codePointAt(0)) >>> 0;
+  }
+  const hue = platformHue === undefined ? hash % 360 : platformHue + hash % 49 - 24;
+  return \`hsl(\${hue} 56% \${35 + (hash >>> 8) % 12}%)\`;
+}
+
+function renderSpecCapacities(provider) {
+  const specs = (provider.specs || []).filter(spec => Number.isInteger(spec.capacity) && spec.capacity > 0);
+  specs.sort((a, b) => (a.os || "").localeCompare(b.os || "") || (a.arch || "").localeCompare(b.arch || "") || a.spec_id.localeCompare(b.spec_id));
+  if (!specs.length) return "";
+  const groups = specs.map(({os, arch, spec_id, capacity, pool_id}) => {
+    const pool = (provider.shared_pools || []).find(pool => pool.pool_id === pool_id);
+    const label = [PLATFORM_NAMES[os] || os || "系统待确认", arch || "架构待确认", spec_id, "并发上限 " + fmtNum(capacity),
+      pool && "共享池 " + (pool.name || pool.pool_id) + "的备选规格"].filter(Boolean).join(" · ");
+    const squares = '<span class="capacity-square" aria-hidden="true"></span>'.repeat(capacity);
+    return \`<span class="capacity-group" role="img" aria-label="\${esc(label)}" style="--capacity-color:\${capacityColor(os, arch, spec_id)}">\${squares}</span>\`;
+  });
+  const columns = specs.reduce((total, spec) => total + spec.capacity, specs.length - 1);
+  return \`<div class="provider-capacity" style="--capacity-columns:\${columns}"><div class="capacity-groups">\${groups.join("")}</div></div>\`;
 }
 
 function groupRunnerSpecs(providers, slots) {
@@ -702,18 +729,21 @@ function renderProvider(node, id, provider) {
   setMarkup(node.querySelector(".provider-actions"), \`<button class="btn sm" type="button"
     aria-label="刷新 \${esc(name)} 的额度和状态" data-provider-reconcile="\${esc(id)}">\${ico("refresh")}刷新</button>
     <button class="btn sm" type="button" aria-label="\${esc(name)} 设置" data-open-domain-settings="\${esc(id)}">设置</button>\`);
-  setMarkup(node.querySelector(".provider-usage"), renderQuotaDimensions(provider) + renderPools(provider.shared_pools || []));
+  const pools = provider.shared_pools || [];
+  setMarkup(node.querySelector(".provider-usage"), renderQuotaDimensions(provider) + renderPools(pools));
+  const note = pools.length ? '<p class="pool-note">共享池规格互为备选</p>' : "";
+  setMarkup(node.querySelector(".provider-foot"), note + renderSpecCapacities(provider));
 }
 
 function renderRunnerGroup(node, id, {provider, specs}) {
   setMarkup(node.querySelector(".runner-group-title"), esc(provider?.display_name || id));
   const pools = provider?.shared_pools || [];
   syncRows(node.querySelector(".runner-specs"), specs, \`<div class="spec-row"><div class="spec-meta"></div>
-    <div class="runner-matrix"></div><label class="spec-settings"><input type="checkbox" class="switch"><span class="spec-state"></span></label></div>\`,
-    (row, specId, entry) => renderSpec(row, id, specId, entry, pools));
+    <div class="runner-matrix"></div><span class="spec-state"></span></div>\`,
+    (row, specId, entry) => renderSpec(row, specId, entry, pools));
 }
 
-function renderSpec(row, providerId, specId, {spec, slots}, pools) {
+function renderSpec(row, specId, {spec, slots}, pools) {
   const {os, arch, pool_id} = spec || slots[0];
   const platform = [PLATFORM_NAMES[os] || os, arch].filter(Boolean).join(" / ");
   const pool = pools.find(pool => pool.pool_id === pool_id);
@@ -722,15 +752,6 @@ function renderSpec(row, providerId, specId, {spec, slots}, pools) {
     \${pool ? \`<small>共享池 · \${esc(pool.name || pool.pool_id)}</small>\` :
       Number.isFinite(spec?.capacity) ? \`<small>规格上限 \${fmtNum(spec.capacity)}</small>\` : ""}
     \${restriction ? \`<small>\${esc(restriction)}</small>\` : ""}\`);
-  const input = row.querySelector(".switch");
-  input.hidden = !spec;
-  if (spec) {
-    input.dataset.specToggle = providerId + "|" + specId;
-    input.setAttribute("aria-label", "启用 " + specId);
-    const enabled = spec.enabled === true;
-    // An unrelated owner update must not undo a click while its request is pending.
-    if (!pendingSpecChanges.has(input)) input.checked = enabled;
-  }
   const specState = row.querySelector(".spec-state");
   const reason = supplyReason(spec?.allocatable_reason);
   specState.textContent = spec ? spec.enabled === false ? "已停用" : spec.allocatable === true ? "允许分配" : reason || "暂不可分配" : "";
@@ -807,7 +828,6 @@ function renderTask(task, historical, providerName) {
 }
 
 const renderedMarkup = new WeakMap();
-const pendingSpecChanges = new WeakSet();
 const taskParts = new WeakMap();
 
 function setMarkup(node, value) {
@@ -875,7 +895,7 @@ function paintDashboard(data, history) {
   empty.textContent = data?.view_status === "complete" ? "暂无厂商" : "等待厂商状态";
   syncRows($("#provider-list"), providers.map(provider => [provider.provider_id, provider]), \`<article class="provider-card">
     <header class="provider-head"><div class="provider-title"></div><div class="provider-actions"></div></header>
-    <div class="provider-usage"></div></article>\`, renderProvider);
+    <div class="provider-usage"></div><div class="provider-foot"></div></article>\`, renderProvider);
   const runnerList = $("#runner-list");
   runnerList.hidden = groups.length === 0;
   const runnerEmpty = $("#runner-empty");
@@ -1237,30 +1257,6 @@ document.addEventListener("click", async (e) => {
         renderSettings();
       }
       return;
-    }
-  }
-
-  const input = e.target.closest("input[type=checkbox]");
-  if (input && input.dataset.specToggle) {
-    if (pendingSpecChanges.has(input)) {
-      input.checked = !input.checked;
-      return;
-    }
-    pendingSpecChanges.add(input);
-    const [pid, sid] = input.dataset.specToggle.split("|");
-    try {
-      await apiJson(\`/api/providers/\${encodeURIComponent(pid)}/enabled\`, {
-        method: "POST",
-        body: JSON.stringify({ spec_id: sid, enabled: input.checked }),
-      });
-      toast(\`\${input.checked ? "规格已启用" : "规格已停用"}\`);
-      await loadOverview();
-    } catch (err) {
-      input.checked = !input.checked;
-      toast(err.message);
-    } finally {
-      pendingSpecChanges.delete(input);
-      if (view === "observe") renderObserve();
     }
   }
 });
