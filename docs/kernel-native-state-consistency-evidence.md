@@ -161,14 +161,21 @@ published Kernel/SDK v0.0.7, Gitea CE 28.3.0 and act_runner v0.2.13.
   identities, and left zero pending cleanup. Peak sampled concurrency and
   occupied slots were both four. All 20 allocations were sampled executing,
   and none regressed or emitted a fifth phase in 64 Overview samples.
-  The burst took 64.3 seconds through result and release checks.
+  The burst took 64.3 seconds through result and release checks. In a separate
+  live Kernel fault probe, an instrumented Provider rejected supply reads while
+  two allocations were executing and reclaiming. Both retained their phases.
+  A signed older start replayed after completion did not replace the failure
+  conclusion or roll back the reclaiming phase.
 - **Delivery.** A real Kernel delivered snapshots from the actual Cluster and
   Local Provider to an instrumented Web receiver. Each owner received a rejection
   on its first attempt and timed out on its second. Both were acknowledged on
-  attempt three. Rust tests cover queue overflow preserving the pending history
-  reload. Web tests cover reload delivery over SSE and first-page reread after
-  reconnect. Rust tests also cover missing observations and late start/release
-  evidence. The Rust suite passed 45 tests and the Web suite passed nine.
+  attempt three. A second real Kernel and instrumented Web received 150 signed
+  synthetic completions while the receiver delayed individual history
+  acknowledgements beyond the sender's timeout. The queue emitted a reload
+  over SSE. A fresh SSE connection received the owner view, and all 150 rows
+  were readable through the history endpoint. Web tests cover the automatic
+  first-page reread on reconnect. The Rust suite passed 45 tests and the Web
+  suite passed nine.
 - **History.** Requests through Web and Cluster traversed 100, 1,000 and 10,021
   seeded records in order, including tied timestamps and one legacy record
   with no job times. A cursor remained usable after restarting Kernel and
@@ -185,9 +192,8 @@ published Kernel/SDK v0.0.7, Gitea CE 28.3.0 and act_runner v0.2.13.
   p50 at 100 unindexed records, 136 ms at 1,000 indexed records, 149 ms at
   10,021 indexed records, and 170 ms with the ordering index removed.
 
-Open validation includes a live Web queue-saturation/reconnect combination
-and a production-equivalent Docker-resident burst. The native host run used
-the `linux-x64` Local spec. The 8796 listener remains on Kernel v0.0.6.
+Open validation includes a production-equivalent Docker-resident burst and the
+full four-provider acceptance matrix. The native host run used the `linux-x64` Local spec. The 8796 listener remains on Kernel v0.0.6.
 The existing per-domain rollback procedure updates domain processes under the
 running Kernel. The Kernel upgrade and offline index maintenance are separate
 operations. Production rollout and PR merge were outside this validation.
