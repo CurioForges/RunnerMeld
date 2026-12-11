@@ -18,9 +18,21 @@ async page => {
   await task('demo-release').waitFor();
   await page.locator('.metric-segment.busy').evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
   check(await fit(),'desktop must fit its viewport');
-  check(await page.evaluate(() => Array.from(document.querySelectorAll('.dashboard > section'),el => el.getAttribute('aria-labelledby')).join() === 'dashboard-title,matrix-title,task-title'), 'analysis, matrix and tasks are in the correct order');
-  check(await page.locator('.provider-card').count() === 2,'both dynamic providers');
-  check(await page.locator('.st-constrained.runner-tile').count() === 2,'shared pool limits both specs');
+  const sections = () => page.locator('.dashboard > section').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-labelledby')).join());
+  const order = 'dashboard-title,matrix-title,runner-matrix-title,task-title';
+  check(await sections() === order,'all four sections appear in the required order');
+  const cards = page.locator('.provider-card');
+  check(await cards.count() === 2,'both dynamic providers');
+  check(await cards.evaluateAll(([a,b]) => {
+    const height = el => el.getBoundingClientRect().height;
+    return Math.abs(height(a) - height(b)) < 1 && a.offsetTop === b.offsetTop &&
+      height(a.querySelector('.provider-usage')) > height(b.querySelector('.provider-usage')) &&
+      [a,b].every(card => card.scrollHeight <= card.clientHeight + 1);
+  }),'desktop provider cards share a row and are equally tall without clipping unequal content');
+  check(await page.locator('#provider-list .spec-row, #provider-list .runner-tile, #provider-list [data-spec-toggle]').count() === 0,'spec rows, slots and switches only appear in the runner matrix');
+  check(await page.locator('#runner-list .runner-group').count() === 2,'runner specs are grouped by provider');
+  check(await page.locator('#runner-list .st-constrained.runner-tile').count() === 2,'shared pool limits both specs in the runner matrix');
+  check(await page.locator('.analysis-card button').count() === 0,'the analysis card has no refresh button');
   check((await page.locator('.pool-row').first().textContent()).includes('占用 2 / 2'),'display authoritative shared pool occupancy');
   check(await task('demo-reclaim').count() === 1,'active and history are deduplicated');
   check(await task('demo-release').locator('time').count() === 4,'four timestamps on the released job');
@@ -28,9 +40,9 @@ async page => {
   check(await task('demo-missing').locator('a').count() === 0,'unsafe task URL has no link');
   const link = task('demo-run').getByRole('link');
   check(await link.getAttribute('rel') === 'noopener noreferrer','safe task navigation');
-  await page.screenshot({path:'desktop.png',fullPage:true,animations:'allow'});
+  await page.screenshot({path:'desktop-split-matrices.png',fullPage:true,animations:'allow'});
 
-  const switcher = page.getByRole('checkbox',{name:'启用 linux-standard',exact:true});
+  const switcher = page.locator('#runner-list').getByRole('checkbox',{name:'启用 linux-standard',exact:true});
   await switcher.focus();
   await page.evaluate(() => {
     window.fixtureNodes = ['#dashboard','.provider-card','.runner-tile','[data-task-key="demo-run"]','[data-task-key="demo-run"] [aria-current]']
@@ -53,6 +65,8 @@ async page => {
   const oldTop = await task('demo-run').evaluate(node => node.getBoundingClientRect().top);
   await command('advance');
   await task('demo-run').locator('.st-releasing[aria-current]').waitFor();
+  const runner = page.locator('#runner-list [data-key="northstar-07"]');
+  check(await runner.evaluate(node => node.classList.contains('st-releasing') && node === window.fixtureNodes[2][1]),'runner state push updates the same slot in the independent matrix');
   check(await link.evaluate(node => document.activeElement === node),'task link keeps focus after phase changes');
   check(Math.abs(await task('demo-run').evaluate(node => node.getBoundingClientRect().top) - oldTop) <= 1,'in-view task retains its scroll position');
   check(await page.locator('#count-busy').textContent() === '0' && await page.locator('#count-releasing').textContent() === '2','counts follow the owner push');
@@ -64,11 +78,17 @@ async page => {
   check(await task('demo-run').evaluate(node => node === window.fixtureNodes[3][1]),'active-to-history transition retains the task node');
   check(await link.evaluate(node => document.activeElement === node),'state transition preserves link focus');
 
-  await page.getByRole('button',{name:'刷新调度状态'}).click();
-  await page.getByRole('button',{name:'刷新 Northstar Cloud 的额度和状态'}).click();
-  await page.getByRole('button',{name:'刷新总览'}).click();
-  const commands = await calls();
-  check(commands.actions.some(action => action.message === 'ReconcileCluster') && commands.actions.some(action => action.message === 'ReconcileProvider') && commands.refresh > 0,'refresh controls use their existing APIs');
+  const isOverviewRefresh = res => new URL(res.url()).pathname === '/api/overview' && new URL(res.url()).searchParams.get('refresh') === '1';
+  await Promise.all([
+    page.waitForResponse(isOverviewRefresh),
+    page.getByRole('button',{name:'刷新 Northstar Cloud 的额度和状态'}).click(),
+  ]);
+  const topRefresh = page.locator('.topbar').getByRole('button',{name:'刷新总览'});
+  const [overview] = await Promise.all([
+    page.waitForResponse(isOverviewRefresh),
+    topRefresh.click(),
+  ]);
+  check(overview.ok() && (await calls()).actions.some(action => action.message === 'ReconcileProvider'),'top-bar refresh and provider refresh use their existing APIs');
   await page.getByRole('button',{name:'Northstar Cloud 设置'}).click();
   const secret = page.locator('input[type=password]');
   await secret.waitFor();
@@ -86,12 +106,14 @@ async page => {
   await page.reload();
   await task('demo-release').waitFor();
   check(await fit(),'mobile must fit its viewport');
+  check(await sections() === order && await cards.evaluateAll(([a,b]) =>
+    b.offsetTop > a.offsetTop && a.offsetHeight > b.offsetHeight),'mobile provider cards stack at their natural heights');
   check(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches &&
     getComputedStyle(document.querySelector('#dashboard')).animationName === 'none' &&
     getComputedStyle(document.querySelector('[aria-current="step"]')).animationName === 'none' &&
     getComputedStyle(document.querySelector('.metric-segment')).transitionDuration === '0s' &&
     getComputedStyle(document.querySelector('.runner-tile')).transitionDuration === '0s'),'reduced-motion disables dashboard, stage, chart and tile motion');
-  await page.screenshot({path:'mobile.png',fullPage:true});
+  await page.screenshot({path:'mobile-split-matrices.png',fullPage:true});
   await page.setViewportSize({width:320,height:720});
   check(await fit(),'320px mobile must fit its viewport');
   await page.setViewportSize({width:390,height:844});
@@ -128,5 +150,5 @@ async page => {
   check(await page.locator('#count-busy').textContent() === '0','complete empty snapshot shows known zero');
   check(await fit() && applicationErrors.length === 0,'no horizontal overflow or uncaught JavaScript errors');
   await command('reset');
-  return 'Passed desktop and mobile sizing, motion, stable nodes/focus/scroll, owner controls, four timestamps, history retry/pagination/reconnect, permissions, partial and empty views.';
+  return 'Passed four-section order, equal-height desktop cards, natural mobile heights, 390/320px fitting, independent runner updates and controls, header refresh, and existing dashboard regressions.';
 }

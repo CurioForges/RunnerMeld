@@ -79,18 +79,15 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .metric dd{margin:4px 0 0;font:700 clamp(26px,3vw,38px)/1.05 var(--mono);letter-spacing:-.06em}
 .metric-band{display:flex;height:5px;border-radius:20px;background:#bbdfff24;overflow:hidden;margin-top:9px}
 .metric-segment{flex:0 0 0;transition:flex-basis .32s cubic-bezier(.2,.7,.3,1)}
-.analysis-source{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:8px 18px;min-height:46px;padding:8px 0;border-top:1px solid #bbdfff30;color:#cbdaeb;font-size:11px}
+.analysis-source{grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;align-content:center;gap:3px 12px;min-height:40px;padding:8px 0;border-top:1px solid #bbdfff30;color:#cbdaeb;font-size:11px;min-width:0;overflow-wrap:anywhere}
 .analysis-source b{color:#f1f7ff;font-size:12px}
-.source-facts{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 12px;min-width:0;overflow-wrap:anywhere}
-.analysis-source .btn{background:#203750;border-color:#526b86;color:#eff6ff}
-.analysis-source .btn:hover{background:#2b4562}
 .sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 9px;flex-wrap:wrap}
 .sec-head h2{margin:0;font-size:19px;font-weight:750;letter-spacing:-.2px}
 .sec-meta{font-size:11px;color:var(--muted)}
-.providers-grid,.resource-card-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
+.providers-grid,.resource-card-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.resource-card-list{align-items:start}
 .provider-card,.resource-card,.panel,.card,.dashboard-empty{border:1px solid var(--border);border-radius:10px;background:var(--paper);min-width:0}
 .dashboard-empty,.empty{padding:18px 14px;text-align:center;color:var(--muted);font-size:12px}
-.provider-card{overflow:hidden}
 .provider-head{padding:12px 13px;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap}
 .provider-title{min-width:0}
 .provider-head h3{margin:0;font-size:15px;line-height:1.3;overflow-wrap:anywhere}
@@ -115,7 +112,11 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .bar-fill.low{background:#a87320}
 .pool-row{display:grid;gap:2px}
 .pool-note{margin:0;color:var(--muted);font-size:11px}
-.spec-row{display:grid;grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr) auto;align-items:center;gap:5px 8px;padding:8px 12px;border-top:1px solid #edf0f4}
+.runner-list{border:1px solid var(--border);border-radius:10px;background:var(--paper);min-width:0}
+.runner-group+.runner-group{border-top:1px solid var(--border)}
+.runner-group-title{margin:0;padding:8px 12px;background:var(--surface);font-size:12px;overflow-wrap:anywhere}
+.runner-group:first-child .runner-group-title{border-radius:9px 9px 0 0}
+.spec-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(72px,auto);align-items:center;gap:5px 8px;padding:8px 12px;border-top:1px solid #edf0f4}
 .spec-meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
 .spec-meta b{display:block;color:var(--ink);font:650 11px/1.35 var(--mono)}
 .spec-meta small{display:block;font-size:10px}
@@ -265,7 +266,6 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
   .content{padding:12px 12px 26px}
   .view-pill{display:none}
   .dashboard{gap:18px}
-  .analysis-source{flex-wrap:wrap}
   .metric{padding:8px}
   .metric dt{font-size:11px}
   .metric dd{font-size:28px}
@@ -599,12 +599,13 @@ const DASHBOARD_SHELL = \`<div class="dashboard" id="dashboard">
       <div class="metric-band" aria-hidden="true">\${PHASES.slice(0, 3).map(phase =>
         \`<span class="metric-segment \${phase}" id="band-\${phase}"></span>\`).join("")}</div>
     </div>
-    <div class="analysis-source"><div class="source-facts" id="gitea-status"></div>
-      <button type="button" class="btn sm" id="btn-cluster-reconcile">刷新调度状态</button>
-    </div>
+    <div class="analysis-source" id="gitea-status"></div>
   </section>
   <section aria-labelledby="matrix-title"><div class="sec-head"><h2 id="matrix-title">厂商矩阵</h2></div>
     <div class="providers-grid" id="provider-list"></div><div class="dashboard-empty" id="provider-empty" hidden></div>
+  </section>
+  <section aria-labelledby="runner-matrix-title"><div class="sec-head"><h2 id="runner-matrix-title">运行器矩阵</h2></div>
+    <div class="runner-list" id="runner-list" hidden></div><div class="dashboard-empty" id="runner-empty" hidden></div>
   </section>
   <section class="task-feed" aria-labelledby="task-title"><div class="sec-head"><h2 id="task-title">任务列表</h2></div>
     <div class="resource-card-list" id="task-list"></div><div class="dashboard-empty" id="task-empty" hidden>暂无任务</div>
@@ -659,7 +660,7 @@ function renderPools(pools) {
     + '<p class="pool-note">同一共享池的规格互为备选，共用并发额度。</p>';
 }
 
-function groupSupply(providers, slots) {
+function groupRunnerSpecs(providers, slots) {
   const groups = new Map(providers.map(provider => [provider.provider_id, {
     provider, specs: new Map((provider.specs || []).map(spec => [spec.spec_id, {spec, slots:[]}]))
   }]));
@@ -669,7 +670,7 @@ function groupSupply(providers, slots) {
     if (!specs.has(slot.spec_id)) specs.set(slot.spec_id, {slots:[]});
     specs.get(slot.spec_id).slots.push(slot);
   }
-  return groups;
+  return [...groups].filter(([, {specs}]) => specs.size > 0);
 }
 
 function renderMetrics(data) {
@@ -691,19 +692,23 @@ function renderMetrics(data) {
       .filter(Boolean).map(label => \`<span>\${esc(label)}</span>\`).join("") : '<span>连接状态待确认</span>'));
 }
 
-function renderProvider(node, id, {provider, specs}) {
-  const name = provider?.display_name || id;
-  const status = provider?.online === false ? "offline" : provider?.enabled === false ? "disabled" : provider?.status;
-  const reason = supplyReason(provider?.status_reason);
+function renderProvider(node, id, provider) {
+  const name = provider.display_name || id;
+  const status = provider.online === false ? "offline" : provider.enabled === false ? "disabled" : provider.status;
+  const reason = supplyReason(provider.status_reason);
   setMarkup(node.querySelector(".provider-title"), \`<h3>\${esc(name)}</h3><div class="provider-meta">
     \${badge(PROVIDER_STATUS_TEXT[status] || "等待厂商状态", status === "ready" ? "good" : status === "offline" ? "warn" : "muted")}
-    \${timestamp(provider?.updated_at)}</div>\${reason ? \`<div class="provider-reason">\${esc(reason)}</div>\` : ""}\`);
-  setMarkup(node.querySelector(".provider-actions"), provider ? \`<button class="btn sm" type="button"
+    \${timestamp(provider.updated_at)}</div>\${reason ? \`<div class="provider-reason">\${esc(reason)}</div>\` : ""}\`);
+  setMarkup(node.querySelector(".provider-actions"), \`<button class="btn sm" type="button"
     aria-label="刷新 \${esc(name)} 的额度和状态" data-provider-reconcile="\${esc(id)}">\${ico("refresh")}刷新</button>
-    <button class="btn sm" type="button" aria-label="\${esc(name)} 设置" data-open-domain-settings="\${esc(id)}">设置</button>\` : "");
+    <button class="btn sm" type="button" aria-label="\${esc(name)} 设置" data-open-domain-settings="\${esc(id)}">设置</button>\`);
+  setMarkup(node.querySelector(".provider-usage"), renderQuotaDimensions(provider) + renderPools(provider.shared_pools || []));
+}
+
+function renderRunnerGroup(node, id, {provider, specs}) {
+  setMarkup(node.querySelector(".runner-group-title"), esc(provider?.display_name || id));
   const pools = provider?.shared_pools || [];
-  setMarkup(node.querySelector(".provider-usage"), provider ? renderQuotaDimensions(provider) + renderPools(pools) : "");
-  syncRows(node.querySelector(".provider-specs"), specs, \`<div class="spec-row"><div class="spec-meta"></div>
+  syncRows(node.querySelector(".runner-specs"), specs, \`<div class="spec-row"><div class="spec-meta"></div>
     <div class="runner-matrix"></div><label class="spec-settings"><input type="checkbox" class="switch"><span class="spec-state"></span></label></div>\`,
     (row, specId, entry) => renderSpec(row, id, specId, entry, pools));
 }
@@ -863,14 +868,21 @@ function paintDashboard(data, history) {
     return true;
   });
   const providers = data?.providers || [];
-  const groups = groupSupply(providers, data?.cluster?.matrix_slots || []);
+  const groups = groupRunnerSpecs(providers, data?.cluster?.matrix_slots || []);
   renderMetrics(data);
   const empty = $("#provider-empty");
-  empty.hidden = groups.size > 0;
-  empty.textContent = data?.view_status === "complete" ? "暂无厂商或运行器规格" : "等待厂商和运行器状态";
-  syncRows($("#provider-list"), groups, \`<article class="provider-card"><header class="provider-head">
-    <div class="provider-title"></div><div class="provider-actions"></div></header><div class="provider-usage"></div>
-    <div class="provider-specs"></div></article>\`, renderProvider);
+  empty.hidden = providers.length > 0;
+  empty.textContent = data?.view_status === "complete" ? "暂无厂商" : "等待厂商状态";
+  syncRows($("#provider-list"), providers.map(provider => [provider.provider_id, provider]), \`<article class="provider-card">
+    <header class="provider-head"><div class="provider-title"></div><div class="provider-actions"></div></header>
+    <div class="provider-usage"></div></article>\`, renderProvider);
+  const runnerList = $("#runner-list");
+  runnerList.hidden = groups.length === 0;
+  const runnerEmpty = $("#runner-empty");
+  runnerEmpty.hidden = groups.length > 0;
+  runnerEmpty.textContent = data?.view_status === "complete" ? "暂无运行器规格或槽位" : "等待运行器状态";
+  syncRows(runnerList, groups, \`<article class="runner-group"><h3 class="runner-group-title"></h3>
+    <div class="runner-specs"></div></article>\`, renderRunnerGroup);
   const names = new Map(providers.map(provider => [provider.provider_id, provider.display_name]));
   const tasks = new Map(history.map(task => [task.allocation_id, {task,historical:true}]));
   const active = new Map((data?.cluster?.active_tasks || []).map(task => [task.allocation_id, {task,historical:false}]));
@@ -1201,14 +1213,6 @@ document.addEventListener("click", async (e) => {
       try {
         await apiJson(\`/api/providers/\${encodeURIComponent(pid)}/reconcile\`, { method: "POST", body: "{}" });
         toast(\`厂商状态已更新\`);
-        await loadOverview();
-      } catch (err) { toast(err.message); }
-      return;
-    }
-    if (btn.id === "btn-cluster-reconcile") {
-      try {
-        await apiJson("/api/cluster/reconcile", { method: "POST", body: "{}" });
-        toast("运行器状态已更新");
         await loadOverview();
       } catch (err) { toast(err.message); }
       return;

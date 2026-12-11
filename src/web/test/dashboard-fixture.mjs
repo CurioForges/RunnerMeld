@@ -34,6 +34,7 @@ const providers = [
   provider(harbor,"Harbor Actions",[harborMac,harborLinux,harborWin],
     {pool_id:"harbor-ci",name:"构建运行器",limit:3,occupied:1,active:1,reserved:0},minuteQuota("月度构建额度",480,600,20)),
 ];
+providers[0].quota.dimensions.push(minuteQuota("Windows 构建额度",210,300,30));
 const slots = [slot(north,northLinux,1,"busy","northstar-07"),slot(north,northLinux,2,"constrained"),
   slot(north,northWin,1,"creating","northstar-09"),slot(north,northWin,2,"constrained"),
   slot(harbor,harborMac,1,"releasing","harbor-03"),slot(harbor,harborMac,2,"idle"),
