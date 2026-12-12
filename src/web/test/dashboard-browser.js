@@ -71,19 +71,53 @@ async page => {
   check(await task('demo-reclaim').count() === 1,'active and history are deduplicated');
   check(await task('demo-release').locator('time').count() === 4,'four timestamps on the released job');
   check(await task('demo-missing').locator('time').count() === 0,'missing facts are never displayed as timestamps');
-  check(await task('demo-missing').locator('a').count() === 0,'unsafe task URL has no link');
-  const link = task('demo-run').getByRole('link');
-  check(await link.getAttribute('rel') === 'noopener noreferrer','safe task navigation');
-  await page.screenshot({path:'desktop-capacity-inline.png',fullPage:true,animations:'allow'});
+  for (const id of ['demo-missing','demo-create']) {
+    check(await task(id).locator('a, [tabindex]').count() === 0 &&
+      !await task(id).locator('.task-link-indicator').isVisible(),'unsafe or missing URL leaves a plain unfocusable card without an arrow');
+  }
+  const link = task('demo-run').getByRole('link',{name:'build / desktop-linux',exact:true});
+  const releasedTask = task('demo-release');
+  check(await task('demo-run').locator('a').count() === 1 && await link.getAttribute('target') === '_blank' &&
+    await link.getAttribute('rel') === 'noopener noreferrer','one native task link retains safe new-tab navigation');
+  check(await link.evaluate(node => {
+    const card = node.closest('article');
+    const bounds = node.getBoundingClientRect();
+    const frame = card.getBoundingClientRect();
+    const title = node.querySelector('.resource-card-title');
+    return card.firstElementChild === node && node.tabIndex === 0 && bounds.width === frame.width &&
+      bounds.height === frame.height && !title.querySelector('a') && getComputedStyle(title).textDecorationLine === 'none';
+  }),'the anchor covers the whole article including its padding and the title keeps normal styling');
+  const releasedArrow = releasedTask.locator('.task-result + .task-link-indicator svg');
+  check(await releasedArrow.isVisible() && await releasedArrow.getAttribute('aria-hidden') === 'true','the decorative arrow sits beside the result');
+  await page.screenshot({path:'desktop-task-links.png',fullPage:true,animations:'allow'});
+
+  await page.context().route('https://forge.example/**',route => route.fulfill({contentType:'text/html',body:'<title>Mock task detail</title>'}));
+  const taskUrl = 'https://forge.example/preview/desktop/actions/runs/71';
+  const activateTask = async action => {
+    const [tab] = await Promise.all([page.context().waitForEvent('page'), action()]);
+    try {
+      await tab.waitForURL(taskUrl);
+      check(await tab.title() === 'Mock task detail','navigation reaches the intercepted mock destination');
+      check(await tab.evaluate(() => window.opener === null && document.referrer === ''),'the mock destination opens without an opener or referrer');
+    } finally {
+      await tab.close();
+    }
+  };
+  await activateTask(() => link.locator('.task-times').click());
+  await page.getByRole('button',{name:'Harbor Actions 设置'}).focus();
+  await page.keyboard.press('Tab');
+  check(await link.evaluate(node => node === document.activeElement && node.matches(':focus-visible')),'Tab focuses the card with a visible outline');
+  await activateTask(() => page.keyboard.press('Enter'));
 
   const providerSettings = page.getByRole('button',{name:'Northstar Cloud 设置'});
   const providerRefresh = page.getByRole('button',{name:'刷新 Northstar Cloud 的额度和状态'});
   await providerSettings.focus();
   await page.keyboard.press('Shift+Tab');
   await page.evaluate(() => {
-    window.fixtureNodes = ['#dashboard','.provider-card','.runner-tile','[data-task-key="demo-run"]','.capacity-square','[data-task-key="demo-run"] [aria-current]']
+    window.fixtureNodes = ['#dashboard','.provider-card','.runner-tile','[data-task-key="demo-run"]','.capacity-square','[data-task-key="demo-run"] a','[data-task-key="demo-run"] [aria-current]']
       .map(selector => [selector,document.querySelector(selector)]);
     window.fixturePulse = window.fixtureNodes.at(-1)[1].getAnimations()[0];
+    window.fixtureTaskLink = document.querySelector('[data-task-key="demo-run"] a');
   });
   await command('repeat');
   await page.waitForTimeout(120);
@@ -102,7 +136,7 @@ async page => {
   await task('demo-run').locator('.st-releasing[aria-current]').waitFor();
   const runner = page.locator('#runner-list [data-key="northstar-07"]');
   check(await runner.evaluate(node => node.classList.contains('st-releasing') && node === window.fixtureNodes[2][1]),'runner state push updates the same slot in the independent matrix');
-  check(await link.evaluate(node => document.activeElement === node),'task link keeps focus after phase changes');
+  check(await link.evaluate(node => document.activeElement === node && node === window.fixtureTaskLink),'task link keeps its node and focus after phase changes');
   const newTop = await task('demo-run').evaluate(node => node.getBoundingClientRect().top);
   check(Math.abs(newTop - oldTop) <= 1,`in-view task retains its scroll position (${oldTop} to ${newTop})`);
   check(await page.locator('#count-busy').textContent() === '0' && await page.locator('#count-releasing').textContent() === '2','counts follow the owner push');
@@ -112,7 +146,7 @@ async page => {
   await task('demo-run').locator('.st-released[aria-current]').waitFor();
   check(await task('demo-run').count() === 1 && await task('demo-run').getAttribute('data-task-mode') === 'history','one card moves to history');
   check(await task('demo-run').evaluate(node => node === window.fixtureNodes[3][1]),'active-to-history transition retains the task node');
-  check(await link.evaluate(node => document.activeElement === node),'state transition preserves link focus');
+  check(await link.evaluate(node => document.activeElement === node && node === window.fixtureTaskLink),'moving to history preserves the same focused link');
 
   const isOverviewRefresh = res => new URL(res.url()).pathname === '/api/overview' && new URL(res.url()).searchParams.get('refresh') === '1';
   await providerRefresh.focus();
@@ -150,11 +184,13 @@ async page => {
     getComputedStyle(document.querySelector('[aria-current="step"]')).animationName === 'none' &&
     getComputedStyle(document.querySelector('.metric-segment')).transitionDuration === '0s' &&
     getComputedStyle(document.querySelector('.runner-tile')).transitionDuration === '0s'),'reduced-motion disables dashboard, stage, chart and tile motion');
-  await page.screenshot({path:'mobile-capacity-inline.png',fullPage:true});
+  await page.screenshot({path:'mobile-task-links.png',fullPage:true});
   await page.setViewportSize({width:320,height:720});
   await command('capacity-change');
   await north.getByRole('img',{name:/linux-standard · 并发上限 32/}).waitFor();
   check(await fit(),'320px mobile fits a large reported capacity');
+  check(await link.locator('dl').isVisible() && await link.locator('.task-link-indicator').isVisible(),
+    'the whole-card link and arrow fit at 320px');
   check(await standard.locator('.capacity-square').count() === 32 && await color(standard) === linuxColor &&
     await north.locator('.capacity-square').evaluateAll(squares => new Set(squares.map(square => square.getBoundingClientRect().top)).size === 1 &&
       squares.every(square => square.getBoundingClientRect().width > 0)),
@@ -205,5 +241,5 @@ async page => {
   check(await page.locator('#count-busy').textContent() === '0','complete empty snapshot shows known zero');
   check(await fit() && applicationErrors.length === 0,'no horizontal overflow or uncaught JavaScript errors');
   await command('reset');
-  return 'Passed equal-height cards, bare bottom-right squares on the text line, fixed card height, 390/320px single-row sizing, shared-pool labeling, live colors and counts, read-only runner matrix, and keyboard refresh.';
+  return 'Passed whole-card clicks and keyboard navigation, URL rejection, decorative arrows, stable SSE links and focus, 390/320px layouts, and existing dashboard regressions.';
 }

@@ -144,11 +144,17 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .panel{overflow:hidden}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .panel-head h3{margin:0;font-size:13px}
-.task-card{display:grid;align-content:start;gap:6px;padding:9px 11px}
+.task-card{border:0}
+.task-card-body{display:grid;align-content:start;gap:6px;padding:9px 11px;border:1px solid var(--border);border-radius:inherit;min-width:0}
+a.task-card-body{color:inherit;text-decoration:none}
+a.task-card-body:is(:hover,:focus-visible){background:#f7faff;border-color:#aebfd2}
 .resource-card-head,.task-facts,.task-result{display:flex;align-items:baseline;gap:6px 10px;min-width:0}
 .resource-card-head{justify-content:space-between}
 .resource-card-title{min-width:0;font-size:13px;font-weight:720;line-height:1.25;overflow-wrap:anywhere}
-.resource-card-title a{color:#174e82;text-decoration:underline;text-decoration-color:#8daecb;text-underline-offset:2px}
+.task-card-meta{display:flex;flex:none;align-items:center;gap:7px}
+.task-link-indicator{display:flex;color:#476783}
+.task-link-indicator .ico{width:14px;height:14px}
+.task-card-body:not([href]) .task-link-indicator{display:none}
 .task-facts{flex-wrap:wrap;color:var(--muted);font-size:11px;overflow-wrap:anywhere}
 .task-duration{white-space:nowrap;font-variant-numeric:tabular-nums}
 .task-card dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 8px;margin:0;padding-top:5px;border-top:1px solid #edf0f4}
@@ -325,6 +331,7 @@ const ICONS = {
   refresh: '<path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
   back: '<path d="M19 12H5m7-7-7 7 7 7"/>',
+  taskLink: '<path d="M5 18v-4a5 5 0 0 1 5-5h9m-4-4 4 4-4 4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14"/>',
 };
@@ -804,8 +811,7 @@ function updateResourceClocks(now = Date.now()) {
 
 function renderTask(task, historical, providerName) {
   const link = resourceJobUrl(task.url);
-  const name = esc(task.name || (task.job_id ? "任务 #" + task.job_id : "等待任务分配"));
-  const title = link ? \`<a href="\${esc(link)}" target="_blank" rel="noopener noreferrer">\${name}</a>\` : name;
+  const name = task.name || (task.job_id ? "任务 #" + task.job_id : "等待任务分配");
   const result = Object.hasOwn(JOB_RESULTS, task.conclusion) ? JOB_RESULTS[task.conclusion] : null;
   const tone = task.conclusion === "success" ? "good" : task.conclusion === "failure" ? "warn" : "muted";
   const phase = task.phase;
@@ -819,12 +825,32 @@ function renderTask(task, historical, providerName) {
   const usage = task.compute_usage?.duration_ms;
   const times = [["创建", task.allocation_started_at], ["开跑", task.started_at_ms], ["结束", task.completed_at_ms], ["确认释放", task.release_confirmed_at]];
   return {
-    title, result:result ? badge(result, tone) : "",
+    name, title:esc(name), link, result:result ? badge(result, tone) : "",
     facts:scope.map(value => \`<span>\${esc(value)}</span>\`).join("") + elapsed
       + (Number.isFinite(usage) ? \`<span class="task-duration">厂商计量 \${resourceDuration(usage)}</span>\` : ""),
     lifecycle:resourceLifecycle(phase),
     times:times.map(([label, value]) => \`<div><dt>\${label}</dt><dd>\${timestamp(value)}</dd></div>\`).join(""),
   };
+}
+
+// Keep an existing link mounted when its URL or displayed task facts change.
+function syncTaskLink(card, {link, name}) {
+  let body = card.firstElementChild;
+  if ((body.tagName === "A") !== Boolean(link)) {
+    const next = document.createElement(link ? "a" : "div");
+    next.className = body.className;
+    next.append(...body.childNodes);
+    body.replaceWith(next);
+    body = next;
+    if (link) {
+      body.target = "_blank";
+      body.rel = "noopener noreferrer";
+    }
+  }
+  if (link) {
+    if (body.getAttribute("href") !== link) body.href = link;
+    if (body.getAttribute("aria-label") !== name) body.setAttribute("aria-label", name);
+  }
 }
 
 const renderedMarkup = new WeakMap();
@@ -907,9 +933,10 @@ function paintDashboard(data, history) {
   const tasks = new Map(history.map(task => [task.allocation_id, {task,historical:true}]));
   const active = new Map((data?.cluster?.active_tasks || []).map(task => [task.allocation_id, {task,historical:false}]));
   for (const id of active.keys()) tasks.delete(id);
-  syncRows(taskList, [...active, ...tasks], \`<article class="resource-card task-card">
-    <div class="resource-card-head"><div class="resource-card-title"></div><div class="task-result"></div></div>
-    <div class="task-facts"></div><div class="task-lifecycle"></div><dl class="task-times"></dl></article>\`, (node, id, {task, historical}) => {
+  syncRows(taskList, [...active, ...tasks], \`<article class="resource-card task-card"><div class="task-card-body">
+    <div class="resource-card-head"><div class="resource-card-title"></div><div class="task-card-meta">
+      <div class="task-result"></div><span class="task-link-indicator">\${ico("taskLink")}</span></div></div>
+    <div class="task-facts"></div><div class="task-lifecycle"></div><dl class="task-times"></dl></div></article>\`, (node, id, {task, historical}) => {
     node.dataset.taskKey = id;
     node.dataset.taskMode = historical ? "history" : "active";
     const provider = names.get(task.provider_id) || task.provider_id;
@@ -918,6 +945,7 @@ function paintDashboard(data, history) {
       parts = {...renderTask(task, historical, provider), provider, historical};
       taskParts.set(task, parts);
     }
+    syncTaskLink(node, parts);
     setMarkup(node.querySelector(".resource-card-title"), parts.title);
     setMarkup(node.querySelector(".task-result"), parts.result);
     setMarkup(node.querySelector(".task-facts"), parts.facts);

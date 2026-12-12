@@ -51,7 +51,8 @@ const active = [
     allocation_started_at:iso(490),started_at_ms:ago(460),completed_at_ms:ago(16),duration_ms:444000,conclusion:"failure",history_order_ms:ago(16)}),
 ];
 const released = task("demo-release","released",{name:"test / application",job_id:67,provider_id:harbor,os:"linux",arch:"arm64",
-  spec_id:harborLinux.spec_id,allocation_started_at:iso(890),started_at_ms:ago(860),completed_at_ms:ago(704),
+  url:"https://forge.example/preview/application/actions/runs/67",spec_id:harborLinux.spec_id,
+  allocation_started_at:iso(890),started_at_ms:ago(860),completed_at_ms:ago(704),
   release_confirmed_at:iso(688),conclusion:"success",duration_ms:156000,compute_usage:{duration_ms:172000},history_order_ms:ago(704)});
 const history = [active[2], released, task("demo-missing","released",{name:"docs / preview",provider_id:north,os:"linux",arch:"x64",
   url:"javascript:void(0)",conclusion:"cancelled",history_order_ms:ago(900)})];

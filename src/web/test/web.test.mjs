@@ -146,9 +146,9 @@ test("dashboard paints first and automatically loads one recent-history page", a
   events.get("dashboard")(dashboard);
   events.get("dashboard")(dashboard);
   assert.equal(painted.data.cluster.matrix_slots[0].matrix_state, "busy");
-  const title = vm.runInContext("renderTask(overview.cluster.active_tasks[0], false).title", ctx);
-  assert.match(title,/&lt;img/);
-  assert.doesNotMatch(title,/href="javascript/);
+  const card = vm.runInContext("renderTask(overview.cluster.active_tasks[0], false)", ctx);
+  assert.match(card.title,/&lt;img/);
+  assert.equal(card.link, null);
   assert.equal(vm.runInContext("historyLoading", ctx), true);
   assert.deepEqual(requests, ["/api/history"]);
   reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",phase:"released",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_cursor:"page-20"})});
@@ -245,7 +245,7 @@ test("timestamps, task lifecycle, elapsed execution and provider usage are indep
   const waiting = card({phase:"creating"});
   assert.match(waiting.facts,/已等待/);
   assert.doesNotMatch(waiting.facts,/执行耗时|rm-alloc-noisy/);
-  assert.doesNotMatch(waiting.title,/href=/);
+  assert.equal(waiting.link, null);
   assert.match(waiting.times, new RegExp(creation.replaceAll(".","\\.")));
   assert.match(waiting.times, /<dt>开跑<\/dt><dd><\/dd>/);
   assert.doesNotMatch(card({phase:"busy"}).facts,/data-resource-started/);
@@ -256,6 +256,20 @@ test("timestamps, task lifecycle, elapsed execution and provider usage are indep
   assert.match(released.result,/失败/);
   assert.match(released.facts,/执行耗时 8 秒.*厂商计量 10 秒/);
   assert.equal((released.times.match(/<time datetime=/g)||[]).length,4);
+});
+
+test("task navigation remains separate from the plain title and rejects unsafe or missing URLs", () => {
+  const {ctx} = dashboardRuntime(() => {});
+  const card = url => vm.runInContext("renderTask(" + JSON.stringify({name:"Build <release>",url}) + ", false)",ctx);
+  for (const url of ["http://forge.example/job/1", "https://forge.example/job/1"]) {
+    const task = card(url);
+    assert.equal(task.link, url);
+    assert.equal(task.name, "Build <release>");
+    assert.equal(task.title, "Build &lt;release&gt;");
+  }
+  for (const url of [undefined, "", "/jobs/1", "https://who:secret@forge.example/job/1", "javascript:void(0)", "data:text/html,job"]) {
+    assert.equal(card(url).link, null);
+  }
 });
 
 test("workload metrics use owner counts even when active cards differ, and clear when disconnected", () => {
