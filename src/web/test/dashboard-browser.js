@@ -131,7 +131,7 @@ async page => {
   }),'the anchor covers the whole article including its padding and the title keeps normal styling');
   const releasedArrow = releasedTask.locator('.task-result + .task-link-indicator svg');
   check(await releasedArrow.isVisible() && await releasedArrow.getAttribute('aria-hidden') === 'true','the decorative arrow sits beside the result');
-  await page.screenshot({path:'desktop-runner-labels.png',fullPage:true,animations:'allow'});
+  await page.screenshot({path:'desktop-history-regression.png',fullPage:true,animations:'allow'});
 
   await page.context().route('https://forge.example/**',route => route.fulfill({contentType:'text/html',body:'<title>Mock task detail</title>'}));
   const taskUrl = 'https://forge.example/preview/desktop/actions/runs/71';
@@ -231,7 +231,7 @@ async page => {
     getComputedStyle(document.querySelector('.metric-segment')).transitionDuration === '0s' &&
     getComputedStyle(document.querySelector('.runner-tile')).transitionDuration === '0s' &&
     getComputedStyle(document.querySelector('.task-time-segment')).transitionDuration === '0s'),'reduced-motion disables dashboard, stage, chart and timeline motion');
-  await page.screenshot({path:'mobile-runner-labels.png',fullPage:true});
+  await page.screenshot({path:'mobile-history-regression.png',fullPage:true});
   await page.setViewportSize({width:320,height:720});
   await command('capacity-change');
   await north.getByRole('img',{name:/linux-standard · 并发上限 32/}).waitFor();
@@ -275,13 +275,67 @@ async page => {
   check((await calls()).history.slice(openPages).includes('demo+/='),'scroll paginates using the exact opaque cursor');
   check(await task('demo-release').count() === 1,'overlapping history pages are deduplicated');
 
-  const beforeDisconnect = (await calls()).history.length;
+  const older = task('demo-older');
+  const olderBadge = older.locator('.task-history-unconfirmed');
+  await older.locator('.st-releasing[aria-current]').waitFor();
+  await older.scrollIntoViewIfNeeded();
+  const olderShares = (await timeShares('demo-older')).join(',');
+  await older.evaluate(node => {
+    window.fixtureOlder = node;
+    window.fixtureOlderTop = node.getBoundingClientRect().top;
+    node.querySelector('a').focus({preventScroll:true});
+  });
+  const activeClock = task('demo-run').locator('[data-resource-started]');
+  const clocks = async () => JSON.stringify([await activeClock.textContent(),await timeShares('demo-run'),await timeShares('demo-release')]);
+  const beforeDisconnect = await calls();
   await command('disconnect');
   await waitText('#conn-pill','连接已中断');
+  const paused = await clocks();
   check(await page.locator('#overview-notice').isVisible() && await page.locator('#count-busy').textContent() === '—','disconnection is visible and stale numbers are cleared');
+  await olderBadge.waitFor();
+  await command('release-older');
+  await page.waitForFunction(async before => (await (await fetch('/fixture/calls')).json()).refresh > before,beforeDisconnect.refresh);
+  check(await clocks() === paused,'clock and proportions stay frozen over multiple ticks and a cached reconnect');
+  check((await calls()).history.length === beforeDisconnect.history.length,'a cached reconnect does not start history recovery');
+  const providerTime = await north.locator('.provider-meta time').getAttribute('datetime');
+  await command('provider-only');
+  await page.waitForFunction(previous => document.querySelector('#provider-list [data-key="provider_northstar"] time').dateTime !== previous,providerTime);
+  await page.waitForTimeout(1050);
+  check(await clocks() === paused && await olderBadge.isVisible(),'an unrelated provider push does not thaw clocks or confirm history');
+  check((await timeShares('demo-older')).join(',') === olderShares,'history proportions stay fixed until a confirmed row is received');
+  await page.screenshot({path:'history-paused.png'});
+  await command('fresh-cluster');
   await waitText('#conn-pill','服务在线');
-  await page.waitForFunction(async before => (await (await fetch('/fixture/calls')).json()).history.length > before,beforeDisconnect);
-  check(await task('demo-older').count() === 1,'reconnect keeps already-loaded older tasks');
+  await older.locator('.st-released[aria-current]').waitFor();
+  const releaseTime = await older.locator('.task-times > div:last-child time').getAttribute('datetime');
+  check(releaseTime && !await olderBadge.isVisible() && await older.count() === 1,'reconnect updates second-page release and timestamp without manual pagination or a duplicate');
+  check((await calls()).history.slice(beforeDisconnect.history.length).join('|') === '|demo+/=',
+    'recovery requests exactly the two previously read native pages');
+  check(await older.evaluate(node => node === window.fixtureOlder && node.querySelector('a') === document.activeElement &&
+    Math.abs(node.getBoundingClientRect().top - window.fixtureOlderTop) < 2),'an updated second-page card keeps its node, keyboard focus and scroll anchor');
+  await page.screenshot({path:'history-recovered.png'});
+  await page.waitForFunction(paused => JSON.stringify([
+    document.querySelector('[data-task-key="demo-run"] [data-resource-started]').textContent,
+    Array.from(document.querySelectorAll('[data-task-key="demo-run"] .task-time-segment'),node => parseFloat(node.style.flexBasis)),
+    Array.from(document.querySelectorAll('[data-task-key="demo-release"] .task-time-segment'),node => parseFloat(node.style.flexBasis)),
+  ]) !== paused,paused);
+  check(JSON.stringify(await timeShares('demo-release')) === JSON.stringify(JSON.parse(paused)[2]),'terminal history remains frozen after recovery');
+
+  const retryStart = await calls();
+  await command('disconnect');
+  await waitText('#conn-pill','连接已中断');
+  await command('fail-history-second');
+  await page.waitForFunction(async before => (await (await fetch('/fixture/calls')).json()).refresh > before,retryStart.refresh);
+  await command('fresh-cluster');
+  await waitText('#history-message','暂时无法确认历史');
+  check(await olderBadge.isVisible() && !await task('demo-release').locator('.task-history-unconfirmed').isVisible(),
+    'a failed second revalidation page leaves only its unconfirmed cards marked');
+  await page.screenshot({path:'history-retry-pending.png'});
+  await page.getByRole('button',{name:'重试',exact:true}).click();
+  await olderBadge.waitFor({state:'hidden'});
+  check((await calls()).history.slice(retryStart.history.length).join('|') === '|demo+/=|demo+/=' &&
+    await older.locator('.task-times > div:last-child time').getAttribute('datetime') === releaseTime && await older.count() === 1,
+  'retry resumes the failed cursor and unchanged recovered history stays stable');
 
   await command('fail-history');
   await page.reload();
@@ -302,5 +356,5 @@ async page => {
   check(await page.locator('#count-busy').textContent() === '0','complete empty snapshot shows known zero');
   check(await fit() && applicationErrors.length === 0,'no horizontal overflow or uncaught JavaScript errors');
   await command('reset');
-  return 'Passed computed timeline contrast and phase colors, exact local/cloud runner labels, escaped live labels at 320/390px, and existing time, navigation and SSE regressions.';
+  return 'Passed second-page release recovery, exact-cursor retry, unchanged history, stable DOM and scroll, frozen clocks through cached/provider pushes, fresh Cluster resume, and existing Web regressions.';
 }

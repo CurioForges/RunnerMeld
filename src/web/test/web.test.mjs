@@ -125,13 +125,17 @@ function dashboardRuntime(fetch) {
     },
     addEventListener(name, fn) { if (name === "click") click = fn; },
   };
-  const ctx = vm.createContext({document, EventSource, URL, AbortSignal, fetch,
+  const ctx = vm.createContext({document, EventSource, URL, AbortController, AbortSignal, fetch,
     capture(data, history) { Object.assign(painted, {data, history}); },
     setTimeout(){},clearTimeout(){},setInterval(){}});
   const script = INDEX_HTML.split("<script>").at(-1).split("</script>")[0];
   vm.runInContext(script.replace("paintDashboard(overview, historyJobs);", "capture(overview, historyJobs);"), ctx);
   return {painted, events, document, ctx, click: id => click({target:{closest:()=>({id,dataset:{}})}})};
 }
+
+const dashboardEvent = (revision, cluster = {online:true}, kernel_connected = true) => ({
+  data:JSON.stringify({kernel_connected,cluster,cluster_revision:revision}),
+});
 
 test("dashboard paints first and automatically loads one recent-history page", async () => {
   const requests = [];
@@ -140,7 +144,7 @@ test("dashboard paints first and automatically loads one recent-history page", a
   const {painted, events, ctx} = dashboardRuntime(url => { requests.push(url); return pending; });
   events.get("dashboard")({data:JSON.stringify({kernel_connected:true,cluster:{online:false}})});
   assert.deepEqual(requests, []);
-  const dashboard = {data:JSON.stringify({kernel_connected:true,view_status:"complete", providers:[],
+  const dashboard = {data:JSON.stringify({kernel_connected:true,cluster_revision:1,view_status:"complete", providers:[],
     cluster:{online:true, matrix_slots:[{provider_id:"provider_local",os:"linux",arch:"x64",matrix_state:"busy"}],
       active_tasks:[{job_id:1,name:"<img onerror=alert(1)>",url:"javascript:alert(1)",phase:"busy",arch:"x64"}]}})};
   events.get("dashboard")(dashboard);
@@ -149,7 +153,7 @@ test("dashboard paints first and automatically loads one recent-history page", a
   const card = vm.runInContext("renderTask(overview.cluster.active_tasks[0], false)", ctx);
   assert.match(card.title,/&lt;img/);
   assert.equal(card.link, null);
-  assert.equal(vm.runInContext("historyLoading", ctx), true);
+  assert.equal(vm.runInContext("Boolean(historyFlight)", ctx), true);
   assert.deepEqual(requests, ["/api/history"]);
   reply({ok:true,json:async()=>({jobs:[{allocation_id:"released",name:"Automatically loaded",phase:"released",resource_state:"released",conclusion:"success",runner_name:"Local",os:"linux",arch:"x64",duration_ms:1000,compute_usage:{duration_ms:2000}}],next_cursor:"page-20"})});
   await new Promise(resolve => setImmediate(resolve));
@@ -171,54 +175,125 @@ test("dashboard paints first and automatically loads one recent-history page", a
   assert.deepEqual(requests, ["/api/history"]);
 });
 
-test("history merges overlapping cursors and keeps loaded work during catch-up", async () => {
+test("history merges overlapping cursors and reconnect only replays previously loaded pages", async () => {
   const calls = [];
-  const {ctx, painted} = dashboardRuntime(async url => {
+  let reconnected = false;
+  const {ctx, events, painted} = dashboardRuntime(async url => {
     const cursor = new URL(url, "http://localhost").searchParams.get("cursor");
     const offset = cursor ? Number(cursor.slice(5)) : 0;
     calls.push(offset);
     const first = offset === 20 ? 19 : offset; // One duplicate after the queue changed.
     const jobs = Array.from({length:20}, (_, index) => ({
-      allocation_id:"job-" + (first + index), history_order_ms:1000 - first - index
+      allocation_id:"job-" + (first + index), history_order_ms:1000 - first - index,
+      phase:reconnected && first + index === 37 ? "released" : "releasing"
     }));
-    return {ok:true,json:async()=>({jobs,next_cursor:offset === 100 ? null : "page-" + (offset + 20)})};
+    return {ok:true,json:async()=>({jobs,next_cursor:offset === 100 && !reconnected ? null : "page-" + (offset + 20)})};
   });
-  await vm.runInContext("loadHistory()", ctx);
+  events.get("dashboard")(dashboardEvent(1));
+  await new Promise(setImmediate);
   for (let n = 0; n < 5; n++) await vm.runInContext("loadHistory(historyNext)", ctx);
   assert.deepEqual(calls,[0,20,40,60,80,100]);
   assert.equal(painted.history.length,119);
   assert.equal(vm.runInContext("moreHistoryAvailable()",ctx), false);
-  await vm.runInContext("loadHistory()", ctx);
+  events.get("error")();
+  assert.equal(vm.runInContext("unconfirmedHistory.size", ctx), 119);
+  events.get("dashboard")(dashboardEvent(1));
+  assert.equal(calls.length,6);
+  reconnected = true;
+  events.get("dashboard")(dashboardEvent(2));
+  await new Promise(setImmediate);
+  assert.deepEqual(calls,[0,20,40,60,80,100,0,20,40,60,80,100]);
   assert.equal(painted.history.length,119);
-  assert.equal(vm.runInContext("historyNext",ctx), "page-20");
+  assert.equal(painted.history.find(job => job.allocation_id === "job-37").phase,"released");
+  assert.equal(vm.runInContext("unconfirmedHistory.size", ctx), 0);
+  assert.equal(vm.runInContext("historyNext",ctx), "page-120");
 });
 
-test("reconnect is not complete until Cluster view arrives and a pending read settles", async () => {
+test("a pending read from before disconnect cannot publish a late page or its cursor", async () => {
   const requests=[];
   let resolve;
   const inflight=new Promise(done=>{resolve=done});
-  const {events:callbacks}=dashboardRuntime(async url=>{
-      requests.push(url);
-      if (requests.length===1) await inflight;
-      return {ok:true,json:async()=>({jobs:[],next_cursor:null})};
+  const {ctx, events, painted}=dashboardRuntime(async (url, {signal}) => {
+    requests.push({url,signal});
+    if (requests.length===1) await inflight; // Simulate a transport that fulfills even after abort.
+    const stale = requests.length === 1;
+    return {ok:true,json:async()=>({jobs:[{allocation_id:stale ? "old" : "new", history_order_ms:1}],
+      next_cursor:stale ? "obsolete" : null})};
   });
-  const emit=online=>callbacks.get("dashboard")({data:JSON.stringify({cluster:{online}})});
-  emit(true);
-  callbacks.get("error")();
-  emit(false);
-  emit(true);
+  events.get("dashboard")(dashboardEvent(1));
+  events.get("error")();
+  assert.equal(requests[0].signal.aborted,true);
+  events.get("dashboard")(dashboardEvent(1));
+  events.get("dashboard")(dashboardEvent(2));
   assert.equal(requests.length,1);
   resolve();
   await new Promise(setImmediate);
-  assert.deepEqual(requests,["/api/history","/api/history"]);
-  callbacks.get("error")();
-  emit(false);
+  assert.deepEqual(requests.map(request=>request.url),["/api/history","/api/history"]);
+  assert.deepEqual(Array.from(painted.history,job=>job.allocation_id),["new"]);
+  assert.equal(vm.runInContext("historyNext",ctx),null);
+});
+
+test("a shifted history window marks unseen rows and preserves pushes received during a read", async () => {
+  const job = (allocation_id, history_order_ms) => ({allocation_id,history_order_ms,phase:"releasing"});
+  const [a,b,c,d] = [job("a",4),job("b",3),job("c",2),job("d",1)];
+  let shifted = false, finish;
+  const calls = [];
+  const {ctx, events, painted} = dashboardRuntime(async url => {
+    const cursor = new URL(url,"http://localhost").searchParams.get("cursor");
+    calls.push(cursor);
+    if (shifted && cursor === "after-a") await new Promise(resolve => { finish = resolve; });
+    const result = shifted
+      ? cursor === null ? {jobs:[job("new",5),a],next_cursor:"after-a"}
+        : cursor === "after-a" ? {jobs:[b,c],next_cursor:"after-c"} : {jobs:[d],next_cursor:null}
+      : cursor === null ? {jobs:[a,b],next_cursor:"after-b"} : {jobs:[c,d],next_cursor:null};
+    return {ok:true,json:async()=>result};
+  });
+  events.get("dashboard")(dashboardEvent(1));
   await new Promise(setImmediate);
-  assert.equal(requests.length,2);
-  emit(true);
-  emit(true);
+  await vm.runInContext("loadHistory(historyNext)",ctx);
+  shifted = true;
+  events.get("error")();
+  events.get("dashboard")(dashboardEvent(2));
   await new Promise(setImmediate);
-  assert.equal(requests.length,3);
+  events.get("history_task")({data:JSON.stringify({...c,phase:"released"})});
+  finish();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls,[null,"after-b",null,"after-a"]);
+  assert.equal(painted.history.find(row => row.allocation_id === "c").phase,"released");
+  assert.equal(vm.runInContext("[...unconfirmedHistory].join()",ctx),"d");
+  assert.equal(vm.runInContext("historyNext",ctx),"after-c");
+  await vm.runInContext("loadHistory(historyNext)",ctx);
+  assert.equal(vm.runInContext("unconfirmedHistory.size",ctx),0);
+  assert.equal(painted.history.length,5);
+});
+
+test("only a newer Cluster stream revision resumes the frozen clock", async () => {
+  const {ctx, events, document} = dashboardRuntime(async () => ({ok:true,json:async()=>({jobs:[],next_cursor:null})}));
+  const clock = {dataset:{resourceStarted:"1000"},textContent:""};
+  const bar = {children:Array.from({length:3},()=>({style:{}})), getAttribute(){},setAttribute(){}};
+  ctx.bar = bar;
+  document.querySelectorAll = selector => selector === "[data-resource-started]" ? [clock] : [bar];
+  vm.runInContext("taskTimelines.set(bar, {boundaries:[1000,2000],released:false})",ctx);
+  const tick = now => {
+    vm.runInContext("updateResourceClocks(" + now + ")",ctx);
+    return [clock.textContent,...bar.children.map(child=>child.style.flexBasis)];
+  };
+  events.get("dashboard")(dashboardEvent(1));
+  const frozen = tick(5000);
+  events.get("error")();
+  assert.deepEqual(tick(7000),frozen);
+  events.get("dashboard")(dashboardEvent(1));
+  vm.runInContext("showDashboard({kernel_connected:true,cluster:{online:true},cluster_revision:2})",ctx);
+  assert.deepEqual(tick(9000),frozen);
+  events.get("dashboard")(dashboardEvent(2));
+  const resumed = tick(10000);
+  assert.notDeepEqual(resumed,frozen);
+  events.get("dashboard")(dashboardEvent(2,{online:true},false));
+  events.get("dashboard")(dashboardEvent(2));
+  assert.deepEqual(tick(12000),resumed);
+  events.get("dashboard")(dashboardEvent(3));
+  assert.notDeepEqual(tick(13000),resumed);
+  await new Promise(setImmediate);
 });
 
 test("history retry works without a next cursor and retries the failed page", async () => {

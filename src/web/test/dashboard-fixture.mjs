@@ -64,19 +64,23 @@ const released = task("demo-release","released",{name:"test / application",job_i
   release_confirmed_at:iso(688),conclusion:"success",duration_ms:156000,compute_usage:{duration_ms:172000},history_order_ms:ago(704)});
 const history = [active[2], released, task("demo-missing","released",{name:"docs / preview",provider_id:north,os:"linux",arch:"x64",
   url:"javascript:void(0)",conclusion:"cancelled",history_order_ms:ago(900)})];
-const nextPage = [released, task("demo-older","released",{name:"lint / release manifest",conclusion:"skipped",
-  allocation_started_at:iso(1600),started_at_ms:ago(1300),completed_at_ms:ago(1300),
-  release_confirmed_at:iso(1280),history_order_ms:ago(1300)})];
+const older = task("demo-older","releasing",{name:"lint / release manifest",conclusion:"skipped",
+  url:"https://forge.example/preview/manifest/actions/runs/70",
+  allocation_started_at:iso(1600),started_at_ms:ago(1300),completed_at_ms:ago(1300),history_order_ms:ago(1300)});
+const nextPage = [released, older];
 
 const initial = {
-  kernel_connected:true,view_status:"complete",observed_at:iso(2),providers,
+  kernel_connected:true,view_status:"complete",observed_at:iso(2),cluster_revision:1,providers,
   cluster:{online:true,gitea_url:"https://forge.example",gitea_setup:{webhook:"verified",registration:"configured"},
     active_task_counts:{creating:1,busy:1,releasing:1},active_tasks:active,matrix_slots:slots,runner_spec_labels:runnerSpecLabels},
 };
 let overview = structuredClone(initial);
-let failedHistory = false;
+let nextRevision = initial.cluster_revision;
+let failedHistoryCursor;
 let noHistory = false;
+let deferClusterRefresh = false;
 let historyRows = history;
+let olderPage = nextPage;
 const calls = {history:[],actions:[],refresh:0};
 const settings = {
   domain_id:north,online:true,values:{api_token_configured:true,organization:"demo-organization"},
@@ -88,14 +92,17 @@ const settings = {
 
 const bridge = {
   getOverview:() => overview,
-  async resyncViews() { calls.refresh++; },
+  async resyncViews() {
+    calls.refresh++;
+    if (!deferClusterRefresh && overview.cluster.online) emitCluster();
+  },
   async getHistory(cursor) {
     calls.history.push(cursor);
-    if (failedHistory) {
-      failedHistory = false;
+    if (failedHistoryCursor === cursor) {
+      failedHistoryCursor = undefined;
       return {status:503,body:{error:{message:"Fixture history unavailable"}}};
     }
-    const jobs = noHistory ? [] : cursor ? nextPage : historyRows;
+    const jobs = noHistory ? [] : cursor ? olderPage : historyRows;
     return {status:200,body:{result:{jobs,next_cursor:!noHistory && !cursor ? "demo+/=" : null}}};
   },
   getSettingsGroups:() => ({groups:[settings]}),
@@ -113,16 +120,20 @@ class FixtureServer extends WebHttpServer {
     if (req.method === "POST") {
       if (action === "reset") {
         overview = structuredClone(initial);
-        noHistory = failedHistory = false;
+        noHistory = deferClusterRefresh = false;
+        failedHistoryCursor = undefined;
         historyRows = history;
-        emitDashboard();
+        olderPage = nextPage;
+        emitCluster();
         this.broadcast("history_reload",{});
       } else if (action === "empty" || action === "partial") {
         noHistory = true;
         const online = action === "empty";
         overview = {kernel_connected:true,view_status:online ? "complete" : "incomplete",providers:[],cluster:{online}};
-        if (online) overview.cluster.active_task_counts = {creating:0,busy:0,releasing:0};
-        emitDashboard();
+        if (online) {
+          overview.cluster.active_task_counts = {creating:0,busy:0,releasing:0};
+          emitCluster();
+        } else emitDashboard();
       } else if (action === "capacity-change") {
         overview.providers[0].specs.find(spec => spec.spec_id === northLinux.spec_id).capacity = 32;
         delete overview.providers[0].specs.find(spec => spec.spec_id === northWin.spec_id).capacity;
@@ -131,11 +142,22 @@ class FixtureServer extends WebHttpServer {
       } else if (action === "label-change") {
         overview.cluster.runner_spec_labels.find(spec => spec.provider_id === harbor && spec.spec_id === "linux-arm64").labels.push(
           "local-arm64-runner-label-for-workloads-with-long-specification-id", "<strong>literal</strong>");
-        emitDashboard();
+        emitCluster();
       } else if (action === "repeat") emitDashboard();
-      else if (action === "fail-history") failedHistory = true;
+      else if (action === "fail-history") failedHistoryCursor = null;
+      else if (action === "fail-history-second") failedHistoryCursor = "demo+/=";
       else if (action === "disconnect") {
-        for (const client of this.clients) client.end("retry: 650\n\n");
+        deferClusterRefresh = true;
+        for (const client of this.clients) client.end("retry: 2300\n\n");
+      } else if (action === "provider-only") {
+        overview.providers[0].updated_at = new Date().toISOString();
+        emitDashboard();
+      } else if (action === "fresh-cluster") {
+        deferClusterRefresh = false;
+        emitCluster();
+      } else if (action === "release-older") {
+        // The earlier history row changes with no push to the browser.
+        olderPage = [released,{...older,phase:"released",release_confirmed_at:iso(1250)}];
       } else if (action === "advance") {
         const current = overview.cluster.active_tasks[1];
         const completedAt = Date.now() - 1000;
@@ -144,14 +166,14 @@ class FixtureServer extends WebHttpServer {
         overview.cluster.active_tasks[1] = completed;
         overview.cluster.active_task_counts = {creating:1,busy:0,releasing:2};
         overview.cluster.matrix_slots.find(slot => slot.runner_id === current.runner_name).matrix_state = "releasing";
-        emitDashboard();
+        emitCluster();
         const finished = {...completed,phase:"released",release_confirmed_at:new Date().toISOString()};
         historyRows = [finished,...historyRows];
         this.broadcast("history_task",finished);
       } else if (action === "release") {
         overview.cluster.active_tasks.splice(1,1);
         overview.cluster.active_task_counts.releasing--;
-        emitDashboard();
+        emitCluster();
       }
     }
     res.writeHead(200,{"Content-Type":"application/json"});
@@ -161,5 +183,10 @@ class FixtureServer extends WebHttpServer {
 
 const web = new FixtureServer(bridge,{port:Number(process.argv[2] ?? 0)});
 const emitDashboard = () => web.broadcast("dashboard",overview);
+function emitCluster() {
+  overview.cluster_revision = ++nextRevision;
+  overview.observed_at = new Date().toISOString();
+  emitDashboard();
+}
 const {host,port} = await web.start();
 console.log(`Dashboard fixture: http://${host}:${port}/`);

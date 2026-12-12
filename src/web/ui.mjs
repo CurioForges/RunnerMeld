@@ -154,6 +154,7 @@ a.task-card-body:is(:hover,:focus-visible){background:#f7faff;border-color:#aebf
 .resource-card-head{justify-content:space-between}
 .resource-card-title{min-width:0;font-size:13px;font-weight:720;line-height:1.25;overflow-wrap:anywhere}
 .task-card-meta{display:flex;flex:none;align-items:center;gap:7px}
+.task-history-unconfirmed{color:var(--muted);font-size:10px;white-space:nowrap}
 .task-link-indicator{display:flex;color:#476783}
 .task-link-indicator .ico{width:14px;height:14px}
 .task-card-body:not([href]) .task-link-indicator{display:none}
@@ -349,11 +350,15 @@ const ico = (name) => \`<svg class="ico" viewBox="0 0 24 24" fill="none" stroke=
 let view = "observe";
 let overview = null;
 let overviewStale = false;
+let clusterRevision = 0;
+let resourceClockTime = null;
 let dashboardVersion = 0;
 const RECENT_PATCH_LIMIT = 100;
-let historyJobs = [], historyNext = null, historyError = false, historyStarted = false, historyLoading = false;
-let historyObserver, historyEnd, historyCatchupPending = false, historyRetryCursor = null;
-let recentHistoryPatches = new Map();
+let historyJobs = [], historyNext = null, historyError = false, historyStarted = false;
+let historyObserver, historyEnd, historyRetryCursor = null, historyLoadedPages = 0;
+let historyFlight = null, historyRecovery = null;
+const unconfirmedHistory = new Set();
+const recentHistoryPatches = new Map();
 
 let settingsData = null;
 let selectedDomain = null;
@@ -405,15 +410,27 @@ function singleFlightRefresh(read) {
   };
 }
 
-function showDashboard(next) {
+function markOverviewStale() {
+  if (overviewStale) return;
+  overviewStale = true;
+  invalidateHistory();
+}
+
+function showDashboard(next, fromStream = false) {
+  const clusterOnline = next.kernel_connected && next.cluster?.online;
+  if (!clusterOnline && clusterRevision > 0) markOverviewStale();
+  // A reconnect first delivers cached owner views. Only a newer Cluster
+  // revision on the stream can resume a clock paused by an invalidation.
+  if (clusterOnline && next.cluster_revision > clusterRevision && (fromStream || !overviewStale)) {
+    clusterRevision = next.cluster_revision;
+    overviewStale = false;
+  } else if (clusterRevision > 0) {
+    next = {...next, cluster:overview.cluster, observed_at:overview.observed_at, cluster_revision:clusterRevision};
+  }
   overview = next;
-  overviewStale = false;
   updateTopbar();
   if (view === "observe") renderObserve();
-  if (next.cluster?.online && !historyStarted) {
-    historyCatchupPending = false;
-    void loadHistory();
-  } else refreshHistoryAfterReconnect();
+  refreshHistoryAfterReconnect();
 }
 
 async function loadOverview(refresh = true) {
@@ -433,47 +450,71 @@ function joinHistory(base, incoming) {
   return Array.from(rows.values()).sort(historyOrder);
 }
 
+function invalidateHistory() {
+  // Replay at most the pages previously loaded, starting with a fresh cursor chain.
+  historyRecovery = {cursor:null, remaining:Math.max(1, historyLoadedPages)};
+  historyError = false;
+  recentHistoryPatches.clear();
+  for (const job of historyJobs) unconfirmedHistory.add(job.allocation_id);
+  historyFlight?.controller.abort();
+}
+
 async function loadHistory(cursor = null) {
-  if (historyLoading) return;
+  if (historyFlight) return;
+  const recovery = historyRecovery;
+  const controller = new AbortController();
+  const flight = {controller, patches:new Map()};
+  historyFlight = flight;
   historyRetryCursor = cursor;
   historyStarted = true;
-  historyLoading = true;
   historyError = false;
   if (view === "observe") renderObserve();
   try {
     const url = cursor == null ? "/api/history" : "/api/history?cursor=" + encodeURIComponent(cursor);
-    const result = await apiJson(url, {signal:AbortSignal.timeout(25000)});
-    const rows = result.jobs.map(job => recentHistoryPatches.get(job.allocation_id) || job);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
+    const result = await apiJson(url, {signal});
+    if (controller.signal.aborted) return;
+    const rows = result.jobs.map(job => flight.patches.get(job.allocation_id) || job);
     if (cursor == null) {
       const last = rows.at(-1);
-      const updates = Array.from(recentHistoryPatches.values()).filter(job => !last || historyOrder(job, last) <= 0);
-      // Keep loaded cards in place during catch-up. The refreshed cursor still covers any gap.
-      historyJobs = joinHistory(historyJobs, [...rows, ...updates]);
-    } else {
-      historyJobs = joinHistory(historyJobs, rows);
+      const ids = new Set(rows.map(job => job.allocation_id));
+      for (const job of recentHistoryPatches.values()) {
+        if (!ids.has(job.allocation_id) && (!last || historyOrder(job, last) <= 0)) rows.push(job);
+      }
     }
+    for (const job of rows) unconfirmedHistory.delete(job.allocation_id);
+    historyJobs = joinHistory(historyJobs, rows);
     historyNext = result.next_cursor;
+    if (recovery) {
+      historyLoadedPages = Math.max(1, historyLoadedPages);
+      recovery.cursor = historyNext;
+      if (--recovery.remaining === 0 || historyNext == null) historyRecovery = null;
+    } else historyLoadedPages++;
+    if (historyNext == null && unconfirmedHistory.size > 0) {
+      historyJobs = historyJobs.filter(job => !unconfirmedHistory.has(job.allocation_id));
+      unconfirmedHistory.clear();
+    }
   } catch (_) {
-    historyError = true;
+    if (!controller.signal.aborted) historyError = true;
+  } finally {
+    historyFlight = null;
+    if (view === "observe") renderObserve();
+    refreshHistoryAfterReconnect();
   }
-  historyLoading = false;
-  if (view === "observe") renderObserve();
-  refreshHistoryAfterReconnect();
 }
 
 function refreshHistoryAfterReconnect() {
-  if (!historyCatchupPending || overviewStale || !overview?.cluster?.online || historyLoading) return;
-  historyCatchupPending = false;
-  recentHistoryPatches.clear();
-  void loadHistory();
+  if (overviewStale || clusterRevision === 0 || historyFlight || historyError) return;
+  if (historyRecovery) void loadHistory(historyRecovery.cursor);
+  else if (!historyStarted) void loadHistory();
 }
 
 function moreHistoryAvailable() {
-  return historyNext != null;
+  return !overviewStale && !historyRecovery && historyNext != null;
 }
 
 function watchHistoryEnd() {
-  const end = view === "observe" && !historyError && !historyLoading && moreHistoryAvailable()
+  const end = view === "observe" && !historyError && !historyFlight && moreHistoryAvailable()
     ? $("#task-feed-more") : null;
   if (end === historyEnd || typeof IntersectionObserver !== "function") return;
   historyObserver ??= new IntersectionObserver(entries => {
@@ -860,21 +901,23 @@ function paintTaskTimeline(bar, timeline, now) {
   if (bar.getAttribute("aria-label") !== label) bar.setAttribute("aria-label", label);
 }
 
-function syncTaskTimeline(bar, timeline, now) {
+function syncTaskTimeline(bar, timeline, historical) {
   if (taskTimelines.get(bar) === timeline) return;
   taskTimelines.set(bar, timeline);
-  const live = timeline != null && !timeline.released;
+  const live = timeline != null && !timeline.released && !historical;
   bar.toggleAttribute("data-released", timeline?.released === true);
   bar.toggleAttribute("data-live-timeline", live);
-  if (!live) paintTaskTimeline(bar, timeline, now);
+  if (!live) paintTaskTimeline(bar, timeline, timeline?.boundaries.at(-1));
 }
 
 function updateResourceClocks(now = Date.now()) {
+  if (!overviewStale && clusterRevision > 0) resourceClockTime = now;
+  if (resourceClockTime == null) return;
   document.querySelectorAll("[data-resource-started]").forEach(node => {
-    const value = resourceDuration(Math.max(0, now - Number(node.dataset.resourceStarted)));
+    const value = resourceDuration(Math.max(0, resourceClockTime - Number(node.dataset.resourceStarted)));
     if (node.textContent !== value) node.textContent = value;
   });
-  document.querySelectorAll("[data-live-timeline]").forEach(bar => paintTaskTimeline(bar, taskTimelines.get(bar), now));
+  document.querySelectorAll("[data-live-timeline]").forEach(bar => paintTaskTimeline(bar, taskTimelines.get(bar), resourceClockTime));
 }
 
 function renderTask(task, historical, providerName) {
@@ -959,14 +1002,16 @@ function syncRows(parent, entries, shell, update) {
 function renderHistoryStatus(taskCount) {
   const more = moreHistoryAvailable();
   const button = $("#task-feed-more");
-  const message = historyLoading ? "正在加载任务…" : historyError ? "暂时无法加载任务" : !historyStarted ? "正在等待任务服务" : "";
+  const message = historyRecovery
+    ? overviewStale ? "等待连接恢复以确认历史" : historyError ? "暂时无法确认历史" : "正在确认已加载历史…"
+    : historyFlight ? "正在加载任务…" : historyError ? "暂时无法加载任务" : !historyStarted ? "正在等待任务服务" : "";
   const status = $("#history-message");
   if (status.textContent !== message) status.textContent = message;
   $("#history-status").hidden = !(message || more);
-  $("#task-empty").hidden = taskCount > 0 || !historyStarted || historyLoading || historyError;
-  button.hidden = !historyError && !more;
+  $("#task-empty").hidden = taskCount > 0 || !historyStarted || Boolean(historyFlight || historyRecovery) || historyError;
+  button.hidden = overviewStale || (!historyError && !more);
   button.textContent = historyError ? "重试" : "加载更多";
-  button.setAttribute("aria-disabled", String(historyLoading));
+  button.setAttribute("aria-disabled", String(Boolean(historyFlight)));
 }
 
 function paintDashboard(data, history) {
@@ -1004,6 +1049,7 @@ function paintDashboard(data, history) {
   const now = Date.now();
   syncRows(taskList, [...active, ...tasks], \`<article class="resource-card task-card"><div class="task-card-body">
     <div class="resource-card-head"><div class="resource-card-title"></div><div class="task-card-meta">
+      <span class="task-history-unconfirmed" hidden>历史待确认</span>
       <div class="task-result"></div><span class="task-link-indicator">\${ico("taskLink")}</span></div></div>
     <div class="task-facts"></div><div class="task-lifecycle"></div><dl class="task-times"></dl>
     <div class="task-timeline" role="img" hidden>\${PHASES.slice(0, 3).map(phase =>
@@ -1011,6 +1057,7 @@ function paintDashboard(data, history) {
       <span class="task-timeline-end st-released" aria-hidden="true"></span></div></div></article>\`, (node, id, {task, historical}) => {
     node.dataset.taskKey = id;
     node.dataset.taskMode = historical ? "history" : "active";
+    node.querySelector(".task-history-unconfirmed").hidden = !historical || !unconfirmedHistory.has(id);
     const provider = names.get(task.provider_id) || task.provider_id;
     let parts = taskParts.get(task);
     if (!parts || parts.provider !== provider || parts.historical !== historical) {
@@ -1023,7 +1070,7 @@ function paintDashboard(data, history) {
     setMarkup(node.querySelector(".task-facts"), parts.facts);
     setMarkup(node.querySelector(".task-lifecycle"), parts.lifecycle);
     setMarkup(node.querySelector(".task-times"), parts.times);
-    syncTaskTimeline(node.querySelector(".task-timeline"), parts.timeline, now);
+    syncTaskTimeline(node.querySelector(".task-timeline"), parts.timeline, historical);
   });
   updateResourceClocks(now);
   renderHistoryStatus(taskList.childElementCount);
@@ -1338,7 +1385,7 @@ document.addEventListener("click", async (e) => {
       } catch (err) { toast(err.message); }
       return;
     }
-    if (btn.id === "task-feed-more" && !historyLoading && (historyError || moreHistoryAvailable())) {
+    if (btn.id === "task-feed-more" && !overviewStale && !historyFlight && (historyError || moreHistoryAvailable())) {
       await loadHistory(historyError ? historyRetryCursor : historyNext);
       return;
     }
@@ -1369,17 +1416,18 @@ es.addEventListener("dashboard", (event) => {
   try {
     const data = JSON.parse(event.data);
     dashboardVersion++;
-    showDashboard(data);
+    showDashboard(data, true);
   } catch {}
 });
 es.addEventListener("error", () => {
-  historyCatchupPending = true;
-  overviewStale = overview !== null;
+  dashboardVersion++;
+  markOverviewStale();
   updateTopbar();
   if (view === "observe") renderObserve();
 });
 es.addEventListener("history_reload", () => {
-  historyCatchupPending = true;
+  invalidateHistory();
+  if (view === "observe") renderObserve();
   refreshHistoryAfterReconnect();
 });
 es.addEventListener("history_task", (event) => {
@@ -1389,8 +1437,10 @@ es.addEventListener("history_task", (event) => {
     recentHistoryPatches.delete(job.allocation_id);
     recentHistoryPatches.set(job.allocation_id, job);
     if (recentHistoryPatches.size > RECENT_PATCH_LIMIT) recentHistoryPatches.delete(recentHistoryPatches.keys().next().value);
+    historyFlight?.patches.set(job.allocation_id, job);
     const last = historyJobs.at(-1);
     if (last && historyOrder(job, last) > 0 && !historyJobs.some(row => row.allocation_id === job.allocation_id)) return;
+    unconfirmedHistory.delete(job.allocation_id);
     historyJobs = joinHistory(historyJobs, [job]);
     if (view === "observe") renderObserve();
   } catch {}
@@ -1400,7 +1450,7 @@ es.addEventListener("settings_changed", () => {
 });
 updateTopbar();
 renderObserve();
-setInterval(updateResourceClocks, 1000);
+setInterval(() => { if (!overviewStale) updateResourceClocks(); }, 1000);
 </script>
 </body>
 </html>
