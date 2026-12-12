@@ -318,6 +318,27 @@ test("task navigation remains separate from the plain title and rejects unsafe o
   }
 });
 
+test("runner label groups use only exact Cluster provider and specification matches", () => {
+  const {ctx} = dashboardRuntime(() => {});
+  const providers = [
+    {provider_id:"provider_local",specs:[{spec_id:"same",os:"linux"}]},
+    {provider_id:"provider_cloud",specs:[{spec_id:"same",os:"linux"},{spec_id:"no-labels",os:"windows"}]},
+  ];
+  const slots = [{provider_id:"provider_cloud",spec_id:"retired",os:"macos"}];
+  const labels = [
+    {provider_id:"provider_cloud",spec_id:"same",labels:["linux","linux-x64"]},
+    {provider_id:"provider_local",spec_id:"same",labels:["linux","linux-arm64","local"]},
+    {provider_id:"provider_cloud",spec_id:"retired",labels:["recorded"]},
+    {provider_id:"provider_other",spec_id:"no-labels",labels:["foreign"]},
+  ];
+  const displayed = vm.runInContext(`JSON.stringify(groupRunnerSpecs(${JSON.stringify(providers)},${JSON.stringify(slots)},${JSON.stringify(labels)})
+    .map(([provider,{specs}]) => [provider,[...specs].map(([spec,entry]) => [spec,entry.labels])]))`, ctx);
+  assert.deepEqual(JSON.parse(displayed), [
+    ["provider_local",[["same",["linux","linux-arm64","local"]]]],
+    ["provider_cloud",[["same",["linux","linux-x64"]],["no-labels",null],["retired",["recorded"]]]],
+  ]);
+});
+
 test("workload metrics use owner counts even when active cards differ, and clear when disconnected", () => {
   const {document, ctx} = dashboardRuntime(() => {});
   const data = {kernel_connected:true,view_status:"complete",cluster:{online:true,active_tasks:[],

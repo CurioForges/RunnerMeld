@@ -69,6 +69,13 @@ async page => {
   check(await page.locator('#runner-list .runner-group').count() === 2,'runner specs are grouped by provider');
   check(await page.locator('#runner-list .st-constrained.runner-tile').count() === 5 &&
     await page.locator('#runner-list [data-key="linux-standard"] .runner-tile').count() === 2,'the runner matrix still shows the Cluster slots');
+  const cloudSpec = page.locator('#runner-list [data-key="provider_northstar"] [data-key="linux-arm64"]');
+  const localSpec = page.locator('#runner-list [data-key="provider_local"] [data-key="linux-arm64"]');
+  check((await cloudSpec.locator('.spec-labels li').allTextContents()).join() === 'linux,linux-arm64,gpu' &&
+    (await localSpec.locator('.spec-labels li').allTextContents()).join() === 'linux,linux-arm64,local',
+  'identically named cloud and local specs show their own full registration labels');
+  check(await page.locator('#runner-list [data-key="windows-lab"] .spec-labels').count() === 0 &&
+    await page.locator('#provider-list .spec-labels').count() === 0,'missing labels are not inferred and runner labels only appear in the runner matrix');
   check(await page.locator('.analysis-card button').count() === 0,'the analysis card has no refresh button');
   check((await page.locator('.pool-row').first().textContent()).includes('占用 2 / 2'),'display authoritative shared pool occupancy');
   check(await task('demo-reclaim').count() === 1,'active and history are deduplicated');
@@ -85,8 +92,22 @@ async page => {
     return bar.textContent.trim() === '' && bar.getAttribute('aria-label').includes('已释放') &&
       Math.abs(bounds.left - body.left - 1) < 1 && Math.abs(body.right - bounds.right - 1) < 1 &&
       Math.abs(body.bottom - bounds.bottom - 1) < 1 && bounds.height === 4 &&
-      getComputedStyle(marker).position === 'absolute' && endpoint.width === 2 && endpoint.right === bounds.right;
+      getComputedStyle(marker).position === 'absolute' && endpoint.width === 4 && endpoint.right === bounds.right;
   }),'the silent bar spans the bottom edge and its released marker takes no share width');
+  const timelineColors = await timeline('demo-release').locator('.task-time-segment, .task-timeline-end').evaluateAll(nodes =>
+    nodes.map(node => getComputedStyle(node).backgroundColor));
+  check(timelineColors.join(';') === 'rgb(217, 119, 6);rgb(29, 78, 216);rgb(190, 24, 93);rgb(17, 24, 39)',
+    'the rendered timeline uses amber, cobalt, magenta and charcoal in phase order');
+  const channels = timelineColors.map(color => color.match(/\d+/g).map(Number));
+  const luminance = rgb => rgb.map(channel => {
+    const v = channel / 255;
+    return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+  }).reduce((total,value,index) => total + value * [.2126,.7152,.0722][index],0);
+  check(channels.every((rgb,index) => 1.05 / (luminance(rgb) + .05) >= 3 &&
+    channels.slice(index + 1).every(other => Math.hypot(...rgb.map((value,i) => value - other[i])) >= 120)),
+  'every computed color contrasts with the card and is well separated from the other three');
+  check(await task('demo-release').locator('.resource-phase.st-creating').evaluate(node =>
+    getComputedStyle(node).backgroundColor === 'rgb(230, 241, 253)'), 'the phase capsule keeps its original color');
   check(!await timeline('demo-missing').isVisible() && (await timeShares('demo-create')).join() === '100,0,0',
     'an incomplete task has no ratio bar while a creating task uses only its elapsed stage');
   const busyShare = (await timeShares('demo-run'))[1];
@@ -110,7 +131,7 @@ async page => {
   }),'the anchor covers the whole article including its padding and the title keeps normal styling');
   const releasedArrow = releasedTask.locator('.task-result + .task-link-indicator svg');
   check(await releasedArrow.isVisible() && await releasedArrow.getAttribute('aria-hidden') === 'true','the decorative arrow sits beside the result');
-  await page.screenshot({path:'desktop-task-timeline.png',fullPage:true,animations:'allow'});
+  await page.screenshot({path:'desktop-runner-labels.png',fullPage:true,animations:'allow'});
 
   await page.context().route('https://forge.example/**',route => route.fulfill({contentType:'text/html',body:'<title>Mock task detail</title>'}));
   const taskUrl = 'https://forge.example/preview/desktop/actions/runs/71';
@@ -125,7 +146,7 @@ async page => {
     }
   };
   await activateTask(() => timeline('demo-run').click());
-  await page.getByRole('button',{name:'Harbor Actions 设置'}).focus();
+  await page.getByRole('button',{name:'Harbor Local 设置'}).focus();
   await page.keyboard.press('Tab');
   check(await link.evaluate(node => node === document.activeElement && node.matches(':focus-visible')),'Tab focuses the card with a visible outline');
   await activateTask(() => page.keyboard.press('Enter'));
@@ -210,11 +231,21 @@ async page => {
     getComputedStyle(document.querySelector('.metric-segment')).transitionDuration === '0s' &&
     getComputedStyle(document.querySelector('.runner-tile')).transitionDuration === '0s' &&
     getComputedStyle(document.querySelector('.task-time-segment')).transitionDuration === '0s'),'reduced-motion disables dashboard, stage, chart and timeline motion');
-  await page.screenshot({path:'mobile-task-timeline.png',fullPage:true});
+  await page.screenshot({path:'mobile-runner-labels.png',fullPage:true});
   await page.setViewportSize({width:320,height:720});
   await command('capacity-change');
   await north.getByRole('img',{name:/linux-standard · 并发上限 32/}).waitFor();
   check(await fit(),'320px mobile fits a large reported capacity');
+  await command('label-change');
+  await localSpec.getByText('<strong>literal</strong>',{exact:true}).waitFor();
+  check(await fit() && await localSpec.locator('.spec-labels').evaluate(labels => {
+    const rect = labels.getBoundingClientRect();
+    const chips = Array.from(labels.children, node => node.getBoundingClientRect());
+    return new Set(chips.map(chip => chip.top)).size > 1 &&
+      chips.every(chip => chip.left >= rect.left - 1 && chip.right <= rect.right + 1) &&
+      !labels.querySelector('strong');
+  }) && (await cloudSpec.locator('.spec-labels li').allTextContents()).join() === 'linux,linux-arm64,gpu',
+  'long pushed labels wrap at 320px, stay escaped, and only update their owning spec');
   check(await link.locator('dl').isVisible() && await link.locator('.task-link-indicator').isVisible(),
     'the whole-card link and arrow fit at 320px');
   check(await timeline('demo-release').evaluate(bar => bar.getBoundingClientRect().width === bar.parentElement.clientWidth),
@@ -271,5 +302,5 @@ async page => {
   check(await page.locator('#count-busy').textContent() === '0','complete empty snapshot shows known zero');
   check(await fit() && applicationErrors.length === 0,'no horizontal overflow or uncaught JavaScript errors');
   await command('reset');
-  return 'Passed timestamp proportions, live growth and release freeze, zero and missing durations, reduced motion, 390/320px layout, whole-card links, and SSE focus.';
+  return 'Passed computed timeline contrast and phase colors, exact local/cloud runner labels, escaped live labels at 320/390px, and existing time, navigation and SSE regressions.';
 }

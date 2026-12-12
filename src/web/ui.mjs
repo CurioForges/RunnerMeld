@@ -129,6 +129,8 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .spec-meta{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
 .spec-meta b{display:block;color:var(--ink);font:650 11px/1.35 var(--mono)}
 .spec-meta small{display:block;font-size:10px}
+.spec-labels{display:flex;flex-wrap:wrap;gap:3px 4px;margin:4px 0 0;padding:0;list-style:none}
+.spec-labels li{min-width:0;max-width:100%;padding:1px 4px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--ink);font:10px/1.35 var(--mono);overflow-wrap:anywhere}
 .spec-state{color:var(--muted);font-size:10px;text-align:right;max-width:105px;overflow-wrap:anywhere}
 .runner-matrix{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
 .runner-tile{display:inline-flex;align-items:center;gap:4px;padding:3px 5px;border-radius:5px;border:1px solid var(--border);font-size:10px;font-weight:650;line-height:1.4;transition:background-color .25s,border-color .25s,color .25s}
@@ -162,8 +164,11 @@ a.task-card-body:is(:hover,:focus-visible){background:#f7faff;border-color:#aebf
 .task-card dd{margin:0;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .task-card dd:has(time){color:#30485f}
 .task-timeline{position:absolute;inset:auto 0 0;display:flex;height:4px;border-radius:0 0 9px 9px;overflow:hidden}
-.task-time-segment{flex:0 0 0;background-color:currentColor;transition:flex-basis .24s ease-out}
-.task-timeline-end{position:absolute;inset:0 0 0 auto;width:2px;background-color:currentColor}
+.task-time-segment{flex:0 0 0;transition:flex-basis .24s ease-out}
+.task-time-segment.st-creating{background:#d97706}
+.task-time-segment.st-busy{background:#1d4ed8}
+.task-time-segment.st-releasing{background:#be185d}
+.task-timeline-end{position:absolute;inset:0 0 0 auto;width:4px;border-left:1px solid var(--paper);background:#111827}
 .task-timeline:not([data-released]) .task-timeline-end{display:none}
 .resource-lifecycle{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:min(100%,340px);overflow:hidden;border-radius:999px;border:1px solid var(--border);background:var(--warm)}
 .resource-phase{display:grid;place-items:center;padding:1px 2px;font-size:10px;line-height:15px;white-space:nowrap;font-weight:650}
@@ -698,7 +703,7 @@ function renderSpecCapacities(provider) {
   return \`<div class="provider-capacity" style="--capacity-columns:\${columns}"><div class="capacity-groups">\${groups.join("")}</div></div>\`;
 }
 
-function groupRunnerSpecs(providers, slots) {
+function groupRunnerSpecs(providers, slots, runnerLabels) {
   const groups = new Map(providers.map(provider => [provider.provider_id, {
     provider, specs: new Map((provider.specs || []).map(spec => [spec.spec_id, {spec, slots:[]}]))
   }]));
@@ -707,6 +712,10 @@ function groupRunnerSpecs(providers, slots) {
     const {specs} = groups.get(slot.provider_id);
     if (!specs.has(slot.spec_id)) specs.set(slot.spec_id, {slots:[]});
     specs.get(slot.spec_id).slots.push(slot);
+  }
+  for (const {provider_id, spec_id, labels} of runnerLabels) {
+    const entry = groups.get(provider_id)?.specs.get(spec_id);
+    if (entry) entry.labels = labels;
   }
   return [...groups].filter(([, {specs}]) => specs.size > 0);
 }
@@ -754,15 +763,17 @@ function renderRunnerGroup(node, id, {provider, specs}) {
     (row, specId, entry) => renderSpec(row, specId, entry, pools));
 }
 
-function renderSpec(row, specId, {spec, slots}, pools) {
+function renderSpec(row, specId, {spec, slots, labels}, pools) {
   const {os, arch, pool_id} = spec || slots[0];
   const platform = [PLATFORM_NAMES[os] || os, arch].filter(Boolean).join(" / ");
   const pool = pools.find(pool => pool.pool_id === pool_id);
   const restriction = slots.find(slot => slot.constrained_reason)?.constrained_reason;
+  const labelList = labels?.length ? '<ul class="spec-labels" role="list" aria-label="运行器标签">'
+    + labels.map(label => '<li>' + esc(label) + '</li>').join("") + '</ul>' : "";
   setMarkup(row.querySelector(".spec-meta"), \`<b>\${esc(specId)}</b>\${esc(platform || "平台待确认")}
     \${pool ? \`<small>共享池 · \${esc(pool.name || pool.pool_id)}</small>\` :
       Number.isFinite(spec?.capacity) ? \`<small>规格上限 \${fmtNum(spec.capacity)}</small>\` : ""}
-    \${restriction ? \`<small>\${esc(restriction)}</small>\` : ""}\`);
+    \${restriction ? \`<small>\${esc(restriction)}</small>\` : ""}\${labelList}\`);
   const specState = row.querySelector(".spec-state");
   const reason = supplyReason(spec?.allocatable_reason);
   specState.textContent = spec ? spec.enabled === false ? "已停用" : spec.allocatable === true ? "允许分配" : reason || "暂不可分配" : "";
@@ -971,7 +982,7 @@ function paintDashboard(data, history) {
     return true;
   });
   const providers = data?.providers || [];
-  const groups = groupRunnerSpecs(providers, data?.cluster?.matrix_slots || []);
+  const groups = groupRunnerSpecs(providers, data?.cluster?.matrix_slots || [], data?.cluster?.runner_spec_labels || []);
   renderMetrics(data);
   const empty = $("#provider-empty");
   empty.hidden = providers.length > 0;

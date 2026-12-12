@@ -2,11 +2,12 @@
 
 use crate::allocation::AllocationRecord;
 use crate::reconcile_service::LiveSupplySnapshot;
+use crate::reconciler::derive_runner_labels;
 use crate::resource_jobs::{lifecycle_phase, ResourceRef};
 use crate::service::{fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn owned_job<'a>(a: &AllocationRecord, jobs: &'a [Value]) -> Option<&'a Value> {
     let resource_id = a.resource_id.as_deref()?;
@@ -144,6 +145,33 @@ fn project_web_tasks(
     (active, phases)
 }
 
+fn project_web_runner_labels(supply: &LiveSupplySnapshot, allocations: &[AllocationRecord]) -> Vec<Value> {
+    let mut labels = BTreeMap::new();
+    for (key, spec) in &supply.supply_map {
+        if spec.managed_runner {
+            labels.insert(key.clone(), Some(derive_runner_labels(
+                &spec.provider_id, &spec.os, &spec.arch, spec.gpu.as_deref(),
+            )));
+        }
+    }
+    for allocation in allocations.iter().filter(|a| {
+        a.session_phase != "closed" && a.resource_id.is_some() && !a.labels.is_empty()
+    }) {
+        let key = (allocation.provider_id.clone(), allocation.spec_id.clone());
+        if supply.supply_map.contains_key(&key) { continue; }
+        // Active resources are the fallback when the current spec is absent.
+        // Conflicting allocations do not establish a single set of spec labels.
+        labels.entry(key).and_modify(|existing| {
+            if existing.as_ref().is_some_and(|old| old != &allocation.labels) {
+                *existing = None;
+            }
+        }).or_insert_with(|| Some(allocation.labels.clone()));
+    }
+    labels.into_iter().filter_map(|((provider_id, spec_id), labels)| {
+        labels.map(|labels| json!({"provider_id":provider_id,"spec_id":spec_id,"labels":labels}))
+    }).collect()
+}
+
 impl ClusterService {
     pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
@@ -187,6 +215,7 @@ impl ClusterService {
             let (active, phases) = project_web_tasks(runners, &allocations, job_rows);
             view["active_tasks"] = json!(active);
             view["active_task_counts"] = json!(phases);
+            view["runner_spec_labels"] = json!(project_web_runner_labels(&supply, &allocations));
         }
         Ok(view)
     }
@@ -196,6 +225,45 @@ impl ClusterService {
 mod tests {
     use super::*;
     use crate::reconciler::{SharedPoolSnapshot, SpecSupply};
+
+    #[test]
+    fn web_labels_prefer_current_registration_labels_and_use_only_known_resource_fallbacks() {
+        let mut supply = LiveSupplySnapshot::default();
+        for (provider, id, arch, gpu, managed_runner) in [
+            ("provider_local", "standard", "arm64", Some("adapter"), true),
+            ("provider_cloud", "standard", "x64", None, true),
+            ("provider_cloud", "unmanaged", "x64", None, false),
+        ] {
+            supply.supply_map.insert((provider.into(), id.into()), SpecSupply {
+                provider_id:provider.into(), provider_display_name:provider.into(), spec_id:id.into(),
+                os:"linux".into(), arch:arch.into(), managed_runner, gpu:gpu.map(str::to_owned),
+                provider_enabled:true, spec_enabled:true, allocatable:true, supply_stage:"healthy".into(),
+                capacity:1, active_count:0, pool_id:None,
+            });
+        }
+        let allocation = |id: &str, provider: &str, spec_id: &str, resource: Option<&str>, labels: &[&str], phase: &str| {
+            serde_json::from_value::<AllocationRecord>(json!({
+                "allocation_id":id,"runner_id":id,"provider_id":provider,"spec_id":spec_id,"resource_id":resource,
+                "labels":labels,"create_op_id":"c","create_authorized":true,"start_authorized":true,
+                "cleanup_pending":false,"session_phase":phase,"started_at":"2026-12-08T03:00:00Z"
+            })).unwrap()
+        };
+        let allocations = [
+            allocation("a", "provider_local", "standard", Some("ra"), &["linux", "linux-x64", "local"], "executing"),
+            allocation("b", "provider_cloud", "unmanaged", Some("rb"), &["obsolete"], "executing"),
+            allocation("c", "provider_cloud", "retired", Some("rc"), &["macos", "macos-arm64"], "releasing"),
+            allocation("d", "provider_cloud", "planned", None, &["windows"], "requesting"),
+            allocation("e", "provider_cloud", "closed", Some("re"), &["linux"], "closed"),
+            allocation("f", "provider_cloud", "mixed", Some("rf"), &["linux"], "executing"),
+            allocation("g", "provider_cloud", "mixed", Some("rg"), &["windows"], "releasing"),
+            allocation("h", "provider_cloud", "missing", Some("rh"), &[], "executing"),
+        ];
+        assert_eq!(project_web_runner_labels(&supply, &allocations), vec![
+            json!({"provider_id":"provider_cloud","spec_id":"retired","labels":["macos","macos-arm64"]}),
+            json!({"provider_id":"provider_cloud","spec_id":"standard","labels":["linux","linux-x64"]}),
+            json!({"provider_id":"provider_local","spec_id":"standard","labels":["linux","linux-arm64","gpu","local"]}),
+        ]);
+    }
 
     #[test]
     fn web_metrics_count_live_resources_and_keep_unbound_creations() {

@@ -61,6 +61,12 @@ test("SSR and overview are immediate; SSE delivers owner values, history is expl
     assert.match(new TextDecoder().decode((await reader.read()).value), /event: dashboard/);
     view.accept("provider_local", envelope(local, 3));
     assert.match(new TextDecoder().decode((await reader.read()).value), /"remaining":17/);
+    const runner_spec_labels = [{provider_id:"provider_local",spec_id:"local-linux",labels:["linux","linux-arm64","local"]}];
+    view.accept("cluster", envelope({...cluster,runner_spec_labels},4));
+    const frame = new TextDecoder().decode((await reader.read()).value);
+    assert.match(frame, /event: dashboard/);
+    assert.match(frame, /"labels":\["linux","linux-arm64","local"\]/);
+    assert.deepEqual((await (await fetch(root + "/api/overview")).json()).cluster.runner_spec_labels, runner_spec_labels);
     assert.deepEqual(calls, []);
     view.acceptHistory("cluster", {version:1,job:{allocation_id:"a", resource_state:"released"}});
     assert.match(new TextDecoder().decode((await reader.read()).value), /event: history_task/);

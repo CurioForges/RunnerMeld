@@ -5,7 +5,7 @@ const now = Date.now();
 const ago = seconds => now - seconds * 1000;
 const iso = seconds => new Date(ago(seconds)).toISOString();
 const north = "provider_northstar";
-const harbor = "provider_harbor";
+const harbor = "provider_local";
 const spec = (spec_id, os, arch, capacity, pool_id = null, enabled = true) =>
   ({spec_id,os,arch,capacity,pool_id,enabled,allocatable:enabled,allocatable_reason:enabled ? null : "spec_disabled"});
 const slot = (provider_id, spec, index, matrix_state, runner_id) => ({
@@ -33,7 +33,7 @@ const harborWin = spec("windows-lab","windows","x64",1,null,false);
 const providers = [
   provider(north,"Northstar Cloud",[northLinux,northWin,northArm,northBurst],
     {pool_id:"northstar-hosted",name:"托管运行器",limit:2,occupied:2,active:1,reserved:1},minuteQuota("月度计算额度",1260,1800,30)),
-  provider(harbor,"Harbor Actions",[harborMac,harborLinux,harborWin],
+  provider(harbor,"Harbor Local",[harborMac,harborLinux,harborWin],
     {pool_id:"harbor-ci",name:"构建运行器",limit:3,occupied:1,active:1,reserved:0},minuteQuota("月度构建额度",480,600,20)),
 ];
 providers[0].quota.dimensions.push(minuteQuota("Windows 构建额度",210,300,30));
@@ -42,6 +42,14 @@ const slots = [slot(north,northLinux,1,"busy","northstar-07"),slot(north,northLi
   slot(north,northArm,1,"constrained"),slot(north,northArm,2,"constrained"),slot(north,northBurst,1,"constrained"),
   slot(harbor,harborMac,1,"releasing","harbor-03"),slot(harbor,harborMac,2,"idle"),
   slot(harbor,harborLinux,1,"idle"),slot(harbor,harborLinux,2,"idle"),slot(harbor,harborWin,1,"offline")];
+const runnerSpecLabels = [
+  {provider_id:north,spec_id:"linux-standard",labels:["linux","linux-x64"]},
+  {provider_id:north,spec_id:"linux-arm64",labels:["linux","linux-arm64","gpu"]},
+  {provider_id:north,spec_id:"linux-burst",labels:["linux","linux-x64"]},
+  {provider_id:north,spec_id:"windows-standard",labels:["windows","windows-x64"]},
+  {provider_id:harbor,spec_id:"macos-builder",labels:["macos","macos-arm64","local"]},
+  {provider_id:harbor,spec_id:"linux-arm64",labels:["linux","linux-arm64","local"]},
+];
 const active = [
   task("demo-create","creating",{provider_id:north,spec_id:northWin.spec_id,os:"windows",arch:"x64",allocation_started_at:iso(43)}),
   task("demo-run","busy",{name:"build / desktop-linux",job_id:71,url:"https://forge.example/preview/desktop/actions/runs/71",
@@ -63,7 +71,7 @@ const nextPage = [released, task("demo-older","released",{name:"lint / release m
 const initial = {
   kernel_connected:true,view_status:"complete",observed_at:iso(2),providers,
   cluster:{online:true,gitea_url:"https://forge.example",gitea_setup:{webhook:"verified",registration:"configured"},
-    active_task_counts:{creating:1,busy:1,releasing:1},active_tasks:active,matrix_slots:slots},
+    active_task_counts:{creating:1,busy:1,releasing:1},active_tasks:active,matrix_slots:slots,runner_spec_labels:runnerSpecLabels},
 };
 let overview = structuredClone(initial);
 let failedHistory = false;
@@ -119,6 +127,10 @@ class FixtureServer extends WebHttpServer {
         overview.providers[0].specs.find(spec => spec.spec_id === northLinux.spec_id).capacity = 32;
         delete overview.providers[0].specs.find(spec => spec.spec_id === northWin.spec_id).capacity;
         overview.providers[1].shared_pools = [];
+        emitDashboard();
+      } else if (action === "label-change") {
+        overview.cluster.runner_spec_labels.find(spec => spec.provider_id === harbor && spec.spec_id === "linux-arm64").labels.push(
+          "local-arm64-runner-label-for-workloads-with-long-specification-id", "<strong>literal</strong>");
         emitDashboard();
       } else if (action === "repeat") emitDashboard();
       else if (action === "fail-history") failedHistory = true;
