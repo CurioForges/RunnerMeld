@@ -258,6 +258,52 @@ test("timestamps, task lifecycle, elapsed execution and provider usage are indep
   assert.equal((released.times.match(/<time datetime=/g)||[]).length,4);
 });
 
+test("task time shares follow recorded stage boundaries and freeze at release", () => {
+  const {ctx} = dashboardRuntime(() => {});
+  const created = Date.parse("2026-12-12T01:00:00Z");
+  const facts = {allocation_started_at:new Date(created).toISOString(), started_at_ms:created+2000,
+    completed_at_ms:created+8000, release_confirmed_at:new Date(created+10000).toISOString(),
+    duration_ms:999000, compute_usage:{duration_ms:888000}};
+  const read = (task, now) => JSON.parse(vm.runInContext(
+    "JSON.stringify(taskTimeShares(taskTimeline(" + JSON.stringify(task) + ")," + now + "))", ctx));
+  assert.deepEqual(read({phase:"creating", allocation_started_at:facts.allocation_started_at}, created+1000),
+    {durations:[1000], total:1000});
+  assert.deepEqual(read({phase:"busy", allocation_started_at:facts.allocation_started_at, started_at_ms:facts.started_at_ms}, created+5000),
+    {durations:[2000,3000], total:5000});
+  const releasing = {...facts, phase:"releasing", release_confirmed_at:null};
+  assert.deepEqual(read(releasing, created+9000), {durations:[2000,6000,1000], total:9000});
+  assert.deepEqual(read(releasing, created+11000), {durations:[2000,6000,3000], total:11000});
+  const released = {...facts, phase:"released"};
+  assert.deepEqual(read(released, created+20000), {durations:[2000,6000,2000], total:10000});
+  assert.deepEqual(read(released, created+50000), {durations:[2000,6000,2000], total:10000});
+  assert.deepEqual(read({...released, started_at_ms:facts.completed_at_ms}, created+50000),
+    {durations:[8000,0,2000], total:10000});
+});
+
+test("task time bars omit incomplete, contradictory and zero-length histories", () => {
+  const {ctx} = dashboardRuntime(() => {});
+  const created = Date.parse("2026-12-12T01:00:00Z");
+  const facts = {phase:"released", allocation_started_at:new Date(created).toISOString(),
+    started_at_ms:created+2000, completed_at_ms:created+8000, release_confirmed_at:new Date(created+10000).toISOString()};
+  for (const task of [
+    {...facts, started_at_ms:null, conclusion:"skipped"},
+    {...facts, release_confirmed_at:null},
+    {...facts, allocation_started_at:0},
+    {...facts, release_confirmed_at:"unparseable"},
+    {...facts, started_at_ms:created-1000},
+    {...facts, completed_at_ms:created+11000},
+    {...facts, phase:"busy", release_confirmed_at:null},
+    {...facts, phase:"unknown"},
+  ]) {
+    assert.equal(vm.runInContext("taskTimeline(" + JSON.stringify(task) + ")",ctx), null);
+  }
+  const tied = {phase:"released", allocation_started_at:facts.allocation_started_at,
+    started_at_ms:created, completed_at_ms:created, release_confirmed_at:facts.allocation_started_at};
+  assert.equal(vm.runInContext("taskTimeShares(taskTimeline(" + JSON.stringify(tied) + ")," + created + ")",ctx), null);
+  const future = {phase:"busy", allocation_started_at:facts.allocation_started_at, started_at_ms:facts.started_at_ms};
+  assert.equal(vm.runInContext("taskTimeShares(taskTimeline(" + JSON.stringify(future) + ")," + created + ")",ctx), null);
+});
+
 test("task navigation remains separate from the plain title and rejects unsafe or missing URLs", () => {
   const {ctx} = dashboardRuntime(() => {});
   const card = url => vm.runInContext("renderTask(" + JSON.stringify({name:"Build <release>",url}) + ", false)",ctx);

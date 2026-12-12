@@ -145,7 +145,7 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
 .panel-head h3{margin:0;font-size:13px}
 .task-card{border:0}
-.task-card-body{display:grid;align-content:start;gap:6px;padding:9px 11px;border:1px solid var(--border);border-radius:inherit;min-width:0}
+.task-card-body{position:relative;display:grid;align-content:start;gap:6px;padding:9px 11px;border:1px solid var(--border);border-radius:inherit;min-width:0}
 a.task-card-body{color:inherit;text-decoration:none}
 a.task-card-body:is(:hover,:focus-visible){background:#f7faff;border-color:#aebfd2}
 .resource-card-head,.task-facts,.task-result{display:flex;align-items:baseline;gap:6px 10px;min-width:0}
@@ -161,6 +161,10 @@ a.task-card-body:is(:hover,:focus-visible){background:#f7faff;border-color:#aebf
 .task-card dt{color:var(--muted);font-size:10px}
 .task-card dd{margin:0;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .task-card dd:has(time){color:#30485f}
+.task-timeline{position:absolute;inset:auto 0 0;display:flex;height:4px;border-radius:0 0 9px 9px;overflow:hidden}
+.task-time-segment{flex:0 0 0;background-color:currentColor;transition:flex-basis .24s ease-out}
+.task-timeline-end{position:absolute;inset:0 0 0 auto;width:2px;background-color:currentColor}
+.task-timeline:not([data-released]) .task-timeline-end{display:none}
 .resource-lifecycle{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:min(100%,340px);overflow:hidden;border-radius:999px;border:1px solid var(--border);background:var(--warm)}
 .resource-phase{display:grid;place-items:center;padding:1px 2px;font-size:10px;line-height:15px;white-space:nowrap;font-weight:650}
 .resource-phase+.resource-phase{border-left:1px solid var(--paper)}
@@ -287,7 +291,7 @@ dialog::backdrop{background:rgba(32,35,41,.42)}
 }
 @media(prefers-reduced-motion:reduce){
   .dashboard,.resource-phase[aria-current]{animation:none!important}
-  .metric-segment,.runner-tile,.btn,.switch,.switch::before{transition:none}
+  .metric-segment,.runner-tile,.task-time-segment,.btn,.switch,.switch::before{transition:none}
 }
 </style>
 </head>
@@ -802,11 +806,64 @@ function resourceLifecycle(phase) {
   return \`<div class="resource-lifecycle" role="group" aria-label="当前阶段：\${MATRIX_LABELS[phase]}">\${segments.join("")}</div>\`;
 }
 
+const taskTimelines = new WeakMap();
+
+function taskTimeline(task) {
+  const phase = PHASES.indexOf(task.phase);
+  if (phase < 0) return null;
+  const times = [task.allocation_started_at, task.started_at_ms, task.completed_at_ms, task.release_confirmed_at];
+  if (times.slice(phase + 1).some(time => time != null)) return null;
+  const boundaries = times.slice(0, phase + 1).map((time, index) => {
+    if (index === 0 || index === 3) return typeof time === "string" ? Date.parse(time) : NaN;
+    return time;
+  });
+  if (boundaries.some((time, index) => !Number.isFinite(time) || time <= 0 ||
+    (index > 0 && time < boundaries[index - 1]))) return null;
+  return {boundaries, released:task.phase === "released"};
+}
+
+function taskTimeShares({boundaries, released}, now) {
+  const last = boundaries.at(-1);
+  const end = released ? last : now;
+  const total = end - boundaries[0];
+  if (end < last || total <= 0) return null;
+  const durations = boundaries.slice(1).map((time, index) => time - boundaries[index]);
+  if (!released) durations.push(end - last);
+  return {durations, total};
+}
+
+function paintTaskTimeline(bar, timeline, now) {
+  const shares = timeline && taskTimeShares(timeline, now);
+  bar.hidden = !shares;
+  if (!shares) return;
+  const {durations, total} = shares;
+  const labels = [];
+  for (let index = 0; index < 3; index++) {
+    const duration = durations[index] ?? 0;
+    const percent = duration / total * 100;
+    bar.children[index].style.flexBasis = percent + "%";
+    if (duration > 0) labels.push(MATRIX_LABELS[PHASES[index]] + " " + percent.toFixed(1) + "%");
+  }
+  if (timeline.released) labels.push(MATRIX_LABELS.released);
+  const label = "资源阶段耗时占比：" + labels.join("，");
+  if (bar.getAttribute("aria-label") !== label) bar.setAttribute("aria-label", label);
+}
+
+function syncTaskTimeline(bar, timeline, now) {
+  if (taskTimelines.get(bar) === timeline) return;
+  taskTimelines.set(bar, timeline);
+  const live = timeline != null && !timeline.released;
+  bar.toggleAttribute("data-released", timeline?.released === true);
+  bar.toggleAttribute("data-live-timeline", live);
+  if (!live) paintTaskTimeline(bar, timeline, now);
+}
+
 function updateResourceClocks(now = Date.now()) {
   document.querySelectorAll("[data-resource-started]").forEach(node => {
     const value = resourceDuration(Math.max(0, now - Number(node.dataset.resourceStarted)));
     if (node.textContent !== value) node.textContent = value;
   });
+  document.querySelectorAll("[data-live-timeline]").forEach(bar => paintTaskTimeline(bar, taskTimelines.get(bar), now));
 }
 
 function renderTask(task, historical, providerName) {
@@ -828,7 +885,7 @@ function renderTask(task, historical, providerName) {
     name, title:esc(name), link, result:result ? badge(result, tone) : "",
     facts:scope.map(value => \`<span>\${esc(value)}</span>\`).join("") + elapsed
       + (Number.isFinite(usage) ? \`<span class="task-duration">厂商计量 \${resourceDuration(usage)}</span>\` : ""),
-    lifecycle:resourceLifecycle(phase),
+    lifecycle:resourceLifecycle(phase), timeline:taskTimeline(task),
     times:times.map(([label, value]) => \`<div><dt>\${label}</dt><dd>\${timestamp(value)}</dd></div>\`).join(""),
   };
 }
@@ -933,10 +990,14 @@ function paintDashboard(data, history) {
   const tasks = new Map(history.map(task => [task.allocation_id, {task,historical:true}]));
   const active = new Map((data?.cluster?.active_tasks || []).map(task => [task.allocation_id, {task,historical:false}]));
   for (const id of active.keys()) tasks.delete(id);
+  const now = Date.now();
   syncRows(taskList, [...active, ...tasks], \`<article class="resource-card task-card"><div class="task-card-body">
     <div class="resource-card-head"><div class="resource-card-title"></div><div class="task-card-meta">
       <div class="task-result"></div><span class="task-link-indicator">\${ico("taskLink")}</span></div></div>
-    <div class="task-facts"></div><div class="task-lifecycle"></div><dl class="task-times"></dl></div></article>\`, (node, id, {task, historical}) => {
+    <div class="task-facts"></div><div class="task-lifecycle"></div><dl class="task-times"></dl>
+    <div class="task-timeline" role="img" hidden>\${PHASES.slice(0, 3).map(phase =>
+      \`<span class="task-time-segment st-\${phase}" aria-hidden="true"></span>\`).join("")}
+      <span class="task-timeline-end st-released" aria-hidden="true"></span></div></div></article>\`, (node, id, {task, historical}) => {
     node.dataset.taskKey = id;
     node.dataset.taskMode = historical ? "history" : "active";
     const provider = names.get(task.provider_id) || task.provider_id;
@@ -951,8 +1012,9 @@ function paintDashboard(data, history) {
     setMarkup(node.querySelector(".task-facts"), parts.facts);
     setMarkup(node.querySelector(".task-lifecycle"), parts.lifecycle);
     setMarkup(node.querySelector(".task-times"), parts.times);
+    syncTaskTimeline(node.querySelector(".task-timeline"), parts.timeline, now);
   });
-  updateResourceClocks();
+  updateResourceClocks(now);
   renderHistoryStatus(taskList.childElementCount);
   if (focused?.isConnected && document.activeElement !== focused) focused.focus({preventScroll:true});
   if (anchor?.isConnected) {

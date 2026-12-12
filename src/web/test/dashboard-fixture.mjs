@@ -56,7 +56,9 @@ const released = task("demo-release","released",{name:"test / application",job_i
   release_confirmed_at:iso(688),conclusion:"success",duration_ms:156000,compute_usage:{duration_ms:172000},history_order_ms:ago(704)});
 const history = [active[2], released, task("demo-missing","released",{name:"docs / preview",provider_id:north,os:"linux",arch:"x64",
   url:"javascript:void(0)",conclusion:"cancelled",history_order_ms:ago(900)})];
-const nextPage = [released, task("demo-older","released",{name:"lint / release manifest",conclusion:"skipped",history_order_ms:ago(1300)})];
+const nextPage = [released, task("demo-older","released",{name:"lint / release manifest",conclusion:"skipped",
+  allocation_started_at:iso(1600),started_at_ms:ago(1300),completed_at_ms:ago(1300),
+  release_confirmed_at:iso(1280),history_order_ms:ago(1300)})];
 
 const initial = {
   kernel_connected:true,view_status:"complete",observed_at:iso(2),providers,
@@ -124,12 +126,14 @@ class FixtureServer extends WebHttpServer {
         for (const client of this.clients) client.end("retry: 650\n\n");
       } else if (action === "advance") {
         const current = overview.cluster.active_tasks[1];
-        const completed = {...current,phase:"releasing",completed_at_ms:now,duration_ms:now-current.started_at_ms,conclusion:"success",history_order_ms:now};
+        const completedAt = Date.now() - 1000;
+        const completed = {...current,phase:"releasing",completed_at_ms:completedAt,duration_ms:completedAt-current.started_at_ms,
+          conclusion:"success",history_order_ms:completedAt};
         overview.cluster.active_tasks[1] = completed;
         overview.cluster.active_task_counts = {creating:1,busy:0,releasing:2};
         overview.cluster.matrix_slots.find(slot => slot.runner_id === current.runner_name).matrix_state = "releasing";
         emitDashboard();
-        const finished = {...completed,phase:"released",release_confirmed_at:new Date(now + 2000).toISOString()};
+        const finished = {...completed,phase:"released",release_confirmed_at:new Date().toISOString()};
         historyRows = [finished,...historyRows];
         this.broadcast("history_task",finished);
       } else if (action === "release") {

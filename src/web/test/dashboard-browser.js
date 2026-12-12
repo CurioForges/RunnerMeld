@@ -4,6 +4,9 @@ async page => {
   const command = async name => (await page.request.post(new URL('/fixture/' + name,page.url()).href)).json();
   const calls = async () => (await page.request.get(new URL('/fixture/calls',page.url()).href)).json();
   const task = id => page.locator(`[data-task-key="${id}"]`);
+  const timeline = id => task(id).locator('.task-timeline');
+  const timeShares = id => timeline(id).locator('.task-time-segment').evaluateAll(nodes =>
+    nodes.map(node => parseFloat(node.style.flexBasis)));
   const waitText = async (selector, text) => {
     await page.waitForFunction(([selector,text]) => document.querySelector(selector)?.textContent.includes(text),[selector,text]);
   };
@@ -71,6 +74,24 @@ async page => {
   check(await task('demo-reclaim').count() === 1,'active and history are deduplicated');
   check(await task('demo-release').locator('time').count() === 4,'four timestamps on the released job');
   check(await task('demo-missing').locator('time').count() === 0,'missing facts are never displayed as timestamps');
+  const releasedShares = await timeShares('demo-release');
+  check([30,156,16].every((seconds,index) => Math.abs(releasedShares[index] - seconds / 202 * 100) < .02),
+    'released shares use all three non-equal timestamp intervals');
+  check(await timeline('demo-release').evaluate(bar => {
+    const body = bar.parentElement.getBoundingClientRect();
+    const bounds = bar.getBoundingClientRect();
+    const marker = bar.querySelector('.task-timeline-end');
+    const endpoint = marker.getBoundingClientRect();
+    return bar.textContent.trim() === '' && bar.getAttribute('aria-label').includes('已释放') &&
+      Math.abs(bounds.left - body.left - 1) < 1 && Math.abs(body.right - bounds.right - 1) < 1 &&
+      Math.abs(body.bottom - bounds.bottom - 1) < 1 && bounds.height === 4 &&
+      getComputedStyle(marker).position === 'absolute' && endpoint.width === 2 && endpoint.right === bounds.right;
+  }),'the silent bar spans the bottom edge and its released marker takes no share width');
+  check(!await timeline('demo-missing').isVisible() && (await timeShares('demo-create')).join() === '100,0,0',
+    'an incomplete task has no ratio bar while a creating task uses only its elapsed stage');
+  const busyShare = (await timeShares('demo-run'))[1];
+  await page.waitForFunction(before => parseFloat(document.querySelector('[data-task-key="demo-run"] .task-time-segment.st-busy').style.flexBasis) > before,busyShare);
+  check((await timeShares('demo-release')).every((share,index) => share === releasedShares[index]),'released shares stay frozen while the active clock ticks');
   for (const id of ['demo-missing','demo-create']) {
     check(await task(id).locator('a, [tabindex]').count() === 0 &&
       !await task(id).locator('.task-link-indicator').isVisible(),'unsafe or missing URL leaves a plain unfocusable card without an arrow');
@@ -89,7 +110,7 @@ async page => {
   }),'the anchor covers the whole article including its padding and the title keeps normal styling');
   const releasedArrow = releasedTask.locator('.task-result + .task-link-indicator svg');
   check(await releasedArrow.isVisible() && await releasedArrow.getAttribute('aria-hidden') === 'true','the decorative arrow sits beside the result');
-  await page.screenshot({path:'desktop-task-links.png',fullPage:true,animations:'allow'});
+  await page.screenshot({path:'desktop-task-timeline.png',fullPage:true,animations:'allow'});
 
   await page.context().route('https://forge.example/**',route => route.fulfill({contentType:'text/html',body:'<title>Mock task detail</title>'}));
   const taskUrl = 'https://forge.example/preview/desktop/actions/runs/71';
@@ -103,7 +124,7 @@ async page => {
       await tab.close();
     }
   };
-  await activateTask(() => link.locator('.task-times').click());
+  await activateTask(() => timeline('demo-run').click());
   await page.getByRole('button',{name:'Harbor Actions 设置'}).focus();
   await page.keyboard.press('Tab');
   check(await link.evaluate(node => node === document.activeElement && node.matches(':focus-visible')),'Tab focuses the card with a visible outline');
@@ -142,11 +163,15 @@ async page => {
   check(await page.locator('#count-busy').textContent() === '0' && await page.locator('#count-releasing').textContent() === '2','counts follow the owner push');
   check((await task('demo-run').locator('.task-result').textContent()).includes('成功'),'result appears separately from reclaiming');
   check(await task('demo-run').locator('[aria-current]').evaluate(node => getComputedStyle(node).animationName) === 'resource-phase-pulse','new phase animates');
+  const reclaimingShare = (await timeShares('demo-run'))[2];
+  await page.waitForFunction(before => parseFloat(document.querySelector('[data-task-key="demo-run"] .task-time-segment.st-releasing').style.flexBasis) > before,reclaimingShare);
   await command('release');
   await task('demo-run').locator('.st-released[aria-current]').waitFor();
   check(await task('demo-run').count() === 1 && await task('demo-run').getAttribute('data-task-mode') === 'history','one card moves to history');
   check(await task('demo-run').evaluate(node => node === window.fixtureNodes[3][1]),'active-to-history transition retains the task node');
   check(await link.evaluate(node => document.activeElement === node && node === window.fixtureTaskLink),'moving to history preserves the same focused link');
+  check(await timeline('demo-run').locator('.task-timeline-end').isVisible() &&
+    await timeline('demo-run').getAttribute('data-live-timeline') === null,'transition to released stops the live updates');
 
   const isOverviewRefresh = res => new URL(res.url()).pathname === '/api/overview' && new URL(res.url()).searchParams.get('refresh') === '1';
   await providerRefresh.focus();
@@ -183,14 +208,17 @@ async page => {
     getComputedStyle(document.querySelector('#dashboard')).animationName === 'none' &&
     getComputedStyle(document.querySelector('[aria-current="step"]')).animationName === 'none' &&
     getComputedStyle(document.querySelector('.metric-segment')).transitionDuration === '0s' &&
-    getComputedStyle(document.querySelector('.runner-tile')).transitionDuration === '0s'),'reduced-motion disables dashboard, stage, chart and tile motion');
-  await page.screenshot({path:'mobile-task-links.png',fullPage:true});
+    getComputedStyle(document.querySelector('.runner-tile')).transitionDuration === '0s' &&
+    getComputedStyle(document.querySelector('.task-time-segment')).transitionDuration === '0s'),'reduced-motion disables dashboard, stage, chart and timeline motion');
+  await page.screenshot({path:'mobile-task-timeline.png',fullPage:true});
   await page.setViewportSize({width:320,height:720});
   await command('capacity-change');
   await north.getByRole('img',{name:/linux-standard · 并发上限 32/}).waitFor();
   check(await fit(),'320px mobile fits a large reported capacity');
   check(await link.locator('dl').isVisible() && await link.locator('.task-link-indicator').isVisible(),
     'the whole-card link and arrow fit at 320px');
+  check(await timeline('demo-release').evaluate(bar => bar.getBoundingClientRect().width === bar.parentElement.clientWidth),
+    'the duration bar spans the whole card at 320px');
   check(await standard.locator('.capacity-square').count() === 32 && await color(standard) === linuxColor &&
     await north.locator('.capacity-square').evaluateAll(squares => new Set(squares.map(square => square.getBoundingClientRect().top)).size === 1 &&
       squares.every(square => square.getBoundingClientRect().width > 0)),
@@ -211,6 +239,8 @@ async page => {
   const openPages = (await calls()).history.length;
   await page.locator('#task-feed-more').scrollIntoViewIfNeeded();
   await task('demo-older').waitFor();
+  check((await timeShares('demo-older'))[1] === 0 && await task('demo-older').locator('.task-time-segment.st-busy').evaluate(node => node.offsetWidth === 0),
+    'recorded zero execution takes no space in the bar');
   check((await calls()).history.slice(openPages).includes('demo+/='),'scroll paginates using the exact opaque cursor');
   check(await task('demo-release').count() === 1,'overlapping history pages are deduplicated');
 
@@ -241,5 +271,5 @@ async page => {
   check(await page.locator('#count-busy').textContent() === '0','complete empty snapshot shows known zero');
   check(await fit() && applicationErrors.length === 0,'no horizontal overflow or uncaught JavaScript errors');
   await command('reset');
-  return 'Passed whole-card clicks and keyboard navigation, URL rejection, decorative arrows, stable SSE links and focus, 390/320px layouts, and existing dashboard regressions.';
+  return 'Passed timestamp proportions, live growth and release freeze, zero and missing durations, reduced motion, 390/320px layout, whole-card links, and SSE focus.';
 }
