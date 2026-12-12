@@ -38,8 +38,10 @@ export class OwnerViews {
   snapshot() {
     const providers = [...this.views].filter(([id]) => id !== "cluster").sort(([a], [b]) => a.localeCompare(b))
       .map(([, view]) => view.view);
-    const cluster = this.views.get("cluster")?.view ?? { online: false, runners: [], matrix_slots: [], active_tasks: [] };
-    return { kernel_connected: this.connected, cluster, providers, observed_at: cluster.observed_at ?? null,
+    const ownedCluster = this.views.get("cluster");
+    const cluster = ownedCluster?.view ?? { online: false, runners: [], matrix_slots: [], active_tasks: [] };
+    return { kernel_connected: this.connected, cluster, cluster_revision: ownedCluster?.revision ?? null,
+      providers, observed_at: cluster.observed_at ?? null,
       view_status: !this.connected || !cluster.online || [...this.active].some(id => !this.views.has(id))
         || cluster.unavailable_supply?.length ? "incomplete" : "complete" };
   }
@@ -61,6 +63,7 @@ export class OwnerViews {
             this.broadcast("dashboard", this.snapshot());
             continue;
           }
+          const reconnected = !this.connected;
           this.connected = true;
           const previous = this.active;
           this.active = new Set(Object.entries(runtime).filter(([id, row]) => OwnerViews.allowed(id) && row.active)
@@ -69,7 +72,7 @@ export class OwnerViews {
           for (const id of this.views.keys()) if (!this.active.has(id)) this.views.delete(id);
           this.broadcast("dashboard", this.snapshot());
           await Promise.allSettled([...this.active].filter(id => refresh || !this.views.has(id)
-            || (changed && id === "cluster")).map(async id => {
+            || ((changed || reconnected) && id === "cluster")).map(async id => {
             const receipt = await this.domain.request(id + ".get_web_view", "GetDashboardView", {}, {}, { timeout: 12000 });
             if (this.active.has(id)) this.accept(id, receipt.data);
           }));

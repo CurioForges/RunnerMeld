@@ -187,6 +187,12 @@ impl ResourceJob {
             "compute_usage": self.release.as_ref().and_then(|r| r.compute_usage.as_ref()),
         }))
     }
+
+    fn history_view(&self, a: &AllocationRecord) -> Option<Value> {
+        let mut view = self.view(a)?;
+        view["allocation_started_at"] = json!(a.started_at);
+        Some(view)
+    }
 }
 
 fn safe_job_link(instance: &str, input: &str) -> Option<String> {
@@ -483,7 +489,7 @@ impl ClusterService {
         let Some(a) = self.load_allocation(id).await? else { return Ok(None); };
         let Some(job) = self.resource_job(id).await? else { return Ok(None); };
         if job.status != "completed" { return Ok(None); }
-        let Some(mut view) = job.view(&a) else { return Ok(None); };
+        let Some(mut view) = job.history_view(&a) else { return Ok(None); };
         if let Some((os, arch)) = self.web_task_platform(&a).await {
             view["os"] = os;
             view["arch"] = arch;
@@ -551,7 +557,7 @@ impl ClusterService {
                     job.merge_release(evidence);
                 }
             }
-            if let Some(mut row) = job.view(&a) {
+            if let Some(mut row) = job.history_view(&a) {
                 let key = (a.provider_id.clone(), a.spec_id.clone());
                 if !platforms.contains_key(&key) {
                     platforms.insert(key.clone(), self.web_task_platform(&a).await);
@@ -747,6 +753,7 @@ mod tests {
         assert_eq!(snapshot.history_order_ms, original_order);
         assert_eq!(snapshot.view(&a).unwrap()["conclusion"], "cancelled");
         assert_eq!(snapshot.view(&a).unwrap()["duration_ms"], 10000);
+        assert_eq!(snapshot.history_view(&a).unwrap()["allocation_started_at"], a.started_at);
     }
 
     #[test]

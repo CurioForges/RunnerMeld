@@ -41,6 +41,22 @@ test("owner restart requests only missing snapshots; a regular push does not que
   assert.equal(calls.length, 5);
 });
 
+test("Kernel recovery refreshes the authoritative Cluster revision even with the same owner roster", async () => {
+  const calls = [];
+  const model = new OwnerViews({async request(target) {
+    calls.push(target);
+    return {data:envelope(target.startsWith("cluster") ? cluster : local,calls.length)};
+  }}, () => {});
+  const owners = {cluster:{active:true},provider_local:{active:true}};
+  await model.sync(async () => owners);
+  assert.equal(model.snapshot().cluster_revision,1);
+  await model.sync(async () => null);
+  assert.equal(model.snapshot().kernel_connected,false);
+  await model.sync(async () => owners);
+  assert.deepEqual(calls,["cluster.get_web_view","provider_local.get_web_view","cluster.get_web_view"]);
+  assert.equal(model.snapshot().cluster_revision,3);
+});
+
 test("SSR and overview are immediate; SSE delivers owner values, history is explicit", async () => {
   const calls = [];
   const domain = { async request(target, type, p, data) {
@@ -54,13 +70,24 @@ test("SSR and overview are immediate; SSE delivers owner values, history is expl
   const root = "http://127.0.0.1:" + port;
   let reader;
   try {
-    assert.match(await (await fetch(root)).text(), /RUNNERMELD/);
-    assert.equal((await (await fetch(root + "/api/overview")).json()).view_status, "incomplete");
+    assert.match(await (await fetch(root)).text(), /<strong>RunnerMeld<\/strong>/);
+    const initial = await (await fetch(root + "/api/overview")).json();
+    assert.equal(initial.view_status, "incomplete");
+    assert.equal(initial.cluster_revision, null);
     const sse = await fetch(root + "/api/events");
     reader = sse.body.getReader();
     assert.match(new TextDecoder().decode((await reader.read()).value), /event: dashboard/);
     view.accept("provider_local", envelope(local, 3));
     assert.match(new TextDecoder().decode((await reader.read()).value), /"remaining":17/);
+    const runner_spec_labels = [{provider_id:"provider_local",spec_id:"local-linux",labels:["linux","linux-arm64","local"]}];
+    view.accept("cluster", envelope({...cluster,runner_spec_labels},4));
+    const frame = new TextDecoder().decode((await reader.read()).value);
+    assert.match(frame, /event: dashboard/);
+    assert.match(frame, /"cluster_revision":4/);
+    assert.match(frame, /"labels":\["linux","linux-arm64","local"\]/);
+    assert.deepEqual((await (await fetch(root + "/api/overview")).json()).cluster.runner_spec_labels, runner_spec_labels);
+    view.accept("provider_local", envelope({...local, online:false},5));
+    assert.match(new TextDecoder().decode((await reader.read()).value), /"cluster_revision":4/);
     assert.deepEqual(calls, []);
     view.acceptHistory("cluster", {version:1,job:{allocation_id:"a", resource_state:"released"}});
     assert.match(new TextDecoder().decode((await reader.read()).value), /event: history_task/);

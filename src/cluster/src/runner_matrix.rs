@@ -2,11 +2,12 @@
 
 use crate::allocation::AllocationRecord;
 use crate::reconcile_service::LiveSupplySnapshot;
+use crate::reconciler::derive_runner_labels;
 use crate::resource_jobs::{lifecycle_phase, ResourceRef};
 use crate::service::{fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn owned_job<'a>(a: &AllocationRecord, jobs: &'a [Value]) -> Option<&'a Value> {
     let resource_id = a.resource_id.as_deref()?;
@@ -112,6 +113,65 @@ fn project(
     json!({"runners": runners, "matrix_slots": matrix_slots})
 }
 
+fn project_web_tasks(
+    runners: &[Value],
+    allocations: &[AllocationRecord],
+    jobs: &[Value],
+) -> (Vec<Value>, HashMap<&'static str, usize>) {
+    let mut phases = HashMap::from([("creating", 0), ("busy", 0), ("releasing", 0)]);
+    let mut resources = HashSet::new();
+    let mut active = Vec::with_capacity(runners.len());
+    for runner in runners {
+        let id = &runner["active_allocation_id"];
+        let allocation = allocations.iter().find(|a| Some(a.allocation_id.as_str()) == id.as_str());
+        let job = jobs.iter().find(|job| job["allocation_id"] == *id);
+        let mut card = job.cloned().unwrap_or_else(|| json!({}));
+        card["allocation_id"] = id.clone();
+        for key in ["provider_id", "spec_id", "os", "arch"] {
+            card[key] = runner[key].clone();
+        }
+        card["runner_name"] = runner["display_name"].clone();
+        card["phase"] = runner["matrix_state"].clone();
+        card["allocation_started_at"] = json!(allocation.map(|a| &a.started_at));
+        if let Some(count) = card["phase"].as_str().and_then(|phase| phases.get_mut(phase)) {
+            // Before provisioning succeeds, the distinct allocation is the resource identity.
+            let resource = allocation.and_then(|a| a.resource_id.as_deref().map(|id| (a.provider_id.as_str(), id)));
+            if resource.is_none_or(|key| resources.insert(key)) {
+                *count += 1;
+            }
+        }
+        active.push(card);
+    }
+    (active, phases)
+}
+
+fn project_web_runner_labels(supply: &LiveSupplySnapshot, allocations: &[AllocationRecord]) -> Vec<Value> {
+    let mut labels = BTreeMap::new();
+    for (key, spec) in &supply.supply_map {
+        if spec.managed_runner {
+            labels.insert(key.clone(), Some(derive_runner_labels(
+                &spec.provider_id, &spec.os, &spec.arch, spec.gpu.as_deref(),
+            )));
+        }
+    }
+    for allocation in allocations.iter().filter(|a| {
+        a.session_phase != "closed" && a.resource_id.is_some() && !a.labels.is_empty()
+    }) {
+        let key = (allocation.provider_id.clone(), allocation.spec_id.clone());
+        if supply.supply_map.contains_key(&key) { continue; }
+        // Active resources are the fallback when the current spec is absent.
+        // Conflicting allocations do not establish a single set of spec labels.
+        labels.entry(key).and_modify(|existing| {
+            if existing.as_ref().is_some_and(|old| old != &allocation.labels) {
+                *existing = None;
+            }
+        }).or_insert_with(|| Some(allocation.labels.clone()));
+    }
+    labels.into_iter().filter_map(|((provider_id, spec_id), labels)| {
+        labels.map(|labels| json!({"provider_id":provider_id,"spec_id":spec_id,"labels":labels}))
+    }).collect()
+}
+
 impl ClusterService {
     pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
@@ -145,25 +205,17 @@ impl ClusterService {
                 Err(_) => json!({"jobs": [], "history_unavailable": true}),
             }
         };
-        let mut view = project(&allocations, &supply,
-            jobs["jobs"].as_array().map_or(&[], Vec::as_slice));
+        let job_rows: &[Value] = jobs["jobs"].as_array().map_or(&[], Vec::as_slice);
+        let mut view = project(&allocations, &supply, job_rows);
         view["unavailable_supply"] = json!(supply.unavailable_providers);
         view["resource_jobs"] = jobs["jobs"].clone();
         view["history_unavailable"] = json!(jobs["history_unavailable"] == true);
         if input["web_view"] == true {
-            let active: Vec<Value> = view["runners"].as_array().into_iter().flatten().map(|r| {
-                let id = &r["active_allocation_id"];
-                let a = allocations.iter().find(|a| Some(a.allocation_id.as_str()) == id.as_str());
-                let j = jobs["jobs"].as_array().into_iter().flatten().find(|j| j["allocation_id"] == *id);
-                let mut card = j.cloned().unwrap_or_else(|| json!({}));
-                card["allocation_id"] = id.clone();
-                for key in ["provider_id", "spec_id", "os", "arch"] { card[key] = r[key].clone(); }
-                card["runner_name"] = r["display_name"].clone();
-                card["phase"] = r["matrix_state"].clone();
-                card["allocation_started_at"] = json!(a.map(|a| &a.started_at));
-                card
-            }).collect();
+            let runners: &[Value] = view["runners"].as_array().map_or(&[], Vec::as_slice);
+            let (active, phases) = project_web_tasks(runners, &allocations, job_rows);
             view["active_tasks"] = json!(active);
+            view["active_task_counts"] = json!(phases);
+            view["runner_spec_labels"] = json!(project_web_runner_labels(&supply, &allocations));
         }
         Ok(view)
     }
@@ -173,6 +225,66 @@ impl ClusterService {
 mod tests {
     use super::*;
     use crate::reconciler::{SharedPoolSnapshot, SpecSupply};
+
+    #[test]
+    fn web_labels_prefer_current_registration_labels_and_use_only_known_resource_fallbacks() {
+        let mut supply = LiveSupplySnapshot::default();
+        for (provider, id, arch, gpu, managed_runner) in [
+            ("provider_local", "standard", "arm64", Some("adapter"), true),
+            ("provider_cloud", "standard", "x64", None, true),
+            ("provider_cloud", "unmanaged", "x64", None, false),
+        ] {
+            supply.supply_map.insert((provider.into(), id.into()), SpecSupply {
+                provider_id:provider.into(), provider_display_name:provider.into(), spec_id:id.into(),
+                os:"linux".into(), arch:arch.into(), managed_runner, gpu:gpu.map(str::to_owned),
+                provider_enabled:true, spec_enabled:true, allocatable:true, supply_stage:"healthy".into(),
+                capacity:1, active_count:0, pool_id:None,
+            });
+        }
+        let allocation = |id: &str, provider: &str, spec_id: &str, resource: Option<&str>, labels: &[&str], phase: &str| {
+            serde_json::from_value::<AllocationRecord>(json!({
+                "allocation_id":id,"runner_id":id,"provider_id":provider,"spec_id":spec_id,"resource_id":resource,
+                "labels":labels,"create_op_id":"c","create_authorized":true,"start_authorized":true,
+                "cleanup_pending":false,"session_phase":phase,"started_at":"2026-12-08T03:00:00Z"
+            })).unwrap()
+        };
+        let allocations = [
+            allocation("a", "provider_local", "standard", Some("ra"), &["linux", "linux-x64", "local"], "executing"),
+            allocation("b", "provider_cloud", "unmanaged", Some("rb"), &["obsolete"], "executing"),
+            allocation("c", "provider_cloud", "retired", Some("rc"), &["macos", "macos-arm64"], "releasing"),
+            allocation("d", "provider_cloud", "planned", None, &["windows"], "requesting"),
+            allocation("e", "provider_cloud", "closed", Some("re"), &["linux"], "closed"),
+            allocation("f", "provider_cloud", "mixed", Some("rf"), &["linux"], "executing"),
+            allocation("g", "provider_cloud", "mixed", Some("rg"), &["windows"], "releasing"),
+            allocation("h", "provider_cloud", "missing", Some("rh"), &[], "executing"),
+        ];
+        assert_eq!(project_web_runner_labels(&supply, &allocations), vec![
+            json!({"provider_id":"provider_cloud","spec_id":"retired","labels":["macos","macos-arm64"]}),
+            json!({"provider_id":"provider_cloud","spec_id":"standard","labels":["linux","linux-x64"]}),
+            json!({"provider_id":"provider_local","spec_id":"standard","labels":["linux","linux-arm64","gpu","local"]}),
+        ]);
+    }
+
+    #[test]
+    fn web_metrics_count_live_resources_and_keep_unbound_creations() {
+        let allocation = |id: &str, resource: Option<&str>, phase: &str| -> AllocationRecord {
+            serde_json::from_value(json!({
+                "allocation_id":id,"runner_id":id,"provider_id":"provider_local","spec_id":"debian-docker",
+                "resource_id":resource,"gitea_runner_id":7,"gitea_runner_name":id,
+                "labels":[],"create_op_id":"c","create_authorized":true,"start_authorized":true,
+                "cleanup_pending":false,"session_phase":phase,"started_at":"2026-12-08T03:00:00Z"
+            })).unwrap()
+        };
+        let allocations = [allocation("a", None, "requesting"), allocation("b", Some("shared"), "requesting"),
+            allocation("c", Some("shared"), "requesting"), allocation("d", Some("busy"), "executing"),
+            allocation("e", Some("reclaim"), "releasing"), allocation("f", Some("closed"), "closed")];
+        let jobs = [json!({"allocation_id":"d","provider_id":"provider_local","resource_id":"busy","runner_id":7,
+            "runner_name":"d","job_id":19,"status":"in_progress"})];
+        let matrix = project(&allocations, &LiveSupplySnapshot::default(), &jobs);
+        let (tasks, counts) = project_web_tasks(matrix["runners"].as_array().unwrap(), &allocations, &jobs);
+        assert_eq!(tasks.len(), 5);
+        assert_eq!(counts, HashMap::from([("creating", 2), ("busy", 1), ("releasing", 1)]));
+    }
 
     #[test]
     fn allocated_lifecycle_follows_only_owned_facts_and_never_conflates_result() {
