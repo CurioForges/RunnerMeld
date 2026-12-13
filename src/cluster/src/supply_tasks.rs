@@ -424,6 +424,10 @@ impl ClusterService {
         if request.status == latest.status && request.cancel_requested == latest.cancel_requested {
             return Ok(());
         }
+        if request.status == Status::Waiting && latest.status != Status::Waiting {
+            // A committed transition can leave the inflight scan even if its reply is lost.
+            self.reconcile_dirty.store(true, Ordering::Release);
+        }
         request.updated_at = now_iso();
         self.save_supply_request(request, true).await
     }
@@ -449,12 +453,19 @@ impl ClusterService {
             for mut request in parse_rows_strict::<SupplyRequest>(&page, CATEGORY, false)
                 .map_err(|err| fail("storage_error", err, true))?
             {
+                let was_waiting = request.status == Status::Waiting;
                 let outcome = self.advance_supply_request(&mut request, cfg, supply, &mut token_verified).await;
                 waiting |= request.status == Status::Waiting;
                 let reason = match outcome {
                     Ok(None) => continue,
                     Ok(Some(reason)) => reason.to_owned(),
-                    Err(err) => err.0["error"]["code"].as_str().unwrap_or("supply_request_pending").to_owned(),
+                    Err(err) => {
+                        // The in-memory state may have changed without a durable write.
+                        if was_waiting && err.0["error"]["retryable"] == true {
+                            self.reconcile_dirty.store(true, Ordering::Release);
+                        }
+                        err.0["error"]["code"].as_str().unwrap_or("supply_request_pending").to_owned()
+                    }
                 };
                 if problems.len() < 32 {
                     problems.push(format!("{reason}:{}", request.job_id));
@@ -497,9 +508,6 @@ impl ClusterService {
                     // Without the authorization row no create can have been sent.
                     // Preserve the identity and select supply again on the next tick.
                     self.set_supply_status(request, Status::Waiting).await?;
-                    if request.status == Status::Waiting {
-                        self.reconcile_dirty.store(true, Ordering::Release);
-                    }
                     return Ok(None);
                 }
                 if request.cancel_requested {
@@ -516,12 +524,7 @@ impl ClusterService {
                 let Some(spec) = supply.candidate(&request.labels, &cooled) else {
                     return Ok(Some("waiting_for_supply"));
                 };
-                if let Err(error) = verify_supply_token(cfg, token_verified).await {
-                    if error.0["error"]["retryable"] == true {
-                        self.reconcile_dirty.store(true, Ordering::Release);
-                    }
-                    return Err(error);
-                }
+                verify_supply_token(cfg, token_verified).await?;
                 let _guard = self.state_lock.lock().await;
                 if self.load_config().await? != *cfg {
                     return Ok(Some("gitea_configuration_changed"));

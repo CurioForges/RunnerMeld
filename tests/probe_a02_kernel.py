@@ -361,9 +361,33 @@ def probe(kernel, cluster, sdk, directory, server, supply_failures, write_fault,
         eventually(lambda: requests()[TAIL]["status"], lambda status: status == "completed")
         print(f"After {token_failures} registration-token HTTP 503 response(s), healthy supply resumed on existing ticks with no new events")
 
+    def exercise_waiting_fault():
+        eventually(lambda: (directory/"waiting-fault-injected").is_file())
+        request = requests()[TAIL]
+        identity = request["allocation_id"]
+        assert request["status"] == "waiting", request
+        assert not ledger("allocation")
+        assert not (directory/"creates").exists() and not (directory/"starts").exists()
+        print(f"{write_fault}: persisted waiting, zero Provider calls", flush=True)
+        if write_fault == "waiting-ack":
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("DROP TRIGGER fixture_allocation_fault")
+        # Observe only: no reconcile, redelivery, provider wake, or restart.
+        eventually(lambda: calls("starts"), seconds=12)
+        assert requests()[TAIL]["allocation_id"] == identity
+        assert calls("creates") == [[identity, "op-cr-"+identity]]
+        assert calls("starts") == [[identity, "op-start-"+identity]]
+        call(PROVIDER+".confirm_fixture")
+        eventually(lambda: requests()[TAIL]["status"], lambda status: status == "completed")
+        print(f"{write_fault}: resumed on the existing tick with original ID and one create/start", flush=True)
+
     def exercise_allocation_write():
         eventually(lambda: (directory/"initial-supply-read").is_file())
         time.sleep(1)
+        if write_fault in {"waiting-read", "locked-read", "waiting-write"}:
+            deliver(TAIL, "queued")
+            exercise_waiting_fault()
+            return
         committed = write_fault == "lost-receipt"
         if not committed:
             with closing(sqlite3.connect(db)) as conn, conn:
@@ -377,6 +401,9 @@ def probe(kernel, cluster, sdk, directory, server, supply_failures, write_fault,
                     END
                 """)
         deliver(TAIL, "queued")
+        if write_fault == "waiting-ack":
+            exercise_waiting_fault()
+            return
         if committed:
             withheld = eventually(lambda: (directory/"authorization-receipt-withheld").read_text())
         else:
@@ -456,9 +483,9 @@ def probe(kernel, cluster, sdk, directory, server, supply_failures, write_fault,
             control("detach", "cluster")
             attach(PROVIDER, sys.executable, [script,"--fixture-provider"])
             eventually(lambda: call(PROVIDER+".get_cluster_supply"))
-            if write_fault == "lost-receipt":
+            if write_fault and write_fault not in {"reject", "cancel"}:
                 shim = str(Path(__file__).with_name("fixture_allocation_receipt_proxy.py").resolve())
-                attach("cluster", sys.executable, [shim, str(cluster)])
+                attach("cluster", sys.executable, [shim, str(cluster), write_fault])
             else:
                 attach("cluster", cluster, [])
             eventually(lambda: call("cluster.get_config"))
@@ -515,7 +542,7 @@ def main():
     parser.add_argument("--work-root",type=Path)
     parser.add_argument("--supply-failures",type=int,choices=(0,1,3),default=0,
                         help="Fail this many Provider supply reads before recovering without another wake")
-    parser.add_argument("--allocation-write-fault", choices=("reject", "cancel", "lost-receipt"),
+    parser.add_argument("--allocation-write-fault", choices=("reject", "cancel", "lost-receipt", "waiting-read", "locked-read", "waiting-write", "waiting-ack"),
                         help="Reject the allocation write, cancel after rejection, or drop its successful receipt (Windows)")
     parser.add_argument("--provider-rejection", choices=("create", "start"))
     parser.add_argument("--token-failures", type=int, choices=(0, 1, 3), default=0)
@@ -529,7 +556,7 @@ def main():
     if args.fixture_provider:
         provider()
         return
-    if args.allocation_write_fault == "lost-receipt" and os.name != "nt":
+    if args.allocation_write_fault not in {None, "reject", "cancel"} and os.name != "nt":
         parser.error("the receipt-drop fixture requires Windows named pipes")
     if not (args.kernel and args.cluster and args.sdk_python and args.work_root):
         parser.error("kernel, cluster, sdk-python and work-root are required")
