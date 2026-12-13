@@ -6,7 +6,7 @@
 use crate::allocation::{AllocationRecord, ReleaseCause};
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
-    quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, StartBudget, SharedPoolCapacityInput, SpecCapacityInput,
+    quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
 };
 use crate::gitea_client::{
     list_gitea_actions_jobs, list_gitea_runners,
@@ -21,6 +21,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -28,7 +29,8 @@ pub struct LiveSupplySnapshot {
     pub active_providers: HashSet<String>,
     pub supply_map: HashMap<(String, String), SpecSupply>,
     pub shared_pools: HashMap<(String, String), SharedPoolSnapshot>,
-    pub start_budgets: HashMap<String, StartBudget>,
+    start_budgets: HashMap<String, StartBudget>,
+    budget_blocked_specs: HashSet<(String, String)>,
     pub spec_quotas: HashMap<(String, String), QuotaSupplyInfo>,
     occupied_resources: HashMap<String, Vec<OccupiedResource>>,
     pub(crate) unavailable_providers: Vec<String>,
@@ -101,9 +103,42 @@ struct ProviderSpec {
     enabled: bool,
     allocatable: bool,
     supply_stage: String,
+    allocatable_reason: Option<String>,
     capacity: usize,
     active_count: usize,
     pool_id: Option<String>,
+}
+
+impl ProviderSpec {
+    fn blocked_only_by_start_budget(&self) -> bool {
+        !self.allocatable && self.supply_stage == "blocked"
+            && self.allocatable_reason.as_deref() == Some("circleci_free_budget_insufficient")
+    }
+}
+
+#[derive(Deserialize)]
+struct StartBudget {
+    remaining: usize,
+    #[serde(rename = "admission_costs")]
+    costs: HashMap<String, NonZeroUsize>,
+}
+
+impl StartBudget {
+    fn count_claim(&mut self, spec_id: &str) {
+        if let Some(cost) = self.costs.get(spec_id) {
+            self.remaining = self.remaining.saturating_sub(cost.get());
+        }
+    }
+
+    fn admit(&mut self, spec_id: &str, requested: usize, free_slots: &mut usize) -> usize {
+        let Some(cost) = self.costs.get(spec_id).copied().map(NonZeroUsize::get) else {
+            return 0;
+        };
+        let count = requested.min(*free_slots).min(self.remaining / cost);
+        self.remaining -= count * cost;
+        *free_slots -= count;
+        count
+    }
 }
 
 impl ProviderSupply {
@@ -346,6 +381,9 @@ impl ClusterService {
             view.active_providers.insert(provider.clone());
             let ids: Vec<String> = snapshot.specs.iter().map(|s| s.spec_id.clone()).collect();
             for spec in snapshot.specs {
+                if !for_matrix && spec.blocked_only_by_start_budget() {
+                    view.budget_blocked_specs.insert((provider.clone(), spec.spec_id.clone()));
+                }
                 let managed_runner = spec.managed_runner && matches!(spec.os.as_str(), "linux" | "windows" | "macos")
                     && matches!(spec.arch.as_str(), "x64" | "arm64");
                 view.supply_map.insert((provider.clone(), spec.spec_id.clone()), SpecSupply {
@@ -455,6 +493,22 @@ impl ClusterService {
                 }
             }
 
+            // The provider snapshot is advisory. CreateResource rechecks the
+            // live ledger under the Provider's admission lock.
+            let snapshot = self.read_live_supply(false).await?;
+            let active_providers = snapshot.active_providers;
+            let supply = snapshot.supply_map;
+            let shared_pools = snapshot.shared_pools;
+            let mut start_budgets = snapshot.start_budgets;
+            let budget_blocked_specs = snapshot.budget_blocked_specs;
+            let spec_quotas = snapshot.spec_quotas;
+            let occupied_resources = snapshot.occupied_resources;
+
+            let mut free_budget_slots: HashMap<_, _> = shared_pools.iter()
+                .filter(|((pid, _), _)| start_budgets.contains_key(pid))
+                .map(|(key, pool)| (key.clone(), pool.limit.saturating_sub(pool.active.saturating_add(pool.reserved))))
+                .collect();
+
             // One allocation snapshot, one capacity solve, then plan side effects.
             let (
                 hard_stop_allocations,
@@ -469,14 +523,6 @@ impl ClusterService {
                 if cfg_snap != cfg_phase1 {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
-                let snapshot = self.read_live_supply(false).await?;
-                let active_providers = snapshot.active_providers;
-                let supply = snapshot.supply_map;
-                let shared_pools = snapshot.shared_pools;
-                let mut start_budgets = snapshot.start_budgets;
-                let spec_quotas = snapshot.spec_quotas;
-                let occupied_resources = snapshot.occupied_resources;
-
                 let mut open_allocs = self.load_open_allocations().await?;
                 let gitea = gitea_authority.as_ref().map(|(queued, running, runners)|
                     (queued, running, GiteaAssignments::new(running, runners)));
@@ -524,8 +570,13 @@ impl ClusterService {
                         for a in open_allocs.iter().filter(|a| a.provider_id == *pid
                             && a.resource_id.is_none() && !matched.contains(a.allocation_id.as_str()))
                         {
-                            if let Some(cost) = budget.costs.get(&a.spec_id) {
-                                budget.remaining = budget.remaining.saturating_sub(*cost);
+                            budget.count_claim(&a.spec_id);
+                            if let Some(pool_id) = supply.get(&(pid.clone(), a.spec_id.clone()))
+                                .and_then(|spec| spec.pool_id.as_ref())
+                            {
+                                if let Some(slots) = free_budget_slots.get_mut(&(pid.clone(), pool_id.clone())) {
+                                    *slots = slots.saturating_sub(1);
+                                }
                             }
                         }
                     }
@@ -579,7 +630,8 @@ impl ClusterService {
                     };
                     // Build spec-level lifecycle counts & solver inputs
                     let mut spec_inputs: Vec<SpecCapacityInput> = Vec::with_capacity(supply.len());
-                    for ((pid, sid), sup) in &supply {
+                    for (key, sup) in &supply {
+                        let (pid, sid) = key;
                         let labels = derive_runner_labels(pid, &sup.os, &sup.arch, sup.gpu.as_deref());
 
                         let mut executing = 0usize;
@@ -600,22 +652,25 @@ impl ClusterService {
                         if starting > 0 {
                             incomplete_actions.push(format!("runner_start_pending:{pid}/{sid}"));
                         }
-                        let in_cooldown = cooled_specs.contains(&(pid.clone(), sid.clone()));
-                        let priced = start_budgets.get(pid).is_some_and(|budget| budget.costs.contains_key(sid));
-                        let can_alloc = sup.provider_enabled
-                            && sup.spec_enabled
-                            && (sup.allocatable || priced) && sup.managed_runner
-                            && !in_cooldown
-                            && active_providers.contains(pid);
+                        let eligible = sup.provider_enabled && sup.spec_enabled && sup.managed_runner
+                            && !cooled_specs.contains(key) && active_providers.contains(pid);
+                        let can_start = eligible && sup.allocatable;
+                        let retain_only = eligible && budget_blocked_specs.contains(key);
+                        let mut capacity = sup.capacity.saturating_sub(
+                            external_by_spec.get(key).copied().unwrap_or(0));
+                        if retain_only {
+                            // A budget block can retain occupied capacity but
+                            // contributes no scale-up edges to the solver.
+                            capacity = capacity.min(executing + idle + starting + releasing + uncertain);
+                        }
 
                         spec_inputs.push(SpecCapacityInput {
                             provider_id: pid.clone(),
                             spec_id: sid.clone(),
                             labels,
                             enabled: sup.provider_enabled && sup.spec_enabled,
-                            allocatable: can_alloc,
-                            capacity: sup.capacity.saturating_sub(
-                                external_by_spec.get(&(pid.clone(), sid.clone())).copied().unwrap_or(0)),
+                            allocatable: can_start || retain_only,
+                            capacity,
                             executing,
                             idle,
                             starting,
@@ -632,41 +687,40 @@ impl ClusterService {
                             external_by_spec.get(&(pid.clone(), sid.to_string())).copied().unwrap_or(0)))
                         .collect();
 
-                    let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs, &start_budgets)
+                    let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs)
                         .map_err(|reason| fail("invalid_capacity_snapshot", reason, false))?;
-                    if solve_out.unfulfilled_demand > 0 {
-                        for ((pid, sid), spec) in &supply {
-                            if spec.provider_enabled && spec.spec_enabled && !spec.managed_runner {
-                                incomplete_actions.push(format!("runner_capability_unsupported:{pid}/{sid}"));
-                            }
-                        }
-                    }
-                    if solve_out.unfulfilled_demand > 0 && !cooled_specs.is_empty() {
-                        incomplete_actions.push("capacity_cooldown_pending".into());
-                    }
-                    capacity_plan_json = json!({
-                        "matched_jobs": solve_out.matched_jobs,
-                        "unfulfilled_demand": solve_out.unfulfilled_demand,
-                        "target_capacity": solve_out.target_capacity.iter().map(|t| json!({
-                            "provider_id": t.provider_id,
-                            "spec_id": t.spec_id,
-                            "desired": t.desired,
-                        })).collect::<Vec<_>>(),
-                    });
+                    let mut skipped_starts = 0;
+                    let mut targets = Vec::with_capacity(spec_inputs.len());
+                    spec_inputs.sort_unstable_by(|a, b| (&a.provider_id, &a.spec_id).cmp(&(&b.provider_id, &b.spec_id)));
 
-                    // The same capacity delta covers pre-start allocations, verified
-                    // pending registration, and exact observed idle runners.
+                    // Spend one provisional balance and one pool headroom in
+                    // spec order. The planner does not rematch skipped jobs.
                     for sp in &spec_inputs {
                         let key = (sp.provider_id.clone(), sp.spec_id.clone());
-                        let desired = solve_out.target_map.get(&key).copied().unwrap_or(0);
+                        let spec = &supply[&key];
+                        let mut desired = solve_out.target_map[&key];
                         let current = sp.executing + sp.idle + sp.starting;
-                        if desired > current && sp.allocatable {
-                            if cfg_snap.default_registration_token.trim().is_empty() {
-                                incomplete_actions.push(format!("missing_registration_token:{}/{}", key.0, key.1));
-                            } else if let Some(spec) = supply.get(&key) {
-                                to_start.extend(std::iter::repeat_n(spec.clone(), desired - current));
+                        if desired > current && spec.allocatable {
+                            let requested = desired - current;
+                            let admitted = if let Some(budget) = start_budgets.get_mut(&key.0) {
+                                spec.pool_id.as_ref()
+                                    .and_then(|id| free_budget_slots.get_mut(&(key.0.clone(), id.clone())))
+                                    .map_or(0, |slots| budget.admit(&key.1, requested, slots))
+                            } else {
+                                requested
+                            };
+                            let skipped = requested - admitted;
+                            skipped_starts += skipped;
+                            desired -= skipped;
+                            if admitted > 0 {
+                                if cfg_snap.default_registration_token.trim().is_empty() {
+                                    incomplete_actions.push(format!("missing_registration_token:{}/{}", key.0, key.1));
+                                } else {
+                                    to_start.extend(std::iter::repeat_n(spec.clone(), admitted));
+                                }
                             }
                         }
+                        targets.push(json!({"provider_id": key.0, "spec_id": key.1, "desired": desired}));
                         let mut excess = Vec::new();
                         for a in open_allocs.iter().filter(|a| {
                             a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
@@ -697,6 +751,23 @@ impl ClusterService {
                             .map(|(_, id)| id.clone()));
 
                     }
+
+                    let unfulfilled = solve_out.unfulfilled_demand + skipped_starts;
+                    if unfulfilled > 0 {
+                        for ((pid, sid), spec) in &supply {
+                            if spec.provider_enabled && spec.spec_enabled && !spec.managed_runner {
+                                incomplete_actions.push(format!("runner_capability_unsupported:{pid}/{sid}"));
+                            }
+                        }
+                        if !cooled_specs.is_empty() {
+                            incomplete_actions.push("capacity_cooldown_pending".into());
+                        }
+                    }
+                    capacity_plan_json = json!({
+                        "matched_jobs": solve_out.matched_jobs - skipped_starts,
+                        "unfulfilled_demand": unfulfilled,
+                        "target_capacity": targets,
+                    });
                 }
 
                 // Persist the whole admitted batch while planning is exclusive. A
@@ -803,6 +874,41 @@ impl ClusterService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposed_mixed_starts_spend_one_balance_and_shared_headroom() {
+        let mut budget: StartBudget = serde_json::from_value(json!({
+            "remaining": 782, "admission_costs": {"linux": 100, "windows": 400, "mac": 2000}
+        })).unwrap();
+        let mut slots = 5;
+        assert_eq!(budget.admit("linux", 3, &mut slots), 3);
+        assert_eq!(budget.admit("windows", 2, &mut slots), 1);
+        assert_eq!(budget.admit("mac", 1, &mut slots), 0);
+        assert_eq!((budget.remaining, slots), (82, 1));
+
+        budget.remaining = 500;
+        budget.count_claim("linux");
+        assert_eq!(budget.admit("windows", 2, &mut slots), 1);
+        assert_eq!((budget.remaining, slots), (0, 0));
+        budget.remaining = 782;
+        assert_eq!(budget.admit("linux", 3, &mut slots), 0);
+        assert_eq!(budget.remaining, 782);
+    }
+
+    #[test]
+    fn only_a_budget_block_allows_reusing_existing_capacity() {
+        let mut spec: ProviderSpec = serde_json::from_value(json!({
+            "spec_id": "windows", "os": "windows", "arch": "x64", "managed_runner": true,
+            "enabled": true, "allocatable": false, "supply_stage": "blocked",
+            "allocatable_reason": "circleci_free_budget_insufficient", "capacity": 3, "active_count": 1
+        })).unwrap();
+        assert!(spec.blocked_only_by_start_budget());
+        spec.allocatable_reason = Some("circleci_host_not_configured".into());
+        assert!(!spec.blocked_only_by_start_budget());
+        spec.allocatable_reason = Some("circleci_free_budget_insufficient".into());
+        spec.supply_stage = "hard_limit".into();
+        assert!(!spec.blocked_only_by_start_budget());
+    }
 
     #[test]
     fn runner_observation_events_track_busy_idle_and_disappearance_not_time() {
@@ -1006,7 +1112,7 @@ mod external_pool_contract {
                 releasing: 0, uncertain: 0, pool_id: Some("pool".into()), quota: None,
             };
             let input = pool_solver_input(pid, &pool, |sid| unmatched.get(sid).copied().unwrap_or(0));
-            assert_eq!(solve_capacity(&jobs, &[candidate], &[input], &HashMap::new()).unwrap().matched_jobs, want);
+            assert_eq!(solve_capacity(&jobs, &[candidate], &[input]).unwrap().matched_jobs, want);
         }
 
     }

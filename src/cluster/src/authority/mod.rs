@@ -118,14 +118,16 @@ mod tests {
             row("r3", "a", "uncertain", None),
         ];
         let resources = OccupiedResource::from_snapshot(&rows).unwrap();
-        assert_eq!(
-            external_occupancy(p, &resources, &[allocation("intent", None)]).unwrap().0,
-            HashMap::from([("a".to_string(), 1), ("b".to_string(), 1)])
-        );
-        assert_eq!(
-            external_occupancy(p, &resources, &[allocation("intent", Some("r1"))]).unwrap().0,
-            HashMap::from([("a".to_string(), 1), ("b".to_string(), 1)])
-        );
+        let allocations = [allocation("intent", None), allocation("unsubmitted", None)];
+        let (external, matched) = external_occupancy(p, &resources, &allocations).unwrap();
+        assert_eq!(external, HashMap::from([("a".to_string(), 1), ("b".to_string(), 1)]));
+        assert_eq!(matched, HashSet::from(["intent"]));
+
+        let allocations = [allocation("intent", Some("r1"))];
+        let (external_after_receipt, matched_after_receipt) =
+            external_occupancy(p, &resources, &allocations).unwrap();
+        assert_eq!(external_after_receipt, external);
+        assert_eq!(matched_after_receipt, matched);
         assert!(external_occupancy(p, &resources, &[allocation("intent", Some("r2"))]).is_err());
 
     }

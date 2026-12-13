@@ -21,7 +21,7 @@ from .store import FULL_QUERY_LIMIT, ProviderStore, StorageReadError, indexed_ro
 
 
 def cluster_spec_view(row: dict) -> dict:
-    keys = ("spec_id", "os", "arch", "enabled", "allocatable", "supply_stage", "capacity", "active_count", "pool_id")
+    keys = ("spec_id", "os", "arch", "enabled", "allocatable", "supply_stage", "allocatable_reason", "capacity", "active_count", "pool_id")
     return {**{key: row[key] for key in keys if key in row},
             "managed_runner": row.get("capabilities", {}).get("runner_lifecycle_version") == VERSION,
             "gpu": row.get("hardware", {}).get("gpu")}

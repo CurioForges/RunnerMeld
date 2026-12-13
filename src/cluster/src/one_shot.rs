@@ -5,7 +5,7 @@ use crate::gitea_client::{get_gitea_runner, normalize_gitea_url};
 use crate::reconcile_service::{read_gitea_capacity, AllocationCapacity, GiteaAssignments};
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{now_iso, ClusterService};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 impl ClusterService {
@@ -145,10 +145,10 @@ fn adds_matching_capacity<'a>(
     }
     if jobs.is_empty() { return Ok(false); }
     let mut available = available.map(input).collect::<Vec<_>>();
-    let matched = solve_capacity(jobs, &available, &[], &HashMap::new())?.matched_jobs;
+    let matched = solve_capacity(jobs, &available, &[])?.matched_jobs;
     if matched == jobs.len() { return Ok(false); }
     available.push(input(candidate));
-    Ok(solve_capacity(jobs, &available, &[], &HashMap::new())?.matched_jobs > matched)
+    Ok(solve_capacity(jobs, &available, &[])?.matched_jobs > matched)
 }
 
 #[cfg(test)]
