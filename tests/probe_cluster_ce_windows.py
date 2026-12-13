@@ -423,6 +423,33 @@ async def test():
             from probe_registration_contract import verify_cluster
             await verify_cluster(call, rows, result)
             return
+        if Path("a02-start-fault").exists() and Path("a02-start-fault").read_text() == "rejected":
+            for _ in range(240):
+                allocations = await rows("cluster", "allocation")
+                resources = await rows("provider_local", "resource")
+                supplied = await rows("cluster", "supply_request")
+                if (len(allocations) == len(resources) == len(supplied) == 1
+                        and allocations[0]["session_phase"] == "closed"
+                        and supplied[0]["status"] == "failed"):
+                    break
+                await asyncio.sleep(.25)
+            else:
+                raise AssertionError((allocations, resources, supplied))
+            [request] = supplied
+            [allocation] = allocations
+            [resource] = resources
+            assert request["allocation_id"] == allocation["allocation_id"] == resource["client_ref"]
+            assert resource["state"] == "released" and resource["runner_runtime"]["phase"] == "never_started"
+            assert "start" not in resource["runner_runtime"]["operations"]
+            Path("rejection-closed").touch()
+            while not Path("trigger-rejected-replay").exists():
+                await asyncio.sleep(.1)
+            await deliver_jobs("first-queued.json")
+            await call("cluster.reconcile", {})
+            assert await rows("cluster", "supply_request") == [request]
+            assert len(await rows("cluster", "allocation")) == len(await rows("provider_local", "resource")) == 1
+            result.write_text("passed")
+            return
         if Path("prestart").exists():
             while not Path("deliver-prestart-cancel").exists():
                 await asyncio.sleep(.1)
@@ -550,12 +577,7 @@ async def test():
                 await asyncio.sleep(.25)
             else:
                 raise AssertionError("Exact terminal job did not close Allocation")
-            rejected_start = Path("a02-start-fault").exists() and Path("a02-start-fault").read_text() == "rejected"
-            assert len(allocations) == len(resources) == ordinal + int(rejected_start)
-            if rejected_start:
-                refused = [row for row in resources if row["runner_runtime"]["phase"] == "never_started"]
-                assert len(refused) == 1 and refused[0]["state"] == "released"
-                assert "start" not in refused[0]["runner_runtime"]["operations"]
+            assert len(allocations) == len(resources) == ordinal
             request = next(r for r in await rows("cluster", "supply_request") if r["job_id"] == jid)
             assert request["status"] == "completed" and request["allocation_id"] == allocation["allocation_id"], (request["status"], allocation["start_outcome"])
             resource = next(r for r in resources if r["resource_id"] == allocation["resource_id"])
@@ -655,7 +677,7 @@ try:
     def d(name, executable, args_, env):
         restart = ((args.restart_domains and name in {"cluster", "provider_local"})
                    or (args.registration_contract in {"unknown", "resume"} and name == "provider_local")
-                   or ((args.automatic_gitea_setup or args.a02_crossed or args.a02_redelivery) and name == "cluster"))
+                   or ((args.automatic_gitea_setup or args.a02_crossed or args.a02_redelivery or args.a02_start_fault == "rejected") and name == "cluster"))
         exe, argv = (sys.executable, [str(launcher), str(root / f"{name}.pid"), str(executable), *args_]) if restart else (executable, args_)
         return dict(domain_id=name,command=str(exe),args=argv,working_dir=str(root),auto_restart=restart,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
@@ -845,6 +867,9 @@ stop_original = local.domain._handlers["stop_resource"]
 release_original = local.domain._handlers["release_resource"]
 
 async def create_with_held_reply(msg):
+    if Path("a02-start-fault").exists():
+        with open("a02-create-operations", "a", encoding="ascii") as out:
+            out.write(msg.data["operation_id"] + "\n")
     row = await create_original(msg)
     if Path("prestart").exists():
         Path("provider-reserved").touch()
@@ -1102,6 +1127,20 @@ jobs:
             assert error.code == 503, error.code
         before_crossed_supply = Gate.job_point_reads
     (root/"trigger").touch()
+    if args.a02_start_fault == "rejected":
+        wait_for(lambda: marker("rejection-closed"))
+        cluster_pid = root/"cluster.pid"
+        previous = int(cluster_pid.read_text())
+        os.kill(previous, 15)
+        wait_for(lambda: int(cluster_pid.read_text()) != previous)
+        (root/"trigger-rejected-replay").touch()
+        wait_for(lambda: marker("test-result"))
+        assert len((root/"a02-create-operations").read_text().splitlines()) == 1
+        assert len((root/"a02-start-operations").read_text().splitlines()) == 1
+        assert len(request(jobs+"?status=queued")[1]["jobs"]) == 1
+        assert not request("/api/v1/admin/actions/runners")[1]["runners"]
+        print("Definite first start refusal: one create and one start on the original allocation, exact Local slot released, Gitea job still queued after restart/redelivery", flush=True)
+        raise SystemExit(0)
     if args.registration_contract:
         wait_for(lambda: marker("waiting-registration"))
         queued = request(jobs+"?status=queued")[1]["jobs"]
@@ -1673,7 +1712,7 @@ jobs:
         print("Automatic setup: real permission error; version route unused; failed and lost creates recovered; startup repaired in place; deleted hook rebuilt with new callback; unrelated hook and Runners unchanged", flush=True)
     if args.a02_start_fault:
         starts = (root/"a02-start-operations").read_text().splitlines()
-        assert len(starts) == (3 if args.a02_start_fault == "rejected" else 2), starts
+        assert len(starts) == 2, starts
         assert len(set(starts)) == len(starts)
         print("First start fault resolved without another successful allocation", args.a02_start_fault, flush=True)
     if args.a02_redelivery:

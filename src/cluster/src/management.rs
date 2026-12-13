@@ -149,7 +149,7 @@ impl ClusterService {
                     cfg.allow_instance_token_lookup = true;
                     self.persist_config(cfg).await?;
                 }
-                Err(e) => return Ok(Err(e)),
+                Err(e) => return Ok(Err(e.code)),
             }
         } else {
             // Initial setup is explicit (callback entered); verify the existing
@@ -157,7 +157,7 @@ impl ClusterService {
             if !cfg.allow_instance_token_lookup {
                 if let Err(e) = crate::gitea_client::verify_instance_registration_token(
                     &base, &cfg.admin_api_token, &cfg.default_registration_token).await {
-                    return Ok(Err(e));
+                    return Ok(Err(e.code));
                 }
                 cfg.allow_instance_token_lookup = true;
                 self.persist_config(cfg).await?;

@@ -49,15 +49,15 @@ fn build_gitea_api_url(
     Ok(url)
 }
 
-async fn send_gitea_request(
+fn gitea_request(
     method: Method,
     url: Url,
     token: &str,
     json_body: Option<&serde_json::Value>,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::RequestBuilder, &'static str> {
     let tok = token.trim();
     if tok.is_empty() {
-        return Err("Gitea 地址或管理令牌未配置".to_string());
+        return Err("Gitea 地址或管理令牌未配置");
     }
     let mut req = gitea_http_client()
         .request(method, url)
@@ -66,8 +66,16 @@ async fn send_gitea_request(
     if let Some(body) = json_body {
         req = req.json(body);
     }
-    req.send()
-        .await
+    Ok(req)
+}
+
+async fn send_gitea_request(
+    method: Method,
+    url: Url,
+    token: &str,
+    json_body: Option<&serde_json::Value>,
+) -> Result<reqwest::Response, String> {
+    gitea_request(method, url, token, json_body)?.send().await
         .map_err(|e| format!("Gitea Actions 请求失败: {e}"))
 }
 
@@ -95,41 +103,60 @@ async fn gitea_request_bytes(
     Ok(bytes.to_vec())
 }
 
+pub(crate) struct SetupFailure {
+    pub code: &'static str,
+    pub retryable: bool,
+}
+
 /// Get or initialize the active instance registration token; never request rotation.
-pub(crate) async fn instance_registration_token(url: &str, admin: &str) -> Result<String, &'static str> {
+pub(crate) async fn instance_registration_token(url: &str, admin: &str) -> Result<String, SetupFailure> {
     #[derive(Deserialize)]
     struct Registration { token: String }
     let response = setup_request(url, admin, Method::POST,
         &["api", "v1", "admin", "actions", "runners", "registration-token"], &[], None).await?;
-    let actual = response.json::<Registration>().await.map_err(|_| "instance_token_lookup_failed")?;
-    if actual.token.trim().is_empty() || actual.token.len() > 512 { return Err("instance_token_invalid"); }
+    let actual = response.json::<Registration>().await.map_err(|err| SetupFailure {
+        code: "instance_token_lookup_failed",
+        retryable: err.is_timeout() || err.is_body(),
+    })?;
+    if actual.token.trim().is_empty() || actual.token.len() > 512 {
+        return Err(SetupFailure { code: "instance_token_invalid", retryable: false });
+    }
     Ok(actual.token)
 }
 
 pub(crate) async fn verify_instance_registration_token(
     url: &str, admin_token: &str, candidate: &str,
-) -> Result<(), &'static str> {
-    if candidate.trim().is_empty() { return Err("missing_registration_token"); }
+) -> Result<(), SetupFailure> {
+    if candidate.trim().is_empty() {
+        return Err(SetupFailure { code: "missing_registration_token", retryable: false });
+    }
     let actual = instance_registration_token(url, admin_token).await?;
-    if actual.as_bytes() != candidate.trim().as_bytes() { return Err("instance_token_mismatch"); }
+    if actual.as_bytes() != candidate.trim().as_bytes() {
+        return Err(SetupFailure { code: "instance_token_mismatch", retryable: false });
+    }
     Ok(())
 }
 
 async fn setup_request(
     url: &str, admin: &str, method: Method, route: &[&str], query: &[(&str, String)],
     body: Option<&serde_json::Value>,
-) -> Result<reqwest::Response, &'static str> {
-    let endpoint = build_gitea_api_url(url, route, query).map_err(|_| "gitea_url_invalid")?;
-    let response = send_gitea_request(method, endpoint, admin, body).await
-        .map_err(|_| "gitea_setup_unreachable")?;
-    match response.status().as_u16() {
-        200..=299 => Ok(response),
-        401 | 403 => Err("gitea_setup_admin_permission"),
-        404 | 405 => Err("gitea_setup_api_unavailable"),
-        400 | 422 => Err("gitea_setup_request_rejected"),
-        429 => Err("gitea_setup_rate_limited"),
-        _ => Err("gitea_setup_request_failed"),
-    }
+) -> Result<reqwest::Response, SetupFailure> {
+    let endpoint = build_gitea_api_url(url, route, query)
+        .map_err(|_| SetupFailure { code: "gitea_url_invalid", retryable: false })?;
+    let response = gitea_request(method, endpoint, admin, body)
+        .map_err(|_| SetupFailure { code: "gitea_setup_unreachable", retryable: false })?
+        .send().await
+        .map_err(|err| SetupFailure { code: "gitea_setup_unreachable", retryable: !err.is_builder() })?;
+    let (code, retryable) = match response.status().as_u16() {
+        200..=299 => return Ok(response),
+        401 | 403 => ("gitea_setup_admin_permission", false),
+        404 | 405 => ("gitea_setup_api_unavailable", false),
+        400 | 422 => ("gitea_setup_request_rejected", false),
+        429 => ("gitea_setup_rate_limited", true),
+        408 | 500..=599 => ("gitea_setup_request_failed", true),
+        _ => ("gitea_setup_request_failed", false),
+    };
+    Err(SetupFailure { code, retryable })
 }
 
 pub(crate) const HOOK_EVENTS: [&str; 2] = ["workflow_job", "workflow_run"];
@@ -154,7 +181,7 @@ pub(crate) async fn list_system_hooks(url: &str, admin: &str) -> Result<Vec<Syst
     let mut expected_total = None;
     for page in 1..=100 {
         let q = [("page", page.to_string()), ("limit", LIMIT.to_string())];
-        let response = setup_request(url, admin, Method::GET, HOOK_ROUTE, &q, None).await?;
+        let response = setup_request(url, admin, Method::GET, HOOK_ROUTE, &q, None).await.map_err(|err| err.code)?;
         if let Some(raw) = response.headers().get("x-total-count") {
             let total = raw.to_str().ok().and_then(|v| v.parse::<usize>().ok())
                 .ok_or("gitea_hook_list_invalid")?;
@@ -188,7 +215,7 @@ pub(crate) async fn create_system_hook(
         "type": "gitea", "active": true, "events": HOOK_EVENTS,
         "config": {"url": callback, "content_type": "json", "secret": secret, "is_system_webhook": "true"}
     });
-    setup_request(url, admin, Method::POST, HOOK_ROUTE, &[], Some(&body)).await?
+    setup_request(url, admin, Method::POST, HOOK_ROUTE, &[], Some(&body)).await.map_err(|err| err.code)?
         .json::<SystemHook>().await.map_err(|_| "gitea_hook_receipt_unknown")
 }
 
@@ -202,7 +229,7 @@ pub(crate) async fn repair_system_hook(
         "active": true, "events": HOOK_EVENTS, "branch_filter": "",
         "config": {"url": callback, "content_type": "json"}
     });
-    setup_request(url, admin, Method::PATCH, &["api", "v1", "admin", "hooks", &id], &[], Some(&body)).await?
+    setup_request(url, admin, Method::PATCH, &["api", "v1", "admin", "hooks", &id], &[], Some(&body)).await.map_err(|err| err.code)?
         .json::<SystemHook>().await.map_err(|_| "gitea_hook_receipt_unknown")
 }
 

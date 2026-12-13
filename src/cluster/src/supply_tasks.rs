@@ -21,12 +21,13 @@ enum Status {
     Allocating,
     Recovering,
     Completed,
+    Failed,
     Cancelled,
 }
 
 impl Status {
     fn terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Cancelled)
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -112,6 +113,21 @@ impl SupplyRequest {
             allocation_id: allocation_id(),
             created_at: now.clone(),
             updated_at: now,
+        }
+    }
+
+    fn provider_result(allocation: &AllocationRecord) -> Option<Status> {
+        match allocation.start_outcome {
+            StartOutcome::Confirmed => Some(Status::Completed),
+            StartOutcome::Rejected => Some(Status::Failed),
+            // A closed authorization without a resource or a start intent is
+            // the durable outcome of an explicit first-create rejection.
+            StartOutcome::Pending if allocation.session_phase == "closed"
+                && allocation.resource_id.is_none() && !allocation.start_authorized =>
+            {
+                Some(Status::Failed)
+            }
+            StartOutcome::Pending => None,
         }
     }
 
@@ -260,7 +276,7 @@ async fn verify_supply_token(
             &cfg.default_registration_token,
         )
         .await
-        .map_err(|err| fail("gitea_registration_unverified", err, true))?;
+        .map_err(|err| fail("gitea_registration_unverified", err.code, err.retryable))?;
         *verified = true;
     }
     Ok(())
@@ -383,10 +399,9 @@ impl ClusterService {
         &self,
         request: &mut SupplyRequest,
         state: Status,
-        new_allocation: bool,
     ) -> Result<(), DomainExecutionFailed> {
         let _guard = self.state_lock.lock().await;
-        self.write_supply_status(request, state, new_allocation)
+        self.write_supply_status(request, state)
             .await
     }
 
@@ -395,7 +410,6 @@ impl ClusterService {
         &self,
         request: &mut SupplyRequest,
         state: Status,
-        new_allocation: bool,
     ) -> Result<(), DomainExecutionFailed> {
         let latest = self
             .load_supply_request(&request.request_id)
@@ -407,18 +421,7 @@ impl ClusterService {
         } else {
             state
         };
-        if new_allocation && request.status == Status::Waiting {
-            request.allocation_id = allocation_id();
-        }
-        if (
-            request.status,
-            request.cancel_requested,
-            &request.allocation_id,
-        ) == (
-            latest.status,
-            latest.cancel_requested,
-            &latest.allocation_id,
-        ) {
+        if request.status == latest.status && request.cancel_requested == latest.cancel_requested {
             return Ok(());
         }
         request.updated_at = now_iso();
@@ -473,14 +476,6 @@ impl ClusterService {
         })).await.map_err(|err| fail("storage_error", err.to_string(), true))
     }
 
-    async fn return_to_waiting(&self, request: &mut SupplyRequest) -> Result<(), DomainExecutionFailed> {
-        self.set_supply_status(request, Status::Waiting, true).await?;
-        if request.status == Status::Waiting {
-            self.request_reconcile();
-        }
-        Ok(())
-    }
-
     async fn advance_supply_request(
         &self,
         request: &mut SupplyRequest,
@@ -501,14 +496,14 @@ impl ClusterService {
                 if request.status == Status::Allocating {
                     // Without the authorization row no create can have been sent.
                     // Preserve the identity and select supply again on the next tick.
-                    self.set_supply_status(request, Status::Waiting, false).await?;
+                    self.set_supply_status(request, Status::Waiting).await?;
                     if request.status == Status::Waiting {
                         self.reconcile_dirty.store(true, Ordering::Release);
                     }
                     return Ok(None);
                 }
                 if request.cancel_requested {
-                    self.set_supply_status(request, Status::Cancelled, false)
+                    self.set_supply_status(request, Status::Cancelled)
                         .await?;
                     return Ok(None);
                 }
@@ -521,15 +516,20 @@ impl ClusterService {
                 let Some(spec) = supply.candidate(&request.labels, &cooled) else {
                     return Ok(Some("waiting_for_supply"));
                 };
-                verify_supply_token(cfg, token_verified).await?;
+                if let Err(error) = verify_supply_token(cfg, token_verified).await {
+                    if error.0["error"]["retryable"] == true {
+                        self.reconcile_dirty.store(true, Ordering::Release);
+                    }
+                    return Err(error);
+                }
                 let _guard = self.state_lock.lock().await;
                 if self.load_config().await? != *cfg {
                     return Ok(Some("gitea_configuration_changed"));
                 }
-                self.write_supply_status(request, Status::Allocating, false)
+                self.write_supply_status(request, Status::Allocating)
                     .await?;
                 if request.cancel_requested {
-                    self.write_supply_status(request, Status::Cancelled, false)
+                    self.write_supply_status(request, Status::Cancelled)
                         .await?;
                     return Ok(None);
                 }
@@ -548,19 +548,18 @@ impl ClusterService {
             }
         };
 
-        if a.start_outcome == StartOutcome::Confirmed {
-            self.set_supply_status(request, Status::Completed, false)
-                .await?;
+        if let Some(status) = SupplyRequest::provider_result(&a) {
+            self.set_supply_status(request, status).await?;
             return Ok(None);
         }
         if a.session_phase == "closed" {
-            if !a.start_authorized || a.start_outcome == StartOutcome::Rejected {
-                self.return_to_waiting(request).await?;
+            if !a.start_authorized && request.cancel_requested {
+                self.set_supply_status(request, Status::Cancelled).await?;
                 return Ok(None);
             }
             // A terminal host without affirmative launch/absence evidence may
             // have supplied a Runner before a receipt was lost.
-            self.set_supply_status(request, Status::Recovering, false)
+            self.set_supply_status(request, Status::Recovering)
                 .await?;
             return Ok(Some("launch_outcome_unknown"));
         }
@@ -584,7 +583,7 @@ impl ClusterService {
                 }
             } else {
                 let replay = request.status == Status::Recovering;
-                self.set_supply_status(request, Status::Recovering, false).await?;
+                self.set_supply_status(request, Status::Recovering).await?;
                 // Keep looking for a late reservation, even if cancelled.
                 if !replay || request.cancel_requested {
                     return Ok(Some("create_outcome_unknown"));
@@ -604,14 +603,14 @@ impl ClusterService {
             if self.load_config().await? != *cfg {
                 return Ok(Some("gitea_configuration_changed"));
             }
-            self.write_supply_status(request, Status::Allocating, false)
+            self.write_supply_status(request, Status::Allocating)
                 .await?;
             if request.cancel_requested {
                 a.plan_release(None);
                 if !self.persist_allocation(&a).await {
                     return Err(storage());
                 }
-                self.write_supply_status(request, Status::Cancelled, false)
+                self.write_supply_status(request, Status::Cancelled)
                     .await?;
                 return Ok(None);
             }
@@ -650,12 +649,11 @@ impl ClusterService {
                 }
             }
         }
-        if a.start_outcome == StartOutcome::Confirmed {
-            self.set_supply_status(request, Status::Completed, false)
-                .await?;
+        if let Some(status) = SupplyRequest::provider_result(&a) {
+            self.set_supply_status(request, status).await?;
             Ok(None)
         } else {
-            self.set_supply_status(request, Status::Recovering, false)
+            self.set_supply_status(request, Status::Recovering)
                 .await?;
             Ok(Some("runner_start_pending"))
         }

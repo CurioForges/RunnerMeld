@@ -82,6 +82,14 @@ def provider():
 
     domain = AtelierDomain(PROVIDER)
     rows = {}
+    rejected = False
+
+    def reject_once(action):
+        nonlocal rejected
+        fault = Path("provider-rejection")
+        if not rejected and fault.exists() and fault.read_text() == action:
+            rejected = True
+            raise DomainExecutionFailed({"error":{"code":"capacity_unavailable","retryable":False}})
 
     def log(name, data):
         with Path(name).open("a", encoding="utf-8") as out:
@@ -101,22 +109,26 @@ def provider():
             if remaining:
                 fault.write_text(str(remaining - 1))
                 raise DomainExecutionFailed({"error":{"code":"storage_error","retryable":True}})
+        specs = [SPEC, SPEC+"-alternative"] if Path("provider-rejection").exists() else [SPEC]
         return {"version":1, "provider_id":PROVIDER, "display_name":"Fixture", "enabled":True,
                 "pools":[], "occupied":[], "linked":{}, "quota":{"status":"unknown","dimensions":[]},
-                "specs":[{"spec_id":SPEC,"os":"linux","arch":"x64","managed_runner":True,
+                "specs":[{"spec_id":sid,"os":"linux","arch":"x64","managed_runner":True,
                           "enabled":True,"allocatable":True,"supply_stage":"healthy","capacity":1,
-                          "active_count":len(rows),"pool_id":None,"gpu":None}]}
+                          "active_count":sum(row["spec_id"] == sid and row["state"] != "released"
+                                             for row in rows.values()),"pool_id":None,"gpu":None}
+                         for sid in specs]}
 
     @domain.handler("create_resource")
     async def create(message):
         data = message.data
         client, op = data["client_ref"], data["operation_id"]
         log("creates", [client, op])
+        reject_once("create")
         if client == f"alloc-fixture-{UNKNOWN}":
             # The original managed contract has no durable negative receipt.
             raise DomainExecutionFailed({"error":{"code":"capacity_unavailable","retryable":True}})
         if client not in rows:
-            rows[client] = {"client_ref":client, "resource_id":"fixture-resource", "spec_id":SPEC,
+            rows[client] = {"client_ref":client, "resource_id":"fixture-resource-"+client, "spec_id":data["spec_id"],
                             "runner_contract":1, "state":"ready", "lifecycle_mode":"ephemeral",
                             "runner_runtime":{"phase":"reserved","cleanup":"none","operations":{"create":{"id":op}}}}
             await save(rows[client])
@@ -128,9 +140,28 @@ def provider():
         row = rows[data["client_ref"]]
         runtime = row["runner_runtime"]
         log("starts", [data["client_ref"], data["operation_id"]])
+        reject_once("start")
         runtime.update(phase="start_authorized", target=data["runner"], gitea_runner_id=73)
         runtime["operations"]["start"] = {"id":data["operation_id"]}
         await save(row)
+        return row
+
+    @domain.handler("stop_resource")
+    async def stop(message):
+        data = message.data
+        row = rows[data["client_ref"]]
+        row["runner_runtime"]["phase"] = "never_started"
+        await save(row)
+        return row
+
+    @domain.handler("release_resource")
+    async def release(message):
+        data = message.data
+        row = rows[data["client_ref"]]
+        row["state"] = "released"
+        row["runner_runtime"]["operations"]["release"] = {"id":data["operation_id"]}
+        await save(row)
+        log("releases", [data["client_ref"], data["operation_id"]])
         return row
 
     @domain.handler("confirm_fixture")
@@ -168,6 +199,12 @@ class ActionsFixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/api/v1/admin/actions/runners/registration-token":
+            failing = self.server.token_failures > 0
+            self.server.token_attempts.append((time.monotonic(), failing))
+            if failing:
+                self.server.token_failures -= 1
+                self.send_error(503)
+                return
             self.respond({"token":"lab-registration"})
         else:
             self.send_error(404)
@@ -187,7 +224,8 @@ def eventually(read, accept=bool, seconds=75):
     raise AssertionError(last)
 
 
-def probe(kernel, cluster, sdk, directory, url, supply_failures, write_fault):
+def probe(kernel, cluster, sdk, directory, server, supply_failures, write_fault, provider_rejection, token_failures):
+    url = f"http://127.0.0.1:{server.server_port}"
     db = directory/"probe.db"
     pipe = f"a02-scope-{uuid4().hex}"
     env = {**os.environ, "ATELIER_CONTROL_TOKEN":uuid4().hex, "PYTHONPATH":str(sdk),
@@ -269,6 +307,59 @@ def probe(kernel, cluster, sdk, directory, url, supply_failures, write_fault):
         assert tombstone["job_id"] == 2 and tombstone["cancel_requested"] is True
         assert len(calls("creates")) == 1
         print("Signed cancellation before queued blocked supply")
+
+    def exercise_provider_rejection():
+        (directory/"provider-rejection").write_text(provider_rejection)
+        deliver(TAIL, "queued")
+        [created] = eventually(lambda: calls("creates"))
+        identity, op = created
+        request = eventually(lambda: requests()[TAIL], lambda row: row["status"] == "failed"
+                             or row["allocation_id"] != identity)
+        assert request["status"] == "failed" and request["allocation_id"] == identity, (
+            "Provider refusal did not terminate the original supply request", request)
+        if provider_rejection == "start":
+            eventually(lambda: calls("releases"))
+            assert calls("starts") == [[identity, "op-start-"+identity]]
+            assert calls("releases") == [[identity, "op-rel-"+identity]]
+        else:
+            assert not (directory/"starts").exists() and not (directory/"releases").exists()
+        eventually(lambda: ledger("allocation"),
+                   lambda rows: len(rows) == 1 and rows[0]["session_phase"] == "closed")
+        assert any(s["allocatable"] and s["active_count"] < s["capacity"]
+                   for s in call(PROVIDER+".get_cluster_supply")["specs"])
+        deliver(TAIL, "queued")
+        control("detach", "cluster")
+        attach("cluster", cluster, [])
+        eventually(lambda: deliver(TAIL, "queued"))
+        call("cluster.reconcile")
+        assert requests()[TAIL] == request
+        assert calls("creates") == [[identity, op]]
+        if provider_rejection == "start":
+            assert len(calls("starts")) == len(calls("releases")) == 1
+        else:
+            assert not (directory/"starts").exists()
+        print(f"Definite {provider_rejection} refusal: one create, original durable terminal result, and no replacement after release/restart/redelivery")
+
+    def exercise_token_retry():
+        eventually(lambda: (directory/"initial-supply-read").is_file())
+        time.sleep(1)
+        server.token_failures = token_failures
+        deliver(TAIL, "queued")
+        eventually(lambda: server.token_attempts, lambda records: records and records[0][1] is True)
+        assert requests()[TAIL]["status"] == "waiting"
+        assert not (directory/"creates").exists()
+        try:
+            eventually(lambda: calls("starts"), seconds=22)
+        except AssertionError:
+            print(f"After recovery ticks: {len(server.token_attempts)} token lookups, request={requests()[TAIL]['status']}, no Provider create/start", flush=True)
+            raise
+        attempts = server.token_attempts[:token_failures+1]
+        assert [failed for _, failed in attempts] == [True]*token_failures+[False], attempts
+        assert all(b[0]-a[0] >= 3.5 for a,b in zip(attempts[1:],attempts[2:])), attempts
+        assert len(calls("creates")) == len(calls("starts")) == 1
+        call(PROVIDER+".confirm_fixture")
+        eventually(lambda: requests()[TAIL]["status"], lambda status: status == "completed")
+        print(f"After {token_failures} registration-token HTTP 503 response(s), healthy supply resumed on existing ticks with no new events")
 
     def exercise_allocation_write():
         eventually(lambda: (directory/"initial-supply-read").is_file())
@@ -356,6 +447,10 @@ def probe(kernel, cluster, sdk, directory, url, supply_failures, write_fault):
             seed_args = [script, "--seed", url, "--supply-failures", str(supply_failures)]
             if write_fault:
                 seed_args += ["--allocation-write-fault", write_fault]
+            if provider_rejection:
+                seed_args += ["--provider-rejection", provider_rejection]
+            if token_failures:
+                seed_args += ["--token-failures", str(token_failures)]
             attach("cluster", sys.executable, seed_args)
             eventually(lambda: (directory/"seeded").is_file())
             control("detach", "cluster")
@@ -367,6 +462,12 @@ def probe(kernel, cluster, sdk, directory, url, supply_failures, write_fault):
             else:
                 attach("cluster", cluster, [])
             eventually(lambda: call("cluster.get_config"))
+            if provider_rejection:
+                exercise_provider_rejection()
+                return
+            if token_failures:
+                exercise_token_retry()
+                return
             if write_fault:
                 exercise_allocation_write()
                 return
@@ -416,11 +517,14 @@ def main():
                         help="Fail this many Provider supply reads before recovering without another wake")
     parser.add_argument("--allocation-write-fault", choices=("reject", "cancel", "lost-receipt"),
                         help="Reject the allocation write, cancel after rejection, or drop its successful receipt (Windows)")
+    parser.add_argument("--provider-rejection", choices=("create", "start"))
+    parser.add_argument("--token-failures", type=int, choices=(0, 1, 3), default=0)
     parser.add_argument("--seed",help=argparse.SUPPRESS)
     parser.add_argument("--fixture-provider",action="store_true",help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.seed:
-        seed(args.seed, backlog=not (args.supply_failures or args.allocation_write_fault))
+        seed(args.seed, backlog=not (args.supply_failures or args.allocation_write_fault
+                                    or args.provider_rejection or args.token_failures))
         return
     if args.fixture_provider:
         provider()
@@ -432,12 +536,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="a02-scope-",dir=args.work_root.resolve()) as temp, \
          ThreadingHTTPServer(("127.0.0.1",0),ActionsFixture) as server:
         server.job_point_reads = 0
+        server.token_failures = 0
+        server.token_attempts = []
         worker = threading.Thread(target=server.serve_forever,daemon=True)
         worker.start()
         directory = Path(temp)
         try:
             probe(args.kernel.resolve(),args.cluster.resolve(),args.sdk_python.resolve(),directory,
-                  f"http://127.0.0.1:{server.server_port}", args.supply_failures, args.allocation_write_fault)
+                  server, args.supply_failures, args.allocation_write_fault, args.provider_rejection, args.token_failures)
             assert server.job_point_reads == 0, server.job_point_reads
             print("Source Job endpoint configured to return 503; zero point GETs")
         except Exception:
