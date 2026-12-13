@@ -1,6 +1,6 @@
 # A02 运行契约与验收
 
-基线为 master `cdb91d423ad2a740956b74093aa82610f5399e93`。本次归约以[业主复审](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674432130)、[撤回决策](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674466694)与[最终复审](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7677959095)为准。`1189b0b` 修正了发出前落库窗口，本轮在此基础上结束明确拒绝的原申请，并恢复令牌暂时性故障阻塞的等待申请。业务机制见 [A02 计划](CLUSTER_A02_SUPPLY_TASKS_PLAN.md)。
+基线为 master `cdb91d423ad2a740956b74093aa82610f5399e93`。本次归约以[业主复审](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674432130)、[撤回决策](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674466694)与[最终复审](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7677959095)为准。`1189b0b` 修正了发出前落库窗口，本轮在此基础上结束明确拒绝的原申请，并恢复被令牌服务及本域短暂存储故障阻塞的等待申请。业务机制见 [A02 计划](CLUSTER_A02_SUPPLY_TASKS_PLAN.md)。
 
 ## 入口、供给和恢复
 
@@ -22,7 +22,7 @@
 | 批次创建、启动及需求收缩回收 | 首次成功路径 1 次 create、1 次 start。额外恢复只针对确切操作。释放及清理由 Provider 负责 |
 | 既有 Web 接口 | `reconcile.capacity_plan` 保留为 `null`，其余配置、资源与实际任务接口继续使用基线契约 |
 
-相对 master，生产改动只在 `src/cluster`。去除 Rust 的 `#[cfg(test)]` 声明及其测试项后，非空生产源码从 4,692 行减至 4,306 行。Provider 各域、公共 Provider Base、Web、CLI、宿主实现、制品链、工作流和部署脚本的最终文件差异均为零。Cluster 的删除包括 `capacity_solver.rs`、`one_shot.rs`、旧 `authority` 归约路径和 `ac-library-rs`。测试删除了旧 A01 求解用例，保留相关 A02 Cluster 与 Gitea 探针。#27 严格契约和 #28 十分钟额度准入由各自 PR 维护；本次在 master 的 Kernel/SDK 0.0.7 与基线 Provider 契约上重新验证，未采用联合树结果。
+相对 master，生产改动只在 `src/cluster`。去除 Rust 的 `#[cfg(test)]` 声明及其测试项后，非空生产源码从 4,692 行减至 4,309 行。Provider 各域、公共 Provider Base、Web、CLI、宿主实现、制品链、工作流和部署脚本的最终文件差异均为零。Cluster 的删除包括 `capacity_solver.rs`、`one_shot.rs`、旧 `authority` 归约路径和 `ac-library-rs`。测试删除了旧 A01 求解用例，保留相关 A02 Cluster 与 Gitea 探针。#27 严格契约和 #28 十分钟额度准入由各自 PR 维护；本次在 master 的 Kernel/SDK 0.0.7 与基线 Provider 契约上重新验证，未采用联合树结果。
 
 ## 人工切换与回滚
 
@@ -45,8 +45,9 @@
 | Kernel 0.0.7 供给读取故障 | Provider 夹具分别在连续一次及三次快照读取时失败。签名 queued 后仅观察账本，使用原有五秒恢复节拍进入 create/start。未发送补充事件、人工 reconcile 或 Provider 通知。另验证先到的签名取消拦住相同 Job 的后续 queued。 |
 | 发出前分配授权写入失败 | 在旧版 `6318761` 实测，真实 Kernel 拒绝第二笔写入后，解除故障并等待多个节拍，申请仍留在 `allocating`，create/start 为 0/0。修复后使用相同故障夹具，不发送新事件仍能沿原 ID 恢复，最终各调用一次。失败后收到签名取消的样本保留原 ID，create/start 仍为 0/0。 |
 | 分配授权已提交、成功回执丢失 | Windows 透明 IPC 夹具仅截留真实 Kernel 的成功授权回执。确认为同键授权已持久化，Provider create/start 当时为 0/0。重启及重投后仍只有一个分配身份、一次 create 和一次 start。Provider 由夹具实现，记录及 Cluster 处理器为真实运行。 |
+| 首次等待推进的存储故障 | Windows 隔离 Kernel 中注入首次分配点读失败、锁内申请重读失败、首次状态写失败、回退 waiting 成功但回执异常。故障时持久状态仍为 waiting，Provider 调用为零；无需新事件或人工 reconcile，均由原节拍恢复，按原 ID 各执行一次 create/start。 |
 | 基线回归 | 40 项 Rust、168 项 Python、19 项 Web 测试通过。Rust 覆盖多规格、local-only、GPU、OS/arch、共享池与无关需求。 |
 
-使用 `tests/probe_gitea_ce.py --a02-events`、`tests/probe_cluster_ce_windows.py --a02-crossed`、`--a02-redelivery` 配合 SDK 0.0.7 Node tarball、`--withdraw-before-start --lose-create-reply`，以及 `tests/probe_cluster_ce_windows.py --a02-start-fault rejected` 和 `tests/probe_a02_kernel.py`（`--provider-rejection create|start`、`--token-failures 1|3`、`--supply-failures 0|1|3` 或 `--allocation-write-fault reject|cancel|lost-receipt`）复现。丢回执夹具使用 Windows 命名管道。真实测试均在隔离实例且只执行合成 Job。
+使用 `tests/probe_gitea_ce.py --a02-events`、`tests/probe_cluster_ce_windows.py --a02-crossed`、`--a02-redelivery` 配合 SDK 0.0.7 Node tarball、`--withdraw-before-start --lose-create-reply`，以及 `tests/probe_cluster_ce_windows.py --a02-start-fault rejected` 和 `tests/probe_a02_kernel.py`（`--provider-rejection create|start`、`--token-failures 1|3`、`--supply-failures 0|1|3` 或 `--allocation-write-fault reject|cancel|lost-receipt|waiting-read|locked-read|waiting-write|waiting-ack`）复现。丢回执夹具使用 Windows 命名管道。真实测试均在隔离实例且只执行合成 Job。
 
 基线的已批准 CircleCI 宿主代码在运行后等待原生退出，公共 Runner 配置未提供空闲领取期限。未实测 #493 的实际云宿主、厂商结算、生产切换或 resident worker 的退出。厂商确定性缺口按既有契约记录，不作为本轮合并门槛。实际运行宿主、已部署版本与厂商侧释放能力的结论限于上述观察范围。
