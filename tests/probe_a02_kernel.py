@@ -187,7 +187,7 @@ def eventually(read, accept=bool, seconds=75):
     raise AssertionError(last)
 
 
-def probe(kernel, cluster, sdk, directory, url, supply_failures):
+def probe(kernel, cluster, sdk, directory, url, supply_failures, write_fault):
     db = directory/"probe.db"
     pipe = f"a02-scope-{uuid4().hex}"
     env = {**os.environ, "ATELIER_CONTROL_TOKEN":uuid4().hex, "PYTHONPATH":str(sdk),
@@ -225,6 +225,7 @@ def probe(kernel, cluster, sdk, directory, url, supply_failures):
             "signature":hmac.digest(HOOK_SECRET.encode(), raw.encode(), "sha256").hex(),
         })
         assert result["accepted"], result
+        return result["accepted"]
 
     def ledger(category):
         with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
@@ -269,6 +270,82 @@ def probe(kernel, cluster, sdk, directory, url, supply_failures):
         assert len(calls("creates")) == 1
         print("Signed cancellation before queued blocked supply")
 
+    def exercise_allocation_write():
+        eventually(lambda: (directory/"initial-supply-read").is_file())
+        time.sleep(1)
+        committed = write_fault == "lost-receipt"
+        if not committed:
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("""
+                    CREATE TRIGGER fixture_allocation_fault BEFORE INSERT ON store_cluster
+                    WHEN NEW.category = 'allocation'
+                        AND json_extract(NEW.data,'$.session_phase') = 'requesting'
+                        AND json_extract(NEW.data,'$.create_authorized') = 1
+                    BEGIN
+                        SELECT RAISE(ABORT, 'fixture_allocation_fault');
+                    END
+                """)
+        deliver(TAIL, "queued")
+        if committed:
+            withheld = eventually(lambda: (directory/"authorization-receipt-withheld").read_text())
+        else:
+            eventually(lambda: b"fixture_allocation_fault" in (directory/"kernel.log").read_bytes())
+        request = requests()[TAIL]
+        identity = request["allocation_id"]
+        assert request["status"] == "allocating", request
+        assert not (directory/"creates").exists() and not (directory/"starts").exists()
+        allocations = ledger("allocation")
+        if committed:
+            [authorized] = allocations
+            assert authorized["allocation_id"] == identity and authorized["create_authorized"]
+            assert withheld == "alloc:"+identity
+            control("detach", "cluster")
+        else:
+            assert not allocations, allocations
+        print(f"{write_fault}: request is allocating, authorization row present={bool(allocations)}, create/start=0/0", flush=True)
+        if write_fault == "cancel":
+            deliver(TAIL, "completed")
+            eventually(lambda: requests()[TAIL], lambda row: row["status"] == "cancelled")
+        if committed:
+            attach("cluster", cluster, [])
+        else:
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("DROP TRIGGER fixture_allocation_fault")
+        if write_fault == "cancel":
+            deliver(TAIL, "queued")
+            assert requests()[TAIL]["allocation_id"] == identity
+            assert requests()[TAIL]["status"] == "cancelled"
+            assert not ledger("allocation") and not (directory/"creates").exists() and not (directory/"starts").exists()
+            print("Signed cancellation stopped the unsubmitted request; redelivery preserved its identity", flush=True)
+            return
+
+        # In the rejected-write case nothing wakes Cluster when the trigger is removed.
+        if not committed:
+            waiting = eventually(lambda: requests()[TAIL], lambda row: row["status"] == "waiting", seconds=9)
+            assert waiting["allocation_id"] == identity
+            assert not (directory/"creates").exists() and not (directory/"starts").exists()
+        try:
+            eventually(lambda: calls("starts"), seconds=18)
+        except AssertionError:
+            print(f"After recovery ticks: request={requests()[TAIL]['status']}, allocations={len(ledger('allocation'))}, "
+                  f"create/start={int((directory/'creates').exists())}/{int((directory/'starts').exists())}", flush=True)
+            raise
+        assert calls("creates") == [[identity, "op-cr-"+identity]]
+        assert calls("starts") == [[identity, "op-start-"+identity]]
+        call(PROVIDER+".confirm_fixture")
+        eventually(lambda: requests()[TAIL]["status"], lambda status: status == "completed")
+        deliver(TAIL, "queued")
+        control("detach", "cluster")
+        attach("cluster", cluster, [])
+        eventually(lambda: deliver(TAIL, "queued"))
+        assert requests()[TAIL]["allocation_id"] == identity
+        assert requests()[TAIL]["status"] == "completed"
+        [allocation] = ledger("allocation")
+        assert allocation["allocation_id"] == identity
+        assert calls("creates") == [[identity, "op-cr-"+identity]]
+        assert calls("starts") == [[identity, "op-start-"+identity]]
+        print("Recovered on the original identity with exactly one Provider create and start, including restart/redelivery", flush=True)
+
     with (directory/"kernel.log").open("wb") as log:
         proc = subprocess.Popen([kernel,"--control-pipe",pipe,"--control-token",env["ATELIER_CONTROL_TOKEN"],
                                  "--db",db,"--root",directory,"--headless"],
@@ -276,13 +353,23 @@ def probe(kernel, cluster, sdk, directory, url, supply_failures):
         try:
             eventually(lambda: control("ping"), lambda v: v is not None)
             script = str(Path(__file__).resolve())
-            attach("cluster", sys.executable, [script,"--seed",url,"--supply-failures",str(supply_failures)])
+            seed_args = [script, "--seed", url, "--supply-failures", str(supply_failures)]
+            if write_fault:
+                seed_args += ["--allocation-write-fault", write_fault]
+            attach("cluster", sys.executable, seed_args)
             eventually(lambda: (directory/"seeded").is_file())
             control("detach", "cluster")
             attach(PROVIDER, sys.executable, [script,"--fixture-provider"])
             eventually(lambda: call(PROVIDER+".get_cluster_supply"))
-            attach("cluster", cluster, [])
+            if write_fault == "lost-receipt":
+                shim = str(Path(__file__).with_name("fixture_allocation_receipt_proxy.py").resolve())
+                attach("cluster", sys.executable, [shim, str(cluster)])
+            else:
+                attach("cluster", cluster, [])
             eventually(lambda: call("cluster.get_config"))
+            if write_fault:
+                exercise_allocation_write()
+                return
             if supply_failures:
                 exercise_supply_retry()
                 return
@@ -327,15 +414,19 @@ def main():
     parser.add_argument("--work-root",type=Path)
     parser.add_argument("--supply-failures",type=int,choices=(0,1,3),default=0,
                         help="Fail this many Provider supply reads before recovering without another wake")
+    parser.add_argument("--allocation-write-fault", choices=("reject", "cancel", "lost-receipt"),
+                        help="Reject the allocation write, cancel after rejection, or drop its successful receipt (Windows)")
     parser.add_argument("--seed",help=argparse.SUPPRESS)
     parser.add_argument("--fixture-provider",action="store_true",help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.seed:
-        seed(args.seed, backlog=not args.supply_failures)
+        seed(args.seed, backlog=not (args.supply_failures or args.allocation_write_fault))
         return
     if args.fixture_provider:
         provider()
         return
+    if args.allocation_write_fault == "lost-receipt" and os.name != "nt":
+        parser.error("the receipt-drop fixture requires Windows named pipes")
     if not (args.kernel and args.cluster and args.sdk_python and args.work_root):
         parser.error("kernel, cluster, sdk-python and work-root are required")
     with tempfile.TemporaryDirectory(prefix="a02-scope-",dir=args.work_root.resolve()) as temp, \
@@ -346,7 +437,7 @@ def main():
         directory = Path(temp)
         try:
             probe(args.kernel.resolve(),args.cluster.resolve(),args.sdk_python.resolve(),directory,
-                  f"http://127.0.0.1:{server.server_port}", args.supply_failures)
+                  f"http://127.0.0.1:{server.server_port}", args.supply_failures, args.allocation_write_fault)
             assert server.job_point_reads == 0, server.job_point_reads
             print("Source Job endpoint configured to return 503; zero point GETs")
         except Exception:

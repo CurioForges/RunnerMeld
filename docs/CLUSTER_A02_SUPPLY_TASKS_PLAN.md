@@ -58,7 +58,7 @@ stateDiagram-v2
 
 - 单一申请执行入口：收到 queued 持久化任务并唤醒；Provider 状态变化仅唤醒等待/未决申请，不能重复执行已完成任务。并行外部启动可用，但一个申请只能有一个推进者；等待资源不能阻塞其他兼容申请。供给读取失败且仍有等待申请时保留推进信号，由已有五秒恢复节拍重试。失败本身不发唤醒。
 - 读取 Provider 的权威供给（现有 get_cluster_supply）。按所有 runs-on 标签匹配 OS/arch/local/gpu 等，过滤禁用、不健康、无兼容能力、额度或共享并发不足的规格。沿用现有免费额度优先策略的简单评分（额度比例与重置紧迫性，确定性 tie-break）；无需最小费用最大流、全局目标容量或二次匹配。不得把替代规格的共享池容量相加。
-- 选择一个候选，先持久化申请归属及授权，再通过现有 Provider 契约 create_resource / start_resource 完成一次供给。若 create 只是逻辑预留而非真正完成分配，不得提前标记 completed；以同一 Provider 资源、create/start 操作、Runner 目标与现有 `runner_runtime.phase=running` 确认供给，无需等待 Gitea 派单或工作流执行完成。受理、未知和成功必须区分。
+- 选择一个候选，先持久化申请归属及授权，再通过现有 Provider 契约 create_resource / start_resource 完成一次供给。若 create 只是逻辑预留而非真正完成分配，不得提前标记 completed；以同一 Provider 资源、create/start 操作、Runner 目标与现有 `runner_runtime.phase=running` 确认供给，无需等待 Gitea 派单或工作流执行完成。受理、未知和成功必须区分。 同一需求的算力申请沿用一个持久身份，结果以 Provider 的权威回执和记录为准。Cluster 仅处理发出申请前的归属和授权落库。若已标记 allocating 而确定没有本域授权记录，沿用原身份退回 waiting，由已有恢复节拍推进。授权记录只在同键不存在时首次写入，已提交但回执丢失时沿用同一条记录。
 - 厂商域负责最终原子准入及额度/并发保护。明确拒绝且无副作用才能换候选；同一未决操作使用原稳定身份恢复，未证明无资源不得换厂商或新建资源。重复 webhook 只命中持久化键。恢复只按原身份幂等重放。基线拒绝可终结未中断首发的确定失败，重启后的普通错误和空查询均无充分证明。
 - 申请完成后不可因 Runner 执行其他 Job、Job 状态更新或 Provider 状态变化而重新分配。资源自然退出及回收不使申请回到 waiting；未见过 `running` 的 `exited` 无法证明已成功启动，也不能证明从未启动。保留原操作的未知结果。资源分配成功后执行失败由 Gitea/Provider 负责，不由 Cluster 自动重做供给；Gitea 新执行尝试按新身份处理。
 

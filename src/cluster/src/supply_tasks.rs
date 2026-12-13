@@ -8,7 +8,7 @@ use atelier_sdk::DomainExecutionFailed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{cmp::Reverse, collections::HashSet};
+use std::{cmp::Reverse, collections::HashSet, sync::atomic::Ordering};
 use uuid::Uuid;
 
 const CATEGORY: &str = "supply_request";
@@ -498,6 +498,15 @@ impl ClusterService {
         let mut a = match self.load_allocation(&request.allocation_id).await? {
             Some(a) => a,
             None => {
+                if request.status == Status::Allocating {
+                    // Without the authorization row no create can have been sent.
+                    // Preserve the identity and select supply again on the next tick.
+                    self.set_supply_status(request, Status::Waiting, false).await?;
+                    if request.status == Status::Waiting {
+                        self.reconcile_dirty.store(true, Ordering::Release);
+                    }
+                    return Ok(None);
+                }
                 if request.cancel_requested {
                     self.set_supply_status(request, Status::Cancelled, false)
                         .await?;
@@ -527,7 +536,7 @@ impl ClusterService {
                 let mut a = request.reservation(&spec);
                 // The operation identity and authorization commit before Provider I/O.
                 a.create_authorized = true;
-                if !self.persist_allocation(&a).await {
+                if !self.insert_allocation(&a).await {
                     return Err(storage());
                 }
                 drop(_guard);

@@ -442,7 +442,15 @@ impl ClusterService {
         Ok(())
     }
 
+    pub(crate) async fn insert_allocation(&self, allocation: &AllocationRecord) -> bool {
+        self.write_allocation(allocation, false).await
+    }
+
     pub async fn persist_allocation(&self, allocation: &AllocationRecord) -> bool {
+        self.write_allocation(allocation, true).await
+    }
+
+    async fn write_allocation(&self, allocation: &AllocationRecord, upsert: bool) -> bool {
         if allocation.allocation_id.is_empty() || allocation.allocation_id.trim() != allocation.allocation_id
             || !valid_allocation_phase(&allocation.session_phase) { return false; }
         let mut writer = self.allocation_ledger.write().await;
@@ -453,7 +461,7 @@ impl ClusterService {
                 &format!("alloc:{}", allocation.allocation_id),
                 "allocation",
                 json!(allocation),
-                true,
+                upsert,
             )
             .await
         {
