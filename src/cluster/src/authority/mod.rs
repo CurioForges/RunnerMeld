@@ -42,11 +42,11 @@ fn required_string<'a>(row: &'a Value, key: &str) -> Result<&'a str, String> {
 /// allocation. A late-created resource matched by client_ref counts once, even
 /// before Cluster has committed its resource_id. Reject ambiguous ownership:
 /// it is not safe to infer either free capacity or a replacement target.
-pub(crate) fn external_occupancy(
+pub(crate) fn external_occupancy<'a>(
     provider: &str,
     resources: &[OccupiedResource],
-    allocations: &[AllocationRecord],
-) -> Result<HashMap<String, usize>, String> {
+    allocations: &'a [AllocationRecord],
+) -> Result<(HashMap<String, usize>, HashSet<&'a str>), String> {
     let mut refs = HashMap::new();
     let mut ids = HashMap::new();
     for a in allocations.iter().filter(|a| a.provider_id == provider) {
@@ -90,7 +90,7 @@ pub(crate) fn external_occupancy(
             *occupied_by_spec.entry(resource.spec.clone()).or_default() += 1;
         }
     }
-    Ok(occupied_by_spec)
+    Ok((occupied_by_spec, matched_allocations))
 }
 
 #[cfg(test)]
@@ -119,11 +119,11 @@ mod tests {
         ];
         let resources = OccupiedResource::from_snapshot(&rows).unwrap();
         assert_eq!(
-            external_occupancy(p, &resources, &[allocation("intent", None)]).unwrap(),
+            external_occupancy(p, &resources, &[allocation("intent", None)]).unwrap().0,
             HashMap::from([("a".to_string(), 1), ("b".to_string(), 1)])
         );
         assert_eq!(
-            external_occupancy(p, &resources, &[allocation("intent", Some("r1"))]).unwrap(),
+            external_occupancy(p, &resources, &[allocation("intent", Some("r1"))]).unwrap().0,
             HashMap::from([("a".to_string(), 1), ("b".to_string(), 1)])
         );
         assert!(external_occupancy(p, &resources, &[allocation("intent", Some("r2"))]).is_err());

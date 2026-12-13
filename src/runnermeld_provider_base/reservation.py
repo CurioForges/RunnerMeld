@@ -14,6 +14,7 @@ class ReservationIdentity:
     resource_id: str
     instance_ref: str
     state: str = "ready"
+    resource_facts: dict | None = None
 
 
 async def reserve_resource(data, store, load_state, project, allocate_identity) -> tuple[dict, str | None]:
@@ -77,6 +78,7 @@ async def reserve_resource(data, store, load_state, project, allocate_identity) 
         raise AdmissionDenied("conflict", "Provider resource identity already exists")
     now = utc_now()
     resource = {
+        **(identity.resource_facts or {}),
         "resource_id": rid,
         "provider_id": store.provider_id,
         "spec_id": spec_id,

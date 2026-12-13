@@ -6,7 +6,7 @@
 use crate::allocation::{AllocationRecord, ReleaseCause};
 use crate::authority::{external_occupancy, OccupiedResource};
 use crate::capacity_solver::{
-    quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
+    quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, StartBudget, SharedPoolCapacityInput, SpecCapacityInput,
 };
 use crate::gitea_client::{
     list_gitea_actions_jobs, list_gitea_runners,
@@ -28,6 +28,7 @@ pub struct LiveSupplySnapshot {
     pub active_providers: HashSet<String>,
     pub supply_map: HashMap<(String, String), SpecSupply>,
     pub shared_pools: HashMap<(String, String), SharedPoolSnapshot>,
+    pub start_budgets: HashMap<String, StartBudget>,
     pub spec_quotas: HashMap<(String, String), QuotaSupplyInfo>,
     occupied_resources: HashMap<String, Vec<OccupiedResource>>,
     pub(crate) unavailable_providers: Vec<String>,
@@ -362,6 +363,11 @@ impl ClusterService {
             if !for_matrix {
                 let authoritative = snapshot.quota["status"] == "authoritative";
                 for dim in snapshot.quota["dimensions"].as_array().into_iter().flatten() {
+                    if dim.get("admission_costs").is_some() {
+                        let budget = serde_json::from_value(dim.clone())
+                            .map_err(|_| fail("invalid_supply_snapshot", "Invalid shared admission budget", true))?;
+                        view.start_budgets.insert(provider.clone(), budget);
+                    }
                     let info = QuotaSupplyInfo {
                         authoritative,
                         limit: dim["limit"].as_f64().unwrap_or(0.0),
@@ -449,13 +455,6 @@ impl ClusterService {
                 }
             }
 
-            let snapshot = self.read_live_supply(false).await?;
-            let active_providers = snapshot.active_providers;
-            let supply = snapshot.supply_map;
-            let shared_pools = snapshot.shared_pools;
-            let spec_quotas = snapshot.spec_quotas;
-            let occupied_resources = snapshot.occupied_resources;
-
             // One allocation snapshot, one capacity solve, then plan side effects.
             let (
                 hard_stop_allocations,
@@ -470,6 +469,14 @@ impl ClusterService {
                 if cfg_snap != cfg_phase1 {
                     return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
                 }
+                let snapshot = self.read_live_supply(false).await?;
+                let active_providers = snapshot.active_providers;
+                let supply = snapshot.supply_map;
+                let shared_pools = snapshot.shared_pools;
+                let mut start_budgets = snapshot.start_budgets;
+                let spec_quotas = snapshot.spec_quotas;
+                let occupied_resources = snapshot.occupied_resources;
+
                 let mut open_allocs = self.load_open_allocations().await?;
                 let gitea = gitea_authority.as_ref().map(|(queued, running, runners)|
                     (queued, running, GiteaAssignments::new(running, runners)));
@@ -508,8 +515,20 @@ impl ClusterService {
                 self.publish_runner_observations(&gitea_url, &now, observed_runners).await;
                 let mut external_by_spec = HashMap::new();
                 for (pid, resources) in &occupied_resources {
-                    let external = external_occupancy(pid, resources, &open_allocs)
+                    let (external, matched) = external_occupancy(pid, resources, &open_allocs)
                         .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
+                    if let Some(budget) = start_budgets.get_mut(pid) {
+                        // Provider balance already excludes matched resources.
+                        // A Cluster intent without a provider debit still has
+                        // a claim on the balance while it can become a create.
+                        for a in open_allocs.iter().filter(|a| a.provider_id == *pid
+                            && a.resource_id.is_none() && !matched.contains(a.allocation_id.as_str()))
+                        {
+                            if let Some(cost) = budget.costs.get(&a.spec_id) {
+                                budget.remaining = budget.remaining.saturating_sub(*cost);
+                            }
+                        }
+                    }
                     for (spec, count) in external {
                         external_by_spec.insert((pid.clone(), spec), count);
                     }
@@ -582,9 +601,10 @@ impl ClusterService {
                             incomplete_actions.push(format!("runner_start_pending:{pid}/{sid}"));
                         }
                         let in_cooldown = cooled_specs.contains(&(pid.clone(), sid.clone()));
+                        let priced = start_budgets.get(pid).is_some_and(|budget| budget.costs.contains_key(sid));
                         let can_alloc = sup.provider_enabled
                             && sup.spec_enabled
-                            && sup.allocatable && sup.managed_runner
+                            && (sup.allocatable || priced) && sup.managed_runner
                             && !in_cooldown
                             && active_providers.contains(pid);
 
@@ -612,7 +632,7 @@ impl ClusterService {
                             external_by_spec.get(&(pid.clone(), sid.to_string())).copied().unwrap_or(0)))
                         .collect();
 
-                    let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs)
+                    let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs, &start_budgets)
                         .map_err(|reason| fail("invalid_capacity_snapshot", reason, false))?;
                     if solve_out.unfulfilled_demand > 0 {
                         for ((pid, sid), spec) in &supply {
@@ -979,14 +999,14 @@ mod external_pool_contract {
                 vec![json!({"resource_id":"unmatched","client_ref":"other","spec_id":"a","state":"ready"})]
             };
             let ledger = OccupiedResource::from_snapshot(&rows).unwrap();
-            let unmatched = external_occupancy(pid, &ledger, &[]).unwrap();
+            let unmatched = external_occupancy(pid, &ledger, &[]).unwrap().0;
             let candidate = SpecCapacityInput {
                 provider_id: pid.into(), spec_id: "a".into(), labels: vec!["test".into()], enabled: true,
                 allocatable: true, capacity: 2 - unmatched_count, executing: 0, idle: 0, starting: 0,
                 releasing: 0, uncertain: 0, pool_id: Some("pool".into()), quota: None,
             };
             let input = pool_solver_input(pid, &pool, |sid| unmatched.get(sid).copied().unwrap_or(0));
-            assert_eq!(solve_capacity(&jobs, &[candidate], &[input]).unwrap().matched_jobs, want);
+            assert_eq!(solve_capacity(&jobs, &[candidate], &[input], &HashMap::new()).unwrap().matched_jobs, want);
         }
 
     }
