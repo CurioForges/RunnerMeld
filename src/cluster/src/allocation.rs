@@ -32,7 +32,6 @@ pub struct AllocationRecord {
     pub create_op_id: String,
     pub create_authorized: bool,
     pub start_authorized: bool,
-    #[serde(default)]
     pub start_outcome: StartOutcome,
     pub release_op_id: Option<String>,
     pub stop_mode: Option<StopMode>,
@@ -49,10 +48,9 @@ pub enum StopMode {
     HardLimit,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartOutcome {
-    #[default]
     Pending,
     Confirmed,
     Rejected,
@@ -90,7 +88,7 @@ impl AllocationRecord {
             return false;
         }
         if self.start_outcome == StartOutcome::Pending {
-            if rt["launch_confirmed"] == true || rt["phase"] == "running" {
+            if rt["phase"] == "running" {
                 self.start_outcome = StartOutcome::Confirmed;
             } else if rt["phase"] == "never_started" {
                 self.start_outcome = StartOutcome::Rejected;
@@ -145,14 +143,6 @@ fn definitive_rejection(err: &DomainRequestError) -> bool {
         Some("capacity_unavailable" | "not_found" | "disabled" | "not_supported" | "invalid_request"))
 }
 
-fn create_refused(err: &DomainRequestError, a: &AllocationRecord) -> bool {
-    let refusal = &err.data["error"]["details"]["create_refused"];
-    definitive_rejection(err)
-        && refusal["operation_id"] == a.create_op_id
-        && refusal["client_ref"] == a.allocation_id
-        && refusal["spec_id"] == a.spec_id
-}
-
 impl ClusterService {
     async fn provider_rpc(
         &self, allocation: &AllocationRecord, action: &str, ty: &str, mut data: Value,
@@ -167,7 +157,7 @@ impl ClusterService {
     }
 
     pub(crate) async fn create_capacity_resource(
-        &self, a: &mut AllocationRecord,
+        &self, a: &mut AllocationRecord, first: bool,
     ) -> Result<bool, DomainExecutionFailed> {
         let call = self.provider_rpc(a, "create_resource", "CreateResource", json!({
             "spec_id": a.spec_id, "operation_id": a.create_op_id,
@@ -176,7 +166,9 @@ impl ClusterService {
             Ok(row) if a.owns(&row) => {
                 a.resource_id = row["resource_id"].as_str().map(str::to_owned);
             }
-            Err(err) if create_refused(&err, a) => {
+            // Only this uninterrupted first send can use a rejection. After
+            // restart the baseline contract cannot rule out a prior effect.
+            Err(err) if first && definitive_rejection(&err) => {
                 self.cooldown(a).await;
                 a.session_phase = "closed".into();
                 a.finished_at = Some(now_iso());
@@ -330,7 +322,7 @@ mod tests {
         serde_json::from_value(json!({
             "allocation_id":"a", "runner_id":"a", "provider_id":"provider_test", "spec_id":"a",
             "resource_id":"r", "gitea_runner_name":"rm-a", "gitea_url":"https://git.test", "labels":[],
-            "create_op_id":"c", "create_authorized":true, "start_authorized":true,
+            "create_op_id":"c", "create_authorized":true, "start_authorized":true, "start_outcome":"pending",
             "release_op_id":"rel", "cleanup_pending":false, "session_phase":"releasing", "started_at":"time"
         })).unwrap()
     }
@@ -348,7 +340,7 @@ mod tests {
             "allocation_id":"a","runner_id":"a","provider_id":"provider_circleci","spec_id":"linux-x64",
             "resource_id":"resource-a","gitea_url":"https://gitea.example","gitea_runner_id":589,
             "gitea_runner_name":"rm-a","create_op_id":"op-cr-a","create_authorized":true,
-            "start_authorized":true,"labels":[],"cleanup_pending":false,"session_phase":"executing",
+            "start_authorized":true, "start_outcome":"pending","labels":[],"cleanup_pending":false,"session_phase":"executing",
             "started_at":"2026-12-10T21:16:08Z"
         })).unwrap();
         let mut row = json!({
@@ -397,7 +389,7 @@ mod tests {
         row["runner_runtime"]["phase"] = json!("exited");
         assert!(a.project_start(&row));
         assert_eq!(a.start_outcome, StartOutcome::Pending);
-        row["runner_runtime"]["launch_confirmed"] = json!(true);
+        row["runner_runtime"]["phase"] = json!("running");
         row["runner_runtime"]["operations"]["start"]["id"] = json!("other");
         assert!(!a.project_start(&row));
         assert_eq!(a.start_outcome, StartOutcome::Pending);

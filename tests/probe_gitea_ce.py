@@ -25,7 +25,6 @@ from urllib.parse import urlparse
 options = argparse.ArgumentParser(description=__doc__)
 options.add_argument("--gitea", type=pathlib.Path, required=True)
 options.add_argument("--runner", type=pathlib.Path, required=True)
-options.add_argument("--host-idle", action="store_true", help="Exercise autonomous native idle expiry and an in-flight Gitea claim")
 options.add_argument("--a02-events", action="store_true", help="Capture target-version signed queued, replay, rerun and cancel events")
 options.add_argument("--graceful", action="store_true",
                      help="Check native signal delivery and completion of work already executing")
@@ -43,9 +42,7 @@ if args.local_provider and not args.provider_supervisor:
 if args.cluster_supervisor and args.provider_supervisor:
     options.error("Choose a single supervisor")
 supervisor = args.provider_supervisor or args.cluster_supervisor
-if args.host_idle and not args.provider_supervisor:
-    options.error("--host-idle uses the shared --provider-supervisor")
-if (args.hold_claim_response or supervisor) and not (args.graceful or args.host_idle):
+if (args.hold_claim_response or supervisor) and not args.graceful:
     options.error("--hold-claim-response and supervisor options require --graceful")
 
 # cmd.exe/CI may have no console. A hidden private console ensures the
@@ -252,101 +249,6 @@ try:
         raise RuntimeError(f"fixture repository create HTTP {rc}")
     print("runner", run([str(runner_bin), "--version"]), flush=True)
     print("fixture created; registration mode: ephemeral", flush=True)
-    if args.host_idle:
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
-        from runnermeld_provider_base.host_runtime import HostRuntime, require_idle_runner
-        from runnermeld_provider_base.host_bundle import host_target
-        from runnermeld_provider_base.host_control import read
-        from provider_circleci.native_host import FACT_PREFIX, encode_grant, run_one_shot
-        from provider_circleci.session import HostIdentity
-
-        require_idle_runner(runner_bin)
-        os.environ["RUNNERMELD_IDLE_CLAIM_SECONDS"] = "8"
-        helper = args.provider_supervisor.resolve(strict=True)
-
-        def native_host(name):
-            return HostRuntime(root/name, root/(name+"-witness"), helper, runner_bin)
-
-        # Real Gitea, real signed CircleCI host payload and shared bootstrap.
-        # CircleCI's API and VM are outside this loopback case.
-        class CircleLoopbackHost(HostRuntime):
-            # Preserve the grant's HTTPS requirement without adding a machine-wide
-            # root certificate. The real native exchange runs against loopback CE.
-            def register(self, target, token):
-                assert target["url"] == url.replace("http:", "https:", 1)
-                super().register({**target, "url": url}, token)
-
-            def identity(self, target):
-                return super().identity({**target, "url": url})
-
-        host = CircleLoopbackHost(root/"circleci-idle", root/"circleci-idle-witness", helper, runner_bin)
-        scope = HostIdentity(str(uuid.uuid4()), str(uuid.uuid4()), 1, "1"*40, "cci-"+("2"*32), "op-start-idle")
-        key = os.urandom(32)
-        idle_target = {"url":url.replace("http:", "https:", 1),"labels":["rm-idle"],"name":"rm-idle","mode":"ephemeral"}
-        facts = []
-        run_one_shot(host, scope, encode_grant(scope,key,idle_target,runner_token), publish=facts.append)
-        decoded = [read(wire.removeprefix(FACT_PREFIX), key, **scope.scope(), lane="fact") for wire in facts]
-        assert [phase for _, phase, _ in decoded] == ["registered","running","exited"], (
-            decoded, (host.work/"daemon.log").read_text(encoding="utf-8"))
-        assert (host.witness/"exited").is_file()
-        assert not (host.witness/"graceful_requested").exists() and not (host.witness/"stop_requested").exists()
-        assert "idle claim deadline expired" in (host.work/"daemon.log").read_text(encoding="utf-8")
-        print("CircleCI host path: signed registered/running/native exited at its own idle deadline", flush=True)
-
-        # Delay delivery of a real FetchTask response after Gitea has committed
-        # it. The timeout elapses while the native RPC is still in flight.
-        transport = http.server.ThreadingHTTPServer(("127.0.0.1",0), FixtureTransport)
-        threading.Thread(target=transport.serve_forever, daemon=True).start()
-        relay = f"http://127.0.0.1:{transport.server_port}"
-        work = root / "idle-race-source"
-        workflow = work/".gitea/workflows/claim.yml"
-        workflow.parent.mkdir(parents=True)
-        marker = (root/"claimed-job-running").as_posix()
-        if os.name == "nt":
-            shell = "pwsh"
-            steps = f"New-Item -ItemType File -Path '{marker}' -Force\n          Start-Sleep -Seconds 4"
-        else:
-            shell = "bash"
-            steps = f"touch '{marker}'\n          sleep 4"
-        workflow.write_text(f"""name: native idle race
-on: [push]
-jobs:
-  claim:
-    runs-on: rm-idle-race
-    steps:
-      - shell: {shell}
-        run: |
-          {steps}
-""", encoding="utf-8")
-        git = ["git","-C",str(work)]
-        for argv in (["init","-b","master"],["add","."],["-c","user.name=Local lab","-c","user.email=lab@example.invalid","commit","-qm","native claim"]):
-            run(git+argv)
-        auth = base64.b64encode(("rmprobe:"+token).encode()).decode()
-        env = {**os.environ,"GIT_CONFIG_COUNT":"2","GIT_CONFIG_KEY_0":"http.extraHeader",
-               "GIT_CONFIG_VALUE_0":"Authorization: Basic "+auth,"GIT_CONFIG_KEY_1":"credential.helper",
-               "GIT_CONFIG_VALUE_1":"","GIT_TERMINAL_PROMPT":"0"}
-        run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
-        [queued] = wait_for(lambda: request(jobs_api+"?status=queued")[1]["jobs"])
-        race = native_host("real-race")
-        race.register({"url":relay,"labels":["rm-idle-race"],"name":"rm-idle-race","mode":"ephemeral"},runner_token)
-        race.control("prepare")
-        process = race.spawn(*host_target())
-        children.append(process)
-        assert observed_fetch.wait(40)
-        claimed = wait_for(lambda: request(jobs_api+"?status=in_progress")[1]["jobs"])[0]
-        assert claimed["id"] == queued["id"] and claimed["runner_id"] > 0
-        time.sleep(9)
-        assert process.poll() is None and not pathlib.Path(marker).exists()
-        deliver_reply.set()
-        wait_for(lambda: pathlib.Path(marker).exists())
-        assert process.poll() is None
-        finished = wait_for(lambda: request(jobs_api+"?status=success")[1]["jobs"])[0]
-        assert finished["id"] == queued["id"] and finished["runner_id"] == claimed["runner_id"]
-        assert process.wait(timeout=10) == 0 and (race.witness/"exited").is_file()
-        assert not (race.witness/"graceful_requested").exists() and not (race.witness/"stop_requested").exists()
-        print(f"Gitea committed Job {queued['id']} before expiry; delayed response crossed the deadline and completed on the same native Runner", flush=True)
-        raise SystemExit(0)
-
     if args.a02_events:
         import hmac
         from http.cookiejar import CookieJar
@@ -642,13 +544,10 @@ jobs:
         done = view("success")
         return done if len(done) == 2 else None
     done = wait_for(both_succeeded)
-    assigned = {j["id"]: (j["runner_id"], j["runner_name"]) for j in both}
     for j in done:
         job_status, exact = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{j['id']}")
         assert job_status == 200 and exact["id"] == j["id"]
-        rid, name = assigned[j["id"]]
-        assert exact["runner_id"] == j["runner_id"] == rid
-        assert all(not row.get("runner_name") or row["runner_name"] == name for row in (j, exact))
+        assert exact["runner_name"] == j["runner_name"] and exact["runner_id"] == runner_ids[j["runner_name"]]
         assert exact["status"] == "completed" and exact["conclusion"] == "success"
     if args.graceful:
         assert runner_processes["alpha"].wait(timeout=10) == 0

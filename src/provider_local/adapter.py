@@ -14,7 +14,7 @@ from runnermeld_provider_base.runner import gitea_owned_runner, gitea_runner
 
 from .resident import ResidentLease
 
-from runnermeld_provider_base.host_runtime import HostRuntime, native_fact, require_idle_runner
+from runnermeld_provider_base.host_runtime import HostRuntime, native_fact
 
 
 def reservation_identity(spec: dict) -> ReservationIdentity:
@@ -40,7 +40,6 @@ class LocalRuntimeResource:
         self.host = host
 
     async def register(self, target, token, operation_id):
-        await _host_call(require_idle_runner, self.host.runner)
         await _host_call(self.host.register, target, token)
 
     async def identity(self, target):
@@ -62,9 +61,7 @@ class LocalRuntimeResource:
 
     async def inspect(self):
         fact = await _host_call(self.host.control, "inspect")
-        phase, diagnostic = native_fact(fact)
-        # Only a successfully spawned native child can write this exit witness.
-        return RunnerFact(phase, diagnostic, launched=phase == "exited")
+        return RunnerFact(*native_fact(fact))
 
     async def fence_launch(self):
         return await _host_call(self.host.control, "fence") == "true"

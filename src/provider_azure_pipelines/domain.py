@@ -8,7 +8,6 @@ from uuid import uuid4
 
 from atelier_sdk import AtelierDomain
 from runnermeld_provider_base.domain import ProviderDomain, fail
-from runnermeld_provider_base.contracts import BOOL, COUNT, ID, STRING, array, record
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.lifecycle import VERSION, AdapterUnavailable, IdentityConflict
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts, utc_now
@@ -325,14 +324,7 @@ class AzurePipelinesComputeProvider(ProviderDomain):
 
 domain = AtelierDomain("provider_azure_pipelines")
 provider = AzurePipelinesComputeProvider(domain)
-register_handlers(domain, provider, PROVIDER_ID, {
-    "enabled": BOOL,
-    **dict.fromkeys(("display_name", "organization", "project", "pipeline_id", "api_token"), STRING),
-    "quota_policy": {"enum": ["strict_free", "estimated_allowed"]},
-    "minutes_soft_remaining": COUNT, "minutes_hard_remaining": COUNT,
-    "spec_capacities": array(record({"spec_id": ID, "vm_image": ID, "capacity": COUNT},
-                                    {"enabled": BOOL, "os": STRING, "arch": STRING})),
-})
+register_handlers(domain, provider)
 
 
 if __name__ == "__main__":

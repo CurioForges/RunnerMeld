@@ -147,14 +147,7 @@ class AsyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["runner_runtime"]["phase"], "start_authorized")
         self.restart()
         self.adapter.fact = RunnerFact("running")
-        running = (await self.start())["runner_runtime"]
-        self.assertEqual(running["phase"], "running")
-        self.assertIs(running["launch_confirmed"], True)
-        self.restart()
-        self.adapter.fact = RunnerFact("exited")
-        retired = (await self.start())["runner_runtime"]
-        self.assertEqual(retired["phase"], "exited")
-        self.assertIs(retired["launch_confirmed"], True)
+        self.assertEqual((await self.start())["runner_runtime"]["phase"], "running")
         self.assertEqual(self.adapter.register_calls, ["start-1"])
         self.assertEqual(self.adapter.launch_calls, ["start-1"])
         self.assertNotIn("registration_token", repr(self.ledger.row))

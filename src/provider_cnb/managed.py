@@ -314,7 +314,7 @@ class CnbResource:
                 return RunnerFact("exited")
             command, fact = await self.read_control(receipt)
             if command and fact and command[0] == fact[0] and fact[1] in {"running", "stopping", "exited", "never_started"}:
-                return RunnerFact(fact[1], launched=command[1] == "launch" and fact[1] == "exited")
+                return RunnerFact(fact[1])
         except (AdapterUnavailable, IdentityConflict):
             pass
         return RunnerFact("unknown")

@@ -11,7 +11,6 @@ from math import ceil
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
-from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES
 from runnermeld_provider_base.runner import NoRedirect
 from runnermeld_provider_base.store import StorageReadError
 
@@ -19,7 +18,6 @@ from .shapes import SHAPES
 from .client import CircleCiApiError, _uuid
 
 FREE_CREDITS = 30_000  # CircleCI Free, ordinary monthly pool, not OSS add-ons.
-INITIAL_RESERVATION_MINUTES = 10
 FREE_JOB_MAX_MINUTES = 60  # Vendor job timeout, not a launch reservation.
 # Fixed display reference (Linux VM Medium); never used for admission.
 LINUX_EQUIVALENT_CREDITS_PER_MINUTE = 10
@@ -85,13 +83,9 @@ def parse_parts(parts, org_id, local_jobs):
     return int(total.to_integral_value(rounding=ROUND_CEILING)), sorted(billed)
 
 
-def reservation_credits(rate):
-    return rate * INITIAL_RESERVATION_MINUTES
-
-
-def projection(snapshot, resources, now, org_id, rates, *, free_plan):
+def projection(snapshot, resources, now, org_id, rate, *, free_plan):
     """Subtract all organization charges (conservative if OSS is a separate pool)."""
-    if free_plan is not True or not snapshot:
+    if type(rate) is not int or rate <= 0 or free_plan is not True or not snapshot:
         return None
     start, reset = calendar_month(now)
     charge = snapshot.get("used")
@@ -103,18 +97,10 @@ def projection(snapshot, resources, now, org_id, rates, *, free_plan):
             or type(charge) is not int or charge < 0 or not start <= through <= now or now - through > MAX_AGE):
         return None
     billed = set(snapshot.get("billed_jobs", []))
-    costs = {sid: reservation_credits(rate) for sid, rate in rates.items()}
     pending = reserved = 0
     for row in resources.values():
         receipt = row.get("circleci_run")
-        if not receipt:
-            if row.get("state") in ACTIVE_RESOURCE_STATES:
-                hold = row.get("circleci_reservation")
-                # Old unsubmitted allocations have no pinned rate. Hold their
-                # observed spec cost while they drain, or the pool if unknown.
-                reserved += hold["credits_reserved"] if hold else costs.get(row.get("spec_id"), FREE_CREDITS)
-            continue
-        if (receipt.get("submission") == "rejected"
+        if (not receipt or receipt.get("submission") == "rejected"
                 or receipt.get("org", org_id) != org_id):
             continue
         ended = receipt.get("billing_ended_at")
@@ -126,15 +112,11 @@ def projection(snapshot, resources, now, org_id, rates, *, free_plan):
         maximum = receipt.get("credits_reserved")
         if type(maximum) is not int or maximum <= 0:
             maximum = FREE_CREDITS  # No trustworthy reserve on this receipt.
-        # Keep legacy active receipts at the ten-minute floor while they
-        # drain. Terminal debit and authoritative dedup use their old facts.
+        # One actual-rate minute initially; add conservative accrued usage
+        # from the approval attempt until exact native timestamps arrive.
         requested = receipt.get("approval_requested_at")
         resource_rate = receipt.get("credits_rate")
-        rate_known = type(resource_rate) is int and resource_rate > 0
-        if not ended:
-            initial = reservation_credits(resource_rate) if rate_known else costs.get(row.get("spec_id"), 0)
-            maximum = max(maximum, initial)
-        if requested and rate_known:
+        if requested and type(resource_rate) is int and resource_rate > 0:
             metered_from = max(start, iso_time(requested))
             metered_to = iso_time(ended) if ended else now
             minutes = min(FREE_JOB_MAX_MINUTES, max(0, (metered_to - metered_from).total_seconds() / 60))
@@ -150,6 +132,7 @@ def projection(snapshot, resources, now, org_id, rates, *, free_plan):
                "remaining": remaining // LINUX_EQUIVALENT_CREDITS_PER_MINUTE,
                "unit": "minute", "note": "Linux 等效 · 10 点/分钟 · 已扣除预留"}
     return {"status": "estimated", "free_only": True, "observed_at": snapshot["through"],
+            "can_start": remaining >= rate,
             "dimensions": [{"name": "circleci_credits", "label": "CircleCI 免费额度",
                             "scope": "provider", "spec_ids": list(SHAPES), "unit": "credit",
                             "limit": FREE_CREDITS, "used": charge + pending, "remaining": remaining,

@@ -244,7 +244,7 @@ mod tests {
         let allocation = |id: &str, provider: &str, spec_id: &str, resource: Option<&str>, labels: &[&str], phase: &str| {
             serde_json::from_value::<AllocationRecord>(json!({
                 "allocation_id":id,"runner_id":id,"provider_id":provider,"spec_id":spec_id,"resource_id":resource,
-                "labels":labels,"create_op_id":"c","create_authorized":true,"start_authorized":true,
+                "labels":labels,"create_op_id":"c","create_authorized":true,"start_authorized":true, "start_outcome":"pending",
                 "cleanup_pending":false,"session_phase":phase,"started_at":"2026-12-08T03:00:00Z"
             })).unwrap()
         };
@@ -271,7 +271,7 @@ mod tests {
             serde_json::from_value(json!({
                 "allocation_id":id,"runner_id":id,"provider_id":"provider_local","spec_id":"debian-docker",
                 "resource_id":resource,"gitea_runner_id":7,"gitea_runner_name":id,
-                "labels":[],"create_op_id":"c","create_authorized":true,"start_authorized":true,
+                "labels":[],"create_op_id":"c","create_authorized":true,"start_authorized":true, "start_outcome":"pending",
                 "cleanup_pending":false,"session_phase":phase,"started_at":"2026-12-08T03:00:00Z"
             })).unwrap()
         };
@@ -292,7 +292,7 @@ mod tests {
             "allocation_id":"a","runner_id":"a","provider_id":"provider_local","spec_id":"debian-docker",
             "resource_id":"res","gitea_runner_id":7,"gitea_runner_name":"rm-a",
             "gitea_url":"https://gitea.example","labels":[],"create_op_id":"c",
-            "create_authorized":true,"start_authorized":true,"cleanup_pending":false,
+            "create_authorized":true,"start_authorized":true, "start_outcome":"pending","cleanup_pending":false,
             "session_phase":"executing","started_at":"2026-12-08T03:00:00Z"
         })).unwrap();
         let mut job = json!({"provider_id":"provider_local","resource_id":"res","runner_id":7,"runner_name":"rm-a",
@@ -322,7 +322,7 @@ mod tests {
         let mut a: AllocationRecord = serde_json::from_value(json!({
             "allocation_id":"a", "runner_id":"a", "provider_id":"provider_local", "spec_id":"debian-docker",
             "platform":{"os":"linux","arch":"x64"}, "labels":[], "create_op_id":"c",
-            "create_authorized":false, "start_authorized":false, "cleanup_pending":false,
+            "create_authorized":false, "start_authorized":false, "start_outcome":"pending", "cleanup_pending":false,
             "session_phase":"requesting", "started_at":"2026-12-08T03:00:00Z"
         })).unwrap();
         let mut supply = LiveSupplySnapshot::default();
@@ -387,7 +387,7 @@ mod tests {
             "allocation_id":"a", "runner_id":"runner-a", "provider_id":"azure", "spec_id":"linux-x64",
             "resource_id":"res", "gitea_runner_name":"rm-a", "gitea_url":"https://gitea.example",
             "labels":[], "create_op_id":"create-a", "create_authorized":true,
-            "start_authorized":true, "cleanup_pending":false, "session_phase":"executing",
+            "start_authorized":true, "start_outcome":"pending", "cleanup_pending":false, "session_phase":"executing",
             "started_at":"2026-12-08T03:00:00Z",
         })).unwrap();
         let view = project(std::slice::from_ref(&a), &supply, &[]);

@@ -34,7 +34,6 @@ class IdentityConflict(Exception):
 class RunnerFact:
     phase: Literal["running", "stopping", "exited", "never_started", "unknown"]
     diagnostic: str | None = None
-    launched: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,8 +117,6 @@ async def refresh(res: dict, resource: RuntimeResource, *, fence: bool = False) 
     if runtime["phase"] in TERMINAL | PRE_LAUNCH:
         return
     fact = await resource.inspect()
-    if fact.launched or fact.phase == "running":
-        runtime["launch_confirmed"] = True
     if fact.phase in TERMINAL:
         runtime["phase"] = fact.phase
         runtime.pop("diagnostic", None)
@@ -167,8 +164,6 @@ class ManagedRunner:
         if first:
             runtime.update({"target": target, "phase": "registering", "cleanup": "pending"})
             await self.store.save_resource(res)
-        unsent = getattr(resource, "registration_unsent", None)
-        if first or (runtime["phase"] == "registering" and unsent is not None and unsent()):
             try:
                 await resource.register(target, token, data["operation_id"])
             except AdapterUnavailable:

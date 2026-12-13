@@ -48,9 +48,10 @@ try {
   $password = $null
   Write-Host ("RunnerMeld startup phase=windows_isolation elapsed_ms=" + $startupTimer.ElapsedMilliseconds)
   $startupTimer.Restart()
+  $runnerUrl = 'https://dl.gitea.com/act_runner/0.2.13/act_runner-0.2.13-windows-amd64.exe'
   $runner = Join-Path $private 'act_runner.exe'
-  Copy-Item -LiteralPath (Join-Path $Source 'native-runner.exe') -Destination $runner
-  Write-Host ("RunnerMeld startup phase=runner_stage elapsed_ms=" + $startupTimer.ElapsedMilliseconds)
+  Invoke-WebRequest -Uri $runnerUrl -OutFile $runner -TimeoutSec 60
+  Write-Host ("RunnerMeld startup phase=runner_download elapsed_ms=" + $startupTimer.ElapsedMilliseconds)
   # Only the one-shot registration skips loading the fresh user profile.
   # The Runner daemon still loads it, and older hosts can opt out.
   if ($null -eq $env:RM_WINDOWS_REGISTER_NO_PROFILE) { $env:RM_WINDOWS_REGISTER_NO_PROFILE = '1' }

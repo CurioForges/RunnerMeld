@@ -658,7 +658,7 @@ mod tests {
             "allocation_id":"alloc-123", "runner_id":"alloc-123", "provider_id":"provider_azure_pipelines",
             "resource_id":"res-1", "gitea_runner_name":"rm-alloc-123", "gitea_url":"https://forge.example",
             "gitea_runner_id":42, "spec_id":"windows-x64", "labels":[], "create_op_id":"create-1",
-            "create_authorized":true, "start_authorized":true, "cleanup_pending":false,
+            "create_authorized":true, "start_authorized":true, "start_outcome":"pending", "cleanup_pending":false,
             "session_phase":"closed", "started_at":"2026-12-10T00:00:00Z"
         })).unwrap()
     }

@@ -23,14 +23,14 @@ Run `runnermeld --help` or `runnermeld deploy --help` for built-in help. Deploy 
 
 ## Local-cache alternative
 
-Put the files below in `.runtime/deploy-assets/github-v0.0.8/` or pass `--assets /path/to/files`. All five files (one platform-specific runtime, three SDKs and one provider wheel) are checked against pinned SHA-256 hashes. A complete cache skips the release downloads, not the initial toolchain dependency downloads.
+Put the files below in `.runtime/deploy-assets/github-v0.0.7/` or pass `--assets /path/to/files`. All five files (one platform-specific runtime, three SDKs and one provider wheel) are checked against pinned SHA-256 hashes. A complete cache skips the release downloads, not the initial toolchain dependency downloads.
 
 | File | Source |
 | --- | --- |
-| `Atelier-Kernel-runtime-<target>-v0.0.8.zip` or `.tar.gz` | [Kernel v0.0.8](https://github.com/CurioForges/Kernel/releases/tag/v0.0.8); use the archive for the controller OS/arch |
-| `atelier_sdk-0.0.8-py3-none-any.whl` | Same public release |
-| `atelier-sdk-0.0.8.tgz` | Same public release |
-| `atelier-sdk-0.0.8.crate` | Same public release; matches the locked controller Cluster dependency |
+| `Atelier-Kernel-runtime-<target>-v0.0.7.zip` or `.tar.gz` | [Kernel v0.0.7](https://github.com/CurioForges/Kernel/releases/tag/v0.0.7); use the archive for the controller OS/arch |
+| `atelier_sdk-0.0.7-py3-none-any.whl` | Same public release |
+| `atelier-sdk-0.0.7.tgz` | Same public release |
+| `atelier-sdk-0.0.7.crate` | Same public release; matches the locked controller Cluster dependency |
 | `atelier_provider_http-0.1.0-py3-none-any.whl` | [Provider HTTP wheel](https://github.com/CurioForges/RunnerMeld/releases/tag/provider-http-v0.1.0) |
 
 ## Where it runs
@@ -38,12 +38,3 @@ Put the files below in `.runtime/deploy-assets/github-v0.0.8/` or pass `--assets
 The console binds to loopback by default; pass `--port 8875` to use a different port. The process runs in the foreground. Stop it with Ctrl+C. The ledger and stored domain configuration live under `data/deploy/`; use `--data-dir <path>` to keep separate instances, with a different port for each. The command does not remove that directory. Use `--prepare-only` to install, build and check the boot configuration without starting.
 
 An empty ledger has no configured cloud capacity. Complete Gitea and provider settings in the console before expecting jobs to run.
-
-
-## A02 managed Runner artifact
-
-Build the patched one-shot Runner using [the pinned build](../packages/provider-base/build_runner.py).
-Use that executable for direct Local configuration. Use the matching CircleCI template revision,
-build both CNB host bundles, and stage `native-runner.exe` next to the Azure Windows host sources
-with its SHA-256. The default native idle claim window is five minutes. The [A02 cutover checklist](cluster-a02-acceptance.md#cutover-and-rollback)
-covers Kernel 0.0.8, the request migration, and rollback.

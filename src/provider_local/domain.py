@@ -13,7 +13,6 @@ from typing import Any
 
 from atelier_sdk import AtelierDomain
 from runnermeld_provider_base.domain import ProviderDomain
-from runnermeld_provider_base.contracts import BOOL, COUNT, ID, STRING, array, record
 from runnermeld_provider_base.handlers import register_handlers
 
 from .adapter import LocalRunnerAdapter, legacy_access_descriptor, reservation_identity
@@ -56,13 +55,7 @@ class LocalComputeProvider(ProviderDomain):
 provider = LocalComputeProvider(domain)
 
 
-register_handlers(domain, provider, PROVIDER_ID, {
-    "enabled": BOOL, "display_name": STRING, "workspace_root": STRING,
-    "runner_binary": STRING, "runner_supervisor": STRING,
-    "spec_capacities": array(record({"spec_id": ID, "capacity": COUNT}, {
-        "host": ID, "enabled": BOOL, "resident": BOOL, "resident_arch": STRING,
-    })),
-})
+register_handlers(domain, provider)
 
 
 async def _on_start() -> None:

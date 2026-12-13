@@ -330,22 +330,19 @@ from pathlib import Path
 from atelier_sdk import AtelierDomain
 
 domain = AtelierDomain("probe_driver")
-if os.environ.get("RM_STRICT_SDK") == "1":
-    @domain.handler("fixture_ping", {
-        "purpose":"Register the disposable probe domain", "version":1,
-        "messages":[{"message_type":"ProbePing","params_schema":{"const":{}},"data_schema":{"const":{}},
-                     "result_schema":{"const":{}}, "example":{"params":{},"data":{},"result":{}}}],
-    })
-    async def fixture_ping(_msg):
-        return {}
-
 async def call(handler, data):
-    action = handler.split(".")[-1]
-    message_type = {
-        "get_config":"GetConfig", "set_config":"SetConfig", "reconcile":"ReconcileCluster",
-        "handle_gitea_webhook":"HandleGiteaWebhook", "get_resource_jobs":"GetResourceJobs",
-    }.get(action, "SmokeProbe")
-    return (await domain.request(handler, message_type, data=data, timeout=25))["data"]
+    return (await domain.request(handler, "SmokeProbe", data=data, timeout=25))["data"]
+
+async def deliver_jobs(filename):
+    for job in json.loads(Path(filename).read_text(encoding="utf-8")):
+        raw = json.dumps({"action":"queued", "workflow_job":job,
+                          "repository":{"html_url":os.environ["RM_URL"]+"/rmprobe/rmprobe"}})
+        signature = hmac.digest(os.environ["RM_HOOK"].encode(), raw.encode(), "sha256").hex()
+        ack = await call("cluster.handle_gitea_webhook", {
+            "event":"workflow_job", "delivery_id":f"fixture-queued-{job['id']}",
+            "signature":signature, "raw_body":raw,
+        })
+        assert ack["accepted"], ack
 
 async def rows(owner, category, **kwargs):
     if owner == "cluster" and category == "allocation" and Path("allocation-history-ready").exists():
@@ -411,6 +408,9 @@ async def test():
         while not Path("trigger").exists():
             await asyncio.sleep(.15)
         if not automatic:
+            await call("cluster.reconcile", {})
+            assert not await rows("cluster", "supply_request"), "manual reconcile recovered an undelivered event"
+            await deliver_jobs("first-queued.json")
             rejected = await call("cluster.reconcile", {})
             assert any(str(x).startswith("gitea_registration_unverified:") for x in rejected["incomplete_actions"]), rejected
             assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
@@ -523,8 +523,8 @@ async def test():
                     Path("hook-rebuilt").touch()
                 while not Path("trigger-second").exists():
                     await asyncio.sleep(.1)
-            if not automatic and (ordinal == 1 or not int(os.environ["RM_REAL_WEBHOOK"])):
-                await call("cluster.reconcile", {})  # Explicitly backfill the deliberately missed notification.
+            if not automatic and ordinal == 2 and not int(os.environ["RM_REAL_WEBHOOK"]):
+                await deliver_jobs("second-queued.json")
             while not Path(marker).exists():
                 await asyncio.sleep(.15)
             gid, jid = map(int, Path(marker).read_text().split(","))
@@ -547,7 +547,7 @@ async def test():
                 assert len(refused) == 1 and refused[0]["state"] == "released"
                 assert "start" not in refused[0]["runner_runtime"]["operations"]
             request = next(r for r in await rows("cluster", "supply_request") if r["job_id"] == jid)
-            assert request["status"] == "completed" and request["allocation_id"] == allocation["allocation_id"]
+            assert request["status"] == "completed" and request["allocation_id"] == allocation["allocation_id"], (request["status"], allocation["start_outcome"])
             resource = next(r for r in resources if r["resource_id"] == allocation["resource_id"])
             assert resource["state"] == "released"
             assert resource["client_ref"] == allocation["allocation_id"]
@@ -659,7 +659,6 @@ try:
         (root/"t23").touch()
     if args.a02_crossed:
         (root/"a02-crossed").touch()
-        os.environ["RUNNERMELD_IDLE_CLAIM_SECONDS"] = "120"
     if args.a02_start_fault:
         (root/"a02-start-fault").write_text(args.a02_start_fault)
     if args.burst20:
@@ -669,8 +668,6 @@ try:
     hook_secret = secrets.token_hex(32)
     driver_env = dict(RM_LABEL=native_label, RM_REAL_WEBHOOK=str(int(bool(args.sdk_node))), RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=hook_secret)
-    if "-0.0.8-" in args.sdk_python.name:
-        driver_env["RM_STRICT_SDK"] = "1"
     domains = [
         d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
@@ -923,13 +920,12 @@ async def fixture_noop(_msg):
     return {}
 
 async def seed():
-    await domain.storage_insert("runtime_schema", "cluster_runtime", {"version": 3})
     async def insert(n):
         id = f"alloc-history-{n:05d}"
         await domain.storage_insert("alloc:" + id, "allocation", {
             "allocation_id": id, "runner_id": id, "provider_id": "provider_history", "spec_id": "retired-spec",
             "labels": [], "create_op_id": "old-" + id, "create_authorized": True, "start_authorized": True,
-            "session_phase": "closed", "cleanup_pending": False, "started_at": "2026-01-01T00:00:00Z",
+            "session_phase": "closed", "start_outcome": "confirmed", "cleanup_pending": False, "started_at": "2026-01-01T00:00:00Z",
         })
     for start in range(0, 10000, 20):
         await asyncio.gather(*(insert(n) for n in range(start, start + 20)))
@@ -1050,7 +1046,7 @@ jobs:
     runs-on: {native_label}
     steps:
       - shell: {step_shell}
-        run: {sleep_step(4)}
+        run: {sleep_step(12)}
 """,encoding="ascii")
     if args.t23:
         (workflow/"acceptance.yml").unlink()
@@ -1080,8 +1076,12 @@ jobs:
          "GIT_CONFIG_KEY_1":"credential.helper","GIT_CONFIG_VALUE_1":"","GIT_TERMINAL_PROMPT":"0"}
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
     jobs="/api/v1/admin/actions/jobs"
+    def queued_jobs(expected):
+        actual = request(jobs+"?status=queued")[1].get("jobs", [])
+        return actual if len(actual) >= expected else None
     if not args.automatic_gitea_setup:
-        wait_for(lambda: len(request(jobs+"?status=queued")[1].get("jobs", [])) >= (4 if args.a02_crossed else 1))
+        first_queued = wait_for(lambda: queued_jobs(4 if args.t23 else 1))
+        (root/"first-queued.json").write_text(json.dumps(first_queued), encoding="utf-8")
     (root/"trigger").touch()
     if args.registration_contract:
         wait_for(lambda: marker("waiting-registration"))
@@ -1187,27 +1187,20 @@ jobs:
         assert {(row["job_id"], row["runner_id"]) for row in actual if row["status"] == "completed"} == set(expected.items())
         assert {row["allocation_id"] for row in actual} == {original[j]["allocation_id"] for j in (first,second,third)}
         idle = original[fourth]
-        witness = root/"provider-runtime"/"managed-v1"/"control"/idle["resource_id"]
-        assert not (witness/"graceful_requested").exists() and not (witness/"stop_requested").exists()
-        # This Runner remains behind the real FetchTask gate until its own
-        # idle deadline. Only the shared native process can exit this case.
-        assert wait_for(lambda: (witness/"exited").exists())
-        def all_closed():
+        def busy_allocations_closed():
             rows = records("allocation")
-            return len(rows) == 4 and all(row["session_phase"] == "closed" for row in rows)
-        wait_for(all_closed)
+            return len(rows) == 4 and all(
+                row["session_phase"] == "closed" for row in rows if row["allocation_id"] != idle["allocation_id"])
+        wait_for(busy_allocations_closed)
         resources = records("resource", "provider_local")
         assert len(resources) == 4
-        [released_idle] = [row for row in resources if row["resource_id"] == idle["resource_id"]]
-        assert released_idle["state"] == "released" and released_idle["runner_runtime"]["phase"] == "exited"
-        wait_for(lambda: request(f"/api/v1/admin/actions/runners/{idle['gitea_runner_id']}")[0] == 404)
+        states = {row["resource_id"]:row["state"] for row in resources}
+        assert all(states[original[j]["resource_id"]] == "released" for j in (first,second,third))
+        assert states[idle["resource_id"]] == "ready"
         assert sorted((row["job_id"],row["allocation_id"]) for row in records("supply_request")) == sorted(
             (job,row["allocation_id"]) for job,row in original.items())
         assert all(row["status"] == "completed" for row in records("supply_request"))
-        assert not (witness/"graceful_signaled").exists() and not (witness/"stop_requested").exists()
-        daemon_log = witness.parent.parent/"work"/idle["resource_id"]/"daemon.log"
-        assert "idle claim deadline expired" in daemon_log.read_text(encoding="utf-8")
-        print("Four stable completed requests after Cluster restart; three busy jobs succeeded; autonomous native idle exit released the exact unclaimed slot", flush=True)
+        print("Four stable supply requests across restart; three real claims completed and released; unclaimed stock Runner still active at observation", flush=True)
         raise SystemExit(0)
     if args.t23:
         if args.slow_preparation:
@@ -1596,7 +1589,8 @@ jobs:
              "commit","--allow-empty","-qm","second synthetic native job"])
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
     if not args.sdk_node:
-        wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
+        second_queued = wait_for(lambda: queued_jobs(1))
+        (root/"second-queued.json").write_text(json.dumps(second_queued), encoding="utf-8")
     (root/"trigger-second").touch()
     def other_finished():
         if result.exists():

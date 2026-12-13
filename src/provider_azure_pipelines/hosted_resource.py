@@ -241,7 +241,7 @@ class AzureHostedResource:
             return RunnerFact("exited")
         if command and fact and command[0] == fact[0] and fact[1] in {
                 "running", "stopping", "exited", "never_started"}:
-            return RunnerFact(fact[1], launched=command[1] == "launch" and fact[1] == "exited")
+            return RunnerFact(fact[1])
         return RunnerFact("unknown")
 
     async def fence_launch(self):

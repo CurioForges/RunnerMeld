@@ -8,7 +8,6 @@ from uuid import uuid4
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from runnermeld_provider_base.domain import ProviderDomain, fail
-from runnermeld_provider_base.contracts import BOOL, COUNT, STRING
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, VERSION
 from runnermeld_provider_base.store import StorageReadError
@@ -17,12 +16,17 @@ from runnermeld_provider_base.reservation import ReservationIdentity
 
 from .client import CircleCiApiError, CircleCiClient
 from .managed import CircleCiAdapter
-from .quota import BillingBaseline, projection, reservation_credits
+from .quota import BillingBaseline, projection
 from .shapes import SHAPES
 from .state import (
-    FIELDS, API_BASE, FREE_MACOS_JOB_LIMIT, PROVIDER_ID, build_settings_schema, default_config,
+    API_BASE, FREE_MACOS_JOB_LIMIT, PROVIDER_ID, build_settings_schema, default_config,
     default_quota, default_specs, format_config, free_job_limit, validate_config_update,
 )
+
+
+def reservation_identity(_spec):
+    rid = f"cci-{uuid4().hex}"
+    return ReservationIdentity(rid, rid, "creating")
 
 
 def apply_spec_updates(config, next_config, _specs, resources, _updates):
@@ -49,29 +53,27 @@ class CircleCiSupply(SupplyFacts):
         specs.clear()
         specs.update(builtins)
         now = datetime.now(timezone.utc)
-        rates = {sid: value["credits_per_min"] for sid, value in (self.catalog or {}).items()
-                 if value.get("credits_per_min") is not None}
-        budget = projection(self.baseline, resources, now, self.org_id, rates,
-                            free_plan=config.get("free_plan_confirmed"))
-        if budget is None:
+        rates = {sid: spec.get("credits_per_min") for sid, spec in builtins.items()}
+        budgets = {sid: projection(self.baseline, resources, now, self.org_id,
+                                   rate, free_plan=config.get("free_plan_confirmed"))
+                   for sid, rate in rates.items() if type(rate) is int and rate > 0}
+        if not any(budgets.values()):
             return super().project(config, specs, resources, provider_id)
-        balance = budget["dimensions"][0]
-        ready = [sid for sid in builtins if self.host_ready and sid in rates]
-        costs = {sid: reservation_credits(rates[sid]) for sid in ready}
-        balance["admission_costs"] = {sid: cost for sid, cost in costs.items() if builtins[sid]["enabled"]}
+        budget = next(x for x in budgets.values() if x is not None)
+        ready = [sid for sid in builtins if self.host_ready and budgets.get(sid) is not None]
         stages = {}
         limit = free_job_limit(config)
         for sid, spec in builtins.items():
             if sid in ready:
                 spec["capacity"] = min(limit, FREE_MACOS_JOB_LIMIT) if spec["os"] == "macos" else limit
                 spec["capabilities"] = {"runner_lifecycle_version": VERSION, "stoppable": True}
-                stages[sid] = (("healthy", None) if balance["remaining"] >= costs[sid]
+                stages[sid] = (("healthy", None) if budgets[sid]["can_start"]
                                else ("blocked", "circleci_free_budget_insufficient"))
             else:
                 stages[sid] = ("blocked", "circleci_host_not_configured" if not self.host_ready
                                else "circleci_catalog_unavailable")
         pool = ({"pool_id": "circleci-free", "name": "CircleCI Free · 组织共享并发上限", "limit": limit,
-                 "spec_ids": list(builtins)},) if ready else ()
+                 "spec_ids": ready},) if ready else ()
         return SupplyFacts(budget, pools=pool, stages=stages, status_reasons={
             "degraded": "circleci_free_admission_unverified",
         }).project(config, specs, resources, provider_id)
@@ -80,12 +82,12 @@ class CircleCiSupply(SupplyFacts):
 class CircleCiComputeProvider(ProviderDomain):
     def __init__(self, sdk_domain, client_factory=CircleCiClient):
         self._client_factory = client_factory
-        adapter = CircleCiAdapter(self, self._client, self.registration_binding)
+        adapter = CircleCiAdapter(self, self._client, self.admit)
         super().__init__(
             sdk_domain, PROVIDER_ID, default_config=default_config, default_specs=default_specs,
             settings_schema=build_settings_schema, validate_config=validate_config_update,
             apply_spec_updates=apply_spec_updates, format_config=format_config,
-            runtime_adapter=adapter, allocate_identity=self.reservation_identity, fetch_supply=self.fetch_circleci_supply,
+            runtime_adapter=adapter, allocate_identity=reservation_identity, fetch_supply=self.fetch_circleci_supply,
         )
         self._supply = CircleCiSupply(default_quota())
         self.billing = BillingBaseline(self.store)
@@ -114,33 +116,26 @@ class CircleCiComputeProvider(ProviderDomain):
             branch=config.get("host_branch", ""),
         )
 
-    async def _cluster_projection_resources(self):
-        # Use one ledger read for both occupied slots and unbilled terminal
-        # debits. A terminal transition cannot fall between two queries.
-        resources = await self.store.load_resources()
-        occupied = {rid: row for rid, row in resources.items() if row["state"] in ACTIVE_RESOURCE_STATES}
-        return occupied, resources
-
-    def reservation_identity(self, spec):
-        rid = f"cci-{uuid4().hex}"
-        rate = spec["credits_per_min"]
-        return ReservationIdentity(rid, rid, "creating", {"circleci_reservation": {
-            "org": self._supply.org_id, "credits_rate": rate, "credits_reserved": reservation_credits(rate),
-        }})
-
-    async def registration_binding(self, config, org):
-        if (not config.get("enabled") or not config.get("host_revision")
-                or config.get("free_plan_confirmed") is not True):
+    async def admit(self, config, spec_id):
+        if (not config.get("enabled") or spec_id not in SHAPES
+                or not config.get("host_revision") or config.get("free_plan_confirmed") is not True):
             raise IdentityConflict("circleci_free_admission_unverified")
         try:
             client = self._client(config)
             binding = await self.bound_pipeline(config, client)
             project = await client.get_project(binding.project_slug)
-            if project.get("organization_id") == org:
-                return binding
-        except CircleCiApiError:
-            pass
-        raise IdentityConflict("circleci_host_binding_unverified")
+            catalog = await client.get_resource_classes()
+            executor, _, resource_class = SHAPES[spec_id]
+            rate = catalog.get(executor, {}).get(resource_class, {}).get("credits_per_min")
+            record = await self.store.read_one("circleci-billing") or {}
+            rows = await self.store.load_resources()
+            budget = projection(record.get("snapshot"), rows, datetime.now(timezone.utc),
+                                project.get("organization_id"), rate, free_plan=True)
+            if not budget or not budget["can_start"]:
+                raise IdentityConflict("circleci_free_budget_insufficient")
+            return binding, rate, project['organization_id']
+        except (CircleCiApiError, StorageReadError, ValueError, KeyError):
+            raise IdentityConflict("circleci_host_binding_unverified") from None
 
     async def settle_late_usage(self, config):
         """Retry late native timestamps without holding an already released VM slot."""
@@ -226,10 +221,7 @@ class CircleCiComputeProvider(ProviderDomain):
 
 domain = AtelierDomain("provider_circleci")
 provider = CircleCiComputeProvider(domain)
-register_handlers(domain, provider, PROVIDER_ID, {
-    **dict.fromkeys(FIELDS, STRING),
-    "enabled": BOOL, "free_plan_confirmed": BOOL, "max_concurrent_jobs": COUNT,
-})
+register_handlers(domain, provider)
 
 
 if __name__ == "__main__":

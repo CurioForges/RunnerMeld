@@ -102,7 +102,7 @@ pub(crate) fn storage_page_cursor(page: &Value) -> Result<Value, DomainExecution
     }
 }
 
-const OPEN_PHASES: &[&str] = &["requesting", "uncertain", "unresolved_uncertain", "executing", "releasing"];
+const OPEN_PHASES: &[&str] = &["requesting", "uncertain", "executing", "releasing"];
 
 fn valid_allocation_phase(phase: &str) -> bool {
     phase == "closed" || OPEN_PHASES.contains(&phase)
@@ -142,14 +142,14 @@ mod allocation_audit_tests {
     fn row(id: &str, phase: &str) -> Value {
         json!({"record_id":format!("alloc:{id}"), "created_at":1, "data":{
             "allocation_id":id, "runner_id":id, "provider_id":"provider_local", "spec_id":"linux-x64",
-            "labels":[], "create_op_id":"op", "create_authorized":false, "start_authorized":false,
+            "labels":[], "create_op_id":"op", "create_authorized":false, "start_authorized":false, "start_outcome":"pending",
             "cleanup_pending":false, "session_phase":phase, "started_at":"2026-12-11T00:00:00Z"
         }})
     }
 
     #[test]
     fn audit_must_prove_unknown_phases_and_duplicate_or_aliased_ids_are_not_hidden() {
-        let correct = [row("a", "unresolved_uncertain"), row("b", "closed")];
+        let correct = [row("a", "uncertain"), row("b", "closed")];
         assert_eq!(decode_allocation_rows(&json!({"items": correct}), "audit").unwrap().len(), 2);
         for bad in [row("bad", "future_active"), row("a", "closed")] {
             assert!(decode_allocation_rows(&json!({"items":[correct[0], bad]}), "audit").is_err());
@@ -202,7 +202,6 @@ pub struct ClusterService {
     allocation_ledger: RwLock<AllocationReadMode>,
     pub reconcile_dirty: AtomicBool,
     reconcile_waiters: ReconcileWaiters,
-    backfill_requested: AtomicBool,
     observe_requested: AtomicBool,
     pub reconcile_wakeup: Notify,
     pub peers: Mutex<PeerRegistrationTracker>,
@@ -227,7 +226,6 @@ impl ClusterService {
                 state_lock: Mutex::new(()),
                 allocation_ledger: RwLock::new(AllocationReadMode::NeedsAudit),
                 reconcile_dirty: AtomicBool::new(false),
-                backfill_requested: AtomicBool::new(false),
                 observe_requested: AtomicBool::new(false),
                 reconcile_waiters: ReconcileWaiters::default(),
                 reconcile_wakeup: Notify::new(),
@@ -249,11 +247,6 @@ impl ClusterService {
         self.reconcile_wakeup.notify_one();
     }
 
-    pub(crate) fn request_backfill(&self) {
-        self.backfill_requested.store(true, Ordering::Release);
-        self.request_reconcile();
-    }
-
     pub(crate) fn request_observation(&self) {
         self.observe_requested.store(true, Ordering::Release);
         self.reconcile_wakeup.notify_one();
@@ -270,7 +263,6 @@ impl ClusterService {
         let mut recovery = tokio::time::interval(Duration::from_secs(5));
         recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks = 0u32;
-        let mut retry_backfill = false;
         loop {
             let tick = tokio::select! {
                 _ = self.reconcile_wakeup.notified() => false,
@@ -278,22 +270,15 @@ impl ClusterService {
             };
             if tick { ticks = ticks.wrapping_add(1); }
             let callers = self.reconcile_waiters.begin_pass();
-            let backfill = self.backfill_requested.swap(false, Ordering::AcqRel) || !callers.is_empty()
-                || (tick && (ticks % 60 == 0 || (retry_backfill && ticks % 6 == 0)));
             let retry_refused = if tick {
                 let mut rt = self.runtime.lock().await;
                 let before = rt.spec_failure_cooldowns.len();
                 rt.spec_failure_cooldowns.retain(|_, until| *until > tokio::time::Instant::now());
                 before != rt.spec_failure_cooldowns.len()
             } else { false };
-            let select_waiting = self.reconcile_dirty.swap(false, Ordering::AcqRel) || backfill || retry_refused;
+            let select_waiting = self.reconcile_dirty.swap(false, Ordering::AcqRel) || !callers.is_empty() || retry_refused;
             let observe = self.observe_requested.swap(false, Ordering::AcqRel) || !callers.is_empty() || (tick && ticks % 6 == 0);
-            let result = self.run_reconcile(backfill, select_waiting, observe).await;
-            if backfill {
-                retry_backfill = result.as_ref().is_err()
-                    || result.as_ref().ok().and_then(|v| v["incomplete_actions"].as_array())
-                        .is_some_and(|actions| actions.iter().any(|reason| reason == "gitea_backfill_failed"));
-            }
+            let result = self.run_reconcile(select_waiting, observe).await;
             for caller in callers {
                 let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));
                 let _ = caller.send(reply);
@@ -329,33 +314,6 @@ impl ClusterService {
             (ClusterConfig::default(), false)
         };
 
-        // The cutover is offline and explicit. Never consume a pre-cutover
-        // runtime schema, even if it consists only of historical closed rows.
-        let schema = self.sdk.storage_query(json!({ "record_id": "runtime_schema", "category": "cluster_runtime", "limit": 1 })).await?;
-        let versions = extract_rows_strict(&schema, "Cluster runtime schema", false).map_err(to_err)?;
-        if versions.is_empty() {
-            for category in ["runner", "allocation", "pending_cleanup"] {
-                let old = self.sdk.storage_query(json!({ "category": category, "limit": 1 })).await?;
-                if !extract_rows_strict(&old, "pre-cutover runtime presence", false).map_err(to_err)?.is_empty() {
-                    return Err(to_err("Cluster runtime cutover required: verify no active work/resources or cleanup obligations, back up, and use a fresh runtime store; preserve saved credentials".into()));
-                }
-            }
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 5}), true).await?;
-        } else if versions[0]["version"] == 3 {
-            let active = self.load_open_allocations().await.map_err(|err| to_err(err.0.to_string()))?;
-            let cleanup = self.sdk.storage_query(json!({
-                "category":"allocation","filter":{"cleanup_pending":true},"limit":1,
-            })).await?;
-            if !active.is_empty() || !extract_rows_strict(&cleanup, "A02 cutover cleanup", false).map_err(to_err)?.is_empty() {
-                return Err(to_err("A02 cutover requires drained allocations and resolved cleanup; back up the old runtime before upgrading".into()));
-            }
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version":5}), true).await?;
-        } else if versions[0]["version"] == 4 {
-            self.migrate_supply_paging().await.map_err(|err| to_err(err.0.to_string()))?;
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version":5}), true).await?;
-        } else if versions[0]["version"] != 5 {
-            return Err(to_err("Unsupported Cluster runtime schema".into()));
-        }
         // Bootstrap preserves saved credentials and does not rewrite runtime rows.
         if !has_saved_config {
             self.sdk.storage_insert("global", "config", json!(cfg), true).await?;

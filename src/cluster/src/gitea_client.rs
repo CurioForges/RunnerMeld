@@ -210,8 +210,6 @@ pub(crate) async fn repair_system_hook(
 #[derive(Clone, Debug)]
 pub struct GiteaActionJob {
     pub id: u64,
-    pub run_attempt: Option<u64>,
-    pub api_url: Option<String>,
     #[allow(dead_code)]
     pub name: String,
     pub labels: Vec<String>,
@@ -378,8 +376,6 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             .map(str::to_owned);
         jobs.push(GiteaActionJob {
             id,
-            run_attempt: item["run_attempt"].as_u64(),
-            api_url: item["url"].as_str().map(str::to_owned),
             name,
             labels,
             status,

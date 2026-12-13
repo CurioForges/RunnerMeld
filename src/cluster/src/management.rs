@@ -356,7 +356,7 @@ impl ClusterService {
             // BEFORE writing op_dedup completion, so an op_dedup write failure never drops
             // convergence for an already-committed config change.
             if runtime_changed {
-                self.request_backfill();
+                self.request_reconcile();
             }
 
             if let Err(meta_err) = self.persist_meta(&next_cfg).await {

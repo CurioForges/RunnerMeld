@@ -14,7 +14,6 @@ class ReservationIdentity:
     resource_id: str
     instance_ref: str
     state: str = "ready"
-    resource_facts: dict | None = None
 
 
 async def reserve_resource(data, store, load_state, project, allocate_identity) -> tuple[dict, str | None]:
@@ -33,8 +32,6 @@ async def reserve_resource(data, store, load_state, project, allocate_identity) 
 
     status, cached = await store.lookup_op_dedup(op_id, "create_resource", data)
     if status == "hit" and cached is not None:
-        if rejected := cached.get("rejected"):
-            raise AdmissionDenied(**rejected)
         return cached, None
     if status == "conflict":
         raise AdmissionDenied("conflict", f"operation_id '{op_id}' has a different action or payload")
@@ -64,26 +61,13 @@ async def reserve_resource(data, store, load_state, project, allocate_identity) 
                 "state": existing["state"],
                 "idempotent_hit": True,
             })
-    try:
-        if spec_id not in specs:
-            raise AdmissionDenied("not_found", f"未知算力规格 '{spec_id}'")
-        meta, _ = project(config, specs, resources)
-        spec = specs[spec_id]
-        if version == VERSION and spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
-            raise AdmissionDenied("not_supported", "Managed Runner unavailable for this specification")
-        require_capacity(config, spec, meta)
-    except AdmissionDenied as exc:
-        if version == VERSION:
-            # The admission lock covers the resource lookup and this decision.
-            # A late retry can never create a reservation after this refusal.
-            details = {**(exc.details or {}), "create_refused": {
-                "operation_id": op_id, "client_ref": client_ref, "spec_id": spec_id,
-            }}
-            rejected = {"code": exc.code, "message": str(exc), "retryable": exc.retryable,
-                        "details": details}
-            await store.record_op_dedup(op_id, "create_resource", data, {"rejected": rejected})
-            raise AdmissionDenied(**rejected) from None
-        raise
+    if spec_id not in specs:
+        raise AdmissionDenied("not_found", f"未知算力规格 '{spec_id}'")
+    meta, _ = project(config, specs, resources)
+    spec = specs[spec_id]
+    if version == VERSION and spec.get("capabilities", {}).get("runner_lifecycle_version") != VERSION:
+        raise AdmissionDenied("not_supported", "Managed Runner unavailable for this specification")
+    require_capacity(config, spec, meta)
 
     identity = allocate_identity(spec)
     rid = identity.resource_id
@@ -93,7 +77,6 @@ async def reserve_resource(data, store, load_state, project, allocate_identity) 
         raise AdmissionDenied("conflict", "Provider resource identity already exists")
     now = utc_now()
     resource = {
-        **(identity.resource_facts or {}),
         "resource_id": rid,
         "provider_id": store.provider_id,
         "spec_id": spec_id,

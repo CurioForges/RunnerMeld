@@ -1,7 +1,6 @@
 /** RunnerMeld Web: addressed owner snapshots, HTTP/SSE, and pass-through controls. */
 
 import { AtelierDomain, DomainExecutionFailed } from "atelier-sdk";
-import { webContracts } from "./contracts.mjs";
 import { WebHttpServer } from "./http_server.mjs";
 import { KernelBridge } from "./kernel_bridge.mjs";
 import { OwnerViews } from "./owner_views.mjs";
@@ -14,9 +13,9 @@ const views = new OwnerViews(domain, (event, data) => httpServer?.broadcast(even
 const bridge = new KernelBridge(domain, schemaRegistry, views);
 
 domain.handler("accept_view", (msg) => ({ accepted: views.accept(msg.source_domain, msg.data) }),
-  webContracts.accept_view);
+  "Accept a versioned view from its owning domain");
 domain.handler("accept_history", (msg) => ({ accepted: views.acceptHistory(msg.source_domain, msg.data) }),
-  webContracts.accept_history);
+  "Accept a completed task update only from Cluster");
 
 domain.handler(
   "get_info",
@@ -25,7 +24,7 @@ domain.handler(
     bindings: domain.bindings,
     registered_settings_domains: schemaRegistry.listAll().map((s) => s.domain_id),
   }),
-  webContracts.get_info
+  "Return stateless Web domain runtime metadata without holding business state replicas"
 );
 
 domain.handler(
@@ -61,7 +60,7 @@ domain.handler(
       throw err;
     }
   },
-  webContracts.register_settings_schema
+  "Register or update declarative UI settings widget schema for msg.source_domain"
 );
 
 domain.onObservation((payload) => {

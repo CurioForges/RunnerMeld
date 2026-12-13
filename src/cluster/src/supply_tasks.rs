@@ -1,6 +1,6 @@
 //! Durable queued supply requests. Gitea's actual Runner assignments are observed elsewhere.
 use crate::allocation::{AllocationPlatform, AllocationRecord, StartOutcome};
-use crate::gitea_client::{get_gitea_action_job, list_gitea_actions_jobs, normalize_gitea_url};
+use crate::gitea_client::{get_gitea_action_job, normalize_gitea_url};
 use crate::reconcile_service::LiveSupplySnapshot;
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{fail, now_iso, parse_rows_strict, ClusterService};
@@ -69,31 +69,17 @@ pub(crate) fn job_labels(job: &Value) -> Option<Vec<String>> {
     (!labels.is_empty()).then_some(labels)
 }
 
-fn repository_from_url(instance: &str, raw: &str, api: bool) -> Option<[String; 2]> {
+fn repository_from_url(instance: &str, raw: &str) -> Option<[String; 2]> {
     let base = url::Url::parse(instance).ok()?;
     let parsed = url::Url::parse(raw).ok()?;
     if base.origin() != parsed.origin() {
         return None;
     }
-    let path = parsed
-        .path()
-        .strip_prefix(base.path().trim_end_matches('/'))?;
-    let path = if api {
-        path.strip_prefix("/api/v1/repos/")?
-    } else {
-        path.strip_prefix('/')?
-    };
-    let mut parts = path.split('/');
+    let path = parsed.path().strip_prefix(base.path().trim_end_matches('/'))?;
+    let mut parts = path.strip_prefix('/')?.split('/');
     let owner = parts.next().filter(|s| !s.is_empty())?;
     let repo = parts.next().filter(|s| !s.is_empty())?;
-    if api {
-        if parts.next() != Some("actions") || parts.next() != Some("jobs") {
-            return None;
-        }
-    } else if parts.next().is_some() {
-        return None;
-    }
-    Some([owner.into(), repo.into()])
+    (parts.next().is_none()).then(|| [owner.into(), repo.into()])
 }
 
 fn is_cancelled(job: &Value) -> bool {
@@ -315,7 +301,7 @@ impl ClusterService {
         Ok(())
     }
 
-    // All producers, including backfill, use one point-key insertion. Terminal
+    // Signed ingress uses one point-key insertion. Terminal
     // records remain directly addressable, independent of dashboard retention.
     async fn enqueue_supply_request(
         &self,
@@ -372,7 +358,7 @@ impl ClusterService {
             .ok_or_else(invalid)?;
         let repository = payload["repository"]["html_url"]
             .as_str()
-            .and_then(|url| repository_from_url(&instance, url, false))
+            .and_then(|url| repository_from_url(&instance, url))
             .ok_or_else(invalid)?;
         let labels = if queued {
             job_labels(&job["labels"]).ok_or_else(invalid)?
@@ -389,46 +375,6 @@ impl ClusterService {
         );
         if self.enqueue_supply_request(cfg, request).await? {
             self.request_reconcile();
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn backfill_supply_requests(
-        &self,
-        cfg: &ClusterConfig,
-    ) -> Result<(), DomainExecutionFailed> {
-        let instance = normalize_gitea_url(&cfg.gitea_url);
-        let jobs = list_gitea_actions_jobs(&instance, &cfg.admin_api_token, Some("queued"))
-            .await
-            .map_err(|err| fail("gitea_backfill_failed", err, true))?;
-        let mut invalid = 0;
-        for job in jobs {
-            let repo = job
-                .api_url
-                .as_deref()
-                .and_then(|url| repository_from_url(&instance, url, true));
-            if let Some(repo) =
-                repo.filter(|_| job.id > 0 && job.status == "queued" && !job.labels.is_empty())
-            {
-                let request = SupplyRequest::new(
-                    instance.clone(),
-                    job.id,
-                    job.run_attempt,
-                    repo,
-                    job.labels,
-                    false,
-                );
-                self.enqueue_supply_request(cfg, request).await?;
-            } else {
-                invalid += 1;
-            }
-        }
-        if invalid > 0 {
-            return Err(fail(
-                "gitea_backfill_incomplete",
-                format!("{invalid} queued entries lack a verified identity or labels"),
-                false,
-            ));
         }
         Ok(())
     }
@@ -553,26 +499,6 @@ impl ClusterService {
         })).await.map_err(|err| fail("storage_error", err.to_string(), true))
     }
 
-    /// Runtime v4 did not materialize the eligibility fields for indexed
-    /// native cursor reads. The worker starts only after this migration.
-    pub(crate) async fn migrate_supply_paging(&self) -> Result<(), DomainExecutionFailed> {
-        for status in ["waiting", "allocating", "recovering"] {
-            let filter = json!({"status":status});
-            let mut cursor = Value::Null;
-            loop {
-                let page = self.supply_page(&filter, &cursor).await?;
-                for request in parse_rows_strict::<SupplyRequest>(&page, CATEGORY, false)
-                    .map_err(|err| fail("storage_error", err, true))?
-                {
-                    self.save_supply_request(&request, true).await?;
-                }
-                cursor = crate::service::storage_page_cursor(&page)?;
-                if cursor.is_null() { break; }
-            }
-        }
-        Ok(())
-    }
-
     async fn return_to_waiting(&self, request: &mut SupplyRequest) -> Result<(), DomainExecutionFailed> {
         self.set_supply_status(request, Status::Waiting, true).await?;
         if request.status == Status::Waiting {
@@ -636,7 +562,7 @@ impl ClusterService {
                     return Err(storage());
                 }
                 drop(_guard);
-                let outcome = self.create_capacity_resource(&mut a).await?;
+                let outcome = self.create_capacity_resource(&mut a, true).await?;
                 if outcome {
                     supply.account_reservation(&a);
                 }
@@ -690,11 +616,7 @@ impl ClusterService {
                     .await?;
                 return Ok(Some("create_outcome_unknown"));
             } else {
-                self.create_capacity_resource(&mut a).await?;
-                if a.session_phase == "closed" {
-                    self.return_to_waiting(request).await?;
-                    return Ok(None);
-                }
+                self.create_capacity_resource(&mut a, false).await?;
                 if a.resource_id.is_none() {
                     return Ok(Some("create_outcome_unknown"));
                 }
@@ -866,31 +788,21 @@ mod tests {
     }
 
     #[test]
-    fn queued_and_point_api_use_the_same_instance_key_and_reject_foreign_repositories() {
-        let instance = normalize_gitea_url("HTTPS://GITEA.EXAMPLE/prefix/");
-        let repo = ["lab".into(), "repo".into()];
+    fn request_keys_are_instance_scoped_and_repository_urls_are_exact() {
+        let instance = normalize_gitea_url("https://gitea.example/prefix/");
+        assert_eq!(request_id(&instance, 7), request_id("https://gitea.example/prefix", 7));
+        assert_ne!(request_id(&instance, 7), request_id(&instance, 8));
+        assert_ne!(request_id(&instance, 7), request_id("https://other.example/prefix", 7));
         assert_eq!(
-            repository_from_url(&instance, "https://gitea.example/prefix/lab/repo", false),
-            Some(repo.clone())
+            repository_from_url(&instance, "https://gitea.example/prefix/lab/repo"),
+            Some(["lab".into(), "repo".into()])
         );
-        assert_eq!(
-            repository_from_url(
-                &instance,
-                "https://gitea.example/prefix/api/v1/repos/lab/repo/actions/jobs/1",
-                true
-            ),
-            Some(repo)
-        );
-        assert!(repository_from_url(
-            &instance,
-            "https://different.example/prefix/lab/repo",
-            false
-        )
-        .is_none());
-        assert_ne!(request_id(&instance, 1), request_id(&instance, 2));
-        assert_eq!(
-            request_id(&instance, 1),
-            request_id("https://gitea.example/prefix", 1)
-        );
+        for url in [
+            "https://gitea.example/prefix-more/lab/repo",
+            "https://other.example/prefix/lab/repo",
+            "https://gitea.example/prefix/lab/repo/actions",
+        ] {
+            assert!(repository_from_url(&instance, url).is_none());
+        }
     }
 }

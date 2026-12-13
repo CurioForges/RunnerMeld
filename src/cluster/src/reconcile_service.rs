@@ -304,18 +304,10 @@ impl ClusterService {
         Ok(online)
     }
 
-    pub(crate) async fn run_reconcile(&self, backfill: bool, select_waiting: bool, observe: bool) -> Result<Value, DomainExecutionFailed> {
+    pub(crate) async fn run_reconcile(&self, select_waiting: bool, observe: bool) -> Result<Value, DomainExecutionFailed> {
         let cfg = self.load_config().await?;
         let configured = !cfg.gitea_url.trim().is_empty() && !cfg.admin_api_token.trim().is_empty();
         let mut problems = Vec::new();
-        if backfill && !configured { problems.push("gitea_configuration_missing".into()); }
-        if backfill && configured {
-            if let Err(err) = self.backfill_supply_requests(&cfg).await {
-                let code = err.0["error"]["code"].as_str().unwrap_or("gitea_backfill_failed");
-                problems.push(code.to_owned());
-                let _ = self.sdk.log("WARN", "Queued supply backfill incomplete", json!({"code":code})).await;
-            }
-        }
         let mut open = self.load_open_allocations().await?;
         let mut supply = LiveSupplySnapshot::default();
         if select_waiting {
@@ -404,7 +396,7 @@ mod tests {
             "allocation_id":"a", "runner_id":"a", "provider_id":"provider_circleci", "spec_id":"linux-x64",
             "resource_id":"resource-a", "gitea_url":"https://gitea.example", "gitea_runner_id":589,
             "gitea_runner_name":"rm-a", "create_op_id":"op-cr-a", "create_authorized":true,
-            "start_authorized":true, "labels":["linux-x64"], "cleanup_pending":false,
+            "start_authorized":true, "start_outcome":"pending", "labels":["linux-x64"], "cleanup_pending":false,
             "session_phase":"executing", "started_at":"2026-12-10T21:16:08Z"
         })).unwrap();
         let url = "https://gitea.example";
@@ -415,7 +407,6 @@ mod tests {
         };
         assert!(!GiteaAssignments::new(&[], &[collision]).missing_owned_runner(&allocation, url));
         let running = GiteaActionJob {
-            run_attempt: None, api_url: None,
             display:None, id:786, name:"publish".into(), status:"in_progress".into(),
             labels:vec!["unrelated-label".into()], runner_id:Some(589), runner_name:None,
         };
@@ -429,7 +420,6 @@ mod tests {
             status: "offline".into(), disabled: false,
         });
         let job = GiteaActionJob {
-            run_attempt: None, api_url: None,
             display: None, id: 1, status: "in_progress".into(), runner_name: Some("debian".into()),
             runner_id: Some(4), name: String::new(), labels: vec!["linux".into()],
         };

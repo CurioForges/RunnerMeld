@@ -19,8 +19,6 @@ else:  # also the standalone entry point in the native artifact
 
 
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-IDLE_CLAIM_SECONDS = 300
-RUNNER_VERSION = "0.2.13-runnermeld"
 
 
 class HostRuntime:
@@ -41,15 +39,11 @@ class HostRuntime:
         target = parameters(target)
         if self.runner is None:
             raise ValueError("missing Runner binary")
-        idle = int(os.environ.get("RUNNERMELD_IDLE_CLAIM_SECONDS", IDLE_CLAIM_SECONDS))
-        if idle <= 0:
-            raise ValueError("Managed idle claim deadline must be positive")
         self.work.mkdir(parents=True, exist_ok=True)
         labels = [label if ":" in label else f"{label}:host" for label in target["labels"]]
         self.cfg.write_text(
             "log:\n  level: info\nrunner:\n  file: .runner\n  capacity: 1\n"
-            "  fetch_interval: 10s\n  fetch_timeout: 15s\n  shutdown_timeout: 10800s\n"
-            f"  idle_claim_timeout: {idle}s\n  labels:\n"
+            "  fetch_interval: 10s\n  fetch_timeout: 15s\n  shutdown_timeout: 10800s\n  labels:\n"
             + "".join(f'    - "{label}"\n' for label in labels)
             + "cache:\n  enabled: false\n",
             encoding="utf-8",
@@ -109,18 +103,18 @@ class HostRuntime:
             )
 
 
-def require_idle_runner(path: Path) -> None:
-    version = subprocess.check_output([str(path), "--version"], text=True, timeout=10,
-                                      creationflags=FLAGS)
-    if f"v{RUNNER_VERSION}" not in version.split():
-        raise ValueError("Managed Runner lacks the native idle claim deadline")
+# The verified reference binary. Local may explicitly select another trusted binary.
+RUNNER_VERSION = "0.2.13"
 
 
 def verified_runner(path: Path, digest: str) -> Path:
     runner = path.resolve(strict=True)
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or host_bundle.sha256(runner) != digest:
         raise ValueError("Runner artifact checksum mismatch")
-    require_idle_runner(runner)
+    version = subprocess.check_output([str(runner), "--version"], text=True, timeout=10,
+                                      creationflags=FLAGS)
+    if not re.search(rf"\bv?{re.escape(RUNNER_VERSION)}\b", version):
+        raise ValueError("Runner version does not match the host specification")
     return runner
 
 
