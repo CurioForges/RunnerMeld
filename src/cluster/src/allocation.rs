@@ -145,6 +145,14 @@ fn definitive_rejection(err: &DomainRequestError) -> bool {
         Some("capacity_unavailable" | "not_found" | "disabled" | "not_supported" | "invalid_request"))
 }
 
+fn create_refused(err: &DomainRequestError, a: &AllocationRecord) -> bool {
+    let refusal = &err.data["error"]["details"]["create_refused"];
+    definitive_rejection(err)
+        && refusal["operation_id"] == a.create_op_id
+        && refusal["client_ref"] == a.allocation_id
+        && refusal["spec_id"] == a.spec_id
+}
+
 impl ClusterService {
     async fn provider_rpc(
         &self, allocation: &AllocationRecord, action: &str, ty: &str, mut data: Value,
@@ -159,7 +167,7 @@ impl ClusterService {
     }
 
     pub(crate) async fn create_capacity_resource(
-        &self, a: &mut AllocationRecord, first: bool,
+        &self, a: &mut AllocationRecord,
     ) -> Result<bool, DomainExecutionFailed> {
         let call = self.provider_rpc(a, "create_resource", "CreateResource", json!({
             "spec_id": a.spec_id, "operation_id": a.create_op_id,
@@ -168,7 +176,7 @@ impl ClusterService {
             Ok(row) if a.owns(&row) => {
                 a.resource_id = row["resource_id"].as_str().map(str::to_owned);
             }
-            Err(err) if first && definitive_rejection(&err) => {
+            Err(err) if create_refused(&err, a) => {
                 self.cooldown(a).await;
                 a.session_phase = "closed".into();
                 a.finished_at = Some(now_iso());

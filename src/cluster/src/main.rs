@@ -1,9 +1,11 @@
-//! RunnerMeld `cluster` domain (Rust + packaged `atelier-sdk` 0.0.7).
+//! RunnerMeld `cluster` domain (Rust + packaged `atelier-sdk` 0.0.8).
 //!
-//! Owns durable one-shot supply requests and allocation ledgers in `store_cluster`.
-//! Reads authoritative supply from the owning Provider and leaves dispatch to Gitea.
+//! Owns durable one-shot supply requests and allocation ledgers in `store_cluster`. Reads provider specs
+//! directly from `store_provider_*` via `kernel.storage` — zero state replicas
+//! and zero secondary scheduling.
 
 mod allocation;
+mod contracts;
 mod gitea_client;
 mod management;
 mod peer_watcher;
@@ -26,48 +28,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let svc = Arc::new(ClusterService::new(domain.clone()));
 
     {
-        domain.handler("get_config_schema", "Return cluster declarative settings schema", |_msg| async {
+        domain.handler("get_config_schema", contracts::get_config_schema(), |_msg| async {
             Ok(build_settings_schema())
         });
     }
     {
         let s = svc.clone();
-        domain.handler("get_config", "Return redacted cluster configuration", move |_msg| {
+        domain.handler("get_config", contracts::get_config(), move |_msg| {
             let s = s.clone();
             async move { s.get_config().await }
         });
     }
     {
         let s = svc.clone();
-        domain.handler("set_config", "Validate and persist cluster configuration", move |msg| {
+        domain.handler("set_config", contracts::set_config(), move |msg| {
             let s = s.clone();
             async move { s.set_config(msg.data).await }
         });
     }
     {
         let s = svc.clone();
-        domain.handler("reconcile", "Backfill missed queued jobs and advance supply requests", move |_msg| {
+        domain.handler("reconcile", contracts::reconcile(), move |_msg| {
             let s = s.clone();
             async move { s.request_reconcile_result().await }
         });
     }
     {
         let s = svc.clone();
-        domain.handler("register_provider", "Accept provider domain registration on startup or restart", move |msg| {
+        domain.handler("register_provider", contracts::register_provider(), move |msg| {
             let s = s.clone();
             async move { s.register_provider(msg.data).await }
         });
     }
     {
         let s = svc.clone();
-        domain.handler("notify_provider_changed", "Reconcile supply on reliable provider state/quota change messages", move |msg| {
+        domain.handler("notify_provider_changed", contracts::notify_provider_changed(), move |msg| {
             let s = s.clone();
             async move { s.notify_provider_changed(&msg.source_domain, msg.data).await }
         });
     }
     {
         let s = svc.clone();
-        domain.handler("handle_gitea_webhook", "Verify Gitea System Webhook and durably enqueue a queued job", move |msg| {
+        domain.handler("handle_gitea_webhook", contracts::handle_gitea_webhook(), move |msg| {
             let s = s.clone();
             async move { s.handle_gitea_webhook(msg.data).await }
         });
@@ -75,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let s = svc.clone();
-        domain.handler("get_runner_matrix", "Read Cluster runner slot states without scheduling", move |msg| {
+        domain.handler("get_runner_matrix", contracts::get_runner_matrix(), move |msg| {
             let s = s.clone();
             async move { s.get_runner_matrix(msg.data).await }
         });
@@ -83,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let s = svc.clone();
-        domain.handler("get_resource_jobs", "Read observed Gitea jobs for compute resources", move |msg| {
+        domain.handler("get_resource_jobs", contracts::get_resource_jobs(), move |msg| {
             let s = s.clone();
             async move { s.get_resource_jobs(msg.data).await }
         });
@@ -91,14 +93,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     {
         let s = svc.clone();
-        domain.handler("get_web_view", "Read Cluster dashboard snapshot", move |msg| {
+        domain.handler("get_web_view", contracts::get_web_view(), move |msg| {
             let s = s.clone();
             async move { s.get_web_view(&msg.source_domain).await }
         });
     }
     {
         let s = svc.clone();
-        domain.handler("get_web_history", "Read a page of completed tasks owned by Cluster", move |msg| {
+        domain.handler("get_web_history", contracts::get_web_history(), move |msg| {
             let s = s.clone();
             async move { s.get_web_history(msg.data).await }
         });

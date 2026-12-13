@@ -2,3 +2,4 @@
 *.png binary
 *.jpg binary
 *.zip binary
+packages/provider-base/runner-idle.patch whitespace=-blank-at-eol,-space-before-tab

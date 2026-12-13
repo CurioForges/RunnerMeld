@@ -194,7 +194,8 @@ class ProviderLocalTests(unittest.IsolatedAsyncioTestCase):
             target = {"mode":"ephemeral", "url":"http://localhost", "name":"fixture", "labels":[sid]}
             with patch.object(self.provider.managed.adapter, "host", side_effect=lambda _c, r:
                     host if r["resource_id"] == incoming["resource_id"] else other_host), patch(
-                    "provider_local.adapter.gitea_runner", return_value={"busy":False}):
+                    "provider_local.adapter.gitea_runner", return_value={"busy":False}), patch(
+                    "provider_local.adapter.require_idle_runner"):
                 task = asyncio.create_task(self.provider.start_resource({**incoming, "operation_id":"start-slow",
                     "runner":target, "admin_api_token":"lab", "registration_token":"lab"}))
                 try:

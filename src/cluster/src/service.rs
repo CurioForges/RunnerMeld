@@ -93,6 +93,15 @@ pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
     Ok(out)
 }
 
+/// Accept only the Kernel page contract; the continuation is opaque.
+pub(crate) fn storage_page_cursor(page: &Value) -> Result<Value, DomainExecutionFailed> {
+    match (page["has_more"].as_bool(), &page["next_cursor"]) {
+        (Some(false), Value::Null) => Ok(Value::Null),
+        (Some(true), Value::String(cursor)) if !cursor.is_empty() => Ok(json!(cursor)),
+        _ => Err(fail("storage_error", "Invalid native storage page continuation", true)),
+    }
+}
+
 const OPEN_PHASES: &[&str] = &["requesting", "uncertain", "unresolved_uncertain", "executing", "releasing"];
 
 fn valid_allocation_phase(phase: &str) -> bool {
@@ -100,7 +109,7 @@ fn valid_allocation_phase(phase: &str) -> bool {
 }
 
 fn decode_allocation_rows(response: &Value, scope: &str) -> Result<Vec<(i64, AllocationRecord)>, String> {
-    let rows = parse_rows_strict::<AllocationRecord>(response, scope, true)?;
+    let rows = parse_rows_strict::<AllocationRecord>(response, scope, response.get("next_cursor").is_none())?;
     let envelopes = response.get("records").or_else(|| response.get("rows"))
         .or_else(|| response.get("items")).and_then(Value::as_array).ok_or("missing allocation envelopes")?;
     let mut seen = HashSet::new();
@@ -331,7 +340,7 @@ impl ClusterService {
                     return Err(to_err("Cluster runtime cutover required: verify no active work/resources or cleanup obligations, back up, and use a fresh runtime store; preserve saved credentials".into()));
                 }
             }
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 4}), true).await?;
+            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 5}), true).await?;
         } else if versions[0]["version"] == 3 {
             let active = self.load_open_allocations().await.map_err(|err| to_err(err.0.to_string()))?;
             let cleanup = self.sdk.storage_query(json!({
@@ -340,8 +349,11 @@ impl ClusterService {
             if !active.is_empty() || !extract_rows_strict(&cleanup, "A02 cutover cleanup", false).map_err(to_err)?.is_empty() {
                 return Err(to_err("A02 cutover requires drained allocations and resolved cleanup; back up the old runtime before upgrading".into()));
             }
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version":4}), true).await?;
-        } else if versions[0]["version"] != 4 {
+            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version":5}), true).await?;
+        } else if versions[0]["version"] == 4 {
+            self.migrate_supply_paging().await.map_err(|err| to_err(err.0.to_string()))?;
+            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version":5}), true).await?;
+        } else if versions[0]["version"] != 5 {
             return Err(to_err("Unsupported Cluster runtime schema".into()));
         }
         // Bootstrap preserves saved credentials and does not rewrite runtime rows.
@@ -386,24 +398,22 @@ impl ClusterService {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for phase in phases {
-            let res = self
-                .sdk
-                .storage_query(json!({
-                    "category": "allocation",
-                    "filter": { "session_phase": phase },
-                    "limit": u32::MAX,
-                }))
-                .await
-                .map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
-            let records = decode_allocation_rows(&res, &format!("allocation phase {phase}"))
-                .map_err(|e| fail("storage_error", e, true))?;
-            for (created_at, record) in records {
-                // Kernel can match top-level params or data. This reader owns
-                // decisions about persisted data, never a params-only match.
-                if record.session_phase != *phase || !seen.insert(record.allocation_id.clone()) {
-                    return Err(fail("storage_error", "分配阶段查询不一致，等待重新读取", true));
+            let mut cursor = Value::Null;
+            loop {
+                let res = self.sdk.storage_query(json!({
+                    "category":"allocation", "filter":{"session_phase":phase},
+                    "page":true, "cursor":cursor, "limit":128,
+                })).await.map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
+                let records = decode_allocation_rows(&res, &format!("allocation phase {phase}"))
+                    .map_err(|e| fail("storage_error", e, true))?;
+                for (created_at, record) in records {
+                    if record.session_phase != *phase || !seen.insert(record.allocation_id.clone()) {
+                        return Err(fail("storage_error", "分配阶段查询不一致，等待重新读取", true));
+                    }
+                    out.push((created_at, record));
                 }
-                out.push((created_at, record));
+                cursor = storage_page_cursor(&res)?;
+                if cursor.is_null() { break; }
             }
         }
         // Preserve the order of a single native category scan across phases.
@@ -438,11 +448,18 @@ impl ClusterService {
     async fn load_whole_allocation_snapshot(&self, phases: &[&str]) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
         // Verify all persisted identities and phases before relying on an
         // equality allow-list. A bad existing row never enables scoped reads.
-        let res = self.sdk.storage_query(json!({ "category": "allocation", "limit": u32::MAX }))
-            .await.map_err(|e| fail("storage_error", e.to_string(), true))?;
-        let rows = decode_allocation_rows(&res, "allocation ledger audit")
-            .map_err(|e| fail("storage_error", e, true))?;
-        Ok(rows.into_iter().filter_map(|(_, row)| phases.contains(&row.session_phase.as_str()).then_some(row)).collect())
+        let mut output = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let page = self.sdk.storage_query(json!({
+                "category":"allocation", "page":true, "cursor":cursor, "limit":128,
+            })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+            let rows = decode_allocation_rows(&page, "allocation ledger audit")
+                .map_err(|e| fail("storage_error", e, true))?;
+            output.extend(rows.into_iter().filter_map(|(_, row)| phases.contains(&row.session_phase.as_str()).then_some(row)));
+            cursor = storage_page_cursor(&page)?;
+            if cursor.is_null() { return Ok(output); }
+        }
     }
 
     pub async fn persist_meta(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {

@@ -28,7 +28,7 @@ class Wire(FakeSdk):
             self.resource_events.append((deepcopy(data), deepcopy(row)))
         return await super().request(target, message_type, params, data, timeout)
 
-    def handler(self, name):
+    def handler(self, name, _contract):
         def bind(callback):
             self.handlers[name] = callback
         return bind
@@ -154,7 +154,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
             fetch_supply=api.fetch_supply, runtime_adapter=api,
             allocate_identity=lambda spec: ReservationIdentity("ext-1", "logical:1", "creating"),
         )
-        register_handlers(self.wire, self.provider)
+        register_handlers(self.wire, self.provider, "provider_fixture", {})
         await self.provider.bootstrap()
 
     async def test_cluster_supply_uses_one_index_sample_and_separates_linked_reads(self):
@@ -230,7 +230,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
             api.stage = stage
             await w.call("reconcile")
             self.assertFalse(self.spec()["allocatable"])
-            await self.rejected("create_resource", c, "capacity_unavailable")
+            await self.rejected("create_resource", {**c, "operation_id": "create-" + stage}, "capacity_unavailable")
             self.assertFalse(await self.provider.store.load_resources())
             self.assertEqual(api.registrations + api.launches + api.releases, [])
         api.stage = "healthy"
@@ -238,10 +238,11 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         api.external_occupancy = 2
         await w.call("reconcile")
         self.assertEqual(self.spec()["capacity"], 4)
-        error = await self.rejected("create_resource", c, "capacity_unavailable")
+        error = await self.rejected("create_resource", {**c, "operation_id": "create-full"}, "capacity_unavailable")
         self.assertEqual(error["details"]["occupied"], 2)
         api.external_occupancy = 1
         await w.call("reconcile")
+        c["operation_id"] = "create-admitted"
         reserve = await w.call("create_resource", c)
         self.assertEqual(reserve["state"], "creating")
         self.assertFalse(api.external_lease)

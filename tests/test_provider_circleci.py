@@ -1,4 +1,6 @@
 """CircleCI's shared-domain publication and asynchronous acceptance boundary."""
+import asyncio
+from datetime import datetime, timezone
 from unittest import IsolatedAsyncioTestCase
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,7 +9,11 @@ from atelier_sdk import DomainExecutionFailed
 from provider_circleci.client import CircleCiApiError
 from provider_circleci.domain import CircleCiComputeProvider
 from provider_circleci.managed import CircleCiAdapter, WORKFLOW
+from provider_circleci.quota import calendar_month
+from provider_circleci.shapes import SHAPES
+from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict
+from test_provider_base_domain import Wire
 
 
 
@@ -26,7 +32,9 @@ TARGET = {"url": "https://git.example.test", "mode": "ephemeral", "name": "demo"
 
 
 def record():
-    return {"resource_id": "cci-" + "e" * 32, "spec_id": "macos-arm64", "runner_runtime": {
+    return {"resource_id": "cci-" + "e" * 32, "spec_id": "macos-arm64",
+            "circleci_reservation": {"credits_rate": 200, "credits_reserved": 2000, "org": PROJECT},
+            "runner_runtime": {
         "target": TARGET, "phase": "registering", "cleanup": "pending",
         "operations": {"start": {"id": "start-test"}},
     }}
@@ -49,11 +57,6 @@ class ProviderTests(IsolatedAsyncioTestCase):
         self.assertFalse(specs["macos-arm64"]["allocatable"])
         self.assertIn("linux-arm64", specs)
         self.assertEqual(provider.format_config(CONFIG, specs)["values"]["api_token"], "")
-        client.get_project.return_value = {"organization_id": PROJECT}
-        provider.store.read_one = AsyncMock(return_value=None)
-        provider.store.load_resources = AsyncMock(return_value={})
-        with self.assertRaises(IdentityConflict):
-            await provider.admit(CONFIG, "macos-arm64")
         client.trigger_bound_pipeline.assert_not_awaited()
 
     def set_up_resource(self):
@@ -61,6 +64,8 @@ class ProviderTests(IsolatedAsyncioTestCase):
                                   definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"], repository=CONFIG["host_repository"])
         store = SimpleNamespace(save_resource=AsyncMock())
         client = AsyncMock()
+        client.resolve_host_binding.return_value = binding
+        client.get_project.return_value = {"organization_id": PROJECT, "slug": CONFIG["project_slug"]}
         client.trigger_bound_pipeline.return_value = {"id": PIPELINE}
         client.get_run.return_value = {"id": PIPELINE, "attributes": {"phase": "running"}, "references": {
             "project": {"id": PROJECT}, "pipeline": {"id": CONFIG["definition_id"]},
@@ -72,7 +77,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
         client.list_pipeline_workflows.return_value = [{"id": WF, "status": "running", "name": WORKFLOW}]
         client.list_workflow_jobs.return_value = []
         client.find_host_context.return_value = None
-        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=(binding, 200, PROJECT)))
+        adapter = CircleCiAdapter(SimpleNamespace(store=store), lambda _: client, AsyncMock(return_value=binding))
         return adapter.open_resource(CONFIG, record()), client
 
     async def test_no_secret_in_submission_and_cancel_is_not_terminal(self):
@@ -153,7 +158,7 @@ class ProviderTests(IsolatedAsyncioTestCase):
         now = datetime(2026, 12, 9, tzinfo=timezone.utc)
         cycle, _ = calendar_month(now)
         snapshot = {"org_id": PROJECT, "cycle": cycle.isoformat(), "through": now.isoformat(),
-                    "used": 29950, "billed_jobs": []}
+                    "used": 29218, "billed_jobs": []}
         rates = {"macos-arm64": 200, "linux-x64": 10, "linux-arm64": 10, "windows-x64": 40}
         supply = CircleCiSupply({}, baseline=snapshot, org_id=PROJECT, host_ready=True,
                                 catalog={sid: {"credits_per_min": rate} for sid, rate in rates.items()})
@@ -254,39 +259,6 @@ class ProviderTests(IsolatedAsyncioTestCase):
         await resource.observe_facts(receipt, {"id": WF}, {"id": PROJECT})
         self.assertEqual(resource.runtime["gitea_runner_id"], 432)
 
-    async def test_credit_approval_and_persistence_are_serialized_between_allocations(self):
-        import asyncio
-        from copy import deepcopy
-        from datetime import datetime, timezone
-        from provider_circleci.quota import calendar_month, projection
-        now = datetime.now(timezone.utc)
-        baseline = {"org_id": PROJECT, "cycle": calendar_month(now)[0].isoformat(),
-                    "through": now.isoformat(), "used": 29990}
-        resource, client = self.set_up_resource()
-        resource.row["spec_id"] = "linux-x64"
-        second = record()
-        second.update(resource_id="cci-" + "f"*32, spec_id="linux-x64")
-        peer = resource.adapter.open_resource(CONFIG, second)
-        saved = {}
-        async def admit(_, sid):
-            await asyncio.sleep(0)
-            self.assertEqual(sid, "linux-x64")
-            if not projection(baseline, saved, now, PROJECT, 10, free_plan=True)["can_start"]:
-                raise IdentityConflict("circleci_free_budget_insufficient")
-            return SimpleNamespace(project_id=PROJECT, project_slug=CONFIG["project_slug"],
-                                   definition_id=CONFIG["definition_id"], branch=CONFIG["host_branch"]), 10, PROJECT
-        async def save(row):
-            await asyncio.sleep(0)
-            saved[row["resource_id"]] = deepcopy(row)
-        resource.adapter.admit = admit
-        resource.store.save_resource.side_effect = save
-        operations = await asyncio.gather(resource.register(TARGET, "test-registration", "start-test"),
-                                         peer.register(TARGET, "test-registration", "start-test"),
-                                         return_exceptions=True)
-        self.assertIsNone(operations[0])
-        self.assertIsInstance(operations[1], IdentityConflict)
-        client.trigger_bound_pipeline.assert_awaited_once()
-
     def test_user_concurrency_override_is_bounded_by_the_free_ceiling(self):
         from provider_circleci.state import default_config, free_job_limit, validate_config_update
         config = default_config()
@@ -295,3 +267,189 @@ class ProviderTests(IsolatedAsyncioTestCase):
         for invalid in (-1, 31, True, "5"):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 validate_config_update(config, {"max_concurrent_jobs": invalid})
+
+
+class AdmissionTests(IsolatedAsyncioTestCase):
+    async def fixture(self, remaining):
+        self.wire = Wire()
+        _, self.client = ProviderTests().set_up_resource()
+        rates = {"macos-arm64": 200, "linux-x64": 10, "linux-arm64": 10, "windows-x64": 40}
+        catalog = {}
+        for sid, (os, _, resource_class) in SHAPES.items():
+            catalog.setdefault(os, {})[resource_class] = {"credits_per_min": rates[sid]}
+        self.client.get_resource_classes.return_value = catalog
+        now = datetime.now(timezone.utc)
+        cycle = calendar_month(now)[0].isoformat()
+        await self.wire.storage_insert("global", "config", {**CONFIG, "max_concurrent_jobs": 10})
+        await self.wire.storage_insert("circleci-billing", "billing_baseline", {
+            "org": PROJECT, "cycle": cycle, "request": {"day": now.date().isoformat()},
+            "snapshot": {"org_id": PROJECT, "cycle": cycle, "through": now.isoformat(),
+                         "used": 30_000 - remaining, "billed_jobs": []},
+        })
+        insert = self.wire.storage_insert
+
+        async def interleaved_insert(record_id, category, data, upsert=True):
+            if category == "resource":
+                await asyncio.sleep(0)
+            return await insert(record_id, category, data, upsert=upsert)
+
+        self.wire.storage_insert = interleaved_insert
+        await self.restart()
+
+    async def restart(self):
+        self.provider = CircleCiComputeProvider(self.wire, lambda *_: self.client)
+        from provider_circleci.domain import BOOL, COUNT, FIELDS, PROVIDER_ID, STRING
+        register_handlers(self.wire, self.provider, PROVIDER_ID, {
+            **dict.fromkeys(FIELDS, STRING),
+            "enabled": BOOL, "free_plan_confirmed": BOOL, "max_concurrent_jobs": COUNT,
+        })
+        await self.provider.bootstrap()
+
+    @staticmethod
+    def create(owner, sid="windows-x64"):
+        return {"client_ref": owner, "runner_contract": 1, "operation_id": "create-" + owner, "spec_id": sid}
+
+    @staticmethod
+    def op(row, action):
+        return {"client_ref": row["client_ref"], "runner_contract": 1, "resource_id": row["resource_id"],
+                "operation_id": action + "-" + row["client_ref"]}
+
+    async def start(self, row):
+        return await self.wire.call("start_resource", {**self.op(row, "start"), "runner": TARGET,
+            "registration_token": "test-token", "admin_api_token": "test-admin"})
+
+    async def remaining(self):
+        supply = await self.wire.call("get_cluster_supply")
+        return supply["quota"]["dimensions"][0]["remaining"]
+
+    async def test_competing_exact_balance_aborts_and_off_by_one_denies(self):
+        await self.fixture(400)
+        requests = [self.create("one"), self.create("two")]
+        outcomes = await asyncio.gather(*(self.wire.call("create_resource", r) for r in requests),
+                                        return_exceptions=True)
+        [granted] = [r for r in outcomes if isinstance(r, dict)]
+        [denied] = [r for r in outcomes if isinstance(r, DomainExecutionFailed)]
+        self.assertEqual(denied.payload["error"]["code"], "capacity_unavailable")
+        self.assertEqual(await self.remaining(), 0)
+        self.client.trigger_bound_pipeline.assert_not_awaited()
+        released = await self.wire.call("release_resource", self.op(granted, "release"))
+        self.assertEqual(released["state"], "released")
+        self.assertEqual(await self.remaining(), 400)
+        await self.wire.call("create_resource", self.create("linux", "linux-x64"))
+        with self.assertRaises(DomainExecutionFailed):
+            await self.wire.call("create_resource", self.create("three"))
+        await self.fixture(399)
+        with self.assertRaises(DomainExecutionFailed):
+            await self.wire.call("create_resource", self.create("off-by-one"))
+        self.client.trigger_bound_pipeline.assert_not_awaited()
+
+    async def test_recovered_create_refusal_survives_release_and_provider_restart(self):
+        await self.fixture(400)
+        holder = await self.wire.call("create_resource", self.create("holder"))
+        delayed = self.create("delayed")
+        with self.assertRaises(DomainExecutionFailed) as denied:
+            await self.wire.call("create_resource", delayed)
+        self.assertEqual(denied.exception.payload["error"]["details"]["create_refused"], {
+            name: delayed[name] for name in ("operation_id", "client_ref", "spec_id")
+        })
+        await self.wire.call("release_resource", self.op(holder, "release"))
+        await self.restart()
+        self.assertEqual(await self.remaining(), 400)
+        with self.assertRaises(DomainExecutionFailed) as replay:
+            await self.wire.call("create_resource", delayed)
+        self.assertEqual(replay.exception.payload, denied.exception.payload)
+        self.assertEqual(await self.remaining(), 400)
+        new = await self.wire.call("create_resource", self.create("fresh"))
+        self.assertEqual(new["client_ref"], "fresh")
+        self.assertEqual(await self.remaining(), 0)
+        self.client.trigger_bound_pipeline.assert_not_awaited()
+
+    async def test_mixed_batch_restart_and_ambiguous_submit_charge_once(self):
+        await self.fixture(782)
+        requests = [self.create("win"), self.create("second-win"), self.create("mac", "macos-arm64")]
+        requests += [self.create(f"linux-{i}", "linux-x64") for i in range(4)]
+        outcomes = await asyncio.gather(*(self.wire.call("create_resource", r) for r in requests),
+                                        return_exceptions=True)
+        grants = {r["client_ref"]: r for r in outcomes if isinstance(r, dict)}
+        self.assertEqual(set(grants), {"win", "linux-0", "linux-1", "linux-2"})
+        self.assertEqual(sum(isinstance(r, DomainExecutionFailed) for r in outcomes), 3)
+        self.assertEqual(await self.remaining(), 82)
+        self.client.trigger_bound_pipeline.assert_not_awaited()
+
+        await self.restart()
+        replay = await self.wire.call("create_resource", requests[0])
+        self.assertEqual(replay["resource_id"], grants["win"]["resource_id"])
+        self.client.trigger_bound_pipeline.side_effect = CircleCiApiError("lost response", outcome_unknown=True)
+        self.client.search_submitted_pipeline.return_value = None
+        await self.start(replay)
+        row = await self.provider.store.load_resource(replay["resource_id"])
+        self.assertNotIn("circleci_reservation", row)
+        self.assertEqual(row["circleci_run"]["credits_reserved"], 400)
+        self.assertEqual(await self.remaining(), 82)
+        await self.restart()
+        await self.start(replay)
+        self.client.trigger_bound_pipeline.assert_awaited_once()
+        await self.wire.call("stop_resource", {**self.op(replay, "stop"), "mode": "graceful"})
+        pending = await self.wire.call("release_resource", self.op(replay, "release"))
+        self.assertEqual(pending["state"], "creating")
+        self.assertEqual(await self.remaining(), 82)
+
+        self.client.search_submitted_pipeline.return_value = PIPELINE
+        self.client.get_run.return_value["attributes"]["phase"] = "ended"
+        self.client.list_pipeline_workflows.return_value = []
+        released = await self.wire.call("release_resource", self.op(replay, "release"))
+        self.assertEqual(released["state"], "released")
+        self.assertEqual(await self.remaining(), 482)
+        self.client.trigger_bound_pipeline.assert_awaited_once()
+
+    async def test_exact_start_retry_after_crash_before_submission_intent(self):
+        await self.fixture(400)
+        reserved = await self.wire.call("create_resource", self.create("retry"))
+        insert = self.wire.storage_insert
+
+        async def interrupted(record_id, category, data, upsert=True):
+            if category == "resource" and data.get("circleci_run", {}).get("submission") == "pending":
+                self.wire.storage_insert = insert
+                raise RuntimeError("submission intent never reached storage")
+            return await insert(record_id, category, data, upsert=upsert)
+
+        self.wire.storage_insert = interrupted
+        with self.assertRaisesRegex(RuntimeError, "submission intent never reached storage"):
+            await self.start(reserved)
+        self.client.trigger_bound_pipeline.assert_not_awaited()
+        self.assertEqual(await self.remaining(), 0)
+        await self.restart()
+        await self.start(reserved)
+        await self.start(reserved)
+        self.client.trigger_bound_pipeline.assert_awaited_once()
+        self.assertEqual(await self.remaining(), 0)
+
+    async def test_partial_publication_replay_and_terminal_debit_in_cluster_snapshot(self):
+        await self.fixture(400)
+        insert = self.wire.storage_insert
+
+        async def interrupted(record_id, category, data, upsert=True):
+            if record_id == "current":
+                self.wire.storage_insert = insert
+                raise RuntimeError("lost quota publication after resource write")
+            return await insert(record_id, category, data, upsert=upsert)
+
+        self.wire.storage_insert = interrupted
+        request = self.create("partial")
+        with self.assertRaisesRegex(RuntimeError, "lost quota publication"):
+            await self.wire.call("create_resource", request)
+        self.assertEqual(await self.remaining(), 0)
+        with self.assertRaises(DomainExecutionFailed):
+            await self.wire.call("create_resource", self.create("competitor"))
+        await self.restart()
+        row = await self.wire.call("create_resource", request)
+        self.assertEqual(len(await self.provider.store.load_resources()), 1)
+        await self.wire.call("release_resource", self.op(row, "release"))
+        await self.wire.storage_insert("res:terminal", "resource", {"resource_id": "terminal",
+            "spec_id": "windows-x64", "state": "released", "circleci_run": {"org": PROJECT,
+                "submission": "accepted", "credits_rate": 40, "credits_reserved": 400,
+                "billing_ended_at": datetime.now(timezone.utc).isoformat(), "estimated_credits": 1}})
+        self.assertEqual(await self.remaining(), 399)
+        with self.assertRaises(DomainExecutionFailed):
+            await self.wire.call("create_resource", self.create("terminal-debit"))
+        self.client.trigger_bound_pipeline.assert_not_awaited()

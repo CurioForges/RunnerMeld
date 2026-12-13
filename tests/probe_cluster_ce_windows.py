@@ -659,6 +659,7 @@ try:
         (root/"t23").touch()
     if args.a02_crossed:
         (root/"a02-crossed").touch()
+        os.environ["RUNNERMELD_IDLE_CLAIM_SECONDS"] = "120"
     if args.a02_start_fault:
         (root/"a02-start-fault").write_text(args.a02_start_fault)
     if args.burst20:
@@ -817,7 +818,6 @@ if Path("slow-preparation").exists():
 create_original = local.domain._handlers["create_resource"]
 start_original = local.domain._handlers["start_resource"]
 
-@local.domain.handler("start_resource")
 async def start_with_fault(msg):
     path = Path("a02-start-fault")
     if not path.exists():
@@ -837,7 +837,6 @@ async def start_with_fault(msg):
 stop_original = local.domain._handlers["stop_resource"]
 release_original = local.domain._handlers["release_resource"]
 
-@local.domain.handler("create_resource")
 async def create_with_held_reply(msg):
     row = await create_original(msg)
     if Path("prestart").exists():
@@ -852,7 +851,6 @@ async def create_with_held_reply(msg):
             raise DomainExecutionFailed({"error":{"code":"fixture_create_ack_lost", "retryable":True}})
     return row
 
-@local.domain.handler("stop_resource")
 async def stop_after_controlled_claim(msg):
     if Path("claim-during-stop").exists() and msg.data.get("mode") == "graceful":
         Path("idle-selected").touch()
@@ -876,7 +874,6 @@ if Path("observe-pending").exists():
         return await notify_changed(category, record_id, **kwargs)
     local.provider._notify_changed = track_notice
 
-@local.domain.handler("release_resource")
 async def release_with_lost_reply(msg):
     if Path("observe-pending").exists():
         count("release-calls")
@@ -892,6 +889,10 @@ async def release_with_lost_reply(msg):
         Path("release-reobserved").touch()
     return row
 
+local.domain._handlers.update({
+    "start_resource": start_with_fault, "create_resource": create_with_held_reply,
+    "stop_resource": stop_after_controlled_claim, "release_resource": release_with_lost_reply,
+})
 asyncio.run(local.domain.run_async(on_start=local._on_start, on_close=local._on_close))
 """,encoding="utf-8")
         provider_args = [str(entry)]
@@ -1188,21 +1189,25 @@ jobs:
         idle = original[fourth]
         witness = root/"provider-runtime"/"managed-v1"/"control"/idle["resource_id"]
         assert not (witness/"graceful_requested").exists() and not (witness/"stop_requested").exists()
-        # Lab-only independent graceful expiry signal. The fixture observes
-        # the native exit and the existing Provider/Cluster release chain.
-        subprocess.run([str(args.supervisor.resolve(strict=True)), "graceful", str(witness)],
-                       check=True, timeout=5, creationflags=hidden_flags)
+        # This Runner remains behind the real FetchTask gate until its own
+        # idle deadline. Only the shared native process can exit this case.
         assert wait_for(lambda: (witness/"exited").exists())
         def all_closed():
             rows = records("allocation")
             return len(rows) == 4 and all(row["session_phase"] == "closed" for row in rows)
         wait_for(all_closed)
-        assert len(records("resource", "provider_local")) == 4
+        resources = records("resource", "provider_local")
+        assert len(resources) == 4
+        [released_idle] = [row for row in resources if row["resource_id"] == idle["resource_id"]]
+        assert released_idle["state"] == "released" and released_idle["runner_runtime"]["phase"] == "exited"
+        wait_for(lambda: request(f"/api/v1/admin/actions/runners/{idle['gitea_runner_id']}")[0] == 404)
         assert sorted((row["job_id"],row["allocation_id"]) for row in records("supply_request")) == sorted(
             (job,row["allocation_id"]) for job,row in original.items())
         assert all(row["status"] == "completed" for row in records("supply_request"))
-        assert (witness/"graceful_signaled").exists() and not (witness/"stop_requested").exists()
-        print("Four stable completed requests after Cluster restart; three busy jobs succeeded; independent graceful exit reclaimed the unclaimed slot", flush=True)
+        assert not (witness/"graceful_signaled").exists() and not (witness/"stop_requested").exists()
+        daemon_log = witness.parent.parent/"work"/idle["resource_id"]/"daemon.log"
+        assert "idle claim deadline expired" in daemon_log.read_text(encoding="utf-8")
+        print("Four stable completed requests after Cluster restart; three busy jobs succeeded; autonomous native idle exit released the exact unclaimed slot", flush=True)
         raise SystemExit(0)
     if args.t23:
         if args.slow_preparation:

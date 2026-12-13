@@ -18,17 +18,17 @@ import zipfile
 
 GITHUB_RELEASE = "https://github.com/CurioForges/Kernel/releases/download"
 PROVIDER_HTTP_RELEASE = "https://github.com/CurioForges/RunnerMeld/releases/download/provider-http-v0.1.0"
-KERNEL = SDK = "0.0.7"
+KERNEL = SDK = "0.0.8"
 TARGETS = {
-    ("Windows", "x64"): ("windows-x86_64", "zip", "8a739eef10068415917425b46b89c7b0618616da06481e3ebedf2a1f237599aa"),
-    ("Linux", "x64"): ("linux-x86_64", "tar.gz", "d20109bb0eb7bd79116a645395907e61a643424e836fd951ea11823d48b17147"),
-    ("Linux", "arm64"): ("linux-aarch64", "tar.gz", "65709c973e85aa805a76c950d3b02e3e11ce6bcd663657189fe48215b0ac33c4"),
-    ("Darwin", "arm64"): ("darwin-arm64", "tar.gz", "be4245a3f5c47b673600c3317a3c6ffdf9b1106d51debba9c627cb040fbf41df"),
+    ("Windows", "x64"): ("windows-x86_64", "zip", "d4e03c9a1d736f33b9ddf7e5a303c90fb058e90f2cfb238bddfdde1bc3ddfe41"),
+    ("Linux", "x64"): ("linux-x86_64", "tar.gz", "e8ae0263108b657492b8f64d442bae3e9a2d46fe0ab99651e92368a50813e2e8"),
+    ("Linux", "arm64"): ("linux-aarch64", "tar.gz", "db3c189e29714929ed5d5cc3b4d69b3fa2573eaf9e54a85ffee782c9843771c6"),
+    ("Darwin", "arm64"): ("darwin-arm64", "tar.gz", "da6c58f30aaef99b0a1e0454639e4011db080f425cdbc739e5266ff1494c68d7"),
 }
 SDK_ASSETS = (
-    (f"atelier_sdk-{SDK}-py3-none-any.whl", "104e4e72a202dc39ffe5732effcaaca75b6a25027083b20f48975a51888b819d"),
-    (f"atelier-sdk-{SDK}.tgz", "6eb89fe721514407e50438243e24da8465f59f553cc00dde0b216fdbe7c9f069"),
-    (f"atelier-sdk-{SDK}.crate", "0ac4d5a03e1cf9df5493fda1ad169a3c1ed40a3905492b07a3e50733cffd01fb"),
+    (f"atelier_sdk-{SDK}-py3-none-any.whl", "c9920b4f07710dabcb1432370526bed6de8f57d2451bba2967635d4e954bf088"),
+    (f"atelier-sdk-{SDK}.tgz", "15b1d1667ac2132189959081c753d94cd28d6ff2a524ed95b4cfaaf620eb5195"),
+    (f"atelier-sdk-{SDK}.crate", "0abf6e649a0c64bd08cfa5d2dd87dfbd009b81827926392854fbaca123f9c595"),
 )
 HTTP_WHEEL = "atelier_provider_http-0.1.0-py3-none-any.whl"
 HTTP_DIGEST = "d25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf"

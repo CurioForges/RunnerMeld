@@ -14,7 +14,7 @@ from runnermeld_provider_base.runner import gitea_owned_runner, gitea_runner
 
 from .resident import ResidentLease
 
-from runnermeld_provider_base.host_runtime import HostRuntime, native_fact
+from runnermeld_provider_base.host_runtime import HostRuntime, native_fact, require_idle_runner
 
 
 def reservation_identity(spec: dict) -> ReservationIdentity:
@@ -40,6 +40,7 @@ class LocalRuntimeResource:
         self.host = host
 
     async def register(self, target, token, operation_id):
+        await _host_call(require_idle_runner, self.host.runner)
         await _host_call(self.host.register, target, token)
 
     async def identity(self, target):

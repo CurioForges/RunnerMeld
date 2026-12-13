@@ -11,20 +11,14 @@ case "$spec:$(uname -s):$(uname -m)" in
   macos-arm64:Darwin:arm64)
     rust_target=aarch64-apple-darwin
     rust_hash=20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5
-    runner_target=darwin-arm64
-    runner_hash=19be6225f888c264021b77006eec9b7ee434158cef1f5f0614c9ec612efcf512
     ;;
   linux-x64:Linux:x86_64)
     rust_target=x86_64-unknown-linux-gnu
     rust_hash=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
-    runner_target=linux-amd64
-    runner_hash=3acac8b506ac8cadc88a55155b5d6378f0fab0b8f62d1e0c0450f4ccd69733e2
     ;;
   linux-arm64:Linux:aarch64)
     rust_target=aarch64-unknown-linux-gnu
     rust_hash=e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c
-    runner_target=linux-arm64
-    runner_hash=0b79090cd6e06adbe4f10dac500b16abae9504b70948ea94b7f888e84fae12f9
     ;;
   *) exit 1 ;;
 esac
@@ -54,11 +48,9 @@ phase=build-supervisor
 archive="$(find "$scratch/archive" -name "*-$spec.zip" -type f)"
 test -f "$archive"
 read -r archive_sha _ < "$archive.sha256"
-phase=runner-download
+phase=build-runner
 runner="$scratch/native"
-curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --connect-timeout 10 --max-time 60 -o "$runner" \
-    "https://dl.gitea.com/gitea-runner/0.2.13/act_runner-0.2.13-$runner_target"
+runner_hash="$("${without_secrets[@]}" "$py" -I packages/provider-base/build_runner.py "$runner")"
 phase=workload-account
 account=rm-gitea
 if test "$spec" = macos-arm64; then

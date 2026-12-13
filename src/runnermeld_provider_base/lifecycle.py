@@ -167,6 +167,8 @@ class ManagedRunner:
         if first:
             runtime.update({"target": target, "phase": "registering", "cleanup": "pending"})
             await self.store.save_resource(res)
+        unsent = getattr(resource, "registration_unsent", None)
+        if first or (runtime["phase"] == "registering" and unsent is not None and unsent()):
             try:
                 await resource.register(target, token, data["operation_id"])
             except AdapterUnavailable:

@@ -73,15 +73,16 @@ try {
   if ($archives.Count -ne 1) { throw 'Missing Windows supervisor archive' }
   $archive = $archives[0].FullName
   $sha = (Get-Content -LiteralPath "$archive.sha256" -TotalCount 1).Split(' ')[0]
-  $phase = 'runner-download'
+  $phase = 'build-runner'
   $runner = Join-Path $private 'act_runner.exe'
-  Invoke-WebRequest -Uri 'https://dl.gitea.com/gitea-runner/0.2.13/act_runner-0.2.13-windows-amd64.exe' -OutFile $runner -TimeoutSec 60
+  $runnerSha = (& $py -I packages/provider-base/build_runner.py $runner).Trim()
+  Assert-Native
   $phase = 'managed-runner'
   $env:RM_WINDOWS_REGISTER_NO_PROFILE = '1'
   $env:RM_HOST_BOOTSTRAP = $grant
   $grant = $null
   $entry = 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("provider_circleci.host_job",run_name="__main__",alter_sys=True)'
-  & $py -I -c $entry (Join-Path $checkout 'src') --archive $archive --archive-sha256 $sha --runner $runner --runner-sha256 b4e89ea32fa9fa47484c255c7841f9b88dec7bf2e37887701e794e9b62f817cb --windows-root $root --spec windows-x64
+  & $py -I -c $entry (Join-Path $checkout 'src') --archive $archive --archive-sha256 $sha --runner $runner --runner-sha256 $runnerSha --windows-root $root --spec windows-x64
   Assert-Native
 } catch {
   throw "RunnerMeld CircleCI Windows bootstrap failed in $phase"

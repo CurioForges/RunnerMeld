@@ -305,8 +305,11 @@ impl ClusterService {
         } else {
             CATEGORY
         };
+        let mut payload = json!(request);
+        payload["pending"] = json!(!request.status.terminal());
+        payload["inflight"] = json!(matches!(request.status, Status::Allocating | Status::Recovering));
         self.sdk
-            .storage_insert(&request.request_id, category, json!(request), upsert)
+            .storage_insert(&request.request_id, category, payload, upsert)
             .await
             .map_err(|err| fail("storage_error", err.to_string(), true))?;
         Ok(())
@@ -511,44 +514,71 @@ impl ClusterService {
         select_waiting: bool,
     ) -> Result<Vec<String>, DomainExecutionFailed> {
         let instance = normalize_gitea_url(&cfg.gitea_url);
-        let mut requests = Vec::new();
-        let mut states = vec!["allocating", "recovering"];
-        if select_waiting {
-            states.push("waiting");
-        }
-        for state in states {
-            let rows = self.sdk.storage_query(json!({
-                "category":CATEGORY,"filter":{"status":state,"gitea_url":instance},"limit":u32::MAX,
-            })).await.map_err(|err| fail("storage_error", err.to_string(), true))?;
-            requests.extend(
-                parse_rows_strict::<SupplyRequest>(&rows, CATEGORY, true)
-                    .map_err(|err| fail("storage_error", err, true))?,
-            );
-        }
-        requests.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then(a.job_id.cmp(&b.job_id))
-        });
+        // One immutable creation order across all eligible states. Moving
+        // between waiting and recovery cannot move a row across this cursor.
+        let flag = if select_waiting { "pending" } else { "inflight" };
+        let filter = json!({flag:true, "gitea_url":instance});
+        let mut cursor = Value::Null;
         let mut problems = Vec::new();
+        let mut omitted = 0;
         let mut token_verified = false;
-        for mut request in requests {
-            match self
-                .advance_supply_request(&mut request, cfg, supply, &mut token_verified)
-                .await
+        loop {
+            let page = self.supply_page(&filter, &cursor).await?;
+            for mut request in parse_rows_strict::<SupplyRequest>(&page, CATEGORY, false)
+                .map_err(|err| fail("storage_error", err, true))?
             {
-                Ok(Some(reason)) => problems.push(format!("{reason}:{}", request.job_id)),
-                Ok(None) => {}
-                Err(err) => problems.push(format!(
-                    "{}:{}",
-                    err.0["error"]["code"]
-                        .as_str()
-                        .unwrap_or("supply_request_pending"),
-                    request.job_id
-                )),
+                let outcome = self.advance_supply_request(&mut request, cfg, supply, &mut token_verified).await;
+                let reason = match outcome {
+                    Ok(None) => continue,
+                    Ok(Some(reason)) => reason.to_owned(),
+                    Err(err) => err.0["error"]["code"].as_str().unwrap_or("supply_request_pending").to_owned(),
+                };
+                if problems.len() < 32 {
+                    problems.push(format!("{reason}:{}", request.job_id));
+                } else {
+                    omitted += 1;
+                }
+            }
+            cursor = crate::service::storage_page_cursor(&page)?;
+            if cursor.is_null() { break; }
+        }
+        if omitted > 0 { problems.push(format!("additional_pending_requests:{omitted}")); }
+        Ok(problems)
+    }
+
+    async fn supply_page(&self, filter: &Value, cursor: &Value) -> Result<Value, DomainExecutionFailed> {
+        self.sdk.storage_query(json!({
+            "category":CATEGORY, "filter":filter, "page":true, "cursor":cursor, "limit":128,
+            "order_by":{"column":"created_at","direction":"asc"},
+        })).await.map_err(|err| fail("storage_error", err.to_string(), true))
+    }
+
+    /// Runtime v4 did not materialize the eligibility fields for indexed
+    /// native cursor reads. The worker starts only after this migration.
+    pub(crate) async fn migrate_supply_paging(&self) -> Result<(), DomainExecutionFailed> {
+        for status in ["waiting", "allocating", "recovering"] {
+            let filter = json!({"status":status});
+            let mut cursor = Value::Null;
+            loop {
+                let page = self.supply_page(&filter, &cursor).await?;
+                for request in parse_rows_strict::<SupplyRequest>(&page, CATEGORY, false)
+                    .map_err(|err| fail("storage_error", err, true))?
+                {
+                    self.save_supply_request(&request, true).await?;
+                }
+                cursor = crate::service::storage_page_cursor(&page)?;
+                if cursor.is_null() { break; }
             }
         }
-        Ok(problems)
+        Ok(())
+    }
+
+    async fn return_to_waiting(&self, request: &mut SupplyRequest) -> Result<(), DomainExecutionFailed> {
+        self.set_supply_status(request, Status::Waiting, true).await?;
+        if request.status == Status::Waiting {
+            self.request_reconcile();
+        }
+        Ok(())
     }
 
     async fn advance_supply_request(
@@ -606,7 +636,7 @@ impl ClusterService {
                     return Err(storage());
                 }
                 drop(_guard);
-                let outcome = self.create_capacity_resource(&mut a, true).await?;
+                let outcome = self.create_capacity_resource(&mut a).await?;
                 if outcome {
                     supply.account_reservation(&a);
                 }
@@ -621,11 +651,7 @@ impl ClusterService {
         }
         if a.session_phase == "closed" {
             if !a.start_authorized || a.start_outcome == StartOutcome::Rejected {
-                self.set_supply_status(request, Status::Waiting, true)
-                    .await?;
-                if request.status == Status::Waiting {
-                    self.request_reconcile();
-                }
+                self.return_to_waiting(request).await?;
                 return Ok(None);
             }
             // A terminal host without affirmative launch/absence evidence may
@@ -664,7 +690,11 @@ impl ClusterService {
                     .await?;
                 return Ok(Some("create_outcome_unknown"));
             } else {
-                self.create_capacity_resource(&mut a, false).await?;
+                self.create_capacity_resource(&mut a).await?;
+                if a.session_phase == "closed" {
+                    self.return_to_waiting(request).await?;
+                    return Ok(None);
+                }
                 if a.resource_id.is_none() {
                     return Ok(Some("create_outcome_unknown"));
                 }
