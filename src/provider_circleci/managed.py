@@ -28,9 +28,8 @@ TERMINAL_WORKFLOW = {"success", "failed", "error", "canceled", "unauthorized", "
 
 
 class CircleCiAdapter:
-    def __init__(self, domain, client, admit):
-        self.domain, self.client, self.admit = domain, client, admit
-        self.credit_reservation = asyncio.Lock()
+    def __init__(self, domain, client, registration_binding):
+        self.domain, self.client, self.registration_binding = domain, client, registration_binding
 
     def open_resource(self, config, row):
         return CircleCiResource(self, self.client(config), config, row)
@@ -103,9 +102,16 @@ class CircleCiResource:
                  and all(w.get("status") in TERMINAL_WORKFLOW for w in workflows))
         return workflows, ended, exact
 
+    def registration_unsent(self):
+        # A vendor submit always follows the durable transfer to circleci_run.
+        return "circleci_reservation" in self.row and "circleci_run" not in self.row
+
     async def register(self, target, token, operation_id):
         if operation_id != self.operation or self.receipt() is not None:
             raise IdentityConflict()
+        hold = self.row.get("circleci_reservation")
+        if not hold:
+            raise IdentityConflict("circleci_allocation_not_reserved")
         spec_id = self.row["spec_id"]
         revision = self.config["host_revision"]
         if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", operation_id):
@@ -117,16 +123,15 @@ class CircleCiResource:
             encrypted = seal_bootstrap(self.config["api_token"], staging, target, token)
         except ValueError:
             raise IdentityConflict("invalid_circleci_bootstrap") from None
-        # Concurrent allocations share one credit ledger: persist the new
-        # reservation before the next allocation is allowed to check balance.
-        async with self.adapter.credit_reservation:
-            binding, rate, org = await self.adapter.admit(self.config, spec_id)
-            receipt = {"project": binding.project_id, "slug": binding.project_slug, "definition": binding.definition_id,
-                       "branch": binding.branch, "revision": revision, "parameters": params, "org": org,
-                       "context_name": name, "transport": "native_context", "submission": "pending",
-                       "bootstrap_staging": encrypted, "credits_rate": rate, "credits_reserved": rate}
-            self.row["circleci_run"] = receipt
-            await self.store.save_resource(self.row)
+        binding = await self.adapter.registration_binding(self.config, hold["org"])
+        receipt = {**hold, "project": binding.project_id, "slug": binding.project_slug,
+                   "definition": binding.definition_id, "branch": binding.branch, "revision": revision,
+                   "parameters": params, "context_name": name, "transport": "native_context",
+                   "submission": "pending", "bootstrap_staging": encrypted}
+        # Transfer the debit in the same row write as the submission intent.
+        self.row["circleci_run"] = receipt
+        del self.row["circleci_reservation"]
+        await self.store.save_resource(self.row)
         try:
             response = await self.client.trigger_bound_pipeline(binding, parameters={**params, "rm_host_context": name})
             pid = _uuid(response.get("id"))
