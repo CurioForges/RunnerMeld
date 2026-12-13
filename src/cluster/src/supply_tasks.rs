@@ -1,6 +1,6 @@
 //! Durable queued supply requests. Gitea's actual Runner assignments are observed elsewhere.
 use crate::allocation::{AllocationPlatform, AllocationRecord, StartOutcome};
-use crate::gitea_client::{get_gitea_action_job, normalize_gitea_url};
+use crate::gitea_client::normalize_gitea_url;
 use crate::reconcile_service::LiveSupplySnapshot;
 use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
 use crate::service::{fail, now_iso, parse_rows_strict, ClusterService};
@@ -425,40 +425,12 @@ impl ClusterService {
         self.save_supply_request(request, true).await
     }
 
-    async fn source_cancelled(
-        &self,
-        request: &SupplyRequest,
-        cfg: &ClusterConfig,
-    ) -> Result<bool, DomainExecutionFailed> {
-        if request.cancel_requested {
-            return Ok(true);
-        }
-        let [owner, repo] = &request.repository;
-        let job = get_gitea_action_job(
-            &request.gitea_url,
-            &cfg.admin_api_token,
-            owner,
-            repo,
-            request.job_id,
-        )
-        .await
-        .map_err(|err| fail("gitea_job_unverified", err, true))?;
-        if job["id"].as_u64() != Some(request.job_id) {
-            return Err(fail(
-                "gitea_job_unverified",
-                "Gitea point lookup returned a different job",
-                true,
-            ));
-        }
-        Ok(is_cancelled(&job))
-    }
-
     pub(crate) async fn advance_supply_requests(
         &self,
         cfg: &ClusterConfig,
         supply: &mut LiveSupplySnapshot,
         select_waiting: bool,
-    ) -> Result<Vec<String>, DomainExecutionFailed> {
+    ) -> Result<(Vec<String>, bool), DomainExecutionFailed> {
         let instance = normalize_gitea_url(&cfg.gitea_url);
         // One immutable creation order across all eligible states. Moving
         // between waiting and recovery cannot move a row across this cursor.
@@ -467,6 +439,7 @@ impl ClusterService {
         let mut cursor = Value::Null;
         let mut problems = Vec::new();
         let mut omitted = 0;
+        let mut waiting = false;
         let mut token_verified = false;
         loop {
             let page = self.supply_page(&filter, &cursor).await?;
@@ -474,6 +447,7 @@ impl ClusterService {
                 .map_err(|err| fail("storage_error", err, true))?
             {
                 let outcome = self.advance_supply_request(&mut request, cfg, supply, &mut token_verified).await;
+                waiting |= request.status == Status::Waiting;
                 let reason = match outcome {
                     Ok(None) => continue,
                     Ok(Some(reason)) => reason.to_owned(),
@@ -489,7 +463,7 @@ impl ClusterService {
             if cursor.is_null() { break; }
         }
         if omitted > 0 { problems.push(format!("additional_pending_requests:{omitted}")); }
-        Ok(problems)
+        Ok((problems, waiting))
     }
 
     async fn supply_page(&self, filter: &Value, cursor: &Value) -> Result<Value, DomainExecutionFailed> {
@@ -539,11 +513,6 @@ impl ClusterService {
                     return Ok(Some("waiting_for_supply"));
                 };
                 verify_supply_token(cfg, token_verified).await?;
-                if self.source_cancelled(request, cfg).await? {
-                    self.set_supply_status(request, Status::Cancelled, false)
-                        .await?;
-                    return Ok(None);
-                }
                 let _guard = self.state_lock.lock().await;
                 if self.load_config().await? != *cfg {
                     return Ok(Some("gitea_configuration_changed"));
@@ -604,18 +573,13 @@ impl ClusterService {
                 if !self.persist_allocation(&a).await {
                     return Err(storage());
                 }
-            } else if request.status != Status::Recovering {
-                self.set_supply_status(request, Status::Recovering, false)
-                    .await?;
-                return Ok(Some("create_outcome_unknown"));
-            } else if self.source_cancelled(request, cfg).await? {
-                // A late reservation can still be found and released by the
-                // original identity. Cancellation prevents another submission.
-                request.cancel_requested = true;
-                self.set_supply_status(request, Status::Recovering, false)
-                    .await?;
-                return Ok(Some("create_outcome_unknown"));
             } else {
+                let replay = request.status == Status::Recovering;
+                self.set_supply_status(request, Status::Recovering, false).await?;
+                // Keep looking for a late reservation, even if cancelled.
+                if !replay || request.cancel_requested {
+                    return Ok(Some("create_outcome_unknown"));
+                }
                 self.create_capacity_resource(&mut a, false).await?;
                 if a.resource_id.is_none() {
                     return Ok(Some("create_outcome_unknown"));
@@ -624,8 +588,7 @@ impl ClusterService {
         }
 
         if !a.start_authorized {
-            let cancelled = self.source_cancelled(request, cfg).await?;
-            if !cancelled {
+            if !request.cancel_requested {
                 verify_supply_token(cfg, token_verified).await?;
             }
             let _guard = self.state_lock.lock().await;
@@ -634,8 +597,7 @@ impl ClusterService {
             }
             self.write_supply_status(request, Status::Allocating, false)
                 .await?;
-            if cancelled || request.cancel_requested {
-                request.cancel_requested = true;
+            if request.cancel_requested {
                 a.plan_release(None);
                 if !self.persist_allocation(&a).await {
                     return Err(storage());

@@ -204,6 +204,7 @@ class Gate(http.server.BaseHTTPRequestHandler):
     queue_reads = 0
     queued_reads = 0
     job_point_reads = 0
+    block_job_points = False
     runner_reads = 0
     fetch_allowed = 0
     fetch_held_empty = 0
@@ -236,6 +237,9 @@ class Gate(http.server.BaseHTTPRequestHandler):
                 Gate.queued_reads += 1
         if self.command == "GET" and self.path.startswith("/api/v1/repos/rmprobe/rmprobe/actions/jobs/"):
             Gate.job_point_reads += 1
+            if Gate.block_job_points:
+                self.send_error(503)
+                return
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/runners"):
             Gate.runner_reads += 1
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command != "GET" else None
@@ -333,13 +337,13 @@ domain = AtelierDomain("probe_driver")
 async def call(handler, data):
     return (await domain.request(handler, "SmokeProbe", data=data, timeout=25))["data"]
 
-async def deliver_jobs(filename):
+async def deliver_jobs(filename, action="queued"):
     for job in json.loads(Path(filename).read_text(encoding="utf-8")):
-        raw = json.dumps({"action":"queued", "workflow_job":job,
+        raw = json.dumps({"action":action, "workflow_job":job,
                           "repository":{"html_url":os.environ["RM_URL"]+"/rmprobe/rmprobe"}})
         signature = hmac.digest(os.environ["RM_HOOK"].encode(), raw.encode(), "sha256").hex()
         ack = await call("cluster.handle_gitea_webhook", {
-            "event":"workflow_job", "delivery_id":f"fixture-queued-{job['id']}",
+            "event":"workflow_job", "delivery_id":f"fixture-{action}-{job['id']}",
             "signature":signature, "raw_body":raw,
         })
         assert ack["accepted"], ack
@@ -420,6 +424,10 @@ async def test():
             await verify_cluster(call, rows, result)
             return
         if Path("prestart").exists():
+            while not Path("deliver-prestart-cancel").exists():
+                await asyncio.sleep(.1)
+            await deliver_jobs("prestart-job.json", "completed")
+            Path("prestart-cancelled").touch()
             for _ in range(300):
                 allocs = await rows("cluster", "allocation")
                 resources = await rows("provider_local", "resource")
@@ -439,6 +447,8 @@ async def test():
             for phase in ("active", "terminal"):
                 while not Path("crossed-"+phase).exists():
                     await asyncio.sleep(.15)
+                if phase == "terminal":
+                    await deliver_jobs("crossed-cancel.json", "completed")
                 await call("cluster.reconcile", {})
                 Path("crossed-"+phase+"-observed").touch()
             return
@@ -1082,6 +1092,15 @@ jobs:
     if not args.automatic_gitea_setup:
         first_queued = wait_for(lambda: queued_jobs(4 if args.t23 else 1))
         (root/"first-queued.json").write_text(json.dumps(first_queued), encoding="utf-8")
+    if args.a02_crossed:
+        Gate.block_job_points = True
+        point = runner_url + f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{first_queued[0]['id']}"
+        try:
+            urllib.request.urlopen(point, timeout=5).close()
+            raise AssertionError("fixture Job endpoint was reachable")
+        except urllib.error.HTTPError as error:
+            assert error.code == 503, error.code
+        before_crossed_supply = Gate.job_point_reads
     (root/"trigger").touch()
     if args.registration_contract:
         wait_for(lambda: marker("waiting-registration"))
@@ -1131,8 +1150,12 @@ jobs:
         cancel_path = match[1].removeprefix("/repos")
         if request("/api/v1/repos" + cancel_path + "/cancel", "POST", {})[0] == 404:
             cancel_run(cancel_path, password)
-        wait_for(lambda: request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued[0]['id']}")[1].get("conclusion") in {"cancelled", "canceled"})
-        (root/"prestart-cancelled").touch()
+        def cancelled_detail():
+            _, detail = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued[0]['id']}")
+            return detail if detail.get("conclusion") == "cancelled" else None
+        detail = wait_for(cancelled_detail)
+        (root/"prestart-job.json").write_text(json.dumps([detail]), encoding="utf-8")
+        (root/"deliver-prestart-cancel").touch()
         wait_for(lambda: marker("test-result"))
         assert not request("/api/v1/admin/actions/runners")[1]["runners"]
         print("Pre-start withdrawal: reserved one slot, canceled queued job, no Runner registered, exact slot returned", flush=True)
@@ -1151,6 +1174,9 @@ jobs:
                 return None
             return {row["job_id"]:by_id[row["allocation_id"]] for row in supplied}
         original = wait_for(paired)
+        assert Gate.job_point_reads == before_crossed_supply
+        Gate.block_job_points = False  # Actual-job history works through its own API path.
+        print("Four native allocations reached running with the source Job endpoint returning 503 and zero Cluster point GETs", flush=True)
         all_jobs = sorted(original)
         first, second, third, fourth = all_jobs
         with closing(sqlite3.connect((root/"lab.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
@@ -1178,6 +1204,9 @@ jobs:
         assert {(row["job_id"], row["runner_id"]) for row in records("resource_jobs")} == set(expected.items())
         cancel = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{fourth}")[1]
         assert request(f"/api/v1/repos/rmprobe/rmprobe/actions/runs/{cancel['run_id']}/cancel","POST",{})[0] == 200
+        cancelled_job = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{fourth}")[1]
+        assert cancelled_job["conclusion"] == "cancelled", cancelled_job
+        (root/"crossed-cancel.json").write_text(json.dumps([cancelled_job]), encoding="utf-8")
         assert active() == expected
         finish_marker.touch()
         wait_for(lambda: len(request(jobs+"?status=success")[1]["jobs"]) == 3)
@@ -1199,7 +1228,7 @@ jobs:
         assert states[idle["resource_id"]] == "ready"
         assert sorted((row["job_id"],row["allocation_id"]) for row in records("supply_request")) == sorted(
             (job,row["allocation_id"]) for job,row in original.items())
-        assert all(row["status"] == "completed" for row in records("supply_request"))
+        assert all(row["status"] == "completed" and not row["cancel_requested"] for row in records("supply_request"))
         print("Four stable supply requests across restart; three real claims completed and released; unclaimed stock Runner still active at observation", flush=True)
         raise SystemExit(0)
     if args.t23:
@@ -1584,7 +1613,9 @@ jobs:
             "overview_p95_ms": ordered[(95 * len(ordered) - 1)//100],
             "temporary_gitea_identities_removed": len(completed)}, indent=2), flush=True)
         raise SystemExit(0)
-    before_signed = (Gate.queued_reads, Gate.job_point_reads)
+    if args.a02_redelivery:
+        before_signed = (Gate.queued_reads, Gate.job_point_reads)
+        Gate.block_job_points = True
     run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
              "commit","--allow-empty","-qm","second synthetic native job"])
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
@@ -1592,6 +1623,19 @@ jobs:
         second_queued = wait_for(lambda: queued_jobs(1))
         (root/"second-queued.json").write_text(json.dumps(second_queued), encoding="utf-8")
     (root/"trigger-second").touch()
+    if args.a02_redelivery:
+        def second_supply_completed():
+            with closing(sqlite3.connect((storage/"test.db").as_uri()+"?mode=ro", uri=True)) as db:
+                return db.execute(
+                    "SELECT count(*) FROM store_cluster WHERE category='supply_request' "
+                    "AND json_extract(data,'$.job_id')<>? AND json_extract(data,'$.status')='completed'",
+                    (finished["id"],),
+                ).fetchone()[0]
+        wait_for(second_supply_completed)
+        delta = (Gate.queued_reads - before_signed[0], Gate.job_point_reads - before_signed[1])
+        assert delta == (0, 0), delta
+        print("Normal signed queued job through confirmed supply: zero queued-list GETs and zero source Job GETs", flush=True)
+        Gate.block_job_points = False
     def other_finished():
         if result.exists():
             raise AssertionError(result.read_text())
@@ -1633,9 +1677,6 @@ jobs:
         assert len(set(starts)) == len(starts)
         print("First start fault resolved without another successful allocation", args.a02_start_fault, flush=True)
     if args.a02_redelivery:
-        delta = (Gate.queued_reads - before_signed[0], Gate.job_point_reads - before_signed[1])
-        assert delta[0] == 0 and delta[1] >= 2, delta
-        print("Normal signed queued job: queued-list GETs and exact Job GETs", delta, flush=True)
         from concurrent.futures import ThreadPoolExecutor
         def supply_snapshot():
             with closing(sqlite3.connect((storage/"test.db").as_uri()+"?mode=ro", uri=True)) as db:

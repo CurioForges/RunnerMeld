@@ -9,6 +9,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 
 #[derive(Default)]
 pub struct LiveSupplySnapshot {
@@ -310,10 +311,15 @@ impl ClusterService {
         let mut problems = Vec::new();
         let mut open = self.load_open_allocations().await?;
         let mut supply = LiveSupplySnapshot::default();
+        let mut supply_read_failed = false;
         if select_waiting {
             match self.read_live_supply(true).await {
-                Ok(snapshot) => supply = snapshot,
+                Ok(snapshot) => {
+                    supply_read_failed = !snapshot.unavailable_providers.is_empty();
+                    supply = snapshot;
+                }
                 Err(err) => {
+                    supply_read_failed = true;
                     let code = err.0["error"]["code"].as_str().unwrap_or("runtime_unavailable");
                     problems.push(code.to_owned());
                     let _ = self.sdk.log("WARN", "Provider supply unavailable", json!({"code":code})).await;
@@ -343,7 +349,12 @@ impl ClusterService {
         let total = open.len();
         self.advance_allocation_lifecycle(&cfg, open).await;
         if configured {
-            problems.extend(self.advance_supply_requests(&cfg, &mut supply, select_waiting).await?);
+            let (actions, waiting) = self.advance_supply_requests(&cfg, &mut supply, select_waiting).await?;
+            problems.extend(actions);
+            if supply_read_failed && waiting {
+                // Keep the intent for the existing recovery tick without notifying the worker.
+                self.reconcile_dirty.store(true, Ordering::Release);
+            }
         }
         let status = if problems.is_empty() { "converged" }
             else if problems.iter().any(|reason| reason.contains("unknown") || reason.contains("unverified")

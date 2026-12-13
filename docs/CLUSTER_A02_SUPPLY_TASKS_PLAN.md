@@ -1,6 +1,6 @@
 # Cluster A02：事件驱动的单次算力申请任务
 
-实施基线：`cdb91d423ad2a740956b74093aa82610f5399e93`（master）。本文件描述唯一的 A02 供给执行路径。范围以[业主复审](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674432130)及[撤回决定](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674466694)为准。只更新 Cluster、相关测试及文档，复用基线公开契约。
+实施基线：`cdb91d423ad2a740956b74093aa82610f5399e93`（master）。本文件描述唯一的 A02 供给执行路径。范围以[业主复审](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674432130)及[撤回决定](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7674466694)为准。只更新 Cluster、相关测试及文档，复用基线公开契约。来源事件与恢复边界见[最终复审](https://github.com/CurioForges/RunnerMeld/pull/29#issuecomment-7677959095)。
 
 ## 1. 目标与非目标
 
@@ -33,9 +33,9 @@ flowchart TD
 ## 3. 需求入口与唯一性
 
 1. 复用现有签名、managed-hook 标记、实例身份校验。仅有效的 `workflow_job` 且确实进入 queued 的事件产生申请。其他 webhook 可以用于实际执行记录、状态展示或必要接入确认，不触发全局容量重算，也不使已完成申请再次等待。
-2. 先在目标 Gitea 版本抓取真实 queued、重投、重跑、in_progress、completed/cancelled payload，确认事件名、action、job ID、labels、run attempt 的真实语义；本设计不假设示例字段必然存在。以规范化 Gitea 实例 + 稳定 Job 执行身份为幂等键；若 Job ID 在重跑复用，则加入经证实可区分执行尝试的字段。delivery ID 仅诊断。缺少身份/标签时拒绝或定向查询补齐，不能猜测或全量扫表替代每条事件。
+2. 先在目标 Gitea 版本抓取真实 queued、重投、重跑、in_progress、completed/cancelled payload，确认事件名、action、job ID、labels、run attempt 的真实语义；本设计不假设示例字段必然存在。以规范化 Gitea 实例 + 稳定 Job 执行身份为幂等键；若 Job ID 在重跑复用，则加入经证实可区分执行尝试的字段。delivery ID 仅诊断。身份或标签缺失时拒绝该 queued 事件。供给推进及恢复使用已持久化的事件，不读取来源 Job。
 3. 在确认接收前将申请持久化。重复事件、并发重投、重启后重投均不得创建第二条申请或另一个资源。使用 Kernel 按键读写和唯一记录语义、单一推进者；不能使用会把完成状态覆盖回 waiting 的盲 upsert。保留足够的已完成身份记录，不能因历史分页/清理而重新执行同一次需求。
-4. 等待任务的取消策略：不根据来源 Job 的 in_progress/completed 自动取消、释放或重算申请，因为其可能被其他申请的 Runner 领取。已接受申请原则上独立完成；明确取消/过期等未完成申请处理必须单列、基于可证实事实且不得破坏交叉领取，不引入 Job→Runner 绑定。未领取资源仍由 Provider 生命周期负责。验收只记录基线是否展现自主退出与释放，缺口由业主另行决策。
+4. 取消仅依据已验签的取消事件及持久 `cancel_requested`。创建或启动授权前在锁内核对持久状态，取消先到时仍按同键去重。有预留则经 Provider 释放。启动授权后沿用原生命周期，来源的 in_progress、普通完成或其它 Runner 领取不改写申请。取消漏投时，已接受的申请仍可推进。实际领取与任务历史由独立观察链路负责。
 5. Webhook 丢失时，该执行尝试需由 Gitea 重投有效签名事件后才会产生申请。启动、重连、定时恢复及人工 reconcile 只推进已持久化申请，不用 queued 列表生成需求。
 
 ## 4. 申请状态与执行流程
@@ -56,7 +56,7 @@ stateDiagram-v2
 
 记录最小字段：request_id/幂等键、来源实例和 Job 执行身份、所需 labels、申请状态、选定 provider/spec、稳定 client_ref/operation_id、已确认 resource_id/Runner 身份（可用时）、时间及必要错误。实际 Job 信息单独观测，不能改写申请来源。优先复用现有 Allocation 持久化与动作恢复字段，避免再建第二份资源归属账本。
 
-- 单一申请执行入口：收到 queued 持久化任务并唤醒；Provider 状态变化仅唤醒等待/未决申请，不能重复执行已完成任务。并行外部启动可用，但一个申请只能有一个推进者；等待资源不能阻塞其他兼容申请。
+- 单一申请执行入口：收到 queued 持久化任务并唤醒；Provider 状态变化仅唤醒等待/未决申请，不能重复执行已完成任务。并行外部启动可用，但一个申请只能有一个推进者；等待资源不能阻塞其他兼容申请。供给读取失败且仍有等待申请时保留推进信号，由已有五秒恢复节拍重试。失败本身不发唤醒。
 - 读取 Provider 的权威供给（现有 get_cluster_supply）。按所有 runs-on 标签匹配 OS/arch/local/gpu 等，过滤禁用、不健康、无兼容能力、额度或共享并发不足的规格。沿用现有免费额度优先策略的简单评分（额度比例与重置紧迫性，确定性 tie-break）；无需最小费用最大流、全局目标容量或二次匹配。不得把替代规格的共享池容量相加。
 - 选择一个候选，先持久化申请归属及授权，再通过现有 Provider 契约 create_resource / start_resource 完成一次供给。若 create 只是逻辑预留而非真正完成分配，不得提前标记 completed；以同一 Provider 资源、create/start 操作、Runner 目标与现有 `runner_runtime.phase=running` 确认供给，无需等待 Gitea 派单或工作流执行完成。受理、未知和成功必须区分。
 - 厂商域负责最终原子准入及额度/并发保护。明确拒绝且无副作用才能换候选；同一未决操作使用原稳定身份恢复，未证明无资源不得换厂商或新建资源。重复 webhook 只命中持久化键。恢复只按原身份幂等重放。基线拒绝可终结未中断首发的确定失败，重启后的普通错误和空查询均无充分证明。
@@ -79,6 +79,6 @@ stateDiagram-v2
 - [ ] 创建中反复收到 queued/in_progress/completed/Provider 通知，不重复创建；不同申请的 Runner 交叉领取（A→B、B→A）时正常完成，不修正绑定、不重复分配；实际任务状态记录准确。
 - [ ] 批量并发、创建/启动明确拒绝、回执丢失、迟到响应、重启恢复；未知结果不切换候选；一次申请最多一个成功资源，释放与清理不会复活已完成申请。
 - [ ] 验证忙碌任务不因普通通知被强停，记录取消、外部领取和未领取资源的实际观察与缺口。
-- [ ] 无签名事件时不新增申请。启动、人工协调及稳定有界 Kernel 游标只推进已有记录。完成身份不可因清理自动复活，无全局容量求解或第二执行路径。
+- [ ] 无签名事件时不新增申请。来源 Job 接口不可用时照常推进已有申请，供给路径零次来源 Job GET。启动、人工协调及稳定有界 Kernel 游标只推进已有记录。完成身份不可因清理自动复活，无全局容量求解或第二执行路径。
 - [ ] Rust、Provider、Web 契约与回归测试通过；使用隔离 Gitea + 原生 Runner 或可靠 fixture 验证完整链路。记录真实与模拟、失败与未执行项；不得通过跳过测试取得绿色。
 - [ ] 记录 #27/#28 的独立范围、基线验证及人工切换方案，不消耗真实云额度、不开启生产测试、不部署 8796、不发版、不合并，提交复审。

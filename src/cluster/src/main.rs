@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let s = svc.clone();
-        domain.handler("reconcile", "Backfill missed queued jobs and advance supply requests", move |_msg| {
+        domain.handler("reconcile", "Advance persisted supply requests and reconcile existing allocations", move |_msg| {
             let s = s.clone();
             async move { s.request_reconcile_result().await }
         });

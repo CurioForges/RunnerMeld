@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import closing
 from hashlib import sha256
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -22,9 +23,10 @@ TAIL = 1000
 PROVIDER = "provider_local"
 SPEC = "linux-x64"
 STAMP = "2026-01-01T00:00:00Z"
+HOOK_SECRET = "a02-fixture-signature"
 
 
-def seed(url):
+def seed(url, backlog):
     from atelier_sdk import AtelierDomain
 
     domain = AtelierDomain("cluster")
@@ -37,7 +39,11 @@ def seed(url):
         await domain.storage_insert("global", "config", {
             "gitea_url": url, "admin_api_token": "lab-admin",
             "default_registration_token": "lab-registration", "allow_instance_token_lookup": True,
+            "webhook_secret": HOOK_SECRET,
         })
+        if not backlog:
+            Path("seeded").touch()
+            return
 
         async def row(job, status, labels, phase=None):
             key = "supply:" + sha256(f"{url}\n{job}".encode()).hexdigest()
@@ -85,7 +91,16 @@ def provider():
         await domain.storage_insert("res:"+row["resource_id"], "resource", row, upsert=True)
 
     @domain.handler("get_cluster_supply")
-    async def supply(_):
+    async def supply(message):
+        fault = Path("supply-failures")
+        if not fault.exists() and message.source_domain == "cluster":
+            Path("initial-supply-read").touch()
+        if fault.exists():
+            remaining = int(fault.read_text())
+            log("supply-attempts", [time.monotonic(), remaining > 0])
+            if remaining:
+                fault.write_text(str(remaining - 1))
+                raise DomainExecutionFailed({"error":{"code":"storage_error","retryable":True}})
         return {"version":1, "provider_id":PROVIDER, "display_name":"Fixture", "enabled":True,
                 "pools":[], "occupied":[], "linked":{}, "quota":{"status":"unknown","dimensions":[]},
                 "specs":[{"spec_id":SPEC,"os":"linux","arch":"x64","managed_runner":True,
@@ -142,7 +157,8 @@ class ActionsFixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/api/v1/repos/fixture/fixture/actions/jobs/"):
-            self.respond({"id":int(self.path.rsplit("/", 1)[1]), "status":"queued"})
+            self.server.job_point_reads += 1
+            self.send_error(503)
         elif self.path.startswith("/api/v1/admin/actions/jobs?") and "in_progress" in self.path:
             self.respond({"jobs":[]})
         elif self.path.startswith("/api/v1/admin/actions/runners?"):
@@ -171,7 +187,7 @@ def eventually(read, accept=bool, seconds=75):
     raise AssertionError(last)
 
 
-def probe(kernel, cluster, sdk, directory, url):
+def probe(kernel, cluster, sdk, directory, url, supply_failures):
     db = directory/"probe.db"
     pipe = f"a02-scope-{uuid4().hex}"
     env = {**os.environ, "ATELIER_CONTROL_TOKEN":uuid4().hex, "PYTHONPATH":str(sdk),
@@ -193,8 +209,22 @@ def probe(kernel, cluster, sdk, directory, url):
                                     "working_dir":str(directory),"auto_restart":False}))
         control("attach", "--spec", spec)
 
-    def call(target):
-        return command("call", target, "{}", "--db", db)["data"]
+    def call(target, data=None):
+        return command("call", target, json.dumps(data or {}), "--db", db)["data"]
+
+    def deliver(job, action):
+        document = {"id":job, "status":action}
+        if action == "queued":
+            document["labels"] = ["local", "linux-x64"]
+        else:
+            document["conclusion"] = "cancelled"
+        raw = json.dumps({"action":action,"workflow_job":document,
+                          "repository":{"html_url":url+"/fixture/fixture"}})
+        result = call("cluster.handle_gitea_webhook", {
+            "event":"workflow_job", "delivery_id":f"fixture-{action}-{job}", "raw_body":raw,
+            "signature":hmac.digest(HOOK_SECRET.encode(), raw.encode(), "sha256").hex(),
+        })
+        assert result["accepted"], result
 
     def ledger(category):
         with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
@@ -206,6 +236,39 @@ def probe(kernel, cluster, sdk, directory, url):
     def calls(file):
         return list(map(json.loads,(directory/file).read_text().splitlines()))
 
+    def exercise_supply_retry():
+        eventually(lambda: (directory/"initial-supply-read").is_file())
+        # Let the startup discovery wakes settle before delivering the only
+        # demand event in this part of the test.
+        time.sleep(1)
+        (directory/"supply-failures").write_text(str(supply_failures))
+        deliver(TAIL, "queued")
+        eventually(lambda: calls("supply-attempts"), lambda trace: trace[0][1] is True)
+        assert requests()[TAIL]["status"] == "waiting"
+        assert not (directory/"creates").exists()
+        # After the signed event, use only read-only ledger observations.
+        # The fixture does not send anything to wake Cluster.
+        eventually(lambda: calls("starts"))
+        attempts = calls("supply-attempts")[:supply_failures+1]
+        assert [failed for _, failed in attempts] == [True]*supply_failures + [False], attempts
+        if supply_failures > 1:
+            # The event can arrive just before a tick. Subsequent retries
+            # during the same failure must be separated by the recovery tick.
+            assert all(later[0] - earlier[0] >= 3.5
+                       for earlier, later in zip(attempts[1:], attempts[2:])), attempts
+        assert len(calls("creates")) == len(calls("starts")) == 1
+        assert len(requests()) == 1 and requests()[TAIL]["status"] == "recovering"
+        call(PROVIDER+".confirm_fixture")
+        eventually(lambda: requests()[TAIL]["status"], lambda status: status == "completed")
+        print(f"{supply_failures} failed snapshot(s) recovered on the existing tick with no new wake")
+        deliver(2, "completed")
+        deliver(2, "queued")
+        assert set(requests()) == {TAIL}
+        [tombstone] = ledger("supply_cancellation")
+        assert tombstone["job_id"] == 2 and tombstone["cancel_requested"] is True
+        assert len(calls("creates")) == 1
+        print("Signed cancellation before queued blocked supply")
+
     with (directory/"kernel.log").open("wb") as log:
         proc = subprocess.Popen([kernel,"--control-pipe",pipe,"--control-token",env["ATELIER_CONTROL_TOKEN"],
                                  "--db",db,"--root",directory,"--headless"],
@@ -213,13 +276,16 @@ def probe(kernel, cluster, sdk, directory, url):
         try:
             eventually(lambda: control("ping"), lambda v: v is not None)
             script = str(Path(__file__).resolve())
-            attach("cluster", sys.executable, [script,"--seed",url])
+            attach("cluster", sys.executable, [script,"--seed",url,"--supply-failures",str(supply_failures)])
             eventually(lambda: (directory/"seeded").is_file())
             control("detach", "cluster")
             attach(PROVIDER, sys.executable, [script,"--fixture-provider"])
             eventually(lambda: call(PROVIDER+".get_cluster_supply"))
             attach("cluster", cluster, [])
             eventually(lambda: call("cluster.get_config"))
+            if supply_failures:
+                exercise_supply_retry()
+                return
             eventually(lambda: requests()[TAIL], lambda row: row["status"] == "recovering")
             assert len(requests()) == BULK*2+2
             for status in ("waiting","recovering"):
@@ -232,6 +298,8 @@ def probe(kernel, cluster, sdk, directory, url):
             attach("cluster", cluster, [])
             eventually(lambda: calls("creates").count(unknown_identity) > before)
             assert requests()[TAIL]["status"] == "recovering"
+            deliver(TAIL, "completed")
+            assert requests()[TAIL]["cancel_requested"] is True
             call(PROVIDER+".confirm_fixture")
             eventually(lambda: call("cluster.reconcile"), lambda _: requests()[TAIL]["status"] == "completed")
             diagnostics = call("cluster.reconcile")["incomplete_actions"]
@@ -245,6 +313,7 @@ def probe(kernel, cluster, sdk, directory, url):
             assert len(calls("starts")) == 1
             print(f"Native bounded cursor over {BULK*2+2} rows; compatible tail reserved once and completed only on running")
             print("Ordinary create rejection after restart retained the original Provider, client_ref and operation ID")
+            print("Signed cancellation after start authorization did not undo the eventual confirmed supply")
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -256,11 +325,13 @@ def main():
     parser.add_argument("--cluster",type=Path)
     parser.add_argument("--sdk-python",type=Path)
     parser.add_argument("--work-root",type=Path)
+    parser.add_argument("--supply-failures",type=int,choices=(0,1,3),default=0,
+                        help="Fail this many Provider supply reads before recovering without another wake")
     parser.add_argument("--seed",help=argparse.SUPPRESS)
     parser.add_argument("--fixture-provider",action="store_true",help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.seed:
-        seed(args.seed)
+        seed(args.seed, backlog=not args.supply_failures)
         return
     if args.fixture_provider:
         provider()
@@ -269,12 +340,15 @@ def main():
         parser.error("kernel, cluster, sdk-python and work-root are required")
     with tempfile.TemporaryDirectory(prefix="a02-scope-",dir=args.work_root.resolve()) as temp, \
          ThreadingHTTPServer(("127.0.0.1",0),ActionsFixture) as server:
+        server.job_point_reads = 0
         worker = threading.Thread(target=server.serve_forever,daemon=True)
         worker.start()
         directory = Path(temp)
         try:
             probe(args.kernel.resolve(),args.cluster.resolve(),args.sdk_python.resolve(),directory,
-                  f"http://127.0.0.1:{server.server_port}")
+                  f"http://127.0.0.1:{server.server_port}", args.supply_failures)
+            assert server.job_point_reads == 0, server.job_point_reads
+            print("Source Job endpoint configured to return 503; zero point GETs")
         except Exception:
             if (directory/"kernel.log").exists():
                 print((directory/"kernel.log").read_text(errors="replace")[-4500:],file=sys.stderr)
