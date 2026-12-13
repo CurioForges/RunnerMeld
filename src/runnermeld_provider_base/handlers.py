@@ -6,10 +6,15 @@ from typing import Any, Protocol
 
 from atelier_sdk import DomainExecutionFailed
 
+from .contracts import provider_contracts
+
 
 class ProviderHandlers(Protocol):
     """Domain logic called by the wire layer; not the resource adapter interface."""
 
+    def default_config(self) -> dict[str, Any]: ...
+    def default_specs(self) -> dict[str, Any]: ...
+    def format_config(self, config: dict, specs: dict) -> dict[str, Any]: ...
     async def get_web_view(self, source: str) -> dict[str, Any]: ...
     async def get_cluster_supply(self, data: dict[str, Any]) -> dict[str, Any]: ...
     def get_config_schema(self) -> dict[str, Any]: ...
@@ -24,25 +29,32 @@ class ProviderHandlers(Protocol):
     async def reconcile(self, data: dict[str, Any]) -> dict[str, Any]: ...
 
 
-def register_handlers(domain: Any, provider: ProviderHandlers) -> None:
+def register_handlers(domain: Any, provider: ProviderHandlers, provider_id: str,
+                      config_fields: dict[str, Any]) -> None:
     """Use the original message envelope and gate managed actions on its sender."""
 
-    @domain.handler("get_web_view")
+    contracts = provider_contracts(
+        provider_id, provider.get_config_schema(),
+        provider.format_config(provider.default_config(), provider.default_specs())["values"],
+        config_fields,
+    )
+
+    @domain.handler("get_web_view", contracts["get_web_view"])
     async def get_web_view(msg: Any) -> dict[str, Any]:
         return await provider.get_web_view(getattr(msg, "source_domain", ""))
 
-    @domain.handler("get_cluster_supply")
+    @domain.handler("get_cluster_supply", contracts["get_cluster_supply"])
     async def get_cluster_supply(msg: Any) -> dict[str, Any]:
         if msg.source_domain != "cluster":
             raise DomainExecutionFailed({"error": {"code": "unauthorized",
                 "message": "Only Cluster can request scheduling supply", "retryable": False, "details": {}}})
         return await provider.get_cluster_supply(msg.data)
 
-    @domain.handler("get_config_schema")
+    @domain.handler("get_config_schema", contracts["get_config_schema"])
     async def get_config_schema(_msg: Any) -> dict[str, Any]:
         return provider.get_config_schema()
 
-    @domain.handler("get_config")
+    @domain.handler("get_config", contracts["get_config"])
     async def get_config(_msg: Any) -> dict[str, Any]:
         return await provider.get_redacted_config()
 
@@ -60,7 +72,7 @@ def register_handlers(domain: Any, provider: ProviderHandlers) -> None:
                     }})
             return await action(data)
 
-        domain.handler(name)(handler)
+        domain.handler(name, contracts[name])(handler)
 
     bind("set_config", provider.set_config)
     bind("set_enabled", provider.set_enabled)

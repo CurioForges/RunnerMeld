@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from atelier_sdk import AtelierDomain
 from runnermeld_provider_base.domain import ProviderDomain, fail
+from runnermeld_provider_base.contracts import BOOL, STRING
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, VERSION
 from runnermeld_provider_base.publication import ACTIVE_RESOURCE_STATES, SupplyFacts
@@ -137,7 +138,10 @@ class CnbComputeProvider(ProviderDomain):
 
 domain = AtelierDomain("provider_cnb")
 provider = CnbComputeProvider(domain)
-register_handlers(domain, provider)
+register_handlers(domain, provider, PROVIDER_ID, {
+    "enabled": BOOL,
+    **dict.fromkeys(("display_name", "org_slug", "build_repo", "build_branch", "api_token"), STRING),
+})
 
 
 if __name__ == "__main__":
