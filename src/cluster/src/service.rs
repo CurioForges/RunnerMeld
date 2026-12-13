@@ -2,7 +2,7 @@
 //!
 //! Architecture rule (Single Source of Truth):
 //! - `store_cluster` is the sole authoritative store for `config`, `runner`, `allocation`,
-//!   `op_dedup`, and `pending_cleanup` records. NO resident in-memory business replicas are kept.
+//!   `op_dedup`, and `supply_request` records. NO resident in-memory business replicas are kept.
 //! - Cluster keeps only transient cooldowns and no Runner process or host state.
 
 use crate::allocation::AllocationRecord;
@@ -153,7 +153,7 @@ mod allocation_audit_tests {
 
 /// Pure non-persistable runtime objects (never a second copy of business state).
 pub struct ClusterRuntime {
-    /// Ephemeral `(provider_id, spec_id)` supply failure cooldowns (A01 — replaces per-job cooldowns).
+    /// Ephemeral `(provider_id, spec_id)` cooldowns after explicit Provider rejection.
     pub spec_failure_cooldowns: HashMap<(String, String), tokio::time::Instant>,
 }
 
@@ -191,11 +191,10 @@ pub struct ClusterService {
     /// Tracks only whether this generation can prove scoped reads. The gate
     /// serializes allocation I/O, never Gitea or Provider RPCs.
     allocation_ledger: RwLock<AllocationReadMode>,
-    pub reconcile_lock: Mutex<()>,
     pub reconcile_dirty: AtomicBool,
     reconcile_waiters: ReconcileWaiters,
-    /// Explicitly tracks an `accepted` reconcile intent whose fast retries exhausted (R13/FI-18).
-    pub reconcile_unconverged: AtomicBool,
+    backfill_requested: AtomicBool,
+    observe_requested: AtomicBool,
     pub reconcile_wakeup: Notify,
     pub peers: Mutex<PeerRegistrationTracker>,
     // Terminal observation deduplication is independent of the capacity state lock.
@@ -218,10 +217,10 @@ impl ClusterService {
                 }),
                 state_lock: Mutex::new(()),
                 allocation_ledger: RwLock::new(AllocationReadMode::NeedsAudit),
-                reconcile_lock: Mutex::new(()),
                 reconcile_dirty: AtomicBool::new(false),
+                backfill_requested: AtomicBool::new(false),
+                observe_requested: AtomicBool::new(false),
                 reconcile_waiters: ReconcileWaiters::default(),
-                reconcile_unconverged: AtomicBool::new(false),
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
                 resource_job_write_lock: Mutex::new(()),
@@ -235,9 +234,19 @@ impl ClusterService {
         }
     }
 
-    /// Signals the event-driven reconcile worker to run (coalescing bursts, zero steady-state polling).
+    /// Coalesces demand and Provider changes into a wake for the supply worker.
     pub fn request_reconcile(&self) {
         self.reconcile_dirty.store(true, Ordering::Release);
+        self.reconcile_wakeup.notify_one();
+    }
+
+    pub(crate) fn request_backfill(&self) {
+        self.backfill_requested.store(true, Ordering::Release);
+        self.request_reconcile();
+    }
+
+    pub(crate) fn request_observation(&self) {
+        self.observe_requested.store(true, Ordering::Release);
         self.reconcile_wakeup.notify_one();
     }
 
@@ -247,122 +256,43 @@ impl ClusterService {
         rx.await.unwrap_or_else(|_| Err(fail("worker_stopped", "协调工作线程已停止", true)))
     }
 
-    /// Event waits do not cause a fresh full-demand pass. Durable operations
-    /// are supervised separately; transient snapshot failures still back off.
-    fn waits_on_event_or_recovery(result: &Value) -> bool {
-        result["incomplete_actions"].as_array().is_some_and(|actions|
-            !actions.is_empty() && actions.iter().all(|reason|
-                reason.as_str().is_some_and(|reason| matches!(
-                    reason.split(':').next().unwrap_or(""),
-                    "runner_start_pending" | "allocation_release_pending" | "hard_limit_release_pending"
-                    | "withdraw_release_pending"
-                    | "runner_idle_unverified" | "allocation_ownership_unknown"
-                    | "runner_graceful_exit_pending" | "runner_graceful_signal_unverified" | "runner_graceful_exit_deadline_exceeded"
-                    | "runner_capability_unsupported" | "allocation_create_pending"
-                    | "missing_registration_token" | "gitea_configuration_missing"
-                    | "instance_token_lookup_not_authorized" | "instance_token_mismatch"
-                    | "pending_cleanup_identity_unverified" | "pending_cleanup_registration_unverified"
-                ))
-            )
-        )
-    }
-
-    /// Pure event-driven serial reconcile worker: sleeps on `Notify` until woken.
-    /// If a reconcile pass fails transiently, retains dirty intent and applies bounded backoff
-    /// so an `accepted` reconcile intent is never silently dropped (fixes R03/R04).
+    /// One worker owns supply transitions and allocation lifecycle writes.
     pub async fn run_reconcile_worker(self: Arc<Self>) {
-        let retry_delays_ms = [1000u64, 2000, 4000, 8000];
-        let mut recovery_tick = tokio::time::interval(Duration::from_secs(5));
-        recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut ticks = 0u64;
+        let mut recovery = tokio::time::interval(Duration::from_secs(5));
+        recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks = 0u32;
+        let mut retry_backfill = false;
         loop {
-            let mut recovery_ran = false;
-            tokio::select! {
-                _ = self.reconcile_wakeup.notified() => {},
-                _ = recovery_tick.tick() => {
-                    // This reads only durable unfinished allocations, not Gitea demand.
-                    self.retry_pending_releases_and_uncertain().await;
-                    recovery_ran = true;
-                    ticks = ticks.wrapping_add(1);
-                    if ticks % 6 != 0 || !self.reconcile_unconverged.load(Ordering::Acquire) {
-                        continue;
-                    }
-                }
+            let tick = tokio::select! {
+                _ = self.reconcile_wakeup.notified() => false,
+                _ = recovery.tick() => true,
+            };
+            if tick { ticks = ticks.wrapping_add(1); }
+            let callers = self.reconcile_waiters.begin_pass();
+            let backfill = self.backfill_requested.swap(false, Ordering::AcqRel) || !callers.is_empty()
+                || (tick && (ticks % 60 == 0 || (retry_backfill && ticks % 6 == 0)));
+            let retry_refused = if tick {
+                let mut rt = self.runtime.lock().await;
+                let before = rt.spec_failure_cooldowns.len();
+                rt.spec_failure_cooldowns.retain(|_, until| *until > tokio::time::Instant::now());
+                before != rt.spec_failure_cooldowns.len()
+            } else { false };
+            let select_waiting = self.reconcile_dirty.swap(false, Ordering::AcqRel) || backfill || retry_refused;
+            let observe = self.observe_requested.swap(false, Ordering::AcqRel) || !callers.is_empty() || (tick && ticks % 6 == 0);
+            let result = self.run_reconcile(backfill, select_waiting, observe).await;
+            if backfill {
+                retry_backfill = result.as_ref().is_err()
+                    || result.as_ref().ok().and_then(|v| v["incomplete_actions"].as_array())
+                        .is_some_and(|actions| actions.iter().any(|reason| reason == "gitea_backfill_failed"));
             }
-            let mut consecutive_failures = 0usize;
-            while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
-                let callers = self.reconcile_waiters.begin_pass();
-                // Make progress on persisted withdrawals even when the bounded
-                // reconcile loop repeatedly wakes ahead of the supervision tick.
-                if !recovery_ran {
-                    self.retry_pending_releases_and_uncertain().await;
-                }
-                recovery_ran = false;
-                let result = self.run_reconcile().await;
-                for caller in callers {
-                    let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));
-                    let _ = caller.send(reply);
-                }
-                let outcome = match result {
-                    Ok(val) if val.get("reconciled").and_then(Value::as_bool) == Some(true)
-                        || Self::waits_on_event_or_recovery(&val) => Ok(()),
-                    Ok(val) => {
-                        let incomplete = val
-                            .get("incomplete_actions")
-                            .cloned()
-                            .unwrap_or_else(|| json!([]));
-                        Err(format!("partial convergence: incomplete_actions={incomplete}"))
-                    }
-                    Err(err) => Err(err.0.to_string()),
-                };
-                match outcome {
-                    Ok(()) => {
-                        consecutive_failures = 0;
-                        if self.reconcile_unconverged.swap(false, Ordering::AcqRel) {
-                            if let Ok(cfg) = self.load_config().await {
-                                let _ = self.persist_meta(&cfg).await;
-                            }
-                        }
-                    }
-                    Err(err_msg) => {
-                        let _ = self
-                            .sdk
-                            .log(
-                                "WARN",
-                                &format!("Event-driven reconcile unconverged (attempt {}): {err_msg}", consecutive_failures + 1),
-                                json!({}),
-                            )
-                            .await;
-                        if consecutive_failures < retry_delays_ms.len() {
-                            let delay = retry_delays_ms[consecutive_failures];
-                            consecutive_failures += 1;
-                            self.reconcile_dirty.store(true, Ordering::Release);
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                        } else {
-                            // R13/FI-18: Fast backoff exhausted — retain dirty intent, explicitly
-                            // expose `degraded_unconverged` status, and let slow supervision tick recover.
-                            self.reconcile_dirty.store(true, Ordering::Release);
-                            self.reconcile_unconverged.store(true, Ordering::Release);
-                            if let Ok(cfg) = self.load_config().await {
-                                let _ = self
-                                    .sdk
-                                    .storage_insert(
-                                        "state",
-                                        "cluster_meta",
-                                        json!({
-                                            "cluster_status": "degraded_unconverged",
-                                            "gitea_url": cfg.gitea_url,
-                                            "last_reconcile_error": err_msg,
-                                            "updated_at": now_iso(),
-                                        }),
-                                        true,
-                                    )
-                                    .await;
-                            }
-                            break;
-                        }
-                    }
-                }
+            for caller in callers {
+                let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));
+                let _ = caller.send(reply);
+            }
+            if let Err(err) = result {
+                if select_waiting { self.reconcile_dirty.store(true, Ordering::Release); }
+                let _ = self.sdk.log("WARN", "Could not advance supply requests",
+                    json!({"code":err.0["error"]["code"]})).await;
             }
         }
     }
@@ -401,8 +331,17 @@ impl ClusterService {
                     return Err(to_err("Cluster runtime cutover required: verify no active work/resources or cleanup obligations, back up, and use a fresh runtime store; preserve saved credentials".into()));
                 }
             }
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 3}), true).await?;
-        } else if versions[0]["version"].as_u64() != Some(3) {
+            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 4}), true).await?;
+        } else if versions[0]["version"] == 3 {
+            let active = self.load_open_allocations().await.map_err(|err| to_err(err.0.to_string()))?;
+            let cleanup = self.sdk.storage_query(json!({
+                "category":"allocation","filter":{"cleanup_pending":true},"limit":1,
+            })).await?;
+            if !active.is_empty() || !extract_rows_strict(&cleanup, "A02 cutover cleanup", false).map_err(to_err)?.is_empty() {
+                return Err(to_err("A02 cutover requires drained allocations and resolved cleanup; back up the old runtime before upgrading".into()));
+            }
+            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version":4}), true).await?;
+        } else if versions[0]["version"] != 4 {
             return Err(to_err("Unsupported Cluster runtime schema".into()));
         }
         // Bootstrap preserves saved credentials and does not rewrite runtime rows.

@@ -175,7 +175,7 @@ fn project_web_runner_labels(supply: &LiveSupplySnapshot, allocations: &[Allocat
 impl ClusterService {
     pub(crate) async fn get_runner_matrix(&self, input: Value) -> Result<Value, DomainExecutionFailed> {
         let allocations = self.load_open_allocations().await?;
-        let supply = self.read_live_supply(true).await.unwrap_or_else(|_| {
+        let supply = self.read_live_supply(false).await.unwrap_or_else(|_| {
             let mut unknown = LiveSupplySnapshot::default();
             unknown.unavailable_providers.push("runtime".into());
             unknown

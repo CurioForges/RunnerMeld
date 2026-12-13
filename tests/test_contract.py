@@ -209,14 +209,13 @@ class ContractTests(unittest.TestCase):
     def test_cluster_has_no_runner_runtime_execution(self):
         paths = sorted((SRC / "cluster" / "src").rglob("*.rs"))
         for path in paths:
-            if path.name == "capacity_solver.rs":
-                continue  # provider_local priority is global policy, covered by solver tests
             code = path.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
             for symbol in (
                 "std::process", "tokio::process", "std::fs", "tokio::fs",
                 "--supervise-local", "GenerateConsoleCtrlEvent", "SIGTERM",
                 "register_native", "startup_script", "acquire_access",
-                "delete_gitea_runner", "Method::DELETE", '"provider_local',
+                "delete_gitea_runner", "Method::DELETE",
+                "MinCostFlowGraph", "solve_capacity", "start_reserved_capacity", "withdraw_excess",
             ):
                 with self.subTest(file=path.name, symbol=symbol):
                     self.assertNotIn(symbol, code)

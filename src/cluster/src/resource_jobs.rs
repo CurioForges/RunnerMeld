@@ -379,9 +379,8 @@ impl ClusterService {
     }
 
     pub(crate) async fn record_job_event(
-        &self, cfg: &crate::reconciler::ClusterConfig, raw_body: &str,
+        &self, cfg: &crate::reconciler::ClusterConfig, payload: &Value,
     ) -> Result<(), DomainExecutionFailed> {
-        let Ok(payload) = serde_json::from_str::<Value>(raw_body) else { return Ok(()); };
         let status = match payload["action"].as_str() {
             Some(status @ ("in_progress" | "completed")) => status,
             _ => return Ok(()),

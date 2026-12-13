@@ -1,9 +1,9 @@
 //! Cluster's allocation ledger. Only Provider records/receipts prove execution
-//! and resource facts; Cluster owns intent, capacity policy and accounting.
+//! and resource facts; Cluster owns allocation intent and accounting.
 use crate::gitea_client::normalize_gitea_url;
 use crate::reconciler::ClusterConfig;
-use crate::service::{now_iso, ClusterService};
-use atelier_sdk::DomainRequestError;
+use crate::service::{fail, now_iso, ClusterService};
+use atelier_sdk::{DomainExecutionFailed, DomainRequestError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -32,6 +32,8 @@ pub struct AllocationRecord {
     pub create_op_id: String,
     pub create_authorized: bool,
     pub start_authorized: bool,
+    #[serde(default)]
+    pub start_outcome: StartOutcome,
     pub release_op_id: Option<String>,
     pub stop_mode: Option<StopMode>,
     pub cleanup_pending: bool,
@@ -47,16 +49,20 @@ pub enum StopMode {
     HardLimit,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ReleaseCause {
-    ProviderHardLimit,
-    IdleGraceful,
-    NeverStarted,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartOutcome {
+    #[default]
+    Pending,
+    Confirmed,
+    Rejected,
 }
 
 impl AllocationRecord {
-    pub(crate) fn before_start(&self) -> bool {
-        !self.start_authorized && matches!(self.session_phase.as_str(), "requesting" | "uncertain")
+    pub(crate) fn plan_release(&mut self, mode: Option<StopMode>) {
+        self.stop_mode = mode;
+        self.session_phase = "releasing".into();
+        self.release_op_id = Some(format!("op-rel-{}", self.allocation_id));
     }
 
     pub(crate) fn owns(&self, row: &Value) -> bool {
@@ -69,26 +75,31 @@ impl AllocationRecord {
             && row["runner_runtime"]["operations"]["create"]["id"].as_str() == Some(self.create_op_id.as_str())
     }
 
-    pub(crate) fn waiting_for_registration(row: &Value) -> bool {
+    /// The Provider can record authorization and return a reservation before
+    /// launch. Only its exact positive launch fact completes supply.
+    pub(crate) fn project_start(&mut self, row: &Value) -> bool {
+        if !self.owns(row) || !self.start_authorized || !self.project_identity(row) {
+            return false;
+        }
         let rt = &row["runner_runtime"];
-        row["runner_contract"].as_u64() == Some(RUNNER_CONTRACT)
-            && matches!(row["state"].as_str(), Some("creating" | "starting" | "ready"))
-            && rt["phase"].as_str() == Some("registering")
-            && rt["registration_accepted"].as_bool() == Some(true)
-            && rt["gitea_runner_id"].is_null()
-            && rt["operations"]["stop"].is_null()
-            && rt["operations"]["release"].is_null()
-    }
-
-    pub(crate) fn owns_waiting_registration(&self, row: &Value) -> bool {
-        self.session_phase == "executing" && self.start_authorized
-            && self.resource_id.is_some() && self.gitea_runner_id.is_none()
-            && self.owns(row) && Self::waiting_for_registration(row)
-            && row["runner_runtime"]["operations"]["start"]["id"].as_str()
-                == Some(format!("op-start-{}", self.allocation_id).as_str())
-            && row["runner_runtime"]["target"]["name"].as_str() == self.gitea_runner_name.as_deref()
-            && row["runner_runtime"]["target"]["url"].as_str().map(normalize_gitea_url).as_deref()
-                == self.gitea_url.as_deref()
+        if rt["operations"]["start"]["id"].as_str() != Some(format!("op-start-{}", self.allocation_id).as_str())
+            || rt["target"]["name"].as_str() != self.gitea_runner_name.as_deref()
+            || rt["target"]["url"].as_str().map(normalize_gitea_url).as_deref() != self.gitea_url.as_deref()
+            || rt["target"]["mode"] != "ephemeral"
+        {
+            return false;
+        }
+        if self.start_outcome == StartOutcome::Pending {
+            if rt["launch_confirmed"] == true || rt["phase"] == "running" {
+                self.start_outcome = StartOutcome::Confirmed;
+            } else if rt["phase"] == "never_started" {
+                self.start_outcome = StartOutcome::Rejected;
+            }
+        }
+        if Self::terminal(row) && self.session_phase != "closed" && self.session_phase != "releasing" {
+            self.plan_release(None);
+        }
+        true
     }
 
     fn project_identity(&mut self, row: &Value) -> bool {
@@ -120,9 +131,7 @@ impl AllocationRecord {
         let mut next = self.clone();
         // The existing provider hard-stop transport cancels only this exact host.
         // Graceful alone cannot stop an already-approved CircleCI host.
-        next.stop_mode = (!Self::terminal(row)).then_some(StopMode::HardLimit);
-        next.session_phase = "releasing".into();
-        next.release_op_id = Some(format!("op-rel-{}", next.allocation_id));
+        next.plan_release((!Self::terminal(row)).then_some(StopMode::HardLimit));
         Some(next)
     }
 
@@ -149,71 +158,58 @@ impl ClusterService {
         ).await.map(|receipt| receipt.data)
     }
 
-    pub(crate) async fn create_capacity_resource(&self, a: &mut AllocationRecord) -> bool {
-        let first = !a.create_authorized;
-        if first {
-            a.create_authorized = true;
-            if !self.persist_allocation(a).await { return false; }
-        }
+    pub(crate) async fn create_capacity_resource(
+        &self, a: &mut AllocationRecord, first: bool,
+    ) -> Result<bool, DomainExecutionFailed> {
         let call = self.provider_rpc(a, "create_resource", "CreateResource", json!({
             "spec_id": a.spec_id, "operation_id": a.create_op_id,
         })).await;
         match call {
             Ok(row) if a.owns(&row) => {
                 a.resource_id = row["resource_id"].as_str().map(str::to_owned);
-                self.persist_allocation(a).await
             }
-            Err(err) if first && definitive_rejection(&err) && a.session_phase == "requesting" => {
-                self.runtime.lock().await.spec_failure_cooldowns.insert(
-                    (a.provider_id.clone(), a.spec_id.clone()), tokio::time::Instant::now() + Duration::from_secs(15));
+            Err(err) if first && definitive_rejection(&err) => {
+                self.cooldown(a).await;
                 a.session_phase = "closed".into();
                 a.finished_at = Some(now_iso());
-                self.persist_allocation(a).await;
-                false
             }
             _ => {
-                if a.session_phase == "requesting" {
-                    a.session_phase = "uncertain".into();
-                    self.persist_allocation(a).await;
-                }
-                false
+                a.session_phase = "uncertain".into();
             }
         }
+        if !self.persist_allocation(a).await {
+            return Err(fail("storage_error", "Could not persist Provider create result", true));
+        }
+        // An unknown create may already occupy the Provider's pool.
+        Ok(a.session_phase != "closed")
     }
 
-    pub(crate) async fn start_capacity_resource(&self, a: &mut AllocationRecord, cfg: &ClusterConfig) -> bool {
-        if a.resource_id.is_none()
-            || a.gitea_url.as_deref() != Some(normalize_gitea_url(&cfg.gitea_url).as_str())
-        { return false; }
-        if !a.start_authorized {
-            a.start_authorized = true;
-            a.session_phase = "executing".into();
-            if !self.persist_allocation(a).await { return false; }
-        }
-        let Ok(row) = self.provider_rpc(a, "start_resource", "StartResource", json!({
+    pub(crate) async fn start_capacity_resource(
+        &self, a: &mut AllocationRecord, cfg: &ClusterConfig, first: bool,
+    ) -> Result<(), DomainExecutionFailed> {
+        let call = self.provider_rpc(a, "start_resource", "StartResource", json!({
             "operation_id": format!("op-start-{}", a.allocation_id),
             "registration_token": cfg.default_registration_token, "admin_api_token": cfg.admin_api_token,
             "runner": {"url": a.gitea_url, "name": a.gitea_runner_name, "labels": a.labels, "mode": "ephemeral"},
-        })).await else { return false; };
-        a.owns(&row) && a.project_identity(&row) && self.persist_allocation(a).await
+        })).await;
+        match call {
+            Ok(row) => { a.project_start(&row); }
+            Err(err) if first && definitive_rejection(&err) => {
+                self.cooldown(a).await;
+                a.start_outcome = StartOutcome::Rejected;
+                a.plan_release(Some(StopMode::Graceful));
+            }
+            _ => {}
+        }
+        if !self.persist_allocation(a).await {
+            return Err(fail("storage_error", "Could not persist Provider start result", true));
+        }
+        Ok(())
     }
 
-    pub(crate) async fn release_owned_capacity(
-        &self, runner: &str, id: &str, cause: ReleaseCause,
-    ) -> bool {
-        let _guard = self.state_lock.lock().await;
-        let Ok(Some(mut a)) = self.load_allocation(id).await else { return false; };
-        if a.runner_id != runner { return false; }
-        if matches!(a.session_phase.as_str(), "closed" | "releasing") { return true; }
-        if matches!(cause, ReleaseCause::NeverStarted) && !a.before_start() { return false; }
-        a.stop_mode = match cause {
-            ReleaseCause::ProviderHardLimit => Some(StopMode::HardLimit),
-            ReleaseCause::IdleGraceful => Some(StopMode::Graceful),
-            _ => None,
-        };
-        a.session_phase = "releasing".into();
-        a.release_op_id = Some(format!("op-rel-{}", a.allocation_id));
-        self.persist_allocation(&a).await
+    async fn cooldown(&self, a: &AllocationRecord) {
+        self.runtime.lock().await.spec_failure_cooldowns.insert(
+            (a.provider_id.clone(), a.spec_id.clone()), tokio::time::Instant::now() + Duration::from_secs(15));
     }
 
     /// Called under the state lock after a complete Gitea snapshot proved
@@ -237,57 +233,28 @@ impl ClusterService {
         Ok(true)
     }
 
-    pub(crate) async fn retry_pending_releases_and_uncertain(&self) {
-        let _guard = self.state_lock.lock().await;
-        let Ok(cfg) = self.load_config().await else { return; };
-        let Ok(open) = self.load_allocations_by_phases(&["requesting", "uncertain", "executing", "releasing"]).await else { return; };
-        for mut a in open {
-            if a.resource_id.is_none() {
-                if !a.create_authorized {
-                    a.session_phase = "closed".into();
-                    a.finished_at = Some(now_iso());
-                    self.persist_allocation(&a).await;
-                    continue;
-                }
-                match self.find_created_resource(&a).await {
-                    Ok(Some(row)) if a.owns(&row) => {
-                        a.resource_id = row["resource_id"].as_str().map(str::to_owned);
-                        if !self.persist_allocation(&a).await { continue; }
-                    }
-                    Ok(None) if a.gitea_url.as_deref() == Some(normalize_gitea_url(&cfg.gitea_url).as_str()) => {
-                        // Potential late effect: the Provider deduplicates by the
-                        // original allocation and create operation. Never send a fresh ID.
-                        if !self.create_capacity_resource(&mut a).await { continue; }
-                    }
-                    _ => continue,
-                }
-            }
+    pub(crate) async fn advance_allocation_lifecycle(&self, cfg: &ClusterConfig, open: Vec<AllocationRecord>) {
+        for mut a in open.into_iter().filter(|a| {
+            a.resource_id.is_some() && (a.start_outcome == StartOutcome::Confirmed || a.session_phase == "releasing")
+        }) {
             let Ok(Some(row)) = self.find_created_resource(&a).await else { continue; };
             if !a.owns(&row) { continue; }
-            let old = a.gitea_runner_id;
+            let old = (a.gitea_runner_id, a.start_outcome);
             if !a.project_identity(&row) { continue; }
+            a.project_start(&row);
             if Self::close_if_released(&mut a, &row) {
                 let _ = self.retain_confirmed_release(&a, &row).await;
-                if self.persist_allocation(&a).await {
-                    // The release receipt may never have arrived. The durable
-                    // provider fact closed the slot; recalculate capacity once.
-                    self.request_reconcile();
-                }
+                if self.persist_allocation(&a).await { self.request_reconcile(); }
                 continue;
             }
-            if a.session_phase != "releasing"
-                && (AllocationRecord::terminal(&row) || !a.start_authorized
-                    || matches!(row["runner_runtime"]["phase"].as_str(), Some("reserved" | "registration_unknown")))
-            {
-                if a.start_authorized && !AllocationRecord::terminal(&row) {
-                    a.stop_mode = Some(StopMode::Graceful);
-                }
-                a.session_phase = "releasing".into();
-                a.release_op_id = Some(format!("op-rel-{}", a.allocation_id));
+            if a.session_phase != "releasing" && AllocationRecord::terminal(&row) {
+                a.plan_release(None);
                 if !self.persist_allocation(&a).await { continue; }
-            } else if old != a.gitea_runner_id && !self.persist_allocation(&a).await { continue; }
+            } else if old != (a.gitea_runner_id, a.start_outcome) && !self.persist_allocation(&a).await {
+                continue;
+            }
             if a.session_phase == "releasing" {
-                self.advance_release(a, &row, &cfg).await;
+                self.advance_release(a, &row, cfg).await;
             }
         }
         let Ok(obligations) = self.sdk.storage_query(json!({
@@ -297,7 +264,7 @@ impl ClusterService {
             &obligations, "Provider cleanup references", true) else { return; };
         for a in obligations.into_iter().filter(|a| a.session_phase == "closed") {
             if let Ok(Some(row)) = self.find_created_resource(&a).await {
-                if a.owns(&row) { self.advance_release(a, &row, &cfg).await; }
+                if a.owns(&row) { self.advance_release(a, &row, cfg).await; }
             }
         }
     }
@@ -332,8 +299,10 @@ impl ClusterService {
             let was_closed = a.session_phase == "closed";
             let pending = a.cleanup_pending;
             let runner_id = a.gitea_runner_id;
+            let start_outcome = a.start_outcome;
+            a.project_start(&result);
             if a.owns(&result) && a.project_identity(&result) && Self::close_if_released(&mut a, &result)
-                && (!was_closed || pending != a.cleanup_pending || runner_id != a.gitea_runner_id)
+                && (!was_closed || pending != a.cleanup_pending || runner_id != a.gitea_runner_id || start_outcome != a.start_outcome)
                 && self.persist_allocation(&a).await
             {
                 let _ = self.retain_confirmed_release(&a, &result).await;
@@ -409,29 +378,24 @@ mod tests {
     }
 
     #[test]
-    fn waiting_registration_requires_exact_accepted_start_and_ownership() {
+    fn start_authorization_is_distinct_from_provider_launch_confirmation() {
         let mut a = allocation();
-        a.session_phase = "executing".into();
         let mut row = evidence();
-        row["state"] = json!("creating");
-        let rt = &mut row["runner_runtime"];
-        rt["phase"] = json!("registering");
-        rt["registration_accepted"] = json!(true);
-        rt["operations"].as_object_mut().unwrap().remove("release");
-        rt.as_object_mut().unwrap().remove("gitea_runner_id");
-        rt["operations"]["start"]["id"] = json!("op-start-a");
-        assert!(a.owns_waiting_registration(&row));
-        for (path, replacement) in [
-            ("/runner_runtime/registration_accepted", json!(false)),
-            ("/runner_runtime/phase", json!("registration_unknown")),
-            ("/runner_runtime/operations/start/id", json!("wrong-start")),
-            ("/runner_runtime/target/name", json!("other-runner")),
-            ("/resource_id", json!("some-other-resource")),
-        ] {
-            let mut wrong = row.clone();
-            *wrong.pointer_mut(path).unwrap() = replacement;
-            assert!(!a.owns_waiting_registration(&wrong), "{path}");
-        }
+        row["runner_runtime"]["target"]["mode"] = json!("ephemeral");
+        row["runner_runtime"]["operations"]["start"] = json!({"id":"op-start-a"});
+        row["runner_runtime"]["phase"] = json!("start_authorized");
+        assert!(a.project_start(&row));
+        assert_eq!(a.start_outcome, StartOutcome::Pending);
+        row["runner_runtime"]["phase"] = json!("exited");
+        assert!(a.project_start(&row));
+        assert_eq!(a.start_outcome, StartOutcome::Pending);
+        row["runner_runtime"]["launch_confirmed"] = json!(true);
+        row["runner_runtime"]["operations"]["start"]["id"] = json!("other");
+        assert!(!a.project_start(&row));
+        assert_eq!(a.start_outcome, StartOutcome::Pending);
+        row["runner_runtime"]["operations"]["start"]["id"] = json!("op-start-a");
+        assert!(a.project_start(&row));
+        assert_eq!(a.start_outcome, StartOutcome::Confirmed);
     }
 
     #[test]

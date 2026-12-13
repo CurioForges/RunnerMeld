@@ -210,6 +210,8 @@ pub(crate) async fn repair_system_hook(
 #[derive(Clone, Debug)]
 pub struct GiteaActionJob {
     pub id: u64,
+    pub run_attempt: Option<u64>,
+    pub api_url: Option<String>,
     #[allow(dead_code)]
     pub name: String,
     pub labels: Vec<String>,
@@ -228,13 +230,6 @@ pub struct GiteaJobDisplay {
     pub conclusion: Option<String>,
 }
 
-impl GiteaActionJob {
-    #[allow(dead_code)]
-    pub fn matches_runner(&self, labels: &[String]) -> bool {
-        crate::capacity_solver::matches_labels(labels, &self.labels)
-    }
-}
-
 #[derive(Clone, Debug, Deserialize)]
 pub struct GiteaRunner {
     pub id: u64,
@@ -244,8 +239,6 @@ pub struct GiteaRunner {
     pub status: String,
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default)]
-    pub ephemeral: bool,
 }
 
 /// Query Gitea global Actions jobs via `GET /api/v1/admin/actions/jobs` with full pagination.
@@ -377,16 +370,7 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let labels: Vec<String> = item
-            .get("labels")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let labels = crate::supply_tasks::job_labels(&item["labels"]).unwrap_or_default();
         let runner_name = item
             .get("runner_name")
             .and_then(|v| v.as_str())
@@ -394,6 +378,8 @@ fn parse_gitea_actions_page(body: &[u8]) -> Result<Vec<GiteaActionJob>, String> 
             .map(str::to_owned);
         jobs.push(GiteaActionJob {
             id,
+            run_attempt: item["run_attempt"].as_u64(),
+            api_url: item["url"].as_str().map(str::to_owned),
             name,
             labels,
             status,

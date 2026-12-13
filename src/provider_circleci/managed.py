@@ -289,7 +289,8 @@ class CircleCiResource:
                 await self.remove_context(receipt)
             except AdapterUnavailable:
                 pass  # Release retries cleanup; preserve the observed Runner identity.
-        return RunnerFact("exited" if 3 in facts else "running" if 2 in facts else "unknown")
+        return RunnerFact("exited" if 3 in facts else "running" if 2 in facts else "unknown",
+                          launched=2 in facts or 3 in facts)
 
     async def inspect(self):
         try:
@@ -298,6 +299,12 @@ class CircleCiResource:
                 return RunnerFact("unknown")
             workflow, gate, host, ended = await self.held_or_host(receipt)
             if ended:
+                if host and receipt.get("registration_sent") and not self.runtime.get("launch_confirmed"):
+                    try:
+                        fact = await self.observe_facts(receipt, workflow, host)
+                        return RunnerFact("exited", launched=fact.launched)
+                    except AdapterUnavailable:
+                        pass  # A terminal workflow alone proves exit, not launch.
                 return RunnerFact("exited" if receipt.get("registration_sent") else "never_started")
             if self.gate_unapproved(receipt, workflow, gate, host):
                 operations = self.runtime["operations"]

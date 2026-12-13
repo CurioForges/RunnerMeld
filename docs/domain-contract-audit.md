@@ -1,5 +1,7 @@
 # RunnerMeld 第一轮逐域语义审查与调整清单
 
+> 本页保留此前版本的验收证据。当前 A02 供给语义与可运行的验收见 [A02 运行契约](cluster-a02-acceptance.md)。历史队列缩容和求解用例只适用于相应的原始提交。
+
 审查基线：`c4ac65faa8278959856cedcdfc9135716f238f31`（已合并的 Provider 基础包）。设计真源：[架构设计](https://github.com/CurioForges/RunnerMeld/blob/c4ac65faa8278959856cedcdfc9135716f238f31/docs/架构设计.md)、[基础包正式规范](https://github.com/CurioForges/RunnerMeld/pull/3#issuecomment-7488291639)、[最终验收](https://github.com/CurioForges/RunnerMeld/blob/c4ac65faa8278959856cedcdfc9135716f238f31/docs/provider-base-acceptance.md)。本轮独立静态审查范围限定为 Provider 基础包、Local Provider、Cluster、Web 及其相互契约，覆盖这些对象的域入口、核心状态转换、供给与存储契约、主要跨域交互；不是逐行形式化验证，不把实施方此前实测当作本轮独立测试结果。未调用真实云、未执行生产操作。以下确定缺陷与待实证边界分开；先做最小复现，再实施最小修正，不重新打开已验收的基础包整体架构。
 
 ## 1. 各域职责与当前机制

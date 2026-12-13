@@ -61,7 +61,9 @@ class LocalRuntimeResource:
 
     async def inspect(self):
         fact = await _host_call(self.host.control, "inspect")
-        return RunnerFact(*native_fact(fact))
+        phase, diagnostic = native_fact(fact)
+        # Only a successfully spawned native child can write this exit witness.
+        return RunnerFact(phase, diagnostic, launched=phase == "exited")
 
     async def fence_launch(self):
         return await _host_call(self.host.control, "fence") == "true"

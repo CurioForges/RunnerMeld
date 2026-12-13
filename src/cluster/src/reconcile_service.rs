@@ -1,35 +1,20 @@
-//! Live provider supply reader and target-state runner convergence orchestrator.
-//!
-//! Consumes the Provider-owned supply contract and Cluster allocation ledger
-//! without shadowing Provider execution or Gitea task facts.
-
-use crate::allocation::{AllocationRecord, ReleaseCause};
-use crate::authority::{external_occupancy, OccupiedResource};
-use crate::capacity_solver::{
-    quota_priority, solve_capacity, QueuedJobDemand, QuotaSupplyInfo, SharedPoolCapacityInput, SpecCapacityInput,
-};
-use crate::gitea_client::{
-    list_gitea_actions_jobs, list_gitea_runners,
-    GiteaActionJob, GiteaRunner,
-};
-use crate::reconciler::{
-    derive_runner_labels, SharedPoolSnapshot, SpecSupply,
-};
+//! Provider-owned supply and observations for native Runner allocations.
+use crate::allocation::{AllocationRecord, StopMode};
+use crate::gitea_client::{list_gitea_actions_jobs, list_gitea_runners, normalize_gitea_url, GiteaActionJob, GiteaRunner};
+use crate::reconciler::{ClusterConfig, SharedPoolSnapshot, SpecSupply};
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
+use crate::supply_tasks::{matches_labels, quota_priority, QuotaSupplyInfo};
 use atelier_sdk::DomainExecutionFailed;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 #[derive(Default)]
 pub struct LiveSupplySnapshot {
-    pub active_providers: HashSet<String>,
     pub supply_map: HashMap<(String, String), SpecSupply>,
     pub shared_pools: HashMap<(String, String), SharedPoolSnapshot>,
     pub spec_quotas: HashMap<(String, String), QuotaSupplyInfo>,
-    occupied_resources: HashMap<String, Vec<OccupiedResource>>,
     pub(crate) unavailable_providers: Vec<String>,
 }
 
@@ -86,7 +71,6 @@ struct ProviderSupply {
     enabled: bool,
     pools: Vec<SharedPoolSnapshot>,
     specs: Vec<ProviderSpec>,
-    occupied: Vec<Value>,
     quota: Value,
 }
 
@@ -116,71 +100,6 @@ impl ProviderSupply {
     }
 }
 
-fn pool_solver_input(
-    provider_id: &str, pool: &SharedPoolSnapshot, unmatched: impl Fn(&str) -> usize,
-) -> SharedPoolCapacityInput {
-    SharedPoolCapacityInput {
-        provider_id: provider_id.into(), pool_id: pool.pool_id.clone(), limit: pool.limit,
-        external_occupied: pool.spec_ids.iter()
-            .map(|sid| unmatched(sid))
-            .fold(pool.externally_active, usize::saturating_add),
-    }
-}
-
-/// Reject malformed lists separately from incomplete assignment evidence.
-pub(crate) fn validate_gitea_capacity_snapshot(
-    queued: &[GiteaActionJob],
-    running: &[GiteaActionJob],
-    runners: &[GiteaRunner],
-) -> Result<(), String> {
-    let mut ids = HashSet::new();
-    if runners.iter().any(|r| r.id == 0 || !ids.insert(r.id)) {
-        return Err("empty or duplicate runner ID".into());
-    }
-    ids.clear();
-    if queued.iter().any(|j| j.id == 0 || j.status != "queued" || !ids.insert(j.id)) {
-        return Err("queued jobs snapshot is inconsistent".into());
-    }
-    if running.iter().any(|j| j.id == 0 || j.status != "in_progress" || !ids.insert(j.id)) {
-        return Err("in_progress jobs snapshot is inconsistent".into());
-    }
-    Ok(())
-}
-
-type GiteaCapacitySnapshot = (Vec<GiteaActionJob>, Vec<GiteaActionJob>, Vec<GiteaRunner>);
-
-async fn read_consistent_gitea_capacity<F, Fut>(mut read: F) -> Result<GiteaCapacitySnapshot, String>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<GiteaCapacitySnapshot, String>>,
-{
-    let first = read().await?;
-    let Some(error) = validate_gitea_capacity_snapshot(&first.0, &first.1, &first.2).err() else {
-        return Ok(first);
-    };
-    let running: HashSet<_> = first.1.iter().map(|job| job.id).collect();
-    if !first.0.iter().any(|job| running.contains(&job.id)) {
-        return Err(error);
-    }
-    // A claim can land between the two list reads. Read every source again
-    // exactly once, never drop or rewrite conflicting rows to make it pass.
-    let refreshed = tokio::time::timeout(std::time::Duration::from_secs(3), read())
-        .await.map_err(|_| "Gitea capacity reread timed out".to_owned())??;
-    validate_gitea_capacity_snapshot(&refreshed.0, &refreshed.1, &refreshed.2)?;
-    Ok(refreshed)
-}
-
-pub(crate) async fn read_gitea_capacity(
-    url: &str, token: &str,
-) -> Result<GiteaCapacitySnapshot, String> {
-    read_consistent_gitea_capacity(|| async {
-        let queued = list_gitea_actions_jobs(url, token, Some("queued")).await?;
-        let running = list_gitea_actions_jobs(url, token, Some("in_progress")).await?;
-        let runners = list_gitea_runners(url, token).await?;
-        Ok((queued, running, runners))
-    }).await
-}
-
 /// Names are hints for protecting possible assignments, never proof of ownership or
 /// execution. A valid explicit ID does not depend on a globally unique name.
 pub(crate) struct GiteaAssignments<'a> {
@@ -188,15 +107,6 @@ pub(crate) struct GiteaAssignments<'a> {
     runner_names: HashSet<&'a str>,
     busy_ids: HashSet<u64>,
     unresolved: Vec<(&'a GiteaActionJob, HashSet<u64>)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AllocationCapacity {
-    Executing,
-    Idle,
-    Starting,
-    Releasing,
-    Uncertain,
 }
 
 impl<'a> GiteaAssignments<'a> {
@@ -229,43 +139,6 @@ impl<'a> GiteaAssignments<'a> {
             .filter(|r| a.gitea_runner_name.as_deref() == Some(r.name.as_str()))
     }
 
-    pub(crate) fn capacity(&self, a: &AllocationRecord, instance: &str) -> AllocationCapacity {
-        use AllocationCapacity::*;
-
-        match a.session_phase.as_str() {
-            "requesting" => return Starting,
-            "releasing" => return Releasing,
-            "executing" if a.start_authorized && a.resource_id.is_some() => {}
-            _ => return Uncertain,
-        }
-
-        let observed = self.observed(a, instance);
-        if observed.is_some_and(|runner| self.busy(runner)) {
-            return Executing;
-        }
-        if self.protects(a.gitea_runner_id, &a.labels) {
-            return Uncertain;
-        }
-
-        match observed {
-            Some(runner) if runner.ephemeral && !runner.disabled => match runner.status.as_str() {
-                "online" => Idle,
-                "offline" => Starting,
-                _ => Uncertain,
-            },
-            // Without a native ID, an observed name or claim may be a lost
-            // registration receipt. It cannot supply another queued job.
-            None if a.gitea_runner_id.is_none()
-                && a.gitea_url.as_deref() == Some(instance)
-                && a.gitea_runner_name.as_deref().is_some_and(|name| {
-                    !name.is_empty()
-                        && !self.runner_names.contains(name)
-                        && !self.unresolved.iter().any(|(job, _)| job.runner_name.as_deref() == Some(name))
-                }) => Starting,
-            _ => Uncertain,
-        }
-    }
-
     fn missing_owned_runner(&self, a: &AllocationRecord, instance: &str) -> bool {
         a.session_phase == "executing"
             && a.start_authorized
@@ -287,7 +160,7 @@ impl<'a> GiteaAssignments<'a> {
     fn protects(&self, runner_id: Option<u64>, labels: &[String]) -> bool {
         self.unresolved.iter().any(|(job, candidates)| {
             if candidates.is_empty() {
-                job.labels.is_empty() || crate::capacity_solver::matches_labels(labels, &job.labels)
+                job.labels.is_empty() || matches_labels(labels, &job.labels)
             } else {
                 runner_id.is_some_and(|id| candidates.contains(&id))
             }
@@ -298,7 +171,7 @@ impl<'a> GiteaAssignments<'a> {
 impl ClusterService {
     /// The Provider combines its facts in one response. Cluster only applies
     /// scheduling policy for the current supply.
-    pub async fn read_live_supply(&self, for_matrix: bool) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
+    pub async fn read_live_supply(&self, include_quota: bool) -> Result<LiveSupplySnapshot, DomainExecutionFailed> {
         let runtime = self.sdk.query_runtime(json!({})).await
             .map_err(|_| fail("runtime_unavailable", "Kernel runtime unavailable", true))?;
         let providers = parse_active_providers_from_runtime(&runtime)
@@ -319,13 +192,8 @@ impl ClusterService {
                         "cause":code,"request_id":err.message_id});
                     error
                 })
-                .and_then(|reply| ProviderSupply::decode(&provider, reply.data))
-                .and_then(|snapshot| {
-                    OccupiedResource::from_snapshot(&snapshot.occupied)
-                        .map(|occupied| (snapshot, occupied))
-                        .map_err(|err| fail("invalid_supply_snapshot", format!("{provider}: {err}"), true))
-                });
-            let (snapshot, occupied) = match response {
+                .and_then(|reply| ProviderSupply::decode(&provider, reply.data));
+            let snapshot = match response {
                 Ok(snapshot) => {
                     self.supply_errors.lock().await.remove(&provider);
                     snapshot
@@ -337,12 +205,10 @@ impl ClusterService {
                     if changed {
                         let _ = self.sdk.log("WARN", &cause, error.0["error"]["details"].clone()).await;
                     }
-                    if !for_matrix { return Err(error); }
                     view.unavailable_providers.push(provider);
                     continue;
                 }
             };
-            view.active_providers.insert(provider.clone());
             let ids: Vec<String> = snapshot.specs.iter().map(|s| s.spec_id.clone()).collect();
             for spec in snapshot.specs {
                 let managed_runner = spec.managed_runner && matches!(spec.os.as_str(), "linux" | "windows" | "macos")
@@ -358,8 +224,7 @@ impl ClusterService {
             for pool in snapshot.pools {
                 view.shared_pools.insert((provider.clone(), pool.pool_id.clone()), pool);
             }
-            view.occupied_resources.insert(provider.clone(), occupied);
-            if !for_matrix {
+            if include_quota {
                 let authoritative = snapshot.quota["status"] == "authoritative";
                 for dim in snapshot.quota["dimensions"].as_array().into_iter().flatten() {
                     let info = QuotaSupplyInfo {
@@ -403,381 +268,102 @@ impl ClusterService {
         }
     }
 
-    pub async fn run_reconcile(self: &Arc<Self>) -> Result<Value, DomainExecutionFailed> {
-        let (
-            hard_stop_allocations,
-            to_start,
-            planned_config,
-            deferred_drain,
-            capacity_plan_json,
-            total,
-            online,
-            now,
-            incomplete_actions,
-        ) = {
-            let _reconcile_guard = self.reconcile_lock.lock().await;
-            let now = now_iso();
-
-            let cfg_phase1 = self.load_config().await?;
-            let gitea_url = crate::gitea_client::normalize_gitea_url(&cfg_phase1.gitea_url);
-            let mut incomplete_actions = Vec::new();
-
-            // Phase 3a (A01): Read authoritative Gitea snapshot & reconcile existing cloud allocations
-            // BEFORE mutating capacity targets. Any Gitea API failure fails closed (no destructive
-            // scale-down and no blind scale-up) and keeps `reconciled: false`.
-            let gitea_authority = if !cfg_phase1.admin_api_token.trim().is_empty()
-                && !gitea_url.trim().is_empty()
-            {
-                match read_gitea_capacity(&gitea_url, &cfg_phase1.admin_api_token).await {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(error) => {
-                        incomplete_actions.push("gitea_authority_snapshot_failed".to_string());
-                        let _ = self.sdk.log("WARN", &format!("Gitea authority snapshot failed: {error}"), json!({})).await;
-                        None
-                    }
-                }
-            } else {
-                incomplete_actions.push("gitea_configuration_missing".to_string());
-                None
-            };
-
-            if let Some((_, jobs, _)) = &gitea_authority {
-                if let Err(error) = self.recover_completed_jobs(&gitea_url, &cfg_phase1.admin_api_token, jobs).await {
-                    incomplete_actions.push("gitea_job_recovery_failed".into());
-                    let _ = self.sdk.log("WARN", "Could not recover completed jobs",
-                        json!({"code":error.0["error"]["code"]})).await;
-                }
+    pub(crate) async fn observe_native_runners(&self, cfg: &ClusterConfig, open: &mut [AllocationRecord]) -> Result<usize, DomainExecutionFailed> {
+        let instance = normalize_gitea_url(&cfg.gitea_url);
+        let now = now_iso();
+        let mut observed = serde_json::Map::new();
+        if !open.iter().any(|a| a.start_authorized && a.resource_id.is_some()) {
+            self.publish_runner_observations(&instance, &now, observed).await;
+            return Ok(0);
+        }
+        let (jobs, runners) = tokio::try_join!(
+            list_gitea_actions_jobs(&instance, &cfg.admin_api_token, Some("in_progress")),
+            list_gitea_runners(&instance, &cfg.admin_api_token),
+        ).map_err(|err| fail("gitea_observation_unavailable", err, true))?;
+        let assignments = GiteaAssignments::new(&jobs, &runners);
+        self.recover_completed_jobs(&instance, &cfg.admin_api_token, &jobs).await?;
+        for a in open {
+            if assignments.missing_owned_runner(a, &instance) {
+                self.plan_terminal_host_stop(a).await
+                    .map_err(|_| fail("terminal_host_release_unverified", &a.allocation_id, true))?;
             }
-
-            let snapshot = self.read_live_supply(false).await?;
-            let active_providers = snapshot.active_providers;
-            let supply = snapshot.supply_map;
-            let shared_pools = snapshot.shared_pools;
-            let spec_quotas = snapshot.spec_quotas;
-            let occupied_resources = snapshot.occupied_resources;
-
-            // One allocation snapshot, one capacity solve, then plan side effects.
-            let (
-                hard_stop_allocations,
-                    to_start,
-                    deferred_drain,
-                capacity_plan_json,
-                total,
-                online,
-            ) = {
-                let _guard = self.state_lock.lock().await;
-                let cfg_snap = self.load_config().await?;
-                if cfg_snap != cfg_phase1 {
-                    return Err(fail("stale_reconcile_config", "配置已变更；放弃旧的容量计划", true));
-                }
-                let mut open_allocs = self.load_open_allocations().await?;
-                let gitea = gitea_authority.as_ref().map(|(queued, running, runners)|
-                    (queued, running, GiteaAssignments::new(running, runners)));
-                if let Some((_, _, assignments)) = &gitea {
-                    for a in &mut open_allocs {
-                        if !assignments.missing_owned_runner(a, &gitea_url) { continue; }
-                        match self.plan_terminal_host_stop(a).await {
-                            Ok(_) => {}
-                            Err(_) => incomplete_actions.push(format!("terminal_host_release_unverified:{}", a.allocation_id)),
-                        }
-                    }
-                }
-                // Retain observations before exposing them to readers. A later
-                // snapshot that omits the job leaves its durable evidence intact.
-                let mut observed_runners = serde_json::Map::new();
-                if let Some((_, jobs, assignments)) = &gitea {
-                    for a in &open_allocs {
-                        if let Some(r) = assignments.observed(a, &gitea_url) {
-                            let state = if assignments.busy(r) { "busy" }
-                                else if assignments.protects(a.gitea_runner_id, &a.labels) { "unknown" }
-                                else if r.disabled || r.status == "offline" { "offline" }
-                                else if r.status == "online" { "idle" } else { "unknown" };
-                            let job = crate::resource_jobs::project_job(a, &gitea_url, jobs);
-                            if let Some(job) = &job {
-                                if self.retain_observed_job(a, &gitea_url, job).await.is_err() {
-                                    incomplete_actions.push(format!("gitea_job_observation_unretained:{}", a.allocation_id));
-                                }
-                            }
-                            observed_runners.insert(a.allocation_id.clone(), json!({
-                                "runner_id": r.id, "runner_name": r.name, "state": state,
-                                "job": job,
-                            }));
-                        }
-                    }
-                }
-                self.publish_runner_observations(&gitea_url, &now, observed_runners).await;
-                let mut external_by_spec = HashMap::new();
-                for (pid, resources) in &occupied_resources {
-                    let external = external_occupancy(pid, resources, &open_allocs)
-                        .map_err(|e| fail("resource_snapshot_unavailable", e, true))?;
-                    for (spec, count) in external {
-                        external_by_spec.insert((pid.clone(), spec), count);
-                    }
-                }
-                for a in &open_allocs {
-                    if a.session_phase == "releasing" {
-                        let reason = "allocation_release_pending";
-                        incomplete_actions.push(format!("{reason}:{}", a.allocation_id));
-                    } else if matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain") {
-                        incomplete_actions.push(format!("allocation_ownership_unknown:{}", a.allocation_id));
-                    }
-                }
-                let mut hard_stop_allocations: Vec<_> = open_allocs.iter().filter(|a| {
-                    a.session_phase != "releasing" && supply.get(&(a.provider_id.clone(), a.spec_id.clone()))
-                        .is_some_and(|s| s.supply_stage == "hard_limit")
-                }).map(|a| (a.runner_id.clone(), a.allocation_id.clone())).collect();
-                hard_stop_allocations.sort();
-                hard_stop_allocations.dedup();
-                let mut to_start = Vec::new();
-                let mut deferred_drain = Vec::new();
-                let mut capacity_plan_json: Value = Value::Null;
-                let mut online = 0;
-
-
-                // A01: Solve global capacity targets when authoritative Gitea snapshot is available.
-                if let Some((queued_jobs, _, assignments)) = &gitea {
-                    if !assignments.unresolved.is_empty() {
-                        incomplete_actions.push("gitea_job_assignment_unknown".into());
-                    }
-                    online = open_allocs.iter()
-                        .filter_map(|a| assignments.observed(a, &gitea_url))
-                        .filter(|r| r.status == "online")
-                        .map(|r| r.id).collect::<HashSet<_>>().len();
-
-                    let demand_jobs: Vec<QueuedJobDemand> = queued_jobs
-                        .iter()
-                        .map(|j| QueuedJobDemand {
-                            job_id: j.id,
-                            labels: j.labels.clone(),
-                        })
-                        .collect();
-
-                    let now_inst = tokio::time::Instant::now();
-                    let cooled_specs: HashSet<_> = {
-                        let mut rt = self.runtime.lock().await;
-                        rt.spec_failure_cooldowns.retain(|_, exp| *exp > now_inst);
-                        rt.spec_failure_cooldowns.keys().cloned().collect()
-                    };
-                    // Build spec-level lifecycle counts & solver inputs
-                    let mut spec_inputs: Vec<SpecCapacityInput> = Vec::with_capacity(supply.len());
-                    for ((pid, sid), sup) in &supply {
-                        let labels = derive_runner_labels(pid, &sup.os, &sup.arch, sup.gpu.as_deref());
-
-                        let mut executing = 0usize;
-                        let mut idle = 0usize;
-                        let mut starting = 0usize;
-                        let mut releasing = 0usize;
-                        let mut uncertain = 0usize;
-
-                        for a in open_allocs.iter().filter(|a| a.provider_id == *pid && a.spec_id == *sid) {
-                            match assignments.capacity(a, &gitea_url) {
-                                AllocationCapacity::Executing => executing += 1,
-                                AllocationCapacity::Idle => idle += 1,
-                                AllocationCapacity::Starting => starting += 1,
-                                AllocationCapacity::Releasing => releasing += 1,
-                                AllocationCapacity::Uncertain => uncertain += 1,
-                            }
-                        }
-                        if starting > 0 {
-                            incomplete_actions.push(format!("runner_start_pending:{pid}/{sid}"));
-                        }
-                        let in_cooldown = cooled_specs.contains(&(pid.clone(), sid.clone()));
-                        let can_alloc = sup.provider_enabled
-                            && sup.spec_enabled
-                            && sup.allocatable && sup.managed_runner
-                            && !in_cooldown
-                            && active_providers.contains(pid);
-
-                        spec_inputs.push(SpecCapacityInput {
-                            provider_id: pid.clone(),
-                            spec_id: sid.clone(),
-                            labels,
-                            enabled: sup.provider_enabled && sup.spec_enabled,
-                            allocatable: can_alloc,
-                            capacity: sup.capacity.saturating_sub(
-                                external_by_spec.get(&(pid.clone(), sid.clone())).copied().unwrap_or(0)),
-                            executing,
-                            idle,
-                            starting,
-                            releasing,
-                            uncertain,
-                            pool_id: sup.pool_id.clone(),
-                            quota: spec_quotas.get(&(pid.clone(), sid.clone())).cloned(),
-                        });
-                    }
-
-                    let pool_inputs: Vec<SharedPoolCapacityInput> = shared_pools
-                        .iter()
-                        .map(|((pid, _), p)| pool_solver_input(pid, p, |sid|
-                            external_by_spec.get(&(pid.clone(), sid.to_string())).copied().unwrap_or(0)))
-                        .collect();
-
-                    let solve_out = solve_capacity(&demand_jobs, &spec_inputs, &pool_inputs)
-                        .map_err(|reason| fail("invalid_capacity_snapshot", reason, false))?;
-                    if solve_out.unfulfilled_demand > 0 {
-                        for ((pid, sid), spec) in &supply {
-                            if spec.provider_enabled && spec.spec_enabled && !spec.managed_runner {
-                                incomplete_actions.push(format!("runner_capability_unsupported:{pid}/{sid}"));
-                            }
-                        }
-                    }
-                    if solve_out.unfulfilled_demand > 0 && !cooled_specs.is_empty() {
-                        incomplete_actions.push("capacity_cooldown_pending".into());
-                    }
-                    capacity_plan_json = json!({
-                        "matched_jobs": solve_out.matched_jobs,
-                        "unfulfilled_demand": solve_out.unfulfilled_demand,
-                        "target_capacity": solve_out.target_capacity.iter().map(|t| json!({
-                            "provider_id": t.provider_id,
-                            "spec_id": t.spec_id,
-                            "desired": t.desired,
-                        })).collect::<Vec<_>>(),
-                    });
-
-                    // The same capacity delta covers pre-start allocations, verified
-                    // pending registration, and exact observed idle runners.
-                    for sp in &spec_inputs {
-                        let key = (sp.provider_id.clone(), sp.spec_id.clone());
-                        let desired = solve_out.target_map.get(&key).copied().unwrap_or(0);
-                        let current = sp.executing + sp.idle + sp.starting;
-                        if desired > current && sp.allocatable {
-                            if cfg_snap.default_registration_token.trim().is_empty() {
-                                incomplete_actions.push(format!("missing_registration_token:{}/{}", key.0, key.1));
-                            } else if let Some(spec) = supply.get(&key) {
-                                to_start.extend(std::iter::repeat_n(spec.clone(), desired - current));
-                            }
-                        }
-                        let mut excess = Vec::new();
-                        for a in open_allocs.iter().filter(|a| {
-                            a.provider_id == sp.provider_id && a.spec_id == sp.spec_id
-                        }) {
-                            let observed = assignments.observed(a, &gitea_url);
-                            if observed.is_some_and(|r| assignments.busy(r))
-                                || (!a.before_start() && assignments.protects(a.gitea_runner_id, &a.labels)) {
-                                continue;
-                            }
-                            if queued_jobs.is_empty() && a.before_start()
-                                && matches!(a.session_phase.as_str(), "uncertain" | "unresolved_uncertain")
-                            {
-                                deferred_drain.push(a.allocation_id.clone());
-                            } else if desired < current {
-                                let pending = occupied_resources.get(&a.provider_id)
-                                    .is_some_and(|rows| rows.iter().any(|r| r.matches_waiting(a)));
-                                let priority = if a.before_start() { 0 }
-                                    else if pending { 1 }
-                                    else if a.session_phase == "executing" && observed.is_some_and(|r|
-                                        r.ephemeral && a.gitea_runner_id == Some(r.id)
-                                        && r.status == "online" && !r.disabled) { 2 }
-                                    else { continue; };
-                                excess.push((priority, &a.allocation_id));
-                            }
-                        }
-                        excess.sort_unstable();
-                        deferred_drain.extend(excess.into_iter().take(current.saturating_sub(desired))
-                            .map(|(_, id)| id.clone()));
-
-                    }
-                }
-
-                // Persist the whole admitted batch while planning is exclusive. A
-                // newer pass must see the slots even before provider I/O starts.
-                let mut reservations = Vec::new();
-                if !to_start.is_empty() {
-                    if !cfg_snap.allow_instance_token_lookup {
-                        incomplete_actions.push("instance_token_lookup_not_authorized".into());
-                    } else if let Err(reason) = crate::gitea_client::verify_instance_registration_token(
-                        &cfg_snap.gitea_url, &cfg_snap.admin_api_token, &cfg_snap.default_registration_token,
-                    ).await {
-                        incomplete_actions.push(reason.into());
-                    } else {
-                        for spec in &to_start {
-                            match self.reserve_one_shot_capacity(spec, &cfg_snap).await {
-                                Ok(a) => reservations.push(a),
-                                Err(reason) => {
-                                    incomplete_actions.push(format!("{reason}:{}/{}", spec.provider_id, spec.spec_id));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                (
-                    hard_stop_allocations, reservations,
-                    deferred_drain, capacity_plan_json, open_allocs.len(), online,
-                )
-            };
-            (
-                hard_stop_allocations, to_start,
-                cfg_phase1, deferred_drain, capacity_plan_json, total, online, now, incomplete_actions,
-            )
-        };
-
-        let mut incomplete_actions = incomplete_actions;
-        for (rid, alloc_id) in &hard_stop_allocations {
-            // Provider hard limit is an explicit authorization, not queue shrink.
-            if self.release_owned_capacity(rid, alloc_id, ReleaseCause::ProviderHardLimit).await {
-                incomplete_actions.push(format!("hard_limit_release_pending:{alloc_id}"));
-            } else {
-                incomplete_actions.push(format!("hard_limit_release_unknown:{alloc_id}"));
+            if let Some(runner) = assignments.observed(a, &instance) {
+                let state = if assignments.busy(runner) { "busy" }
+                    else if assignments.protects(a.gitea_runner_id, &a.labels) { "unknown" }
+                    else if runner.disabled || runner.status == "offline" { "offline" }
+                    else if runner.status == "online" { "idle" } else { "unknown" };
+                let job = crate::resource_jobs::project_job(a, &instance, &jobs);
+                if let Some(job) = &job { self.retain_observed_job(a, &instance, job).await?; }
+                observed.insert(a.allocation_id.clone(), json!({
+                    "runner_id":runner.id, "runner_name":runner.name, "state":state, "job":job,
+                }));
             }
         }
-
-        let mut deferred_specs = HashSet::new();
-        let planned_withdrawals = deferred_drain.iter().map(String::as_str).collect();
-        for a in to_start {
-            let key = (a.provider_id.clone(), a.spec_id.clone());
-            if deferred_specs.contains(&key) {
-                // No cloud effect is possible for this unpublished reservation.
-                if !self.release_owned_capacity(&a.runner_id, &a.allocation_id, ReleaseCause::NeverStarted).await {
-                    incomplete_actions.push(format!("withdraw_release_unknown:{}", a.allocation_id));
-                }
-                continue;
-            }
-            let result = self.start_reserved_capacity(
-                &a.allocation_id, &planned_config, &planned_withdrawals,
-            ).await;
-            match result {
-                Ok(()) => incomplete_actions.push(format!("runner_start_pending:{}/{}", key.0, key.1)),
-                Err(reason) => {
-                    incomplete_actions.push(format!("{reason}:{}/{}", key.0, key.1));
-                    deferred_specs.insert(key);
-                }
-            }
-        }
-        for allocation_id in deferred_drain {
-            match self.withdraw_excess(&allocation_id, &planned_config).await {
-                Ok("withdraw_already_accounted") => {}
-                Ok(reason) | Err(reason) => incomplete_actions.push(format!("{reason}:{allocation_id}")),
-            }
-        }
-        incomplete_actions.sort();
-        incomplete_actions.dedup();
-
-        let fully_converged = incomplete_actions.is_empty();
-        let status = if fully_converged {
-            "converged"
-        } else if incomplete_actions.iter().any(|reason| reason.contains("unknown")
-            || reason.contains("snapshot_failed") || reason.contains("unverified")) {
-            "unknown"
-        } else if incomplete_actions.iter().all(|reason| reason.starts_with("runner_start_pending:") || reason.starts_with("hard_limit_release_pending:") || reason.starts_with("runner_graceful_exit_pending:") || reason.starts_with("allocation_release_pending:") || reason.starts_with("withdraw_release_pending:")) {
-            "progressing"
-        } else {
-            "blocked"
-        };
-        Ok(json!({
-            "status": status,
-            "reconciled": fully_converged,
-            "partial_convergence": !fully_converged,
-            "incomplete_actions": incomplete_actions,
-            "capacity_plan": capacity_plan_json,
-            "total_runners": total,
-            "online_runners": online,
-            "changed_runners": Vec::<String>::new(),
-            "observed_at": now,
-        }))
+        let online = observed.values().filter(|row| row["state"] == "idle" || row["state"] == "busy").count();
+        self.publish_runner_observations(&instance, &now, observed).await;
+        Ok(online)
     }
 
+    pub(crate) async fn run_reconcile(&self, backfill: bool, select_waiting: bool, observe: bool) -> Result<Value, DomainExecutionFailed> {
+        let cfg = self.load_config().await?;
+        let configured = !cfg.gitea_url.trim().is_empty() && !cfg.admin_api_token.trim().is_empty();
+        let mut problems = Vec::new();
+        if backfill && !configured { problems.push("gitea_configuration_missing".into()); }
+        if backfill && configured {
+            if let Err(err) = self.backfill_supply_requests(&cfg).await {
+                let code = err.0["error"]["code"].as_str().unwrap_or("gitea_backfill_failed");
+                problems.push(code.to_owned());
+                let _ = self.sdk.log("WARN", "Queued supply backfill incomplete", json!({"code":code})).await;
+            }
+        }
+        let mut open = self.load_open_allocations().await?;
+        let mut supply = LiveSupplySnapshot::default();
+        if select_waiting {
+            match self.read_live_supply(true).await {
+                Ok(snapshot) => supply = snapshot,
+                Err(err) => {
+                    let code = err.0["error"]["code"].as_str().unwrap_or("runtime_unavailable");
+                    problems.push(code.to_owned());
+                    let _ = self.sdk.log("WARN", "Provider supply unavailable", json!({"code":code})).await;
+                }
+            }
+        }
+        let online = if observe && configured {
+            match self.observe_native_runners(&cfg, &mut open).await {
+                Ok(online) => online,
+                Err(err) => {
+                    problems.push(err.0["error"]["code"].as_str().unwrap_or("gitea_observation_unavailable").to_owned());
+                    0
+                }
+            }
+        } else { 0 };
+        for a in &mut open {
+            if a.start_authorized && a.session_phase != "releasing"
+                && supply.supply_map.get(&(a.provider_id.clone(), a.spec_id.clone()))
+                    .is_some_and(|spec| spec.supply_stage == "hard_limit")
+            {
+                a.plan_release(Some(StopMode::HardLimit));
+                if !self.persist_allocation(a).await {
+                    return Err(fail("storage_error", "Could not persist Provider hard-limit release", true));
+                }
+            }
+        }
+        let total = open.len();
+        self.advance_allocation_lifecycle(&cfg, open).await;
+        if configured {
+            problems.extend(self.advance_supply_requests(&cfg, &mut supply, select_waiting).await?);
+        }
+        let status = if problems.is_empty() { "converged" }
+            else if problems.iter().any(|reason| reason.contains("unknown") || reason.contains("unverified")
+                || reason.contains("unavailable") || reason.contains("failed")) { "unknown" }
+            else if problems.iter().any(|reason| reason.starts_with("waiting_for_supply") || reason.starts_with("instance_registration")) { "blocked" }
+            else { "progressing" };
+        Ok(json!({
+            "status":status,"reconciled":problems.is_empty(),"partial_convergence":!problems.is_empty(),
+            "incomplete_actions":problems,"capacity_plan":null,"total_runners":total,"online_runners":online,
+            "changed_runners":[],"observed_at":now_iso(),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -812,57 +398,6 @@ mod tests {
         assert!(ProviderSupply::decode("provider_local", json!({})).is_err());
     }
 
-    #[tokio::test]
-    async fn claim_between_gitea_reads_retries_once_without_sanitizing_conflicts() {
-        let job = |status: &str| GiteaActionJob {
-            id: 7, status: status.into(), labels: vec!["linux".into()], runner_id: Some(3),
-            runner_name: None, display: None, name: String::new(),
-        };
-        let mixed = || (vec![job("queued")], vec![job("in_progress")], vec![]);
-        let mut reads = 0;
-        let snapshot = read_consistent_gitea_capacity(|| {
-            reads += 1;
-            std::future::ready(Ok(if reads == 1 { mixed() } else {
-                (vec![], vec![job("in_progress")], vec![])
-            }))
-        }).await.unwrap();
-        assert_eq!(reads, 2);
-        assert!(snapshot.0.is_empty());
-        assert_eq!(snapshot.1[0].id, 7);
-
-        reads = 0;
-        assert!(read_consistent_gitea_capacity(|| {
-            reads += 1;
-            std::future::ready(Ok(mixed()))
-        }).await.is_err());
-        assert_eq!(reads, 2);
-    }
-
-    #[test]
-    fn inconsistent_gitea_views_do_not_feed_the_capacity_solver() {
-        let queued = GiteaActionJob {
-            display: None, id: 1, status: "queued".into(), runner_name: None, runner_id: None, name: String::new(),
-            labels: vec!["linux".into()],
-        };
-        let mut running = GiteaActionJob {
-            display: None, id: 2, status: "in_progress".into(),
-            runner_name: Some("runner-a".into()), ..queued.clone()
-        };
-        let runner = GiteaRunner {
-            id: 3, busy: true, name: "runner-a".into(), status: "online".into(), disabled: false, ephemeral: false,
-        };
-        let q = std::slice::from_ref(&queued);
-        let r = std::slice::from_ref(&runner);
-        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), r).is_ok());
-        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), &[]).is_ok());
-        assert!(validate_gitea_capacity_snapshot(q, &[], &[runner.clone(), runner.clone()]).is_err());
-        running.id = queued.id;
-        assert!(validate_gitea_capacity_snapshot(q, std::slice::from_ref(&running), r).is_err());
-        running.id = 2;
-        running.runner_name = None;
-        assert!(validate_gitea_capacity_snapshot(q, &[running], r).is_ok());
-    }
-
     #[test]
     fn unregistered_terminal_candidate_never_overrides_a_live_or_conflicting_identity() {
         let allocation = serde_json::from_value::<crate::allocation::AllocationRecord>(json!({
@@ -876,10 +411,11 @@ mod tests {
         assert!(GiteaAssignments::new(&[], &[]).missing_owned_runner(&allocation, url));
         assert!(!GiteaAssignments::new(&[], &[]).missing_owned_runner(&allocation, "https://other.example"));
         let collision = GiteaRunner {
-            id: 999, name:"rm-a".into(), status:"offline".into(), busy:false, disabled:false, ephemeral:true,
+            id: 999, name:"rm-a".into(), status:"offline".into(), busy:false, disabled:false,
         };
         assert!(!GiteaAssignments::new(&[], &[collision]).missing_owned_runner(&allocation, url));
         let running = GiteaActionJob {
+            run_attempt: None, api_url: None,
             display:None, id:786, name:"publish".into(), status:"in_progress".into(),
             labels:vec!["unrelated-label".into()], runner_id:Some(589), runner_name:None,
         };
@@ -890,14 +426,13 @@ mod tests {
     fn duplicate_names_do_not_override_explicit_ids_or_own_unrelated_runners() {
         let runners = [3, 4, 5].map(|id| GiteaRunner {
             id, busy: false, name: if id == 5 { "other" } else { "debian" }.into(),
-            status: "offline".into(), disabled: false, ephemeral: false,
+            status: "offline".into(), disabled: false,
         });
         let job = GiteaActionJob {
+            run_attempt: None, api_url: None,
             display: None, id: 1, status: "in_progress".into(), runner_name: Some("debian".into()),
             runner_id: Some(4), name: String::new(), labels: vec!["linux".into()],
         };
-        assert!(validate_gitea_capacity_snapshot(&[], &[], &runners).is_ok());
-        assert!(validate_gitea_capacity_snapshot(&[], std::slice::from_ref(&job), &runners).is_ok());
         let observed = GiteaAssignments::new(std::slice::from_ref(&job), &runners);
         assert!(observed.busy(&runners[1]));
         assert!(!observed.busy(&runners[0]));
@@ -916,78 +451,4 @@ mod tests {
         assert!(observed.protects(Some(5), &[]));
     }
 
-    #[test]
-    fn submitted_capacity_uses_the_native_id_and_excludes_unverified_claims() {
-        use AllocationCapacity::*;
-
-        let url = "https://gitea.example";
-        let mut allocation: AllocationRecord = serde_json::from_value(json!({
-            "allocation_id":"a", "runner_id":"a", "provider_id":"provider_circleci",
-            "spec_id":"linux-x64", "labels":["linux-x64"], "resource_id":"resource-a",
-            "gitea_url":url, "gitea_runner_id":7, "gitea_runner_name":"rm-a",
-            "create_op_id":"op-cr-a", "create_authorized":true, "start_authorized":true,
-            "cleanup_pending":false, "session_phase":"executing", "started_at":"2026-12-10T21:16:08Z"
-        })).unwrap();
-        let mut runners = [8, 7].map(|id| GiteaRunner {
-            id, name: "rm-a".into(), status: "offline".into(), busy: false,
-            disabled: false, ephemeral: true,
-        });
-        let mut job = GiteaActionJob {
-            id: 1, runner_id: Some(8), runner_name: Some("rm-a".into()), status: "in_progress".into(),
-            labels: vec!["unrelated".into()], display: None, name: String::new(),
-        };
-        let with_claim = |job: &GiteaActionJob, runners: &[GiteaRunner], allocation: &AllocationRecord| {
-            GiteaAssignments::new(std::slice::from_ref(job), runners).capacity(allocation, url)
-        };
-        assert_eq!(with_claim(&job, &runners, &allocation), Starting);
-        runners[1].status = "online".into();
-        assert_eq!(with_claim(&job, &runners, &allocation), Idle);
-        job.runner_id = Some(7);
-        job.runner_name = None;
-        assert_eq!(with_claim(&job, &runners, &allocation), Executing);
-        assert_eq!(GiteaAssignments::new(&[], &runners[..1]).capacity(&allocation, url), Uncertain);
-
-        allocation.gitea_runner_id = None;
-        job.runner_name = Some("rm-a".into());
-        assert_eq!(with_claim(&job, &runners, &allocation), Uncertain);
-        assert_eq!(with_claim(&job, &[], &allocation), Uncertain);
-        assert_eq!(GiteaAssignments::new(&[], &[]).capacity(&allocation, url), Starting);
-        allocation.session_phase = "releasing".into();
-        assert_eq!(GiteaAssignments::new(&[], &[]).capacity(&allocation, url), Releasing);
-        allocation.session_phase = "closed".into();
-        assert_eq!(GiteaAssignments::new(&[], &[]).capacity(&allocation, url), Uncertain);
-    }
-
-}
-
-#[cfg(test)]
-mod external_pool_contract {
-    use super::*;
-    use crate::capacity_solver::QueuedJobDemand;
-
-    #[test]
-    fn explicit_external_occupation_validates_and_reaches_the_solver_once() {
-        let pid = "provider_fixture";
-        let jobs = vec![QueuedJobDemand { job_id: 1, labels: vec!["test".into()] },
-                        QueuedJobDemand { job_id: 2, labels: vec!["test".into()] }];
-        for (outside, unmatched_count, want) in [(0, 0, 2), (1, 0, 1), (2, 0, 0), (1, 1, 0)] {
-            let pool = SharedPoolSnapshot {
-                pool_id:"pool".into(), name:"Pool".into(), limit:2, active:outside + unmatched_count,
-                reserved:0, externally_active:outside, spec_ids:vec!["a".into()],
-            };
-            let rows = if unmatched_count == 0 { vec![] } else {
-                vec![json!({"resource_id":"unmatched","client_ref":"other","spec_id":"a","state":"ready"})]
-            };
-            let ledger = OccupiedResource::from_snapshot(&rows).unwrap();
-            let unmatched = external_occupancy(pid, &ledger, &[]).unwrap();
-            let candidate = SpecCapacityInput {
-                provider_id: pid.into(), spec_id: "a".into(), labels: vec!["test".into()], enabled: true,
-                allocatable: true, capacity: 2 - unmatched_count, executing: 0, idle: 0, starting: 0,
-                releasing: 0, uncertain: 0, pool_id: Some("pool".into()), quota: None,
-            };
-            let input = pool_solver_input(pid, &pool, |sid| unmatched.get(sid).copied().unwrap_or(0));
-            assert_eq!(solve_capacity(&jobs, &[candidate], &[input]).unwrap().matched_jobs, want);
-        }
-
-    }
 }

@@ -151,7 +151,7 @@ export class WebHttpServer {
       return;
     }
 
-    // A01: Gitea System Webhook ingress (server-to-server, authenticated by HMAC-SHA256 in cluster).
+    // Gitea System Webhook ingress (server-to-server, authenticated by HMAC-SHA256 in cluster).
     // Strictly wakes cluster reconcile; never persists webhook payload or mutates resources inline.
     if (method === "POST" && path === "/api/webhooks/gitea") {
       const rawBody = await readRawBody(req, MAX_WEBHOOK_BODY_BYTES);

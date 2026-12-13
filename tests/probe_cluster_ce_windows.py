@@ -42,6 +42,9 @@ options.add_argument("--real-local-provider-src", required=True, type=pathlib.Pa
 options.add_argument("--supervisor", type=pathlib.Path, required=True)
 options.add_argument("--automatic-gitea-setup", action="store_true",
                      help="Real System Webhook create retries, restart repair and callback migration with unrelated hooks")
+options.add_argument("--a02-start-fault", choices=["lost","rejected"], help="Inject a lost or definitively rejected first start receipt")
+options.add_argument("--a02-redelivery", action="store_true", help="Replay signed queued deliveries concurrently after a lab Cluster restart")
+options.add_argument("--a02-crossed", action="store_true", help="Cross four A02 requests and the actual Gitea queue with native Runner gates")
 options.add_argument("--t23", action="store_true", help="Four native Local runners, three succeeded jobs and one idle withdrawal")
 options.add_argument("--restart-domains", action="store_true",
                      help="Cut Cluster and Local Provider while a real T23 withdrawal is completing")
@@ -72,6 +75,10 @@ options.add_argument("--slow-preparation", choices=["baseline", "fixed"],
 options.add_argument("--registration-contract", choices=["unknown", "accepted", "resume"],
                      help="Probe the real Cluster against a held external registration outcome")
 args = options.parse_args()
+if args.a02_redelivery and (not args.sdk_node or args.automatic_gitea_setup):
+    options.error("--a02-redelivery requires the ordinary --sdk-node probe")
+if args.a02_crossed:
+    args.t23 = True  # Reuse the real FetchTask gate and four synthetic workflows.
 if args.registration_contract and any((args.t23, args.sdk_node, args.withdraw_before_start)):
     options.error("--registration-contract is a standalone single-allocation scenario")
 if args.slow_preparation and (not args.t23 or args.observe_pending or args.claim_during_stop or args.restart_domains):
@@ -195,6 +202,8 @@ release_fetch = threading.Event()
 class Gate(http.server.BaseHTTPRequestHandler):
     unfiltered_history_reads = 0
     queue_reads = 0
+    queued_reads = 0
+    job_point_reads = 0
     runner_reads = 0
     fetch_allowed = 0
     fetch_held_empty = 0
@@ -220,8 +229,13 @@ class Gate(http.server.BaseHTTPRequestHandler):
                 return
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/jobs"):
             Gate.queue_reads += 1
-            if "status" not in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query):
+            status = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("status")
+            if status is None:
                 Gate.unfiltered_history_reads += 1
+            if status == ["queued"]:
+                Gate.queued_reads += 1
+        if self.command == "GET" and self.path.startswith("/api/v1/repos/rmprobe/rmprobe/actions/jobs/"):
+            Gate.job_point_reads += 1
         if self.command == "GET" and self.path.startswith("/api/v1/admin/actions/runners"):
             Gate.runner_reads += 1
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command != "GET" else None
@@ -229,6 +243,7 @@ class Gate(http.server.BaseHTTPRequestHandler):
             "authorization", "content-type", "accept", "connect-protocol-version",
             "connect-timeout-ms", "x-runner-uuid", "x-runner-token", "x-runner-version",
         }}
+        headers["Host"] = self.headers["Host"]
         if args.t23 and self.path.endswith("/FetchTask"):
             if not allow_fetch.is_set() or self.headers.get("x-runner-uuid") not in normal_runner_uuids:
                 # Connect unary FetchTask with no eligible task is a successful
@@ -315,9 +330,22 @@ from pathlib import Path
 from atelier_sdk import AtelierDomain
 
 domain = AtelierDomain("probe_driver")
+if os.environ.get("RM_STRICT_SDK") == "1":
+    @domain.handler("fixture_ping", {
+        "purpose":"Register the disposable probe domain", "version":1,
+        "messages":[{"message_type":"ProbePing","params_schema":{"const":{}},"data_schema":{"const":{}},
+                     "result_schema":{"const":{}}, "example":{"params":{},"data":{},"result":{}}}],
+    })
+    async def fixture_ping(_msg):
+        return {}
 
 async def call(handler, data):
-    return (await domain.request(handler, "SmokeProbe", data=data, timeout=25))["data"]
+    action = handler.split(".")[-1]
+    message_type = {
+        "get_config":"GetConfig", "set_config":"SetConfig", "reconcile":"ReconcileCluster",
+        "handle_gitea_webhook":"HandleGiteaWebhook", "get_resource_jobs":"GetResourceJobs",
+    }.get(action, "SmokeProbe")
+    return (await domain.request(handler, message_type, data=data, timeout=25))["data"]
 
 async def rows(owner, category, **kwargs):
     if owner == "cluster" and category == "allocation" and Path("allocation-history-ready").exists():
@@ -384,7 +412,7 @@ async def test():
             await asyncio.sleep(.15)
         if not automatic:
             rejected = await call("cluster.reconcile", {})
-            assert "instance_token_mismatch" in rejected["incomplete_actions"], rejected
+            assert any(str(x).startswith("gitea_registration_unverified:") for x in rejected["incomplete_actions"]), rejected
             assert not await rows("cluster", "allocation") and not await rows("provider_local", "resource")
             await call("cluster.set_config", {"values":{"default_registration_token":os.environ["RM_REG"]}})
         if Path("registration-contract").exists():
@@ -403,7 +431,16 @@ async def test():
             assert len(allocs) == len(resources) == 1, (allocs, resources)
             assert resources[0]["state"] == "released" and resources[0]["runner_runtime"]["phase"] == "never_started"
             assert "start" not in resources[0]["runner_runtime"]["operations"]
+            [request] = await rows("cluster", "supply_request")
+            assert request["status"] == "cancelled"
             result.write_text("passed")
+            return
+        if Path("a02-crossed").exists():
+            for phase in ("active", "terminal"):
+                while not Path("crossed-"+phase).exists():
+                    await asyncio.sleep(.15)
+                await call("cluster.reconcile", {})
+                Path("crossed-"+phase+"-observed").touch()
             return
         if Path("t23").exists():
             if Path("slow-preparation").exists():
@@ -487,11 +524,7 @@ async def test():
                 while not Path("trigger-second").exists():
                     await asyncio.sleep(.1)
             if not automatic and (ordinal == 1 or not int(os.environ["RM_REAL_WEBHOOK"])):
-                body = json.dumps({"action": "queued"})
-                signature = hmac.digest(cfg["webhook_secret"].encode(), body.encode(), "sha256").hex()
-                reply = await call("cluster.handle_gitea_webhook", {"event":"workflow_job",
-                    "delivery_id":f"fixture-queued-{ordinal}", "signature":signature, "raw_body":body})
-                assert reply["accepted"]
+                await call("cluster.reconcile", {})  # Explicitly backfill the deliberately missed notification.
             while not Path(marker).exists():
                 await asyncio.sleep(.15)
             gid, jid = map(int, Path(marker).read_text().split(","))
@@ -507,7 +540,14 @@ async def test():
                 await asyncio.sleep(.25)
             else:
                 raise AssertionError("Exact terminal job did not close Allocation")
-            assert len(allocations) == len(resources) == ordinal
+            rejected_start = Path("a02-start-fault").exists() and Path("a02-start-fault").read_text() == "rejected"
+            assert len(allocations) == len(resources) == ordinal + int(rejected_start)
+            if rejected_start:
+                refused = [row for row in resources if row["runner_runtime"]["phase"] == "never_started"]
+                assert len(refused) == 1 and refused[0]["state"] == "released"
+                assert "start" not in refused[0]["runner_runtime"]["operations"]
+            request = next(r for r in await rows("cluster", "supply_request") if r["job_id"] == jid)
+            assert request["status"] == "completed" and request["allocation_id"] == allocation["allocation_id"]
             resource = next(r for r in resources if r["resource_id"] == allocation["resource_id"])
             assert resource["state"] == "released"
             assert resource["client_ref"] == allocation["allocation_id"]
@@ -550,6 +590,12 @@ asyncio.run(domain.run_async(on_start=on_start))
 
 
 server = kernel = registration = None
+runner_url = url
+if args.t23 or args.automatic_gitea_setup or args.drop_completion or args.a02_redelivery:
+    gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
+    runner_url = f"http://127.0.0.1:{gateway.server_port}"
+    ini.write_text(ini.read_text().replace(f"ROOT_URL={url}/", f"ROOT_URL={runner_url}/"))
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
 try:
     with (root/"server.log").open("wb") as log:
         server = subprocess.Popen(gitea + ["web"], cwd=root, stdout=log, stderr=log)
@@ -599,11 +645,10 @@ try:
     def d(name, executable, args_, env):
         restart = ((args.restart_domains and name in {"cluster", "provider_local"})
                    or (args.registration_contract in {"unknown", "resume"} and name == "provider_local")
-                   or (args.automatic_gitea_setup and name == "cluster"))
+                   or ((args.automatic_gitea_setup or args.a02_crossed or args.a02_redelivery) and name == "cluster"))
         exe, argv = (sys.executable, [str(launcher), str(root / f"{name}.pid"), str(executable), *args_]) if restart else (executable, args_)
         return dict(domain_id=name,command=str(exe),args=argv,working_dir=str(root),auto_restart=restart,env=env)
     sdk_path = str(args.sdk_python.resolve(strict=True))
-    runner_url = url
     if args.withdraw_before_start:
         (root/"prestart").touch()
     if args.lose_create_reply:
@@ -612,13 +657,10 @@ try:
         (root/"claim-during-stop").touch()
     if args.t23:
         (root/"t23").touch()
-        gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
-        threading.Thread(target=gateway.serve_forever, daemon=True).start()
-        runner_url = f"http://127.0.0.1:{gateway.server_port}"
-    if args.automatic_gitea_setup or args.drop_completion:
-        gateway = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gate)
-        threading.Thread(target=gateway.serve_forever, daemon=True).start()
-        runner_url = f"http://127.0.0.1:{gateway.server_port}"
+    if args.a02_crossed:
+        (root/"a02-crossed").touch()
+    if args.a02_start_fault:
+        (root/"a02-start-fault").write_text(args.a02_start_fault)
     if args.burst20:
         (root / "burst20").touch()
     if args.matrix_supply_error:
@@ -626,6 +668,8 @@ try:
     hook_secret = secrets.token_hex(32)
     driver_env = dict(RM_LABEL=native_label, RM_REAL_WEBHOOK=str(int(bool(args.sdk_node))), RM_FAULT_RESTART=str(int(args.restart_domains)), PYTHONPATH=sdk_path, RM_URL=runner_url, RM_ADMIN=token, RM_REG=registration, RM_SCOPED_REG=scoped_registration,
                       RM_RUNNER=str(runner_bin), RM_SUPERVISOR=str(args.supervisor.resolve(strict=True)), RM_HOOK=hook_secret)
+    if "-0.0.8-" in args.sdk_python.name:
+        driver_env["RM_STRICT_SDK"] = "1"
     domains = [
         d("cluster", args.cluster.resolve(strict=True), [], {}),
         d("probe_driver", sys.executable, [str(provider)], driver_env),
@@ -746,7 +790,7 @@ asyncio.run(domain.run_async(on_start=start))
         (root/"observe-pending").touch()
     if args.slow_preparation:
         (root/"slow-preparation").touch()
-    if args.restart_domains or args.withdraw_before_start or args.claim_during_stop or args.slow_preparation:
+    if args.restart_domains or args.withdraw_before_start or args.claim_during_stop or args.slow_preparation or args.a02_start_fault:
         entry = root / "local_faults.py"
         entry.write_text(r"""
 import asyncio
@@ -771,6 +815,25 @@ if Path("slow-preparation").exists():
 
 # Wrap the real SDK wire handlers, preserving envelope authorization.
 create_original = local.domain._handlers["create_resource"]
+start_original = local.domain._handlers["start_resource"]
+
+@local.domain.handler("start_resource")
+async def start_with_fault(msg):
+    path = Path("a02-start-fault")
+    if not path.exists():
+        return await start_original(msg)
+    fault = path.read_text()
+    first = not Path("a02-start-fault-injected").exists()
+    Path("a02-start-fault-injected").touch()
+    with open("a02-start-operations", "a", encoding="ascii") as out:
+        out.write(msg.data["operation_id"] + "\n")
+    if first and fault == "rejected":
+        raise DomainExecutionFailed({"error":{"code":"capacity_unavailable", "retryable":False}})
+    reply = await start_original(msg)
+    if first and fault == "lost":
+        raise DomainExecutionFailed({"error":{"code":"fixture_start_ack_lost", "retryable":True}})
+    return reply
+
 stop_original = local.domain._handlers["stop_resource"]
 release_original = local.domain._handlers["release_resource"]
 
@@ -1017,7 +1080,7 @@ jobs:
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
     jobs="/api/v1/admin/actions/jobs"
     if not args.automatic_gitea_setup:
-        wait_for(lambda: request(jobs+"?status=queued")[1].get("jobs"))
+        wait_for(lambda: len(request(jobs+"?status=queued")[1].get("jobs", [])) >= (4 if args.a02_crossed else 1))
     (root/"trigger").touch()
     if args.registration_contract:
         wait_for(lambda: marker("waiting-registration"))
@@ -1049,7 +1112,9 @@ jobs:
         run_path = urllib.parse.urlparse(queued[0]["run_url"]).path
         match = re.search(r"^(?:/api/v1)?(/(?:repos/)?rmprobe/rmprobe/actions/runs/\d+)", run_path)
         assert match, run_path
-        cancel_run(match[1].removeprefix("/repos"), password)
+        cancel_path = match[1].removeprefix("/repos")
+        if request("/api/v1/repos" + cancel_path + "/cancel", "POST", {})[0] == 404:
+            cancel_run(cancel_path, password)
         wait_for(lambda: request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued[0]['id']}")[1].get("conclusion") in {"cancelled", "canceled"})
         (root/"demand-withdrawn").touch()
         wait_for(lambda: marker("test-result"))
@@ -1062,12 +1127,82 @@ jobs:
         run_path = urllib.parse.urlparse(queued[0]["run_url"]).path
         match = re.search(r"^(?:/api/v1)?(/(?:repos/)?rmprobe/rmprobe/actions/runs/\d+)", run_path)
         assert match, run_path
-        cancel_run(match[1].removeprefix("/repos"), password)
+        cancel_path = match[1].removeprefix("/repos")
+        if request("/api/v1/repos" + cancel_path + "/cancel", "POST", {})[0] == 404:
+            cancel_run(cancel_path, password)
         wait_for(lambda: request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued[0]['id']}")[1].get("conclusion") in {"cancelled", "canceled"})
         (root/"prestart-cancelled").touch()
         wait_for(lambda: marker("test-result"))
         assert not request("/api/v1/admin/actions/runners")[1]["runners"]
         print("Pre-start withdrawal: reserved one slot, canceled queued job, no Runner registered, exact slot returned", flush=True)
+        raise SystemExit(0)
+    if args.a02_crossed:
+        def records(category, owner="cluster"):
+            with closing(sqlite3.connect((storage/"test.db").as_uri()+"?mode=ro", uri=True)) as db:
+                return [json.loads(data) for (data,) in db.execute(
+                    f"SELECT data FROM store_{owner} WHERE category=?", (category,))]
+        def paired():
+            by_id = {a["allocation_id"]:a for a in records("allocation")}
+            supplied = records("supply_request")
+            if len(supplied) != 4 or any(row["status"] != "completed" for row in supplied):
+                return None
+            if not all(by_id[row["allocation_id"]]["gitea_runner_id"] for row in supplied):
+                return None
+            return {row["job_id"]:by_id[row["allocation_id"]] for row in supplied}
+        original = wait_for(paired)
+        all_jobs = sorted(original)
+        first, second, third, fourth = all_jobs
+        with closing(sqlite3.connect((root/"lab.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
+            uuids = dict(db.execute("SELECT id, uuid FROM action_runner"))
+        def admitted(job):
+            rid = original[job]["gitea_runner_id"]
+            normal_runner_uuids.add(uuids[rid])
+            return rid
+        prior = int((root/"cluster.pid").read_text())
+        os.kill(prior, 15)
+        wait_for(lambda: int((root/"cluster.pid").read_text()) != prior)
+        # Open the real Gitea fetch gate for the second request's Runner first.
+        expected = {first:admitted(second)}
+        allow_fetch.set()
+        def active():
+            return {job["id"]:job["runner_id"] for job in request(jobs+"?status=in_progress")[1]["jobs"]}
+        wait_for(lambda: active() == expected)
+        expected[second] = admitted(first)
+        wait_for(lambda: active() == expected)
+        expected[third] = admitted(third)
+        wait_for(lambda: active() == expected)
+        print("Actual crossed Gitea assignments", sorted(expected.items()), flush=True)
+        (root/"crossed-active").touch()
+        wait_for(lambda: marker("crossed-active-observed"))
+        assert {(row["job_id"], row["runner_id"]) for row in records("resource_jobs")} == set(expected.items())
+        cancel = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{fourth}")[1]
+        assert request(f"/api/v1/repos/rmprobe/rmprobe/actions/runs/{cancel['run_id']}/cancel","POST",{})[0] == 200
+        assert active() == expected
+        finish_marker.touch()
+        wait_for(lambda: len(request(jobs+"?status=success")[1]["jobs"]) == 3)
+        (root/"crossed-terminal").touch()
+        wait_for(lambda: marker("crossed-terminal-observed"))
+        actual = records("resource_jobs")
+        assert {(row["job_id"], row["runner_id"]) for row in actual if row["status"] == "completed"} == set(expected.items())
+        assert {row["allocation_id"] for row in actual} == {original[j]["allocation_id"] for j in (first,second,third)}
+        idle = original[fourth]
+        witness = root/"provider-runtime"/"managed-v1"/"control"/idle["resource_id"]
+        assert not (witness/"graceful_requested").exists() and not (witness/"stop_requested").exists()
+        # Lab-only independent graceful expiry signal. The fixture observes
+        # the native exit and the existing Provider/Cluster release chain.
+        subprocess.run([str(args.supervisor.resolve(strict=True)), "graceful", str(witness)],
+                       check=True, timeout=5, creationflags=hidden_flags)
+        assert wait_for(lambda: (witness/"exited").exists())
+        def all_closed():
+            rows = records("allocation")
+            return len(rows) == 4 and all(row["session_phase"] == "closed" for row in rows)
+        wait_for(all_closed)
+        assert len(records("resource", "provider_local")) == 4
+        assert sorted((row["job_id"],row["allocation_id"]) for row in records("supply_request")) == sorted(
+            (job,row["allocation_id"]) for job,row in original.items())
+        assert all(row["status"] == "completed" for row in records("supply_request"))
+        assert (witness/"graceful_signaled").exists() and not (witness/"stop_requested").exists()
+        print("Four stable completed requests after Cluster restart; three busy jobs succeeded; independent graceful exit reclaimed the unclaimed slot", flush=True)
         raise SystemExit(0)
     if args.t23:
         if args.slow_preparation:
@@ -1113,7 +1248,9 @@ jobs:
         run_path = urllib.parse.urlparse(pending[0]["run_url"]).path
         match = re.search(r"^(?:/api/v1)?(/(?:repos/)?rmprobe/rmprobe/actions/runs/\d+)", run_path)
         assert match, run_path
-        cancel_run(match[1].removeprefix("/repos"), password)
+        cancel_path = match[1].removeprefix("/repos")
+        if request("/api/v1/repos" + cancel_path + "/cancel", "POST", {})[0] == 404:
+            cancel_run(cancel_path, password)
         def cancelled():
             status, job = request(f"/api/v1/repos/rmprobe/rmprobe/actions/jobs/{queued_id}")
             return status==200 and job.get("conclusion") in {"cancelled", "canceled"}
@@ -1449,6 +1586,7 @@ jobs:
             "overview_p95_ms": ordered[(95 * len(ordered) - 1)//100],
             "temporary_gitea_identities_removed": len(completed)}, indent=2), flush=True)
         raise SystemExit(0)
+    before_signed = (Gate.queued_reads, Gate.job_point_reads)
     run(git+["-c","user.name=RunnerMeld lab","-c","user.email=runner@example.invalid",
              "commit","--allow-empty","-qm","second synthetic native job"])
     run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
@@ -1490,6 +1628,47 @@ jobs:
         assert earlier["webhook_secret"] == cfg["webhook_secret"]
         assert earlier["managed_hook"]["owner"] == cfg["managed_hook"]["owner"]
         print("Automatic setup: real permission error; version route unused; failed and lost creates recovered; startup repaired in place; deleted hook rebuilt with new callback; unrelated hook and Runners unchanged", flush=True)
+    if args.a02_start_fault:
+        starts = (root/"a02-start-operations").read_text().splitlines()
+        assert len(starts) == (3 if args.a02_start_fault == "rejected" else 2), starts
+        assert len(set(starts)) == len(starts)
+        print("First start fault resolved without another successful allocation", args.a02_start_fault, flush=True)
+    if args.a02_redelivery:
+        delta = (Gate.queued_reads - before_signed[0], Gate.job_point_reads - before_signed[1])
+        assert delta[0] == 0 and delta[1] >= 2, delta
+        print("Normal signed queued job: queued-list GETs and exact Job GETs", delta, flush=True)
+        from concurrent.futures import ThreadPoolExecutor
+        def supply_snapshot():
+            with closing(sqlite3.connect((storage/"test.db").as_uri()+"?mode=ro", uri=True)) as db:
+                return db.execute("SELECT record_id, data FROM store_cluster WHERE category IN ('supply_request','allocation') ORDER BY record_id").fetchall()
+        with closing(sqlite3.connect((root/"lab.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
+            [(captured, delivery)] = db.execute(
+                "SELECT payload_content, uuid FROM hook_task WHERE hook_id=? AND event_type='workflow_job' "
+                "AND json_extract(payload_content,'$.action')='queued'", (hook_id,)).fetchall()
+        raw = captured.encode()
+        witness = supply_snapshot()
+        assert len(witness) == 4
+        pid_file = root/"cluster.pid"
+        prior = int(pid_file.read_text())
+        os.kill(prior,15)
+        wait_for(lambda: int(pid_file.read_text()) != prior)
+        import hmac
+        signature = hmac.digest(hook_secret.encode(), raw, "sha256").hex()
+        def replay(i):
+            req = urllib.request.Request(web_url, data=raw, method="POST", headers={
+                "Content-Type":"application/json", "X-Gitea-Event":"workflow_job",
+                "X-Gitea-Signature":signature, "X-Gitea-Delivery":delivery if i % 2 else f"replay-{i}",
+            })
+            try:
+                with urllib.request.urlopen(req,timeout=10) as resp:
+                    return resp.status == 202
+            except urllib.error.HTTPError:
+                return False
+        wait_for(lambda: replay(1))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            assert all(pool.map(replay, range(16)))
+        assert supply_snapshot() == witness
+        print("Restart plus 16 concurrent signed replays left request and allocation rows byte-identical", flush=True)
     print("Second job used a distinct one-shot Runner, Allocation and real Local slot; both closed", flush=True)
 
 except Exception:
