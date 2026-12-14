@@ -1,5 +1,6 @@
 {
   "valid": [
+    ["request_resource","data",{"request_id":"req-demo","spec_id":"linux","runner":{"gitea_url":"https://gitea.example.invalid","name":"runner-demo","labels":["linux"],"mode":"ephemeral"}}],
     ["release_resource","data",{"resource_id":"resource-demo"}],
     ["get_status","data",{}],
     ["get_status","data",{"spec_id":"linux"}],
@@ -95,6 +96,7 @@
     ]
   ],
   "invalid": [
+    ["request_resource","data",{"request_id":"req-demo","spec_id":"linux","runner":{"gitea_url":"https://gitea.example.invalid","name":"runner-demo","labels":["linux"],"mode":"ephemeral","registration_ref":"fictional"}}],
     ["request_resource","params",{"source_domain":"cluster"}],
     [
       "request_resource",
@@ -107,7 +109,6 @@
           "name": "runner-demo",
           "labels": ["linux"],
           "mode": "ephemeral",
-          "registration_ref": "demo-ref",
           "admin_api_token": "fictional"
         }
       }

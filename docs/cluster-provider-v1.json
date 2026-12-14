@@ -18,10 +18,9 @@
                   "gitea_url": {"type":"string","minLength":1},
                   "name": {"type":"string","minLength":1},
                   "labels": {"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},
-                  "mode": {"const":"ephemeral"},
-                  "registration_ref": {"type":"string","minLength":1}
+                  "mode": {"const":"ephemeral"}
                 },
-                "required": ["gitea_url","name","labels","mode","registration_ref"],
+                "required": ["gitea_url","name","labels","mode"],
                 "additionalProperties": false
               }
             },
@@ -48,8 +47,7 @@
                 "gitea_url": "https://gitea.example.invalid",
                 "name": "runner-demo",
                 "labels": ["linux"],
-                "mode": "ephemeral",
-                "registration_ref": "demo-ref"
+                "mode": "ephemeral"
               }
             },
             "result": {"request_id":"req-demo","resource_id":null,"status":"accepted","accepted":true}
