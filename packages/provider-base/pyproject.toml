@@ -14,3 +14,6 @@ dependencies = ["atelier-sdk==0.0.4"]
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["runnermeld_provider_base", "runnermeld_provider_base.*"]
+
+[tool.setuptools.package-data]
+runnermeld_provider_base = ["cluster-provider-v1.json"]

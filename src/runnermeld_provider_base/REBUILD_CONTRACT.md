@@ -46,18 +46,10 @@
 - 查询是只读的，不推进任务、不修复记录、不创建订阅。未知显式表示 unknown/null 或错误（不得伪造零/成功/空集合）。完成 RPC、受理业务和业务最终成功严格分开。错误使用明确的 code/message/retryable/details；秘密不得进入公开状态、展示和日志。
 - 使用实施时已验收的 Kernel 结构化处理器契约能力（当前规划目标 v0.0.9 或更新兼容版）；注册每个 handler 的 purpose、版本、message_type、params/data/result JSON Schema 及实例。版本升级/其他域迁移单独协调，不因旧 SDK 引入兼容调度器。
 
-### 双方共同接口（v1 语义；字段是新契约的设计选择，具体类型/约束在实现前注册为 Schema）
+### 双方共同接口
 
-所有调用 params={}；下列 data/result 是业务数据，不包含内核回执包装。request_id 为 Cluster 持久化分配的稳定业务申请身份；provider_id 由可信路由/发送域决定，payload 若重复提供则必须一致。resource_id 为 Provider 身份，可在尚未分配时为 null；一次请求只对应一个资源供应任务，不把来源 Job 绑定为原生 Runner 必须执行的 Job。
+[冻结的 JSON 注册声明](../../docs/cluster-provider-v1.json)是唯一 wire 真源。Provider 直接使用其中 `provider` 下的三条声明。接口语义和 Provider 自管 Runner 注册授权见[共同契约](../../docs/cluster-provider-v1.md)。
 
-| 目标 / message_type | data | 成功 result 及保证 |
-|---|---|---|
-| provider_*.request_resource / RequestResource | request_id, spec_id, runner:{gitea_url,name,labels,mode:"ephemeral"}, 必要注册授权 | request_id, resource_id (nullable), status, accepted:true；已受理义务持久化；不等于启动完成。明确拒绝返回业务错误。重复同身份同意图不重复创建；身份冲突报错。 |
-| provider_*.release_resource / ReleaseResource | request_id 或 resource_id（可同时提供，必须对应） | request_id, resource_id (nullable), status, accepted:true；确认接管回收义务而非伪称已释放。正常释放不强杀执行中的 Job。 |
-| provider_*.get_status / GetStatus | 可选 scope/spec_id/resource_id/request_id；空对象提供公开供给及状态摘要 | version, provider_id, revision, observed_at, 所选 provider/specs/pools/quota/resources 等权威状态。明确未知/不可用；支持定向查询。 |
-| cluster.notify_provider_changed / NotifyProviderChanged | version:1, event_type, revision, observed_at, fact；资源事件还带 request_id/resource_id | accepted:true；已按契约消费或持久化接管该事实，不表示其他后续业务已完成。重复/过时事件按真实身份与版本安全消费，不重复推进。 |
-
-事件语义：supply_changed 携带受影响规格、共享池和额度的权威供给事实（足以选择或排除受影响申请）；resource_changed 携带对应资源/申请的真实状态及已确认 Runner 身份（若已有）；request_failed 携带明确拒绝/失败原因及是否仍占用资源；resource_released 携带资源真实释放、用量及清理状态（未知不可伪造）。Provider 负责事实完整性、顺序/版本语义、结果通知的业务交接；Cluster 不得建立第二套 Provider 状态机或周期性回读验证。需要恢复时仅针对未确认的具体义务或重启后的本域未完成任务，利用权威定向查询。禁止用按目标域覆盖待发送事件的方式丢弃不同资源的业务事实。两边在联调前共同核对最终 JSON Schema；不得一方单方面改变字段含义。外部授权参数只传必要值，避免秘密进入展示、诊断和不必要的持久记录；使用内核公开机制处理秘密，审查持久消息载荷的凭据暴露边界。
 
 ### 共同验收及切换
 
