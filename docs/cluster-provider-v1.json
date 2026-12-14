@@ -1,0 +1,585 @@
+{
+  "provider": {
+    "request_resource": {
+      "purpose": "Accept an ephemeral runner supply request",
+      "version": 1,
+      "messages": [
+        {
+          "message_type": "RequestResource",
+          "params_schema": {"const":{}},
+          "data_schema": {
+            "type": "object",
+            "properties": {
+              "request_id": {"type":"string","minLength":1},
+              "spec_id": {"type":"string","minLength":1},
+              "runner": {
+                "type": "object",
+                "properties": {
+                  "gitea_url": {"type":"string","minLength":1},
+                  "name": {"type":"string","minLength":1},
+                  "labels": {"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},
+                  "mode": {"const":"ephemeral"},
+                  "registration_ref": {"type":"string","minLength":1}
+                },
+                "required": ["gitea_url","name","labels","mode","registration_ref"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["request_id","spec_id","runner"],
+            "additionalProperties": false
+          },
+          "result_schema": {
+            "type": "object",
+            "properties": {
+              "request_id": {"type":"string","minLength":1},
+              "resource_id": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+              "status": {"enum":["accepted","ready","releasing","failed","released","unknown"]},
+              "accepted": {"const":true}
+            },
+            "required": ["request_id","resource_id","status","accepted"],
+            "additionalProperties": false
+          },
+          "example": {
+            "params": {},
+            "data": {
+              "request_id": "req-demo",
+              "spec_id": "linux",
+              "runner": {
+                "gitea_url": "https://gitea.example.invalid",
+                "name": "runner-demo",
+                "labels": ["linux"],
+                "mode": "ephemeral",
+                "registration_ref": "demo-ref"
+              }
+            },
+            "result": {"request_id":"req-demo","resource_id":null,"status":"accepted","accepted":true}
+          }
+        }
+      ]
+    },
+    "release_resource": {
+      "purpose": "Accept a targeted release obligation",
+      "version": 1,
+      "messages": [
+        {
+          "message_type": "ReleaseResource",
+          "params_schema": {"const":{}},
+          "data_schema": {
+            "type": "object",
+            "properties": {"request_id":{"type":"string","minLength":1},"resource_id":{"type":"string","minLength":1}},
+            "anyOf": [{"required":["request_id"]},{"required":["resource_id"]}],
+            "additionalProperties": false
+          },
+          "result_schema": {
+            "type": "object",
+            "properties": {
+              "request_id": {"type":"string","minLength":1},
+              "resource_id": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+              "status": {"enum":["accepted","ready","releasing","failed","released","unknown"]},
+              "accepted": {"const":true}
+            },
+            "required": ["request_id","resource_id","status","accepted"],
+            "additionalProperties": false
+          },
+          "example": {
+            "params": {},
+            "data": {"request_id":"req-demo","resource_id":"resource-demo"},
+            "result": {"request_id":"req-demo","resource_id":"resource-demo","status":"releasing","accepted":true}
+          }
+        }
+      ]
+    },
+    "get_status": {
+      "purpose": "Read current authoritative provider facts",
+      "version": 1,
+      "messages": [
+        {
+          "message_type": "GetStatus",
+          "params_schema": {"const":{}},
+          "data_schema": {
+            "oneOf": [
+              {"const":{}},
+              {
+                "type": "object",
+                "properties": {"spec_id":{"type":"string","minLength":1}},
+                "required": ["spec_id"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {"request_id":{"type":"string","minLength":1},"resource_id":{"type":"string","minLength":1}},
+                "anyOf": [{"required":["request_id"]},{"required":["resource_id"]}],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "result_schema": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "version": {"const":1},
+                  "provider_id": {"type":"string","minLength":1},
+                  "observed_at": {"type":"string","format":"date-time"},
+                  "scope": {"const":"supply"},
+                  "specs": {"anyOf":[{"type":"array","items":{"$ref":"#/$defs/spec"}},{"type":"null"}]}
+                },
+                "required": ["version","provider_id","observed_at","scope","specs"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {"const":1},
+                  "provider_id": {"type":"string","minLength":1},
+                  "observed_at": {"type":"string","format":"date-time"},
+                  "scope": {"const":"spec"},
+                  "fact": {"$ref":"#/$defs/spec"}
+                },
+                "required": ["version","provider_id","observed_at","scope","fact"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {"const":1},
+                  "provider_id": {"type":"string","minLength":1},
+                  "observed_at": {"type":"string","format":"date-time"},
+                  "scope": {"const":"resource"},
+                  "fact": {"$ref":"#/$defs/resource"}
+                },
+                "required": ["version","provider_id","observed_at","scope","fact"],
+                "additionalProperties": false
+              }
+            ],
+            "$defs": {
+              "spec": {
+                "type": "object",
+                "properties": {
+                  "spec_id": {"type":"string","minLength":1},
+                  "revision": {"type":"integer","minimum":1,"maximum":9007199254740991},
+                  "observed_at": {"type":"string","format":"date-time"},
+                  "labels": {"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},
+                  "status": {"enum":["available","unavailable","unknown","removed"]},
+                  "available_slots": {"anyOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]},
+                  "pool": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "pool_id": {"type":"string","minLength":1},
+                          "available_slots": {"anyOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]}
+                        },
+                        "required": ["pool_id","available_slots"],
+                        "additionalProperties": false
+                      },
+                      {"type":"null"}
+                    ]
+                  },
+                  "quotas": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "quota_id": {"type":"string","minLength":1},
+                            "unit": {"type":"string","minLength":1},
+                            "remaining": {"anyOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]},
+                            "quality": {"enum":["authoritative","estimated","unknown"]}
+                          },
+                          "required": ["quota_id","unit","remaining","quality"],
+                          "additionalProperties": false
+                        }
+                      },
+                      {"type":"null"}
+                    ]
+                  }
+                },
+                "required": ["spec_id","revision","observed_at","labels","status","available_slots","pool","quotas"],
+                "additionalProperties": false
+              },
+              "resource": {
+                "type": "object",
+                "properties": {
+                  "request_id": {"type":"string","minLength":1},
+                  "resource_id": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+                  "spec_id": {"type":"string","minLength":1},
+                  "revision": {"type":"integer","minimum":1,"maximum":9007199254740991},
+                  "observed_at": {"type":"string","format":"date-time"},
+                  "status": {"enum":["accepted","ready","releasing","failed","released","unknown"]},
+                  "runner_id": {"anyOf":[{"type":"integer","minimum":1,"maximum":9007199254740991},{"type":"null"}]},
+                  "holds_capacity": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
+                  "failure": {"anyOf":[{"$ref":"#/$defs/error"},{"type":"null"}]},
+                  "usage": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "unit": {"type":"string","minLength":1},
+                            "quantity": {"type":"number","minimum":0},
+                            "quality": {"enum":["authoritative","estimated"]}
+                          },
+                          "required": ["unit","quantity","quality"],
+                          "additionalProperties": false
+                        }
+                      },
+                      {"type":"null"}
+                    ]
+                  },
+                  "cleanup": {"enum":["pending","complete","failed","unknown"]}
+                },
+                "required": [
+                  "request_id",
+                  "resource_id",
+                  "spec_id",
+                  "revision",
+                  "observed_at",
+                  "status",
+                  "runner_id",
+                  "holds_capacity",
+                  "failure",
+                  "usage",
+                  "cleanup"
+                ],
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {"properties":{"status":{"const":"ready"}}},
+                    "then": {
+                      "properties": {
+                        "resource_id": {"type":"string","minLength":1},
+                        "runner_id": {"type":"integer","minimum":1,"maximum":9007199254740991},
+                        "holds_capacity": {"const":true}
+                      }
+                    }
+                  },
+                  {
+                    "if": {"properties":{"status":{"const":"failed"}}},
+                    "then": {"properties":{"failure":{"$ref":"#/$defs/error"}}}
+                  },
+                  {"if":{"properties":{"status":{"const":"released"}}},"then":{"properties":{"holds_capacity":{"const":false}}}}
+                ]
+              },
+              "error": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "forbidden",
+                      "identity_conflict",
+                      "not_found",
+                      "invalid_intent",
+                      "unavailable",
+                      "capacity_exhausted",
+                      "quota_exhausted",
+                      "disabled",
+                      "authorization_unavailable",
+                      "provision_failed",
+                      "execution_unknown",
+                      "cleanup_failed"
+                    ]
+                  },
+                  "message": {"type":"string","minLength":1},
+                  "retryable": {"type":"boolean"},
+                  "details": {
+                    "type": "object",
+                    "properties": {
+                      "request_id": {"type":"string","minLength":1},
+                      "resource_id": {"type":"string","minLength":1},
+                      "spec_id": {"type":"string","minLength":1}
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["code","message","retryable","details"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "example": {
+            "params": {},
+            "data": {"request_id":"req-demo"},
+            "result": {
+              "version": 1,
+              "provider_id": "provider_local",
+              "observed_at": "2026-12-14T12:00:00Z",
+              "scope": "resource",
+              "fact": {
+                "request_id": "req-demo",
+                "resource_id": "resource-demo",
+                "spec_id": "linux",
+                "revision": 3,
+                "observed_at": "2026-12-14T12:00:00Z",
+                "status": "ready",
+                "runner_id": 42,
+                "holds_capacity": true,
+                "failure": null,
+                "usage": null,
+                "cleanup": "pending"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "cluster": {
+    "notify_provider_changed": {
+      "purpose": "Hand off a provider supply or resource fact",
+      "version": 1,
+      "messages": [
+        {
+          "message_type": "NotifyProviderChanged",
+          "params_schema": {"const":{}},
+          "data_schema": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {"version":{"const":1},"event_type":{"const":"supply_changed"},"fact":{"$ref":"#/$defs/spec"}},
+                "required": ["version","event_type","fact"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {"const":1},
+                  "event_type": {"const":"resource_changed"},
+                  "fact": {
+                    "allOf": [{"$ref":"#/$defs/resource"},{"properties":{"status":{"enum":["accepted","ready","releasing","unknown"]}}}]
+                  }
+                },
+                "required": ["version","event_type","fact"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {"const":1},
+                  "event_type": {"const":"request_failed"},
+                  "fact": {"allOf":[{"$ref":"#/$defs/resource"},{"properties":{"status":{"enum":["failed"]}}}]}
+                },
+                "required": ["version","event_type","fact"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "version": {"const":1},
+                  "event_type": {"const":"resource_released"},
+                  "fact": {"allOf":[{"$ref":"#/$defs/resource"},{"properties":{"status":{"enum":["released"]}}}]}
+                },
+                "required": ["version","event_type","fact"],
+                "additionalProperties": false
+              }
+            ],
+            "$defs": {
+              "spec": {
+                "type": "object",
+                "properties": {
+                  "spec_id": {"type":"string","minLength":1},
+                  "revision": {"type":"integer","minimum":1,"maximum":9007199254740991},
+                  "observed_at": {"type":"string","format":"date-time"},
+                  "labels": {"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},
+                  "status": {"enum":["available","unavailable","unknown","removed"]},
+                  "available_slots": {"anyOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]},
+                  "pool": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "pool_id": {"type":"string","minLength":1},
+                          "available_slots": {"anyOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]}
+                        },
+                        "required": ["pool_id","available_slots"],
+                        "additionalProperties": false
+                      },
+                      {"type":"null"}
+                    ]
+                  },
+                  "quotas": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "quota_id": {"type":"string","minLength":1},
+                            "unit": {"type":"string","minLength":1},
+                            "remaining": {"anyOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"null"}]},
+                            "quality": {"enum":["authoritative","estimated","unknown"]}
+                          },
+                          "required": ["quota_id","unit","remaining","quality"],
+                          "additionalProperties": false
+                        }
+                      },
+                      {"type":"null"}
+                    ]
+                  }
+                },
+                "required": ["spec_id","revision","observed_at","labels","status","available_slots","pool","quotas"],
+                "additionalProperties": false
+              },
+              "resource": {
+                "type": "object",
+                "properties": {
+                  "request_id": {"type":"string","minLength":1},
+                  "resource_id": {"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
+                  "spec_id": {"type":"string","minLength":1},
+                  "revision": {"type":"integer","minimum":1,"maximum":9007199254740991},
+                  "observed_at": {"type":"string","format":"date-time"},
+                  "status": {"enum":["accepted","ready","releasing","failed","released","unknown"]},
+                  "runner_id": {"anyOf":[{"type":"integer","minimum":1,"maximum":9007199254740991},{"type":"null"}]},
+                  "holds_capacity": {"anyOf":[{"type":"boolean"},{"type":"null"}]},
+                  "failure": {"anyOf":[{"$ref":"#/$defs/error"},{"type":"null"}]},
+                  "usage": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "unit": {"type":"string","minLength":1},
+                            "quantity": {"type":"number","minimum":0},
+                            "quality": {"enum":["authoritative","estimated"]}
+                          },
+                          "required": ["unit","quantity","quality"],
+                          "additionalProperties": false
+                        }
+                      },
+                      {"type":"null"}
+                    ]
+                  },
+                  "cleanup": {"enum":["pending","complete","failed","unknown"]}
+                },
+                "required": [
+                  "request_id",
+                  "resource_id",
+                  "spec_id",
+                  "revision",
+                  "observed_at",
+                  "status",
+                  "runner_id",
+                  "holds_capacity",
+                  "failure",
+                  "usage",
+                  "cleanup"
+                ],
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {"properties":{"status":{"const":"ready"}}},
+                    "then": {
+                      "properties": {
+                        "resource_id": {"type":"string","minLength":1},
+                        "runner_id": {"type":"integer","minimum":1,"maximum":9007199254740991},
+                        "holds_capacity": {"const":true}
+                      }
+                    }
+                  },
+                  {
+                    "if": {"properties":{"status":{"const":"failed"}}},
+                    "then": {"properties":{"failure":{"$ref":"#/$defs/error"}}}
+                  },
+                  {"if":{"properties":{"status":{"const":"released"}}},"then":{"properties":{"holds_capacity":{"const":false}}}}
+                ]
+              },
+              "error": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "enum": [
+                      "forbidden",
+                      "identity_conflict",
+                      "not_found",
+                      "invalid_intent",
+                      "unavailable",
+                      "capacity_exhausted",
+                      "quota_exhausted",
+                      "disabled",
+                      "authorization_unavailable",
+                      "provision_failed",
+                      "execution_unknown",
+                      "cleanup_failed"
+                    ]
+                  },
+                  "message": {"type":"string","minLength":1},
+                  "retryable": {"type":"boolean"},
+                  "details": {
+                    "type": "object",
+                    "properties": {
+                      "request_id": {"type":"string","minLength":1},
+                      "resource_id": {"type":"string","minLength":1},
+                      "spec_id": {"type":"string","minLength":1}
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["code","message","retryable","details"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "result_schema": {"type":"object","properties":{"accepted":{"const":true}},"required":["accepted"],"additionalProperties":false},
+          "example": {
+            "params": {},
+            "data": {
+              "version": 1,
+              "event_type": "supply_changed",
+              "fact": {
+                "spec_id": "linux",
+                "revision": 2,
+                "observed_at": "2026-12-14T12:00:00Z",
+                "labels": ["linux"],
+                "status": "available",
+                "available_slots": 1,
+                "pool": {"pool_id":"shared","available_slots":1},
+                "quotas": []
+              }
+            },
+            "result": {"accepted":true}
+          }
+        }
+      ]
+    }
+  },
+  "error_schema": {
+    "type": "object",
+    "properties": {
+      "code": {
+        "enum": [
+          "forbidden",
+          "identity_conflict",
+          "not_found",
+          "invalid_intent",
+          "unavailable",
+          "capacity_exhausted",
+          "quota_exhausted",
+          "disabled",
+          "authorization_unavailable",
+          "provision_failed",
+          "execution_unknown",
+          "cleanup_failed"
+        ]
+      },
+      "message": {"type":"string","minLength":1},
+      "retryable": {"type":"boolean"},
+      "details": {
+        "type": "object",
+        "properties": {
+          "request_id": {"type":"string","minLength":1},
+          "resource_id": {"type":"string","minLength":1},
+          "spec_id": {"type":"string","minLength":1}
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    "required": ["code","message","retryable","details"],
+    "additionalProperties": false
+  }
+}
