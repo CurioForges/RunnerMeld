@@ -13,7 +13,7 @@
 | get_config_schema / GetConfigSchema | 描述 Cluster 配置表单 | {} / group_title, group_description, order, sections | 与 set_config 实际支持项一致；无秘密、无副作用。 |
 | get_config / GetConfig | 读取当前已保存配置 | {} / {values: 脱敏配置与凭据是否配置} | 权威、脱敏；区分不存在和读取失败；不查其他域。 |
 | set_config / SetConfig | 修改配置和必要 Gitea 接入 | {values:patch, operation_id?:string} / {updated,values,接入状态} | 成功修改已持久化，未指定字段/空白占位凭据保持原值；明确外部接入结果，不伪称接入成功；仅处理配置变化实际影响，不触发全局协调。 |
-| notify_provider_changed / NotifyProviderChanged | 消费 Provider 权威供给与资源事实 | 见共同接口 / {accepted:true} | 可信 source_domain；接管事实后才确认，定向推进对应申请；不重新证明权威事实，不扫描无关资源。 |
+| notify_provider_changed / NotifyProviderChanged | 消费 Provider 权威供给与资源事实 | 见共同接口 | 可信 source_domain；接管事实后才确认，定向推进对应申请；不重新证明权威事实，不扫描无关资源。 |
 | get_web_view / GetDashboardView | 当前集群业务数据 | {} / {version:1,revision,view} | 查询纯净；视图保持当前 Web 所需 domain_id、online、gitea_url/gitea_setup、runners、matrix_slots、active_tasks、active_task_counts、runner_spec_labels 等展示语义；区分申请、资源及实际 Job，不推断实际分配，不触发订阅/恢复。未知显式。 |
 | get_web_history / GetWebHistory | 分页查询已记录任务历史 | {cursor:null|string,limit?:integer} / {jobs,next_cursor} | 稳定身份/排序；默认20、上限50；使用 Kernel 原生分页，不迁移旧历史、不向权威方补查、不虚构结果。 |
 
@@ -47,18 +47,11 @@ get_web_view/get_web_history 只投影 Cluster 所有事实和明确来源的权
 - 查询是只读的，不推进任务、不修复记录、不创建订阅。未知显式表示 unknown/null 或错误（不得伪造零/成功/空集合）。完成 RPC、受理业务和业务最终成功严格分开。错误使用明确的 code/message/retryable/details；秘密不得进入公开状态、展示和日志。
 - 使用实施时已验收的 Kernel 结构化处理器契约能力（当前规划目标 v0.0.9 或更新兼容版）；注册每个 handler 的 purpose、版本、message_type、params/data/result JSON Schema 及实例。版本升级/其他域迁移单独协调，不因旧 SDK 引入兼容调度器。
 
-### 双方共同接口（v1 语义；字段是新契约的设计选择，具体类型/约束在实现前注册为 Schema）
+### 双方共同接口
 
-所有调用 params={}；下列 data/result 是业务数据，不包含内核回执包装。request_id 为 Cluster 持久化分配的稳定业务申请身份；provider_id 由可信路由/发送域决定，payload 若重复提供则必须一致。resource_id 为 Provider 身份，可在尚未分配时为 null；一次请求只对应一个资源供应任务，不把来源 Job 绑定为原生 Runner 必须执行的 Job。
+共同接口的 wire 注册声明以 [cluster-provider-v1.json](../../docs/cluster-provider-v1.json) 为唯一来源，业务语义见 [Cluster / Provider v1](../../docs/cluster-provider-v1.md)。
 
-| 目标 / message_type | data | 成功 result 及保证 |
-|---|---|---|
-| provider_*.request_resource / RequestResource | request_id, spec_id, runner:{gitea_url,name,labels,mode:"ephemeral"}, 必要注册授权 | request_id, resource_id (nullable), status, accepted:true；已受理义务持久化；不等于启动完成。明确拒绝返回业务错误。重复同身份同意图不重复创建；身份冲突报错。 |
-| provider_*.release_resource / ReleaseResource | request_id 或 resource_id（可同时提供，必须对应） | request_id, resource_id (nullable), status, accepted:true；确认接管回收义务而非伪称已释放。正常释放不强杀执行中的 Job。 |
-| provider_*.get_status / GetStatus | 可选 scope/spec_id/resource_id/request_id；空对象提供公开供给及状态摘要 | version, provider_id, revision, observed_at, 所选 provider/specs/pools/quota/resources 等权威状态。明确未知/不可用；支持定向查询。 |
-| cluster.notify_provider_changed / NotifyProviderChanged | version:1, event_type, revision, observed_at, fact；资源事件还带 request_id/resource_id | accepted:true；已按契约消费或持久化接管该事实，不表示其他后续业务已完成。重复/过时事件按真实身份与版本安全消费，不重复推进。 |
-
-事件语义：supply_changed 携带受影响规格、共享池和额度的权威供给事实（足以选择或排除受影响申请）；resource_changed 携带对应资源/申请的真实状态及已确认 Runner 身份（若已有）；request_failed 携带明确拒绝/失败原因及是否仍占用资源；resource_released 携带资源真实释放、用量及清理状态（未知不可伪造）。Provider 负责事实完整性、顺序/版本语义、结果通知的业务交接；Cluster 不得建立第二套 Provider 状态机或周期性回读验证。需要恢复时仅针对未确认的具体义务或重启后的本域未完成任务，利用权威定向查询。禁止用按目标域覆盖待发送事件的方式丢弃不同资源的业务事实。两边在联调前共同核对最终 JSON Schema；不得一方单方面改变字段含义。外部授权参数只传必要值，避免秘密进入展示、诊断和不必要的持久记录；使用内核公开机制处理秘密，审查持久消息载荷的凭据暴露边界。
+Cluster 仅依据可信 Provider 域关联已接管的事实，按受影响规格或申请 ID 定向推进。待确认的业务义务按原 Provider 和原申请恢复。Runner 注册授权由 Provider 管理，Cluster 只发送共同契约声明的非秘密申请字段。
 
 ### 共同验收及切换
 
