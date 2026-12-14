@@ -1,0 +1,205 @@
+{
+  "valid": [
+    ["request_resource","data",{"request_id":"req-demo","spec_id":"linux","runner":{"gitea_url":"https://gitea.example.invalid","name":"runner-demo","labels":["linux"],"mode":"ephemeral"}}],
+    ["release_resource","data",{"resource_id":"resource-demo"}],
+    ["get_status","data",{}],
+    ["get_status","data",{"spec_id":"linux"}],
+    [
+      "get_status",
+      "result",
+      {
+        "version": 1,
+        "provider_id": "provider_local",
+        "observed_at": "2026-12-14T12:00:00Z",
+        "scope": "supply",
+        "specs": [
+          {
+            "spec_id": "linux",
+            "revision": 2,
+            "observed_at": "2026-12-14T12:00:00Z",
+            "labels": ["linux"],
+            "status": "available",
+            "available_slots": 1,
+            "pool": {"pool_id":"shared","available_slots":1},
+            "quotas": []
+          }
+        ]
+      }
+    ],
+    [
+      "get_status",
+      "result",
+      {"version":1,"provider_id":"provider_local","observed_at":"2026-12-14T12:00:00Z","scope":"supply","specs":null}
+    ],
+    [
+      "notify_provider_changed",
+      "data",
+      {
+        "version": 1,
+        "event_type": "resource_changed",
+        "fact": {
+          "request_id": "req-demo",
+          "resource_id": "resource-demo",
+          "spec_id": "linux",
+          "revision": 3,
+          "observed_at": "2026-12-14T12:00:00Z",
+          "status": "ready",
+          "runner_id": 42,
+          "holds_capacity": true,
+          "failure": null,
+          "usage": null,
+          "cleanup": "pending"
+        }
+      }
+    ],
+    [
+      "notify_provider_changed",
+      "data",
+      {
+        "version": 1,
+        "event_type": "request_failed",
+        "fact": {
+          "request_id": "req-demo",
+          "resource_id": "resource-demo",
+          "spec_id": "linux",
+          "revision": 4,
+          "observed_at": "2026-12-14T12:00:00Z",
+          "status": "failed",
+          "runner_id": 42,
+          "holds_capacity": null,
+          "failure": {"code":"provision_failed","message":"Provisioning failed","retryable":false,"details":{"request_id":"req-demo"}},
+          "usage": null,
+          "cleanup": "pending"
+        }
+      }
+    ],
+    [
+      "notify_provider_changed",
+      "data",
+      {
+        "version": 1,
+        "event_type": "resource_released",
+        "fact": {
+          "request_id": "req-demo",
+          "resource_id": "resource-demo",
+          "spec_id": "linux",
+          "revision": 5,
+          "observed_at": "2026-12-14T12:00:00Z",
+          "status": "released",
+          "runner_id": 42,
+          "holds_capacity": false,
+          "failure": null,
+          "usage": null,
+          "cleanup": "complete"
+        }
+      }
+    ]
+  ],
+  "invalid": [
+    ["request_resource","data",{"request_id":"req-demo","spec_id":"linux","runner":{"gitea_url":"https://gitea.example.invalid","name":"runner-demo","labels":["linux"],"mode":"ephemeral","registration_ref":"fictional"}}],
+    ["request_resource","params",{"source_domain":"cluster"}],
+    [
+      "request_resource",
+      "data",
+      {
+        "request_id": "req-demo",
+        "spec_id": "linux",
+        "runner": {
+          "gitea_url": "https://gitea.example.invalid",
+          "name": "runner-demo",
+          "labels": ["linux"],
+          "mode": "ephemeral",
+          "admin_api_token": "fictional"
+        }
+      }
+    ],
+    ["release_resource","data",{}],
+    ["get_status","data",{"spec_id":"linux","request_id":"req-demo"}],
+    [
+      "notify_provider_changed",
+      "data",
+      {
+        "version": 1,
+        "event_type": "resource_released",
+        "fact": {
+          "request_id": "req-demo",
+          "resource_id": "resource-demo",
+          "spec_id": "linux",
+          "revision": 3,
+          "observed_at": "2026-12-14T12:00:00Z",
+          "status": "ready",
+          "runner_id": 42,
+          "holds_capacity": true,
+          "failure": null,
+          "usage": null,
+          "cleanup": "pending"
+        }
+      }
+    ],
+    [
+      "notify_provider_changed",
+      "data",
+      {
+        "version": 1,
+        "event_type": "resource_released",
+        "fact": {
+          "request_id": "req-demo",
+          "resource_id": "resource-demo",
+          "spec_id": "linux",
+          "revision": 3,
+          "observed_at": "2026-12-14T12:00:00Z",
+          "status": "released",
+          "runner_id": 42,
+          "holds_capacity": true,
+          "failure": null,
+          "usage": null,
+          "cleanup": "pending"
+        }
+      }
+    ],
+    [
+      "notify_provider_changed",
+      "data",
+      {
+        "version": 1,
+        "event_type": "request_failed",
+        "fact": {
+          "request_id": "req-demo",
+          "resource_id": "resource-demo",
+          "spec_id": "linux",
+          "revision": 3,
+          "observed_at": "2026-12-14T12:00:00Z",
+          "status": "failed",
+          "runner_id": 42,
+          "holds_capacity": true,
+          "failure": null,
+          "usage": null,
+          "cleanup": "pending"
+        }
+      }
+    ],
+    [
+      "get_status",
+      "result",
+      {
+        "version": 1,
+        "provider_id": "provider_local",
+        "observed_at": "2026-12-14T12:00:00Z",
+        "scope": "resource",
+        "fact": {
+          "request_id": "req-demo",
+          "resource_id": "resource-demo",
+          "spec_id": "linux",
+          "revision": 3,
+          "observed_at": "2026-12-14T12:00:00Z",
+          "status": "ready",
+          "runner_id": null,
+          "holds_capacity": true,
+          "failure": null,
+          "usage": null,
+          "cleanup": "pending"
+        }
+      }
+    ]
+  ]
+}
