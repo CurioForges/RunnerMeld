@@ -7,10 +7,6 @@ use url::Url;
 struct StoredConfig {
     gitea_url: Url,
     #[serde(default)]
-    allow_instance_token_lookup: bool,
-    #[serde(default)]
-    default_registration_token: String,
-    #[serde(default)]
     admin_api_token: String,
     #[serde(default)]
     webhook_secret: String,
@@ -26,8 +22,6 @@ pub(crate) fn register(domain: &AtelierDomain) {
             "title": "Gitea 接入配置",
             "fields": [
                 {"key": "gitea_url", "widget": "text", "label": "Gitea 实例地址", "readonly": true},
-                {"key": "allow_instance_token_lookup", "widget": "toggle", "label": "允许查找实例注册令牌", "readonly": true},
-                {"key": "default_registration_token_configured", "widget": "toggle", "label": "已配置默认注册令牌", "readonly": true},
                 {"key": "admin_api_token_configured", "widget": "toggle", "label": "已配置管理员令牌", "readonly": true},
                 {"key": "webhook_secret_configured", "widget": "toggle", "label": "已配置 Webhook 密钥", "readonly": true}
             ]
@@ -59,14 +53,10 @@ pub(crate) fn register(domain: &AtelierDomain) {
                 "additionalProperties": false,
                 "properties": {"values": {
                     "type": "object",
-                    "required": ["gitea_url", "allow_instance_token_lookup",
-                        "default_registration_token_configured", "admin_api_token_configured",
-                        "webhook_secret_configured"],
+                    "required": ["gitea_url", "admin_api_token_configured", "webhook_secret_configured"],
                     "additionalProperties": false,
                     "properties": {
                         "gitea_url": {"type": "string"},
-                        "allow_instance_token_lookup": {"type": "boolean"},
-                        "default_registration_token_configured": {"type": "boolean"},
                         "admin_api_token_configured": {"type": "boolean"},
                         "webhook_secret_configured": {"type": "boolean"}
                     }
@@ -74,8 +64,6 @@ pub(crate) fn register(domain: &AtelierDomain) {
             }),
             json!({"values": {
                 "gitea_url": "https://gitea.example.invalid",
-                "allow_instance_token_lookup": false,
-                "default_registration_token_configured": false,
                 "admin_api_token_configured": false,
                 "webhook_secret_configured": false
             }}),
@@ -146,8 +134,6 @@ fn config_view(saved: &Value) -> Result<Value, DomainExecutionFailed> {
     config.gitea_url.set_fragment(None);
     Ok(json!({"values": {
         "gitea_url": config.gitea_url.as_str().trim_end_matches('/'),
-        "allow_instance_token_lookup": config.allow_instance_token_lookup,
-        "default_registration_token_configured": !config.default_registration_token.is_empty(),
         "admin_api_token_configured": !config.admin_api_token.is_empty(),
         "webhook_secret_configured": !config.webhook_secret.is_empty()
     }}))
@@ -176,16 +162,16 @@ mod tests {
     }
 
     #[test]
-    fn projects_old_minimal_records_and_removes_url_credentials() {
+    fn ignores_old_registration_fields_and_removes_url_credentials() {
         let saved = json!({"items": [{"data": {
-            "gitea_url": "https://user:password@gitea.example.invalid/site?token=secret#secret"
+            "gitea_url": "https://user:password@gitea.example.invalid/site?token=secret#secret",
+            "allow_instance_token_lookup": "unused",
+            "default_registration_token": {"unused": true}
         }}]});
         assert_eq!(
             config_view(&saved).unwrap(),
             json!({"values": {
                 "gitea_url": "https://gitea.example.invalid/site",
-                "allow_instance_token_lookup": false,
-                "default_registration_token_configured": false,
                 "admin_api_token_configured": false,
                 "webhook_secret_configured": false
             }})

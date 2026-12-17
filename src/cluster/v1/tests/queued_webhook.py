@@ -29,9 +29,7 @@ LEGACY_CONFIG = {
 PUBLIC_VALUES = {
     "gitea_url": GITEA_URL,
     "webhook_secret_configured": True,
-    "default_registration_token_configured": True,
     "admin_api_token_configured": True,
-    "allow_instance_token_lookup": True,
 }
 DOCS = Path(__file__).resolve().parents[4] / "docs"
 SCRIPT = Path(__file__).resolve()
@@ -122,6 +120,12 @@ async def inspect_config(domain, handlers, *, malformed):
     fields = [field for section in schema["sections"] for field in section["fields"]]
     assert {field["key"] for field in fields} == PUBLIC_VALUES.keys(), fields
     assert all(field["readonly"] for field in fields), fields
+
+    contract = handlers["cluster.get_config"]["contract"]["messages"][0]
+    value_schema = contract["result_schema"]["properties"]["values"]
+    assert value_schema["properties"].keys() == PUBLIC_VALUES.keys(), value_schema
+    assert set(value_schema["required"]) == PUBLIC_VALUES.keys(), value_schema
+    assert contract["example"]["result"]["values"].keys() == PUBLIC_VALUES.keys(), contract
 
     try:
         result = (await domain.request("cluster.get_config", "GetConfig", {}, {}))["data"]
