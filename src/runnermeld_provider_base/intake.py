@@ -37,6 +37,7 @@ def object_schema(**properties):
 
 REQUEST_CATEGORY = "request"
 STORAGE_PAGE_MAX_ROWS = 2000
+AUTHORIZATION_CONFIGURED_FIELD = "runner_registration_authorizations_configured"
 
 
 def utc_now():
@@ -70,16 +71,43 @@ def acceptance(record):
     }
 
 
-def register_handlers(domain, capacity_for_spec):
+def public_config_values(config, sections):
+    invalid = "Saved Provider configuration is invalid"
+    if not isinstance(config, dict):
+        raise fail("unavailable", invalid)
+
+    authorizations = config.get("runner_registration_authorizations", {})
+    if not isinstance(authorizations, dict) or any(
+        not isinstance(secret, str) for secret in authorizations.values()
+    ):
+        raise fail("unavailable", invalid)
+    values = {AUTHORIZATION_CONFIGURED_FIELD: any(authorizations.values())}
+    field_types = {"text": str, "toggle": bool, "number": int}
+    for section in sections:
+        source = section.get("source")
+        saved = config.get(source, {}) if source else config
+        if not isinstance(saved, dict):
+            raise fail("unavailable", invalid)
+        for field in section["fields"]:
+            key = field["key"]
+            if key in saved:
+                value = saved[key]
+                if type(value) is not field_types[field["widget"]]:
+                    raise fail("unavailable", invalid)
+                values[key] = value
+    return values
+
+
+def register_handlers(domain, capacity_for_spec, config_schema):
     """Register v1 handlers for a Provider with one domain-wide capacity pool."""
     registrations = load_provider_registrations()
     lock = asyncio.Lock()
 
-    async def read_one(record_id):
+    async def read_one(record_id, *, error_message="Provider request storage is unavailable"):
         try:
             reply = await domain.storage_query(record_id=record_id, limit=1)
         except DomainRequestError:
-            raise fail("unavailable", "Provider request storage is unavailable", retryable=True) from None
+            raise fail("unavailable", error_message, retryable=True) from None
         records = reply["items"]
         return records[0]["data"] if records else None
 
@@ -159,16 +187,39 @@ def register_handlers(domain, capacity_for_spec):
         await unavailable(msg)
 
     mapping = {"type": "object"}
-    domain.handler("get_config", config_contract(
+
+    @domain.handler("get_config", config_contract(
         "Read redacted Provider configuration", "GetConfig", {"const": {}},
-        object_schema(values=mapping), {}, {"values": {}},
-    ))(unavailable)
-    domain.handler("get_config_schema", config_contract(
+        object_schema(values=mapping), {}, {"values": {AUTHORIZATION_CONFIGURED_FIELD: False}},
+    ))
+    async def get_config(_msg):
+        config = await read_one("global", error_message="Provider configuration storage is unavailable")
+        values = public_config_values({} if config is None else config, config_schema["sections"])
+        return {"values": values}
+
+    sections = [
+        {key: value for key, value in section.items() if key != "source"}
+        for section in config_schema["sections"]
+    ]
+    sections.append({
+        "section_id": "runner_registration",
+        "title": "Runner 注册授权",
+        "fields": [{
+            "key": AUTHORIZATION_CONFIGURED_FIELD,
+            "widget": "toggle", "label": "已配置 Runner 注册授权", "readonly": True,
+        }],
+    })
+    schema = {**config_schema, "sections": sections}
+
+    @domain.handler("get_config_schema", config_contract(
         "Describe Provider configuration", "GetConfigSchema", {"const": {}},
         object_schema(group_title={"type": "string"}, group_description={"type": "string"},
                       order={"type": "integer"}, sections={"type": "array"}),
-        {}, {"group_title": "Provider", "group_description": "", "order": 0, "sections": []},
-    ))(unavailable)
+        {}, schema,
+    ))
+    async def get_config_schema(_msg):
+        return schema
+
     patch = object_schema(values=mapping, operation_id={"type": "string", "minLength": 1})
     patch["required"] = ["values"]
     domain.handler("set_config", config_contract(

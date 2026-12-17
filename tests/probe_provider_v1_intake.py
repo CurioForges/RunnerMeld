@@ -14,6 +14,14 @@ import traceback
 PROVIDER = "provider_local"
 PAGE_LIMIT = 2000
 PAGED_CAPACITY = PAGE_LIMIT + 1
+AUTHORIZATION = "synthetic-fixture-authorization"
+PRIVATE_VALUE = "synthetic-private-config-value"
+AUTH_CONFIGURED = "runner_registration_authorizations_configured"
+LEGACY_CONFIG = {
+    "enabled": False, "display_name": "Fixture Local", "workspace_root": "fixture/workspace",
+    "runner_binary": "fixture/runner", "runner_supervisor": "fixture/supervisor",
+    "max_concurrent_slots": 4,
+}
 GITEA_URL = "https://gitea.example.invalid"
 EXPECTED_HANDLERS = {
     "get_config_schema", "get_config", "set_config", "request_resource",
@@ -40,10 +48,16 @@ def seed_provider(phase):
     capacity = PAGED_CAPACITY if phase == "seed-paged" else 1
 
     async def seed():
-        await domain.storage_insert("global", "config", {
-            "runner_registration_authorizations": {GITEA_URL: "synthetic-fixture-authorization"},
-            "local_spec": {"spec_id": "linux", "capacity": capacity},
-        })
+        if phase == "seed-legacy":
+            config = {**LEGACY_CONFIG, "unknown_private_field": PRIVATE_VALUE}
+        elif phase == "seed-invalid":
+            config = {**LEGACY_CONFIG, "display_name": {"invalid": PRIVATE_VALUE}}
+        else:
+            config = {
+                "runner_registration_authorizations": {GITEA_URL: AUTHORIZATION},
+                "local_spec": {"spec_id": "linux", "capacity": capacity},
+            }
+        await domain.storage_insert("global", "config", config)
         if phase == "seed-paged":
             for index in range(capacity):
                 request_id = f"occupied-{index:04}"
@@ -56,6 +70,21 @@ def seed_provider(phase):
         Path(f"{phase}.tmp").replace(f"{phase}.result")
 
     asyncio.run(domain.run_async(on_start=seed))
+
+
+def run_provider_with_storage_fault():
+    from provider_local.domain import create_domain
+
+    domain = create_domain()
+    query = domain.storage_query
+
+    async def fail_global_read(**params):
+        if params.get("record_id") == "global":
+            return await query(**{**params, "page": True, "limit": 0})
+        return await query(**params)
+
+    domain.storage_query = fail_global_read
+    asyncio.run(domain.run_async())
 
 
 def run_cluster(phase):
@@ -91,6 +120,28 @@ def run_cluster(phase):
         result = await domain.storage_query(domain=PROVIDER, category="request")
         return result["items"]
 
+    async def verify_config(expected):
+        before = await domain.storage_query(domain=PROVIDER)
+        schema = await call("get_config_schema", "GetConfigSchema", {})
+        fields = {field["key"]: field for section in schema["sections"] for field in section["fields"]}
+        assert set(fields) == {*LEGACY_CONFIG, "spec_id", "capacity", AUTH_CONFIGURED}
+        assert fields[AUTH_CONFIGURED]["readonly"]
+        assert all("source" not in section for section in schema["sections"])
+
+        if expected is None:
+            data = await call("get_config", "GetConfig", {}, "unavailable")
+            message = ("Provider configuration storage is unavailable" if phase == "config-read-error"
+                       else "Saved Provider configuration is invalid")
+            assert data == {"code": "unavailable", "message": message,
+                            "retryable": phase == "config-read-error", "details": {}}
+        else:
+            data = await call("get_config", "GetConfig", {})
+            assert data == {"values": expected}, "GetConfig returned unexpected fields or values"
+        logs = await domain.query_logs(limit=100)
+        visible = json.dumps([schema, data, logs])
+        assert all(secret not in visible for secret in (AUTHORIZATION, PRIVATE_VALUE))
+        assert before == await domain.storage_query(domain=PROVIDER), "Configuration queries changed storage"
+
     async def verify():
         while True:
             receipt = await domain.request("kernel.registry", "QueryHandlers", {}, {}, timeout=4)
@@ -102,6 +153,18 @@ def run_cluster(phase):
         contracts = {row["handler"]: row["contract"] for row in items}
         for name, expected in load_provider_registrations().items():
             assert {key: contracts[name][key] for key in expected} == expected
+
+        if phase == "config-empty":
+            await verify_config({AUTH_CONFIGURED: False})
+            return
+        if phase == "config-legacy":
+            await verify_config({**LEGACY_CONFIG, AUTH_CONFIGURED: False})
+            return
+        if phase in ("config-invalid", "config-read-error"):
+            await verify_config(None)
+            return
+        if phase == "initial":
+            await verify_config({"spec_id": "linux", "capacity": 1, AUTH_CONFIGURED: True})
 
         async def status(request_id, error=None):
             return await call("get_status", "GetStatus", {"request_id": request_id}, error)
@@ -156,8 +219,6 @@ def run_cluster(phase):
         await status(loser["request_id"], "not_found")
 
         for name, message_type, payload in (
-            ("get_config", "GetConfig", {}),
-            ("get_config_schema", "GetConfigSchema", {}),
             ("set_config", "SetConfig", {"values": {}}),
             ("get_status", "GetStatus", {}),
             ("release_resource", "ReleaseResource", {"request_id": INTENT["request_id"]}),
@@ -183,19 +244,26 @@ def run(kernel, installed, work):
     script = str(Path(__file__).resolve())
     with TemporaryDirectory(prefix="provider-v1-", dir=work) as temporary:
         root = Path(temporary)
-        for phase in ("seed", "initial", "restart", "seed-paged", "paged"):
-            if phase in ("seed", "seed-paged"):
+        config_phases = ("config-empty", "seed-legacy", "config-legacy", "config-read-error",
+                         "seed-invalid", "config-invalid")
+        for phase in ("seed", "initial", "restart", "seed-paged", "paged", *config_phases):
+            if phase.startswith("seed"):
                 domains = [{"domain_id": PROVIDER, "args": ["-B", script, "seed", phase]}]
             else:
+                provider_args = (["-B", script, "provider-storage-fault"] if phase == "config-read-error"
+                                 else ["-B", "-m", "provider_local.domain"])
                 domains = [
-                    {"domain_id": PROVIDER, "args": ["-B", "-m", "provider_local.domain"]},
+                    {"domain_id": PROVIDER, "args": provider_args},
                     {"domain_id": "cluster", "args": ["-B", script, "cluster", phase]},
                 ]
             for domain in domains:
                 domain.update(command=sys.executable, auto_restart=False,
                               env={"PYTHONPATH": str(installed)})
+            db_path = "./config.db" if phase in config_phases else "./kernel.db"
+            if phase in ("seed-paged", "paged"):
+                db_path = "./paged.db"
             (root / "kernel_boot.json").write_text(json.dumps({
-                "db_path": "./paged.db" if phase in ("seed-paged", "paged") else "./kernel.db",
+                "db_path": db_path,
                 "project_root": "./data", "domains": domains,
             }), encoding="utf-8")
             result_file = root / f"{phase}.result"
@@ -212,6 +280,10 @@ def run(kernel, installed, work):
                     process.terminate()
                     process.wait(timeout=10)
             assert result_file.exists(), log.read_text(encoding="utf-8", errors="replace")
+            captured = log.read_text(encoding="utf-8", errors="replace")
+            assert all(secret not in captured for secret in (AUTHORIZATION, PRIVATE_VALUE)), (
+                f"{phase}: configuration secret appeared in captured Kernel output"
+            )
             result = result_file.read_text(encoding="utf-8")
             status, _, evidence = result.partition("\n")
             assert status == "passed", (result, log.read_text(encoding="utf-8", errors="replace"))
@@ -223,6 +295,8 @@ def run(kernel, installed, work):
 if __name__ == "__main__":
     if sys.argv[1] == "seed":
         seed_provider(sys.argv[2])
+    elif sys.argv[1] == "provider-storage-fault":
+        run_provider_with_storage_fault()
     elif sys.argv[1] == "cluster":
         run_cluster(sys.argv[2])
     else:
