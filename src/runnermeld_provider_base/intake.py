@@ -36,6 +36,7 @@ def object_schema(**properties):
 
 
 REQUEST_CATEGORY = "request"
+STORAGE_PAGE_MAX_ROWS = 2000
 
 
 def utc_now():
@@ -47,10 +48,19 @@ def request_record_id(request_id):
     return f"request:cluster:{request_id}"
 
 
-async def held_slots(domain, limit):
-    reply = await domain.storage_query(category=REQUEST_CATEGORY, filter={"holds_capacity": True},
-                                       limit=limit)
-    return len(reply["items"])
+async def held_slots(domain, capacity):
+    count = 0
+    cursor = None
+    while count < capacity:
+        reply = await domain.storage_query(
+            category=REQUEST_CATEGORY, filter={"holds_capacity": True},
+            page=True, limit=min(capacity - count, STORAGE_PAGE_MAX_ROWS), cursor=cursor,
+        )
+        count += len(reply["items"])
+        cursor = reply["next_cursor"]
+        if cursor is None:
+            break
+    return count
 
 
 def acceptance(record):

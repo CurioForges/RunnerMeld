@@ -12,6 +12,8 @@ import traceback
 
 
 PROVIDER = "provider_local"
+PAGE_LIMIT = 2000
+PAGED_CAPACITY = PAGE_LIMIT + 1
 GITEA_URL = "https://gitea.example.invalid"
 EXPECTED_HANDLERS = {
     "get_config_schema", "get_config", "set_config", "request_resource",
@@ -30,18 +32,28 @@ ACCEPTED = {
 }
 
 
-def seed_provider():
+def seed_provider(phase):
     from provider_local.domain import create_domain
+    from runnermeld_provider_base.intake import request_record_id
 
     domain = create_domain()
+    capacity = PAGED_CAPACITY if phase == "seed-paged" else 1
 
     async def seed():
         await domain.storage_insert("global", "config", {
             "runner_registration_authorizations": {GITEA_URL: "synthetic-fixture-authorization"},
-            "local_spec": {"spec_id": "linux", "capacity": 1},
+            "local_spec": {"spec_id": "linux", "capacity": capacity},
         })
-        Path("seed.tmp").write_text("passed", encoding="utf-8")
-        Path("seed.tmp").replace("seed.result")
+        if phase == "seed-paged":
+            for index in range(capacity):
+                request_id = f"occupied-{index:04}"
+                await domain.storage_insert(request_record_id(request_id), "request", {
+                    "request_id": request_id, "holds_capacity": True,
+                    "intent": {**INTENT, "request_id": request_id,
+                               "runner": {**INTENT["runner"], "name": "fixture-" + "x" * 1024}},
+                }, upsert=False)
+        Path(f"{phase}.tmp").write_text("passed", encoding="utf-8")
+        Path(f"{phase}.tmp").replace(f"{phase}.result")
 
     asyncio.run(domain.run_async(on_start=seed))
 
@@ -94,6 +106,17 @@ def run_cluster(phase):
         async def status(request_id, error=None):
             return await call("get_status", "GetStatus", {"request_id": request_id}, error)
 
+        if phase == "paged":
+            query = {"domain": PROVIDER, "category": "request", "filter": {"holds_capacity": True},
+                     "page": True, "limit": PAGE_LIMIT}
+            first = await domain.storage_query(**query)
+            assert 0 < len(first["items"]) < PAGE_LIMIT and first["has_more"], first["count"]
+            last = await domain.storage_query(**query, cursor=first["next_cursor"])
+            assert not last["has_more"] and len(first["items"]) + len(last["items"]) == PAGED_CAPACITY
+            await request(INTENT, "capacity_exhausted")
+            await status(INTENT["request_id"], "not_found")
+            return f"passed\nOccupied slots span two Kernel pages ({first['count']} + {last['count']})"
+
         contender = {**INTENT, "request_id": "contender"}
         if phase == "initial":
             await status(INTENT["request_id"], "not_found")
@@ -144,8 +167,7 @@ def run_cluster(phase):
     async def start():
         async def report():
             try:
-                await verify()
-                result = "passed"
+                result = await verify() or "passed"
             except Exception:
                 result = traceback.format_exc()
             report_file = Path(f"{phase}.tmp")
@@ -161,9 +183,9 @@ def run(kernel, installed, work):
     script = str(Path(__file__).resolve())
     with TemporaryDirectory(prefix="provider-v1-", dir=work) as temporary:
         root = Path(temporary)
-        for phase in ("seed", "initial", "restart"):
-            if phase == "seed":
-                domains = [{"domain_id": PROVIDER, "args": ["-B", script, "seed"]}]
+        for phase in ("seed", "initial", "restart", "seed-paged", "paged"):
+            if phase in ("seed", "seed-paged"):
+                domains = [{"domain_id": PROVIDER, "args": ["-B", script, "seed", phase]}]
             else:
                 domains = [
                     {"domain_id": PROVIDER, "args": ["-B", "-m", "provider_local.domain"]},
@@ -173,7 +195,8 @@ def run(kernel, installed, work):
                 domain.update(command=sys.executable, auto_restart=False,
                               env={"PYTHONPATH": str(installed)})
             (root / "kernel_boot.json").write_text(json.dumps({
-                "db_path": "./kernel.db", "project_root": "./data", "domains": domains,
+                "db_path": "./paged.db" if phase in ("seed-paged", "paged") else "./kernel.db",
+                "project_root": "./data", "domains": domains,
             }), encoding="utf-8")
             result_file = root / f"{phase}.result"
             log = root / f"{phase}.log"
@@ -189,15 +212,17 @@ def run(kernel, installed, work):
                     process.terminate()
                     process.wait(timeout=10)
             assert result_file.exists(), log.read_text(encoding="utf-8", errors="replace")
-            assert result_file.read_text(encoding="utf-8") == "passed", (
-                result_file.read_text(encoding="utf-8"), log.read_text(encoding="utf-8", errors="replace"),
-            )
+            result = result_file.read_text(encoding="utf-8")
+            status, _, evidence = result.partition("\n")
+            assert status == "passed", (result, log.read_text(encoding="utf-8", errors="replace"))
+            if evidence:
+                print(evidence)
             print(f"{phase}: passed")
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "seed":
-        seed_provider()
+        seed_provider(sys.argv[2])
     elif sys.argv[1] == "cluster":
         run_cluster(sys.argv[2])
     else:
