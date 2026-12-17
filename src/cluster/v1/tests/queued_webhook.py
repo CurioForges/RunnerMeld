@@ -16,6 +16,23 @@ import time
 
 SECRET = "isolated-cluster-fixture-secret"
 GITEA_URL = "https://gitea.example.invalid"
+LEGACY_CONFIG = {
+    "gitea_url": f"{GITEA_URL}?token=fixture-url-secret#fixture-fragment",
+    "webhook_secret": SECRET,
+    "default_registration_token": "fixture-registration-key",
+    "admin_api_token": "fixture-administrator-key",
+    "allow_instance_token_lookup": True,
+    "webhook_callback_url": f"{GITEA_URL}/api/webhooks/gitea?token=fixture-callback",
+    "managed_hook": {"owner": "system", "id": 17, "verified": True},
+    "gitea_setup_error": "fixture-diagnostic-secret",
+}
+PUBLIC_VALUES = {
+    "gitea_url": GITEA_URL,
+    "webhook_secret_configured": True,
+    "default_registration_token_configured": True,
+    "admin_api_token_configured": True,
+    "allow_instance_token_lookup": True,
+}
 DOCS = Path(__file__).resolve().parents[4] / "docs"
 SCRIPT = Path(__file__).resolve()
 
@@ -44,13 +61,17 @@ async def inspect(domain, port, phase):
     from atelier_sdk import DomainRequestError
 
     registry = await domain.query_handlers(domain="cluster")
-    handlers = registry["handlers"]
-    assert len(handlers) == 1, registry
+    handlers = {handler["target"]: handler for handler in registry["handlers"]}
+    assert handlers.keys() == {
+        "cluster.notify_provider_changed", "cluster.get_config_schema", "cluster.get_config",
+    }, registry
+    await inspect_config(domain, handlers, malformed=phase == "malformed")
+    if phase == "malformed":
+        return None
     declaration = json.loads((DOCS / "cluster-provider-v1.json").read_text())[
         "cluster"
     ]["notify_provider_changed"]
-    handler, = handlers
-    assert handler["target"] == "cluster.notify_provider_changed", handler
+    handler = handlers["cluster.notify_provider_changed"]
     for key, value in declaration.items():
         assert handler["contract"][key] == value, key
 
@@ -89,10 +110,50 @@ async def inspect(domain, port, phase):
     return intent["record_id"]
 
 
+async def inspect_config(domain, handlers, *, malformed):
+    from atelier_sdk import DomainRequestError
+
+    before = await domain.storage_query(domain="cluster")
+    schema = (await domain.request(
+        "cluster.get_config_schema", "GetConfigSchema", {}, {},
+    ))["data"]
+    handler = handlers["cluster.get_config_schema"]
+    assert schema == handler["contract"]["messages"][0]["example"]["result"]
+    fields = [field for section in schema["sections"] for field in section["fields"]]
+    assert {field["key"] for field in fields} == PUBLIC_VALUES.keys(), fields
+    assert all(field["readonly"] for field in fields), fields
+
+    try:
+        result = (await domain.request("cluster.get_config", "GetConfig", {}, {}))["data"]
+    except DomainRequestError as error:
+        assert malformed, error
+        assert error.status == "execution_failed", error.status
+        assert error.data == {
+            "code": "storage_error",
+            "message": "Saved Cluster configuration is unreadable",
+            "retryable": False,
+            "details": {},
+        }, error.data
+        result = error.data
+    else:
+        assert not malformed, result
+        assert result == {"values": PUBLIC_VALUES}, result
+
+    wire = json.dumps([schema, result])
+    for secret in (
+        SECRET, "fixture-registration-key", "fixture-administrator-key",
+        "fixture-url-secret", "fixture-fragment", "fixture-callback",
+        "fixture-diagnostic-secret", "fixture-malformed-secret",
+    ):
+        assert secret not in wire
+
+    assert await domain.storage_query(domain="cluster") == before
+
+
 async def run_domain(phase, result_path, port):
     from atelier_sdk import AtelierDomain
 
-    domain = AtelierDomain("cluster" if phase == "seed" else "cluster_fixture")
+    domain = AtelierDomain("cluster" if phase.startswith("seed") else "cluster_fixture")
     @domain.handler("fixture_phase", {
         "purpose": "Report the current isolated fixture phase",
         "version": 1,
@@ -110,11 +171,11 @@ async def run_domain(phase, result_path, port):
     async def on_start():
         result = {"ok": True}
         try:
-            if phase == "seed":
-                await domain.storage_insert("global", "config", {
-                    "gitea_url": GITEA_URL,
-                    "webhook_secret": SECRET,
-                })
+            if phase.startswith("seed"):
+                config = LEGACY_CONFIG.copy()
+                if phase == "seed_malformed":
+                    config["admin_api_token"] = {"bad": "fixture-malformed-secret"}
+                await domain.storage_insert("global", "config", config, upsert=True)
             else:
                 result["record_id"] = await inspect(domain, port, phase)
         except Exception as error:
@@ -129,13 +190,13 @@ def run(kernel, cluster, wheel):
         root = Path(directory)
         config_path = root / "kernel_boot.json"
         previous_id = None
-        for phase in ("seed", "first", "restart"):
+        for phase in ("seed", "first", "restart", "seed_malformed", "malformed"):
             with socket.socket() as reserved:
                 reserved.bind(("127.0.0.1", 0))
                 port = reserved.getsockname()[1]
             result_path = root / f"{phase}.json"
             fixture = {
-                "domain_id": "cluster" if phase == "seed" else "cluster_fixture",
+                "domain_id": "cluster" if phase.startswith("seed") else "cluster_fixture",
                 "command": sys.executable,
                 "args": [str(SCRIPT), "--domain", phase, str(result_path), str(port)],
                 "working_dir": str(root),
@@ -149,7 +210,7 @@ def run(kernel, cluster, wheel):
             config_path.write_text(json.dumps({
                 "db_path": str(root / "fixture.db"),
                 "web_ui_enabled": False,
-                "domains": [fixture] if phase == "seed" else [app, fixture],
+                "domains": [fixture] if phase.startswith("seed") else [app, fixture],
             }), encoding="utf-8")
             log_path = root / f"{phase}.log"
             env = {**os.environ, "PYTHONPATH": str(wheel)}

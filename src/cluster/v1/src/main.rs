@@ -13,6 +13,8 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use url::Url;
 
+mod config;
+
 #[path = "../../src/provider_contract.rs"]
 mod provider_contract;
 
@@ -40,6 +42,7 @@ struct WorkflowJob {
 #[tokio::main]
 async fn main() -> Result<(), DomainRequestError> {
     let domain = AtelierDomain::new("cluster");
+    config::register(&domain);
     domain.handler(
         "notify_provider_changed",
         provider_contract::notify_provider_changed_registration(),
