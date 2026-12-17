@@ -1,6 +1,5 @@
 //! Shared Cluster configuration, storage-compatible records and Local identity naming.
-//! The capacity solver and worker determine targets; this module never reconciles or
-//! persists Runner availability.
+//! Shared registration labels and Provider supply types.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -146,7 +145,7 @@ pub fn derive_runner_labels(provider_id: &str, os: &str, arch: &str, gpu: Option
 #[cfg(test)]
 #[test]
 fn local_runner_labels_preserve_arch_and_never_enable_cloud_for_local_only_jobs() {
-    use crate::capacity_solver::matches_labels;
+    use crate::supply_tasks::matches_labels;
     let linux_job = vec!["local".into(), "linux-x64".into()];
     let windows_job = vec!["local".into(), "windows-x64".into()];
     let hur = derive_runner_labels("provider_local", "windows", "x64", Some("gpu"));

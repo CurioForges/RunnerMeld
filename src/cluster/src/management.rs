@@ -149,7 +149,7 @@ impl ClusterService {
                     cfg.allow_instance_token_lookup = true;
                     self.persist_config(cfg).await?;
                 }
-                Err(e) => return Ok(Err(e)),
+                Err(e) => return Ok(Err(e.code)),
             }
         } else {
             // Initial setup is explicit (callback entered); verify the existing
@@ -157,7 +157,7 @@ impl ClusterService {
             if !cfg.allow_instance_token_lookup {
                 if let Err(e) = crate::gitea_client::verify_instance_registration_token(
                     &base, &cfg.admin_api_token, &cfg.default_registration_token).await {
-                    return Ok(Err(e));
+                    return Ok(Err(e.code));
                 }
                 cfg.allow_instance_token_lookup = true;
                 self.persist_config(cfg).await?;
@@ -208,10 +208,7 @@ impl ClusterService {
         Ok(())
     }
 
-    /// Event-driven Gitea System Webhook ingress (A01).
-    ///
-    /// Verifies the signature and requests convergence. Completed job events are
-    /// projected separately; no raw payloads or ownership changes are stored here.
+    /// Authenticate the webhook before persisting queued demand or observing execution.
     pub async fn handle_gitea_webhook(&self, data: Value) -> Result<Value, DomainExecutionFailed> {
         let event = data
             .get("event")
@@ -281,15 +278,20 @@ impl ClusterService {
                 }
             }
         }
-        self.request_reconcile();
         if event == "workflow_job" {
-            self.record_job_event(&cfg, raw_body).await?;
+            let payload = serde_json::from_str::<Value>(raw_body)
+                .map_err(|_| fail("invalid_request", "Invalid Gitea webhook JSON", false))?;
+            self.enqueue_job_event(&cfg, &payload).await?;
+            self.record_job_event(&cfg, &payload).await?;
+            if matches!(payload["action"].as_str(), Some("in_progress" | "completed")) {
+                self.request_observation();
+            }
         }
         let _ = self
             .sdk
             .log(
                 "INFO",
-                &format!("Accepted Gitea System Webhook event='{event}' delivery='{delivery_id}'; queued reconcile"),
+                &format!("Accepted Gitea System Webhook event='{event}' delivery='{delivery_id}'"),
                 json!({}),
             )
             .await;
@@ -418,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn a01_gitea_webhook_hmac_sha256_verification() {
+    fn gitea_webhook_hmac_sha256_verification() {
         // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
         assert_eq!(
             hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),

@@ -1,5 +1,7 @@
 # Independent Cluster refactor: Gitea CE contract evidence
 
+> 本页保留此前版本的验收证据。当前 A02 供给语义与可运行的验收见 [A02 运行契约](cluster-a02-acceptance.md)。历史队列缩容和求解用例只适用于相应的原始提交。
+
 Baseline: `8597233d3681075a457154e29313bc79b9e4af32`.
 
 Run with verified upstream Linux amd64 Gitea CE and act_runner binaries:

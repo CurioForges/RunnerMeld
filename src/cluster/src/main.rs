@@ -1,14 +1,9 @@
 //! RunnerMeld `cluster` domain (Rust + packaged `atelier-sdk` 0.0.7).
 //!
-//! Owns global capacity decisions and
-//! execution session allocation ledgers in `store_cluster`. Reads provider specs
-//! directly from `store_provider_*` via `kernel.storage` — zero state replicas
-//! and zero secondary scheduling.
+//! Owns durable one-shot supply requests and allocation ledgers in `store_cluster`.
+//! Reads authoritative supply from the owning Provider and leaves dispatch to Gitea.
 
 mod allocation;
-mod authority;
-mod capacity_solver;
-mod one_shot;
 mod gitea_client;
 mod management;
 mod peer_watcher;
@@ -17,6 +12,7 @@ mod runner_matrix;
 mod resource_jobs;
 mod reconciler;
 mod service;
+mod supply_tasks;
 mod web_view;
 
 use atelier_sdk::AtelierDomain;
@@ -50,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let s = svc.clone();
-        domain.handler("reconcile", "Reconcile runner availability directly from store_provider_*", move |_msg| {
+        domain.handler("reconcile", "Advance persisted supply requests and reconcile existing allocations", move |_msg| {
             let s = s.clone();
             async move { s.request_reconcile_result().await }
         });
@@ -71,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let s = svc.clone();
-        domain.handler("handle_gitea_webhook", "Verify Gitea System Webhook signature and wake reconcile worker (A01)", move |msg| {
+        domain.handler("handle_gitea_webhook", "Verify Gitea System Webhook and durably enqueue a queued job", move |msg| {
             let s = s.clone();
             async move { s.handle_gitea_webhook(msg.data).await }
         });
@@ -137,8 +133,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = s_bg.ensure_observer_subscribed().await;
                     let _ = s_bg.register_settings_with_ui(None).await;
                     let _ = s_bg.resume_gitea_setup().await;
-                    // Route initial startup convergence through `reconcile_worker` so transient
-                    // startup failures are retried and never silently dropped (R13/A01).
                     s_bg.request_reconcile();
                 });
                 Ok(())

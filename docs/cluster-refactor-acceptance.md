@@ -1,5 +1,7 @@
 # Cluster 改造计划修订与验收
 
+> 本页保留此前版本的验收证据。当前 A02 供给语义与可运行的验收见 [A02 运行契约](cluster-a02-acceptance.md)。历史队列缩容和求解用例只适用于相应的原始提交。
+
 设计真源：[架构设计](架构设计.md)；本轮执行基线 `ccc8d72`，保留原独立基线 `8597233`。
 [PR 第三轮完整计划](https://github.com/CurioForges/RunnerMeld/pull/2#issuecomment-7485967376) 给出 P0–P5 和 A01–A12。
 旧 [Windows/Linux 原生信号实验](cluster-ce-contract-check.md) 继续有效，但不算经过新 Provider 契约的验收。未跑的新链路一律标为待验。

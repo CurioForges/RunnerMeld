@@ -15,6 +15,7 @@ import sys
 import socket
 import subprocess
 import tempfile
+import secrets
 import time
 import uuid
 import urllib.error
@@ -24,6 +25,7 @@ from urllib.parse import urlparse
 options = argparse.ArgumentParser(description=__doc__)
 options.add_argument("--gitea", type=pathlib.Path, required=True)
 options.add_argument("--runner", type=pathlib.Path, required=True)
+options.add_argument("--a02-events", action="store_true", help="Capture target-version signed queued, replay, rerun and cancel events")
 options.add_argument("--graceful", action="store_true",
                      help="Check native signal delivery and completion of work already executing")
 options.add_argument("--hold-claim-response", action="store_true",
@@ -141,13 +143,15 @@ DEFAULT_REPO_UNITS=repo.code,repo.actions
 INSTALL_LOCK=true
 [service]
 DISABLE_REGISTRATION=true
+[webhook]
+ALLOWED_HOST_LIST=127.0.0.1/32
 [actions]
 ENABLED=true
 [log]
 MODE=console
 LEVEL=warn
 """.strip())
-gitea = [str(gitea_bin), "-c", str(ini)]
+gitea = [str(gitea_bin), "--work-path", str(root), "--custom-path", str(root/"custom"), "-c", str(ini)]
 def run(args, *, cwd=root, env=None):
     p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, check=False, timeout=30)
     if p.returncode:
@@ -179,6 +183,7 @@ def wait_for(func):
 children = []
 runner_processes = {}
 transport = None
+capture = None
 deliver_reply = threading.Event()
 observed_fetch = threading.Event()
 
@@ -219,7 +224,7 @@ class FixtureTransport(http.server.BaseHTTPRequestHandler):
 
 try:
     with (root/"server.log").open("wb") as log:
-        children.append(subprocess.Popen(gitea + ["web"], stdout=log, stderr=log))
+        children.append(subprocess.Popen(gitea + ["web"], cwd=root, stdout=log, stderr=log))
     def ready():
         try:
             status, data = request("/api/v1/version")
@@ -227,8 +232,9 @@ try:
         except OSError:
             return None
     print("server", wait_for(ready), flush=True)
+    password = secrets.token_urlsafe(28)
     run(gitea+["admin", "user", "create", "--username", "rmprobe", "--email", "runner@example.invalid",
-        "--admin", "--random-password", "--must-change-password=false"])
+        "--admin", "--password", password, "--must-change-password=false"])
     token = run(gitea+["admin", "user", "generate-access-token", "--username", "rmprobe",
         "--token-name", "disposable", "--scopes", "all", "--raw"]).splitlines()[-1]
     runner_token = run(gitea+["actions", "generate-runner-token"]).splitlines()[-1]
@@ -243,6 +249,116 @@ try:
         raise RuntimeError(f"fixture repository create HTTP {rc}")
     print("runner", run([str(runner_bin), "--version"]), flush=True)
     print("fixture created; registration mode: ephemeral", flush=True)
+    if args.a02_events:
+        import hmac
+        from http.cookiejar import CookieJar
+        from urllib.parse import urlencode
+
+        secret = secrets.token_hex(24)
+        seen = []
+
+        class Capture(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                assert hmac.compare_digest(hmac.digest(secret.encode(), raw, "sha256").hex(),
+                                           self.headers["X-Gitea-Signature"])
+                kind = self.headers["X-Gitea-Event"]
+                payload = json.loads(raw)
+                status = 202
+                if kind == "workflow_job" and payload["action"] == "queued" and not seen:
+                    status = 503
+                if kind == "workflow_job":
+                    seen.append((payload, raw, self.headers["X-Gitea-Delivery"], status))
+                self.send_response(status)
+                self.end_headers()
+
+        capture = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Capture)
+        threading.Thread(target=capture.serve_forever, daemon=True).start()
+        repo = "/api/v1/repos/rmprobe/rmprobe"
+        hook_status, hook = request(repo + "/hooks", "POST", {"type":"gitea","active":True,
+            "events":["workflow_job","workflow_run"],"config":{
+                "url":f"http://127.0.0.1:{capture.server_port}/gitea",
+                "content_type":"json","secret":secret,
+            }})
+        assert hook_status == 201
+        source = root / "event-source"
+        workflow = source / ".gitea/workflows/a02.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: a02\non: [push]\njobs:\n  sample:\n    runs-on: [a02-x64, a02-match]\n"
+                            "    steps:\n      - run: echo isolated-a02\n", encoding="utf-8")
+        git = ["git", "-C", str(source)]
+        run(git+["init","-b","master"])
+        run(git+["add","."])
+        run(git+["-c","user.name=A02 lab","-c","user.email=runner@example.invalid","commit","-qm","isolated jobs"])
+        basic = base64.b64encode(("rmprobe:"+token).encode()).decode()
+        env = {**os.environ,"GIT_CONFIG_COUNT":"2","GIT_CONFIG_KEY_0":"http.extraHeader",
+               "GIT_CONFIG_VALUE_0":f"Authorization: Basic {basic}","GIT_CONFIG_KEY_1":"credential.helper",
+               "GIT_CONFIG_VALUE_1":"","GIT_TERMINAL_PROMPT":"0"}
+        run(git+["push",url+"/rmprobe/rmprobe.git","master"],env=env)
+        payload, raw, delivery, status = wait_for(lambda: seen)[0]
+        job = payload["workflow_job"]
+        assert status == 503 and payload["action"] == "queued" and job["status"] == "queued"
+        assert job["labels"] == ["a02-x64", "a02-match"]
+        assert payload["repository"]["html_url"] == url + "/rmprobe/rmprobe"
+        [listed] = request(jobs_api+"?status=queued")[1]["jobs"]
+        point = request(repo+f"/actions/jobs/{job['id']}")[1]
+        for key in ("id","status","labels","run_attempt"):
+            assert point[key] == listed[key] == job[key]
+        browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        login = url + "/user/login"
+        browser.open(login, timeout=8).read()
+        browser.open(urllib.request.Request(login, headers={"Origin":url,"Referer":login},
+            data=urlencode({"user_name":"rmprobe","password":password}).encode()),timeout=8).read()
+        page = f"{url}/rmprobe/rmprobe/settings/hooks/{hook['id']}"
+        with browser.open(page, timeout=8) as response:
+            assert "/user/login" not in response.geturl()
+            response.read()
+        time.sleep(3)  # Observe whether the rejected delivery reappears before explicit replay.
+        retry_count = sum(event[1] == raw for event in seen)
+        with browser.open(urllib.request.Request(page+"/replay/"+delivery,
+                headers={"Origin":url,"Referer":page},data=b""),timeout=8) as response:
+            response.read()
+        replay = wait_for(lambda: [event for event in seen[1:] if event[1] == raw])[0]
+        assert replay[3] == 202
+        print("queued delivery copies before explicit replay", retry_count,
+              "replay body identical; delivery ID reused", replay[2] == delivery, flush=True)
+        native = root / "event-runner"
+        native.mkdir()
+        cfg = native / "runner.yaml"
+        cfg.write_text("runner:\n  fetch_interval: 1s\ncache:\n  enabled: false\n", encoding="utf-8")
+        exe = str(runner_bin)
+        run([exe,"register","--no-interactive","--instance",url,"--token",runner_token,
+             "--name","a02-external","--labels","a02-x64:host,a02-match:host","--ephemeral","-c",str(cfg)],cwd=native)
+        with (native/"runner.log").open("wb") as log:
+            proc = launch_daemon([exe,"daemon","-c",str(cfg)],native,log)
+            children.append(proc)
+        def event_for(action, job_id):
+            return next((p["workflow_job"] for p, _, _, _ in seen
+                         if p["action"] == action and p["workflow_job"]["id"] == job_id),None)
+        claimed = wait_for(lambda: event_for("in_progress",job["id"]))
+        ended = wait_for(lambda: event_for("completed",job["id"]))
+        assert claimed["runner_id"] > 0 and ended["runner_id"] == claimed["runner_id"] and ended["conclusion"] == "success"
+        assert proc.wait(timeout=12) == 0
+        run_path = f"{repo}/actions/runs/{job['run_id']}"
+        assert request(run_path+"/rerun","POST",{})[0] == 201
+        repeated = wait_for(lambda: next((p["workflow_job"] for p,_,_,_ in seen
+            if p["action"] == "queued" and p["workflow_job"]["id"] != job["id"]),None))
+        assert repeated["run_id"] == job["run_id"] and repeated["run_attempt"] == job["run_attempt"] + 1
+        assert request(run_path+"/cancel","POST",{})[0] == 200
+        cancelled = wait_for(lambda: event_for("completed",repeated["id"]))
+        assert cancelled["status"] == "completed" and cancelled["conclusion"] == "cancelled" and cancelled["runner_id"] == 0
+        assert request(run_path+f"/jobs/{repeated['id']}/rerun","POST",{})[0] == 201
+        rerun_job = wait_for(lambda: next((p["workflow_job"] for p,_,_,_ in seen
+            if p["action"] == "queued" and p["workflow_job"]["id"] not in {job["id"], repeated["id"]}),None))
+        assert rerun_job["run_id"] == job["run_id"] and rerun_job["run_attempt"] == repeated["run_attempt"] + 1
+        assert request(run_path+"/cancel","POST",{})[0] == 200
+        print("queued, claimed, successful, rerun queued, cancelled, single-job rerun", json.dumps([
+            {key:row.get(key) for key in ("id","run_id","run_attempt","labels","status","conclusion","runner_id")}
+            for row in (job,claimed,ended,repeated,cancelled,rerun_job)]),flush=True)
+        raise SystemExit(0)
     if args.local_provider:
         import asyncio
         from copy import deepcopy
@@ -478,6 +594,9 @@ try:
         deliver_reply.set()
         print("native signal: committed assignment stayed in progress immediately after Runner exited without receiving its reply", flush=True)
 finally:
+    if capture is not None:
+        capture.shutdown()
+        capture.server_close()
     deliver_reply.set()
     if transport is not None:
         transport.shutdown()

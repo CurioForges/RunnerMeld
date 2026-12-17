@@ -2,7 +2,7 @@
 //!
 //! Architecture rule (Single Source of Truth):
 //! - `store_cluster` is the sole authoritative store for `config`, `runner`, `allocation`,
-//!   `op_dedup`, and `pending_cleanup` records. NO resident in-memory business replicas are kept.
+//!   `op_dedup`, and `supply_request` records. NO resident in-memory business replicas are kept.
 //! - Cluster keeps only transient cooldowns and no Runner process or host state.
 
 use crate::allocation::AllocationRecord;
@@ -93,14 +93,23 @@ pub fn parse_rows_strict<T: serde::de::DeserializeOwned>(
     Ok(out)
 }
 
-const OPEN_PHASES: &[&str] = &["requesting", "uncertain", "unresolved_uncertain", "executing", "releasing"];
+/// Accept only the Kernel page contract; the continuation is opaque.
+pub(crate) fn storage_page_cursor(page: &Value) -> Result<Value, DomainExecutionFailed> {
+    match (page["has_more"].as_bool(), &page["next_cursor"]) {
+        (Some(false), Value::Null) => Ok(Value::Null),
+        (Some(true), Value::String(cursor)) if !cursor.is_empty() => Ok(json!(cursor)),
+        _ => Err(fail("storage_error", "Invalid native storage page continuation", true)),
+    }
+}
+
+const OPEN_PHASES: &[&str] = &["requesting", "uncertain", "executing", "releasing"];
 
 fn valid_allocation_phase(phase: &str) -> bool {
     phase == "closed" || OPEN_PHASES.contains(&phase)
 }
 
 fn decode_allocation_rows(response: &Value, scope: &str) -> Result<Vec<(i64, AllocationRecord)>, String> {
-    let rows = parse_rows_strict::<AllocationRecord>(response, scope, true)?;
+    let rows = parse_rows_strict::<AllocationRecord>(response, scope, response.get("next_cursor").is_none())?;
     let envelopes = response.get("records").or_else(|| response.get("rows"))
         .or_else(|| response.get("items")).and_then(Value::as_array).ok_or("missing allocation envelopes")?;
     let mut seen = HashSet::new();
@@ -133,14 +142,14 @@ mod allocation_audit_tests {
     fn row(id: &str, phase: &str) -> Value {
         json!({"record_id":format!("alloc:{id}"), "created_at":1, "data":{
             "allocation_id":id, "runner_id":id, "provider_id":"provider_local", "spec_id":"linux-x64",
-            "labels":[], "create_op_id":"op", "create_authorized":false, "start_authorized":false,
+            "labels":[], "create_op_id":"op", "create_authorized":false, "start_authorized":false, "start_outcome":"pending",
             "cleanup_pending":false, "session_phase":phase, "started_at":"2026-12-11T00:00:00Z"
         }})
     }
 
     #[test]
     fn audit_must_prove_unknown_phases_and_duplicate_or_aliased_ids_are_not_hidden() {
-        let correct = [row("a", "unresolved_uncertain"), row("b", "closed")];
+        let correct = [row("a", "uncertain"), row("b", "closed")];
         assert_eq!(decode_allocation_rows(&json!({"items": correct}), "audit").unwrap().len(), 2);
         for bad in [row("bad", "future_active"), row("a", "closed")] {
             assert!(decode_allocation_rows(&json!({"items":[correct[0], bad]}), "audit").is_err());
@@ -153,7 +162,7 @@ mod allocation_audit_tests {
 
 /// Pure non-persistable runtime objects (never a second copy of business state).
 pub struct ClusterRuntime {
-    /// Ephemeral `(provider_id, spec_id)` supply failure cooldowns (A01 — replaces per-job cooldowns).
+    /// Ephemeral `(provider_id, spec_id)` cooldowns after explicit Provider rejection.
     pub spec_failure_cooldowns: HashMap<(String, String), tokio::time::Instant>,
 }
 
@@ -191,11 +200,9 @@ pub struct ClusterService {
     /// Tracks only whether this generation can prove scoped reads. The gate
     /// serializes allocation I/O, never Gitea or Provider RPCs.
     allocation_ledger: RwLock<AllocationReadMode>,
-    pub reconcile_lock: Mutex<()>,
     pub reconcile_dirty: AtomicBool,
     reconcile_waiters: ReconcileWaiters,
-    /// Explicitly tracks an `accepted` reconcile intent whose fast retries exhausted (R13/FI-18).
-    pub reconcile_unconverged: AtomicBool,
+    observe_requested: AtomicBool,
     pub reconcile_wakeup: Notify,
     pub peers: Mutex<PeerRegistrationTracker>,
     // Terminal observation deduplication is independent of the capacity state lock.
@@ -218,10 +225,9 @@ impl ClusterService {
                 }),
                 state_lock: Mutex::new(()),
                 allocation_ledger: RwLock::new(AllocationReadMode::NeedsAudit),
-                reconcile_lock: Mutex::new(()),
                 reconcile_dirty: AtomicBool::new(false),
+                observe_requested: AtomicBool::new(false),
                 reconcile_waiters: ReconcileWaiters::default(),
-                reconcile_unconverged: AtomicBool::new(false),
                 reconcile_wakeup: Notify::new(),
                 peers: Mutex::new(PeerRegistrationTracker::new()),
                 resource_job_write_lock: Mutex::new(()),
@@ -235,9 +241,14 @@ impl ClusterService {
         }
     }
 
-    /// Signals the event-driven reconcile worker to run (coalescing bursts, zero steady-state polling).
+    /// Coalesces demand and Provider changes into a wake for the supply worker.
     pub fn request_reconcile(&self) {
         self.reconcile_dirty.store(true, Ordering::Release);
+        self.reconcile_wakeup.notify_one();
+    }
+
+    pub(crate) fn request_observation(&self) {
+        self.observe_requested.store(true, Ordering::Release);
         self.reconcile_wakeup.notify_one();
     }
 
@@ -247,122 +258,35 @@ impl ClusterService {
         rx.await.unwrap_or_else(|_| Err(fail("worker_stopped", "协调工作线程已停止", true)))
     }
 
-    /// Event waits do not cause a fresh full-demand pass. Durable operations
-    /// are supervised separately; transient snapshot failures still back off.
-    fn waits_on_event_or_recovery(result: &Value) -> bool {
-        result["incomplete_actions"].as_array().is_some_and(|actions|
-            !actions.is_empty() && actions.iter().all(|reason|
-                reason.as_str().is_some_and(|reason| matches!(
-                    reason.split(':').next().unwrap_or(""),
-                    "runner_start_pending" | "allocation_release_pending" | "hard_limit_release_pending"
-                    | "withdraw_release_pending"
-                    | "runner_idle_unverified" | "allocation_ownership_unknown"
-                    | "runner_graceful_exit_pending" | "runner_graceful_signal_unverified" | "runner_graceful_exit_deadline_exceeded"
-                    | "runner_capability_unsupported" | "allocation_create_pending"
-                    | "missing_registration_token" | "gitea_configuration_missing"
-                    | "instance_token_lookup_not_authorized" | "instance_token_mismatch"
-                    | "pending_cleanup_identity_unverified" | "pending_cleanup_registration_unverified"
-                ))
-            )
-        )
-    }
-
-    /// Pure event-driven serial reconcile worker: sleeps on `Notify` until woken.
-    /// If a reconcile pass fails transiently, retains dirty intent and applies bounded backoff
-    /// so an `accepted` reconcile intent is never silently dropped (fixes R03/R04).
+    /// One worker owns supply transitions and allocation lifecycle writes.
     pub async fn run_reconcile_worker(self: Arc<Self>) {
-        let retry_delays_ms = [1000u64, 2000, 4000, 8000];
-        let mut recovery_tick = tokio::time::interval(Duration::from_secs(5));
-        recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut ticks = 0u64;
+        let mut recovery = tokio::time::interval(Duration::from_secs(5));
+        recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks = 0u32;
         loop {
-            let mut recovery_ran = false;
-            tokio::select! {
-                _ = self.reconcile_wakeup.notified() => {},
-                _ = recovery_tick.tick() => {
-                    // This reads only durable unfinished allocations, not Gitea demand.
-                    self.retry_pending_releases_and_uncertain().await;
-                    recovery_ran = true;
-                    ticks = ticks.wrapping_add(1);
-                    if ticks % 6 != 0 || !self.reconcile_unconverged.load(Ordering::Acquire) {
-                        continue;
-                    }
-                }
+            let tick = tokio::select! {
+                _ = self.reconcile_wakeup.notified() => false,
+                _ = recovery.tick() => true,
+            };
+            if tick { ticks = ticks.wrapping_add(1); }
+            let callers = self.reconcile_waiters.begin_pass();
+            let retry_refused = if tick {
+                let mut rt = self.runtime.lock().await;
+                let before = rt.spec_failure_cooldowns.len();
+                rt.spec_failure_cooldowns.retain(|_, until| *until > tokio::time::Instant::now());
+                before != rt.spec_failure_cooldowns.len()
+            } else { false };
+            let select_waiting = self.reconcile_dirty.swap(false, Ordering::AcqRel) || !callers.is_empty() || retry_refused;
+            let observe = self.observe_requested.swap(false, Ordering::AcqRel) || !callers.is_empty() || (tick && ticks % 6 == 0);
+            let result = self.run_reconcile(select_waiting, observe).await;
+            for caller in callers {
+                let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));
+                let _ = caller.send(reply);
             }
-            let mut consecutive_failures = 0usize;
-            while self.reconcile_dirty.swap(false, Ordering::AcqRel) {
-                let callers = self.reconcile_waiters.begin_pass();
-                // Make progress on persisted withdrawals even when the bounded
-                // reconcile loop repeatedly wakes ahead of the supervision tick.
-                if !recovery_ran {
-                    self.retry_pending_releases_and_uncertain().await;
-                }
-                recovery_ran = false;
-                let result = self.run_reconcile().await;
-                for caller in callers {
-                    let reply = result.as_ref().map(Clone::clone).map_err(|err| DomainExecutionFailed(err.0.clone()));
-                    let _ = caller.send(reply);
-                }
-                let outcome = match result {
-                    Ok(val) if val.get("reconciled").and_then(Value::as_bool) == Some(true)
-                        || Self::waits_on_event_or_recovery(&val) => Ok(()),
-                    Ok(val) => {
-                        let incomplete = val
-                            .get("incomplete_actions")
-                            .cloned()
-                            .unwrap_or_else(|| json!([]));
-                        Err(format!("partial convergence: incomplete_actions={incomplete}"))
-                    }
-                    Err(err) => Err(err.0.to_string()),
-                };
-                match outcome {
-                    Ok(()) => {
-                        consecutive_failures = 0;
-                        if self.reconcile_unconverged.swap(false, Ordering::AcqRel) {
-                            if let Ok(cfg) = self.load_config().await {
-                                let _ = self.persist_meta(&cfg).await;
-                            }
-                        }
-                    }
-                    Err(err_msg) => {
-                        let _ = self
-                            .sdk
-                            .log(
-                                "WARN",
-                                &format!("Event-driven reconcile unconverged (attempt {}): {err_msg}", consecutive_failures + 1),
-                                json!({}),
-                            )
-                            .await;
-                        if consecutive_failures < retry_delays_ms.len() {
-                            let delay = retry_delays_ms[consecutive_failures];
-                            consecutive_failures += 1;
-                            self.reconcile_dirty.store(true, Ordering::Release);
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                        } else {
-                            // R13/FI-18: Fast backoff exhausted — retain dirty intent, explicitly
-                            // expose `degraded_unconverged` status, and let slow supervision tick recover.
-                            self.reconcile_dirty.store(true, Ordering::Release);
-                            self.reconcile_unconverged.store(true, Ordering::Release);
-                            if let Ok(cfg) = self.load_config().await {
-                                let _ = self
-                                    .sdk
-                                    .storage_insert(
-                                        "state",
-                                        "cluster_meta",
-                                        json!({
-                                            "cluster_status": "degraded_unconverged",
-                                            "gitea_url": cfg.gitea_url,
-                                            "last_reconcile_error": err_msg,
-                                            "updated_at": now_iso(),
-                                        }),
-                                        true,
-                                    )
-                                    .await;
-                            }
-                            break;
-                        }
-                    }
-                }
+            if let Err(err) = result {
+                if select_waiting { self.reconcile_dirty.store(true, Ordering::Release); }
+                let _ = self.sdk.log("WARN", "Could not advance supply requests",
+                    json!({"code":err.0["error"]["code"]})).await;
             }
         }
     }
@@ -390,21 +314,6 @@ impl ClusterService {
             (ClusterConfig::default(), false)
         };
 
-        // The cutover is offline and explicit. Never consume a pre-cutover
-        // runtime schema, even if it consists only of historical closed rows.
-        let schema = self.sdk.storage_query(json!({ "record_id": "runtime_schema", "category": "cluster_runtime", "limit": 1 })).await?;
-        let versions = extract_rows_strict(&schema, "Cluster runtime schema", false).map_err(to_err)?;
-        if versions.is_empty() {
-            for category in ["runner", "allocation", "pending_cleanup"] {
-                let old = self.sdk.storage_query(json!({ "category": category, "limit": 1 })).await?;
-                if !extract_rows_strict(&old, "pre-cutover runtime presence", false).map_err(to_err)?.is_empty() {
-                    return Err(to_err("Cluster runtime cutover required: verify no active work/resources or cleanup obligations, back up, and use a fresh runtime store; preserve saved credentials".into()));
-                }
-            }
-            self.sdk.storage_insert("runtime_schema", "cluster_runtime", json!({"version": 3}), true).await?;
-        } else if versions[0]["version"].as_u64() != Some(3) {
-            return Err(to_err("Unsupported Cluster runtime schema".into()));
-        }
         // Bootstrap preserves saved credentials and does not rewrite runtime rows.
         if !has_saved_config {
             self.sdk.storage_insert("global", "config", json!(cfg), true).await?;
@@ -447,24 +356,22 @@ impl ClusterService {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for phase in phases {
-            let res = self
-                .sdk
-                .storage_query(json!({
-                    "category": "allocation",
-                    "filter": { "session_phase": phase },
-                    "limit": u32::MAX,
-                }))
-                .await
-                .map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
-            let records = decode_allocation_rows(&res, &format!("allocation phase {phase}"))
-                .map_err(|e| fail("storage_error", e, true))?;
-            for (created_at, record) in records {
-                // Kernel can match top-level params or data. This reader owns
-                // decisions about persisted data, never a params-only match.
-                if record.session_phase != *phase || !seen.insert(record.allocation_id.clone()) {
-                    return Err(fail("storage_error", "分配阶段查询不一致，等待重新读取", true));
+            let mut cursor = Value::Null;
+            loop {
+                let res = self.sdk.storage_query(json!({
+                    "category":"allocation", "filter":{"session_phase":phase},
+                    "page":true, "cursor":cursor, "limit":128,
+                })).await.map_err(|e| fail("storage_error", format!("读取阶段 {phase} 分配记录失败: {e}"), true))?;
+                let records = decode_allocation_rows(&res, &format!("allocation phase {phase}"))
+                    .map_err(|e| fail("storage_error", e, true))?;
+                for (created_at, record) in records {
+                    if record.session_phase != *phase || !seen.insert(record.allocation_id.clone()) {
+                        return Err(fail("storage_error", "分配阶段查询不一致，等待重新读取", true));
+                    }
+                    out.push((created_at, record));
                 }
-                out.push((created_at, record));
+                cursor = storage_page_cursor(&res)?;
+                if cursor.is_null() { break; }
             }
         }
         // Preserve the order of a single native category scan across phases.
@@ -499,11 +406,18 @@ impl ClusterService {
     async fn load_whole_allocation_snapshot(&self, phases: &[&str]) -> Result<Vec<AllocationRecord>, DomainExecutionFailed> {
         // Verify all persisted identities and phases before relying on an
         // equality allow-list. A bad existing row never enables scoped reads.
-        let res = self.sdk.storage_query(json!({ "category": "allocation", "limit": u32::MAX }))
-            .await.map_err(|e| fail("storage_error", e.to_string(), true))?;
-        let rows = decode_allocation_rows(&res, "allocation ledger audit")
-            .map_err(|e| fail("storage_error", e, true))?;
-        Ok(rows.into_iter().filter_map(|(_, row)| phases.contains(&row.session_phase.as_str()).then_some(row)).collect())
+        let mut output = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let page = self.sdk.storage_query(json!({
+                "category":"allocation", "page":true, "cursor":cursor, "limit":128,
+            })).await.map_err(|e| fail("storage_error", e.to_string(), true))?;
+            let rows = decode_allocation_rows(&page, "allocation ledger audit")
+                .map_err(|e| fail("storage_error", e, true))?;
+            output.extend(rows.into_iter().filter_map(|(_, row)| phases.contains(&row.session_phase.as_str()).then_some(row)));
+            cursor = storage_page_cursor(&page)?;
+            if cursor.is_null() { return Ok(output); }
+        }
     }
 
     pub async fn persist_meta(&self, cfg: &ClusterConfig) -> Result<(), DomainExecutionFailed> {
@@ -528,7 +442,15 @@ impl ClusterService {
         Ok(())
     }
 
+    pub(crate) async fn insert_allocation(&self, allocation: &AllocationRecord) -> bool {
+        self.write_allocation(allocation, false).await
+    }
+
     pub async fn persist_allocation(&self, allocation: &AllocationRecord) -> bool {
+        self.write_allocation(allocation, true).await
+    }
+
+    async fn write_allocation(&self, allocation: &AllocationRecord, upsert: bool) -> bool {
         if allocation.allocation_id.is_empty() || allocation.allocation_id.trim() != allocation.allocation_id
             || !valid_allocation_phase(&allocation.session_phase) { return false; }
         let mut writer = self.allocation_ledger.write().await;
@@ -539,7 +461,7 @@ impl ClusterService {
                 &format!("alloc:{}", allocation.allocation_id),
                 "allocation",
                 json!(allocation),
-                true,
+                upsert,
             )
             .await
         {

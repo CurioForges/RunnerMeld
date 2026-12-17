@@ -1,0 +1,780 @@
+//! Durable queued supply requests. Gitea's actual Runner assignments are observed elsewhere.
+use crate::allocation::{AllocationPlatform, AllocationRecord, StartOutcome};
+use crate::gitea_client::normalize_gitea_url;
+use crate::reconcile_service::LiveSupplySnapshot;
+use crate::reconciler::{derive_runner_labels, ClusterConfig, SpecSupply};
+use crate::service::{fail, now_iso, parse_rows_strict, ClusterService};
+use atelier_sdk::DomainExecutionFailed;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{cmp::Reverse, collections::HashSet, sync::atomic::Ordering};
+use uuid::Uuid;
+
+const CATEGORY: &str = "supply_request";
+const CANCELLATION: &str = "supply_cancellation";
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Waiting,
+    Allocating,
+    Recovering,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl Status {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SupplyRequest {
+    request_id: String,
+    gitea_url: String,
+    job_id: u64,
+    run_attempt: Option<u64>,
+    repository: [String; 2],
+    labels: Vec<String>,
+    status: Status,
+    cancel_requested: bool,
+    // The allocation ledger owns Provider, spec, resource and operation identities.
+    allocation_id: String,
+    created_at: String,
+    updated_at: String,
+}
+
+fn allocation_id() -> String {
+    format!("alloc-{}", Uuid::new_v4())
+}
+
+fn request_id(instance: &str, job: u64) -> String {
+    format!(
+        "supply:{}",
+        hex::encode(Sha256::digest(format!("{instance}\n{job}")))
+    )
+}
+
+pub(crate) fn job_labels(job: &Value) -> Option<Vec<String>> {
+    let labels = job
+        .as_array()?
+        .iter()
+        .map(|label| {
+            let label = label.as_str()?.trim();
+            (!label.is_empty()).then(|| label.to_ascii_lowercase())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!labels.is_empty()).then_some(labels)
+}
+
+fn repository_from_url(instance: &str, raw: &str) -> Option<[String; 2]> {
+    let base = url::Url::parse(instance).ok()?;
+    let parsed = url::Url::parse(raw).ok()?;
+    if base.origin() != parsed.origin() {
+        return None;
+    }
+    let path = parsed.path().strip_prefix(base.path().trim_end_matches('/'))?;
+    let mut parts = path.strip_prefix('/')?.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    (parts.next().is_none()).then(|| [owner.into(), repo.into()])
+}
+
+fn is_cancelled(job: &Value) -> bool {
+    job["status"] == "completed" && job["conclusion"] == "cancelled"
+}
+
+impl SupplyRequest {
+    fn new(
+        instance: String,
+        job_id: u64,
+        run_attempt: Option<u64>,
+        repository: [String; 2],
+        labels: Vec<String>,
+        cancelled: bool,
+    ) -> Self {
+        let now = now_iso();
+        Self {
+            request_id: request_id(&instance, job_id),
+            gitea_url: instance,
+            job_id,
+            run_attempt,
+            repository,
+            labels,
+            status: if cancelled {
+                Status::Cancelled
+            } else {
+                Status::Waiting
+            },
+            cancel_requested: cancelled,
+            allocation_id: allocation_id(),
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    fn provider_result(allocation: &AllocationRecord) -> Option<Status> {
+        match allocation.start_outcome {
+            StartOutcome::Confirmed => Some(Status::Completed),
+            StartOutcome::Rejected => Some(Status::Failed),
+            // A closed authorization without a resource or a start intent is
+            // the durable outcome of an explicit first-create rejection.
+            StartOutcome::Pending if allocation.session_phase == "closed"
+                && allocation.resource_id.is_none() && !allocation.start_authorized =>
+            {
+                Some(Status::Failed)
+            }
+            StartOutcome::Pending => None,
+        }
+    }
+
+    fn reservation(&self, spec: &SpecSupply) -> AllocationRecord {
+        let id = &self.allocation_id;
+        AllocationRecord {
+            allocation_id: id.clone(),
+            runner_id: id.clone(),
+            provider_id: spec.provider_id.clone(),
+            spec_id: spec.spec_id.clone(),
+            resource_id: None,
+            platform: Some(AllocationPlatform {
+                os: spec.os.clone(),
+                arch: spec.arch.clone(),
+            }),
+            gitea_runner_name: Some(format!("rm-{id}")),
+            gitea_url: Some(self.gitea_url.clone()),
+            gitea_runner_id: None,
+            labels: derive_runner_labels(
+                &spec.provider_id,
+                &spec.os,
+                &spec.arch,
+                spec.gpu.as_deref(),
+            ),
+            create_op_id: format!("op-cr-{id}"),
+            create_authorized: false,
+            start_authorized: false,
+            start_outcome: StartOutcome::Pending,
+            release_op_id: None,
+            stop_mode: None,
+            cleanup_pending: false,
+            session_phase: "requesting".into(),
+            started_at: now_iso(),
+            finished_at: None,
+        }
+    }
+}
+
+pub(crate) fn matches_labels(spec: &[String], job: &[String]) -> bool {
+    !job.is_empty()
+        && job
+            .iter()
+            .all(|need| spec.iter().any(|has| has.eq_ignore_ascii_case(need)))
+}
+
+#[derive(Clone)]
+pub(crate) struct QuotaSupplyInfo {
+    pub authoritative: bool,
+    pub limit: f64,
+    pub remaining: f64,
+    pub hard_limit_remaining: f64,
+    pub days_until_reset: Option<f64>,
+}
+
+pub(crate) fn quota_priority(provider: &str, quota: Option<&QuotaSupplyInfo>) -> i64 {
+    if provider == "provider_local" {
+        return 200;
+    }
+    let Some(q) = quota else {
+        return 500;
+    };
+    let Some(days) = q.days_until_reset else {
+        return 500;
+    };
+    if !q.authoritative || q.limit <= 0.0 {
+        return 500;
+    }
+    let hard = q.hard_limit_remaining.max(0.0);
+    let ratio = ((q.remaining - hard).max(0.0) / (q.limit - hard).max(1e-6)).clamp(0.0, 1.0);
+    let urgency = (30.0 / days.max(1.0)).clamp(0.25, 4.0);
+    1000 + ((ratio * urgency / 4.0) * 3000.0).round() as i64
+}
+
+impl LiveSupplySnapshot {
+    fn candidate(
+        &self,
+        labels: &[String],
+        cooled: &HashSet<(String, String)>,
+    ) -> Option<SpecSupply> {
+        self.supply_map
+            .iter()
+            .filter(|(key, spec)| {
+                spec.provider_enabled
+                    && spec.spec_enabled
+                    && spec.managed_runner
+                    && spec.allocatable
+                    && spec.active_count < spec.capacity
+                    && !cooled.contains(*key)
+                    && spec.pool_id.as_ref().is_none_or(|id| {
+                        self.shared_pools
+                            .get(&(key.0.clone(), id.clone()))
+                            .is_some_and(|pool| {
+                                pool.active.saturating_add(pool.reserved) < pool.limit
+                            })
+                    })
+                    && matches_labels(
+                        &derive_runner_labels(
+                            &spec.provider_id,
+                            &spec.os,
+                            &spec.arch,
+                            spec.gpu.as_deref(),
+                        ),
+                        labels,
+                    )
+            })
+            .min_by_key(|(key, _)| {
+                (
+                    Reverse(quota_priority(&key.0, self.spec_quotas.get(*key))),
+                    *key,
+                )
+            })
+            .map(|(_, spec)| spec.clone())
+    }
+
+    fn account_reservation(&mut self, a: &AllocationRecord) {
+        if let Some(spec) = self
+            .supply_map
+            .get_mut(&(a.provider_id.clone(), a.spec_id.clone()))
+        {
+            spec.active_count = spec.active_count.saturating_add(1);
+            if let Some(pool) = spec.pool_id.as_ref().and_then(|id| {
+                self.shared_pools
+                    .get_mut(&(a.provider_id.clone(), id.clone()))
+            }) {
+                pool.reserved = pool.reserved.saturating_add(1);
+            }
+        }
+    }
+}
+
+async fn verify_supply_token(
+    cfg: &ClusterConfig,
+    verified: &mut bool,
+) -> Result<(), DomainExecutionFailed> {
+    if !*verified {
+        if !cfg.allow_instance_token_lookup || cfg.default_registration_token.trim().is_empty() {
+            return Err(fail(
+                "instance_registration_not_authorized",
+                "Instance Runner registration is unavailable",
+                false,
+            ));
+        }
+        crate::gitea_client::verify_instance_registration_token(
+            &cfg.gitea_url,
+            &cfg.admin_api_token,
+            &cfg.default_registration_token,
+        )
+        .await
+        .map_err(|err| fail("gitea_registration_unverified", err.code, err.retryable))?;
+        *verified = true;
+    }
+    Ok(())
+}
+
+impl ClusterService {
+    async fn load_supply_request(
+        &self,
+        id: &str,
+    ) -> Result<Option<SupplyRequest>, DomainExecutionFailed> {
+        let rows = self
+            .sdk
+            .storage_query(json!({"record_id":id,"limit":1}))
+            .await
+            .map_err(|err| fail("storage_error", err.to_string(), true))?;
+        Ok(parse_rows_strict::<SupplyRequest>(&rows, CATEGORY, false)
+            .map_err(|err| fail("storage_error", err, true))?
+            .pop())
+    }
+
+    async fn save_supply_request(
+        &self,
+        request: &SupplyRequest,
+        upsert: bool,
+    ) -> Result<(), DomainExecutionFailed> {
+        let category = if request.labels.is_empty() {
+            CANCELLATION
+        } else {
+            CATEGORY
+        };
+        let mut payload = json!(request);
+        payload["pending"] = json!(!request.status.terminal());
+        payload["inflight"] = json!(matches!(request.status, Status::Allocating | Status::Recovering));
+        self.sdk
+            .storage_insert(&request.request_id, category, payload, upsert)
+            .await
+            .map_err(|err| fail("storage_error", err.to_string(), true))?;
+        Ok(())
+    }
+
+    // Signed ingress uses one point-key insertion. Terminal
+    // records remain directly addressable, independent of dashboard retention.
+    async fn enqueue_supply_request(
+        &self,
+        cfg: &ClusterConfig,
+        mut request: SupplyRequest,
+    ) -> Result<bool, DomainExecutionFailed> {
+        let _guard = self.state_lock.lock().await;
+        let current = self.load_config().await?;
+        if normalize_gitea_url(&current.gitea_url) != request.gitea_url
+            || current.webhook_secret != cfg.webhook_secret
+        {
+            return Err(fail(
+                "conflict",
+                "Gitea configuration changed during ingress",
+                true,
+            ));
+        }
+        if let Some(saved) = self.load_supply_request(&request.request_id).await? {
+            if request.cancel_requested && !saved.status.terminal() && !saved.cancel_requested {
+                request = saved;
+                request.cancel_requested = true;
+                request.updated_at = now_iso();
+                self.save_supply_request(&request, true).await?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        self.save_supply_request(&request, false).await?;
+        Ok(!request.status.terminal())
+    }
+
+    pub(crate) async fn enqueue_job_event(
+        &self,
+        cfg: &ClusterConfig,
+        payload: &Value,
+    ) -> Result<(), DomainExecutionFailed> {
+        let job = &payload["workflow_job"];
+        let cancelled = payload["action"] == "completed" && is_cancelled(job);
+        let queued = payload["action"] == "queued" && job["status"] == "queued";
+        if !queued && !cancelled {
+            return Ok(());
+        }
+        let invalid = || {
+            fail(
+                "invalid_request",
+                "Gitea job event lacks a verified instance, job ID or labels",
+                false,
+            )
+        };
+        let instance = normalize_gitea_url(&cfg.gitea_url);
+        let id = job["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or_else(invalid)?;
+        let repository = payload["repository"]["html_url"]
+            .as_str()
+            .and_then(|url| repository_from_url(&instance, url))
+            .ok_or_else(invalid)?;
+        let labels = if queued {
+            job_labels(&job["labels"]).ok_or_else(invalid)?
+        } else {
+            Vec::new()
+        };
+        let request = SupplyRequest::new(
+            instance,
+            id,
+            job["run_attempt"].as_u64(),
+            repository,
+            labels,
+            cancelled,
+        );
+        if self.enqueue_supply_request(cfg, request).await? {
+            self.request_reconcile();
+        }
+        Ok(())
+    }
+
+    async fn set_supply_status(
+        &self,
+        request: &mut SupplyRequest,
+        state: Status,
+    ) -> Result<(), DomainExecutionFailed> {
+        let _guard = self.state_lock.lock().await;
+        self.write_supply_status(request, state)
+            .await
+    }
+
+    // Caller holds state_lock so ingress cannot lose an explicit cancellation.
+    async fn write_supply_status(
+        &self,
+        request: &mut SupplyRequest,
+        state: Status,
+    ) -> Result<(), DomainExecutionFailed> {
+        let latest = self
+            .load_supply_request(&request.request_id)
+            .await?
+            .ok_or_else(|| fail("storage_error", "Missing durable supply request", true))?;
+        request.cancel_requested |= latest.cancel_requested;
+        request.status = if state == Status::Waiting && request.cancel_requested {
+            Status::Cancelled
+        } else {
+            state
+        };
+        if request.status == latest.status && request.cancel_requested == latest.cancel_requested {
+            return Ok(());
+        }
+        if request.status == Status::Waiting && latest.status != Status::Waiting {
+            // A committed transition can leave the inflight scan even if its reply is lost.
+            self.reconcile_dirty.store(true, Ordering::Release);
+        }
+        request.updated_at = now_iso();
+        self.save_supply_request(request, true).await
+    }
+
+    pub(crate) async fn advance_supply_requests(
+        &self,
+        cfg: &ClusterConfig,
+        supply: &mut LiveSupplySnapshot,
+        select_waiting: bool,
+    ) -> Result<(Vec<String>, bool), DomainExecutionFailed> {
+        let instance = normalize_gitea_url(&cfg.gitea_url);
+        // One immutable creation order across all eligible states. Moving
+        // between waiting and recovery cannot move a row across this cursor.
+        let flag = if select_waiting { "pending" } else { "inflight" };
+        let filter = json!({flag:true, "gitea_url":instance});
+        let mut cursor = Value::Null;
+        let mut problems = Vec::new();
+        let mut omitted = 0;
+        let mut waiting = false;
+        let mut token_verified = false;
+        loop {
+            let page = self.supply_page(&filter, &cursor).await?;
+            for mut request in parse_rows_strict::<SupplyRequest>(&page, CATEGORY, false)
+                .map_err(|err| fail("storage_error", err, true))?
+            {
+                let was_waiting = request.status == Status::Waiting;
+                let outcome = self.advance_supply_request(&mut request, cfg, supply, &mut token_verified).await;
+                waiting |= request.status == Status::Waiting;
+                let reason = match outcome {
+                    Ok(None) => continue,
+                    Ok(Some(reason)) => reason.to_owned(),
+                    Err(err) => {
+                        // The in-memory state may have changed without a durable write.
+                        if was_waiting && err.0["error"]["retryable"] == true {
+                            self.reconcile_dirty.store(true, Ordering::Release);
+                        }
+                        err.0["error"]["code"].as_str().unwrap_or("supply_request_pending").to_owned()
+                    }
+                };
+                if problems.len() < 32 {
+                    problems.push(format!("{reason}:{}", request.job_id));
+                } else {
+                    omitted += 1;
+                }
+            }
+            cursor = crate::service::storage_page_cursor(&page)?;
+            if cursor.is_null() { break; }
+        }
+        if omitted > 0 { problems.push(format!("additional_pending_requests:{omitted}")); }
+        Ok((problems, waiting))
+    }
+
+    async fn supply_page(&self, filter: &Value, cursor: &Value) -> Result<Value, DomainExecutionFailed> {
+        self.sdk.storage_query(json!({
+            "category":CATEGORY, "filter":filter, "page":true, "cursor":cursor, "limit":128,
+            "order_by":{"column":"created_at","direction":"asc"},
+        })).await.map_err(|err| fail("storage_error", err.to_string(), true))
+    }
+
+    async fn advance_supply_request(
+        &self,
+        request: &mut SupplyRequest,
+        cfg: &ClusterConfig,
+        supply: &mut LiveSupplySnapshot,
+        token_verified: &mut bool,
+    ) -> Result<Option<&'static str>, DomainExecutionFailed> {
+        let storage = || {
+            fail(
+                "storage_error",
+                "Could not persist allocation transition",
+                true,
+            )
+        };
+        let mut a = match self.load_allocation(&request.allocation_id).await? {
+            Some(a) => a,
+            None => {
+                if request.status == Status::Allocating {
+                    // Without the authorization row no create can have been sent.
+                    // Preserve the identity and select supply again on the next tick.
+                    self.set_supply_status(request, Status::Waiting).await?;
+                    return Ok(None);
+                }
+                if request.cancel_requested {
+                    self.set_supply_status(request, Status::Cancelled)
+                        .await?;
+                    return Ok(None);
+                }
+                let cooled = {
+                    let mut rt = self.runtime.lock().await;
+                    rt.spec_failure_cooldowns
+                        .retain(|_, until| *until > tokio::time::Instant::now());
+                    rt.spec_failure_cooldowns.keys().cloned().collect()
+                };
+                let Some(spec) = supply.candidate(&request.labels, &cooled) else {
+                    return Ok(Some("waiting_for_supply"));
+                };
+                verify_supply_token(cfg, token_verified).await?;
+                let _guard = self.state_lock.lock().await;
+                if self.load_config().await? != *cfg {
+                    return Ok(Some("gitea_configuration_changed"));
+                }
+                self.write_supply_status(request, Status::Allocating)
+                    .await?;
+                if request.cancel_requested {
+                    self.write_supply_status(request, Status::Cancelled)
+                        .await?;
+                    return Ok(None);
+                }
+                let mut a = request.reservation(&spec);
+                // The operation identity and authorization commit before Provider I/O.
+                a.create_authorized = true;
+                if !self.insert_allocation(&a).await {
+                    return Err(storage());
+                }
+                drop(_guard);
+                let outcome = self.create_capacity_resource(&mut a, true).await?;
+                if outcome {
+                    supply.account_reservation(&a);
+                }
+                a
+            }
+        };
+
+        if let Some(status) = SupplyRequest::provider_result(&a) {
+            self.set_supply_status(request, status).await?;
+            return Ok(None);
+        }
+        if a.session_phase == "closed" {
+            if !a.start_authorized && request.cancel_requested {
+                self.set_supply_status(request, Status::Cancelled).await?;
+                return Ok(None);
+            }
+            // A terminal host without affirmative launch/absence evidence may
+            // have supplied a Runner before a receipt was lost.
+            self.set_supply_status(request, Status::Recovering)
+                .await?;
+            return Ok(Some("launch_outcome_unknown"));
+        }
+        if a.session_phase == "releasing" {
+            return Ok(Some("allocation_release_pending"));
+        }
+
+        if a.resource_id.is_none() {
+            // Recover by the original Provider and client_ref before replaying.
+            let fact = self
+                .find_created_resource(&a)
+                .await
+                .map_err(|err| fail("create_outcome_unknown", err, true))?;
+            if let Some(row) = fact {
+                if !a.owns(&row) {
+                    return Ok(Some("create_outcome_unknown"));
+                }
+                a.resource_id = row["resource_id"].as_str().map(str::to_owned);
+                if !self.persist_allocation(&a).await {
+                    return Err(storage());
+                }
+            } else {
+                let replay = request.status == Status::Recovering;
+                self.set_supply_status(request, Status::Recovering).await?;
+                // Keep looking for a late reservation, even if cancelled.
+                if !replay || request.cancel_requested {
+                    return Ok(Some("create_outcome_unknown"));
+                }
+                self.create_capacity_resource(&mut a, false).await?;
+                if a.resource_id.is_none() {
+                    return Ok(Some("create_outcome_unknown"));
+                }
+            }
+        }
+
+        if !a.start_authorized {
+            if !request.cancel_requested {
+                verify_supply_token(cfg, token_verified).await?;
+            }
+            let _guard = self.state_lock.lock().await;
+            if self.load_config().await? != *cfg {
+                return Ok(Some("gitea_configuration_changed"));
+            }
+            self.write_supply_status(request, Status::Allocating)
+                .await?;
+            if request.cancel_requested {
+                a.plan_release(None);
+                if !self.persist_allocation(&a).await {
+                    return Err(storage());
+                }
+                self.write_supply_status(request, Status::Cancelled)
+                    .await?;
+                return Ok(None);
+            }
+            a.start_authorized = true;
+            a.session_phase = "executing".into();
+            if !self.persist_allocation(&a).await {
+                return Err(storage());
+            }
+            drop(_guard);
+            self.start_capacity_resource(&mut a, cfg, true).await?;
+        } else {
+            let fact = self
+                .find_created_resource(&a)
+                .await
+                .map_err(|err| fail("start_outcome_unknown", err, true))?;
+            if let Some(row) = fact.filter(|row| a.owns(row)) {
+                let before = (a.gitea_runner_id, a.start_outcome);
+                let matches_start = a.project_start(&row);
+                if matches_start
+                    && (a.session_phase == "releasing"
+                        || before != (a.gitea_runner_id, a.start_outcome))
+                    && !self.persist_allocation(&a).await
+                {
+                    return Err(storage());
+                }
+                let rt = &row["runner_runtime"];
+                let unpublished = rt["phase"] == "reserved" && rt["operations"]["start"].is_null();
+                let unacknowledged = matches_start
+                    && rt["phase"] == "registering"
+                    && rt["registration_accepted"] != true;
+                if unpublished || unacknowledged {
+                    verify_supply_token(cfg, token_verified).await?;
+                    // The common start handler decides if the original
+                    // registration can resume. It never allocates a new host.
+                    self.start_capacity_resource(&mut a, cfg, false).await?;
+                }
+            }
+        }
+        if let Some(status) = SupplyRequest::provider_result(&a) {
+            self.set_supply_status(request, status).await?;
+            Ok(None)
+        } else {
+            self.set_supply_status(request, Status::Recovering)
+                .await?;
+            Ok(Some("runner_start_pending"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reconciler::SharedPoolSnapshot;
+
+    fn spec(
+        supply: &mut LiveSupplySnapshot,
+        provider: &str,
+        id: &str,
+        arch: &str,
+        gpu: Option<&str>,
+        pool: Option<&str>,
+    ) {
+        supply.supply_map.insert(
+            (provider.into(), id.into()),
+            SpecSupply {
+                provider_id: provider.into(),
+                spec_id: id.into(),
+                provider_display_name: provider.into(),
+                os: "linux".into(),
+                arch: arch.into(),
+                managed_runner: true,
+                gpu: gpu.map(str::to_owned),
+                provider_enabled: true,
+                spec_enabled: true,
+                allocatable: true,
+                supply_stage: "healthy".into(),
+                capacity: 2,
+                active_count: 0,
+                pool_id: pool.map(str::to_owned),
+            },
+        );
+    }
+
+    #[test]
+    fn compatible_requests_progress_around_unrelated_demand_and_share_one_pool() {
+        let mut supply = LiveSupplySnapshot::default();
+        spec(&mut supply, "provider_local", "host", "x64", None, None);
+        spec(
+            &mut supply,
+            "provider_cloud",
+            "cpu",
+            "x64",
+            None,
+            Some("shared"),
+        );
+        spec(
+            &mut supply,
+            "provider_cloud",
+            "gpu",
+            "arm64",
+            Some("GPU"),
+            Some("shared"),
+        );
+        supply.shared_pools.insert(
+            ("provider_cloud".into(), "shared".into()),
+            SharedPoolSnapshot {
+                pool_id: "shared".into(),
+                name: "Shared".into(),
+                limit: 2,
+                active: 1,
+                externally_active: 1,
+                reserved: 0,
+                spec_ids: vec!["cpu".into(), "gpu".into()],
+            },
+        );
+        let empty = HashSet::new();
+        let pick = |s: &LiveSupplySnapshot, labels: &[&str]| {
+            s.candidate(
+                &labels
+                    .iter()
+                    .map(|label| (*label).into())
+                    .collect::<Vec<_>>(),
+                &empty,
+            )
+        };
+        assert!(pick(&supply, &["local", "gpu"]).is_none());
+        assert_eq!(
+            pick(&supply, &["local", "linux-x64"]).unwrap().spec_id,
+            "host"
+        );
+        assert_eq!(pick(&supply, &["linux-x64"]).unwrap().spec_id, "cpu");
+        let gpu = pick(&supply, &["Linux-ARM64", "gpu"]).unwrap();
+        let job = SupplyRequest::new(
+            "https://gitea.example".into(),
+            1,
+            Some(1),
+            ["lab".into(), "repo".into()],
+            vec!["gpu".into()],
+            false,
+        );
+        supply.account_reservation(&job.reservation(&gpu));
+        assert!(pick(&supply, &["linux-arm64", "gpu"]).is_none());
+        assert_eq!(pick(&supply, &["linux-x64"]).unwrap().spec_id, "host");
+    }
+
+    #[test]
+    fn request_keys_are_instance_scoped_and_repository_urls_are_exact() {
+        let instance = normalize_gitea_url("https://gitea.example/prefix/");
+        assert_eq!(request_id(&instance, 7), request_id("https://gitea.example/prefix", 7));
+        assert_ne!(request_id(&instance, 7), request_id(&instance, 8));
+        assert_ne!(request_id(&instance, 7), request_id("https://other.example/prefix", 7));
+        assert_eq!(
+            repository_from_url(&instance, "https://gitea.example/prefix/lab/repo"),
+            Some(["lab".into(), "repo".into()])
+        );
+        for url in [
+            "https://gitea.example/prefix-more/lab/repo",
+            "https://other.example/prefix/lab/repo",
+            "https://gitea.example/prefix/lab/repo/actions",
+        ] {
+            assert!(repository_from_url(&instance, url).is_none());
+        }
+    }
+}
