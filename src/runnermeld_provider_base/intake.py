@@ -1,6 +1,7 @@
 """Provider v1 handler assembly and durable request intake."""
 
 import asyncio
+from datetime import datetime, timezone
 
 from atelier_sdk import DomainExecutionFailed, DomainRequestError
 
@@ -34,13 +35,41 @@ def object_schema(**properties):
     }
 
 
-def register_handlers(domain, admit):
-    """Register the public v1 surface on a single Provider domain."""
+REQUEST_CATEGORY = "request"
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def request_record_id(request_id):
+    # Cluster is the only request owner under this contract.
+    return f"request:cluster:{request_id}"
+
+
+async def held_slots(domain, limit):
+    reply = await domain.storage_query(category=REQUEST_CATEGORY, filter={"holds_capacity": True},
+                                       limit=limit)
+    return len(reply["items"])
+
+
+def acceptance(record):
+    return {
+        "request_id": record["request_id"], "resource_id": record["resource_id"],
+        "status": record["status"], "accepted": True,
+    }
+
+
+def register_handlers(domain, capacity_for_spec):
+    """Register v1 handlers for a Provider with one domain-wide capacity pool."""
     registrations = load_provider_registrations()
     lock = asyncio.Lock()
 
     async def read_one(record_id):
-        reply = await domain.storage_query(record_id=record_id, limit=1)
+        try:
+            reply = await domain.storage_query(record_id=record_id, limit=1)
+        except DomainRequestError:
+            raise fail("unavailable", "Provider request storage is unavailable", retryable=True) from None
         records = reply["items"]
         return records[0]["data"] if records else None
 
@@ -50,35 +79,65 @@ def register_handlers(domain, admit):
             raise fail("forbidden", "Only Cluster can request resources")
 
         data = msg.data
-        request_id = data["request_id"]
-        record_id = f"request:{msg.source_domain}:{request_id}"
+        record_id = request_record_id(data["request_id"])
         runner = {**data["runner"], "labels": sorted(data["runner"]["labels"])}
         intent = {**data, "runner": runner}
 
         async with lock:
+            previous = await read_one(record_id)
+            if previous is not None:
+                if previous["intent"] != intent:
+                    raise fail("identity_conflict", "Request identity already has a different intent")
+                return acceptance(previous)
+
+            config = await read_one("global") or {}
+            authorizations = config.get("runner_registration_authorizations", {})
+            if not authorizations.get(runner["gitea_url"]):
+                raise fail("authorization_unavailable", "Runner registration authorization is unavailable",
+                           retryable=True)
+
             try:
-                previous = await read_one(record_id)
-                if previous is not None:
-                    if previous["intent"] != intent:
-                        raise fail("identity_conflict", "Request identity already has a different intent")
-                    return previous["result"]
-
-                config = await read_one("global")
-                authorizations = (config or {}).get("runner_registration_authorizations", {})
-                if not authorizations.get(runner["gitea_url"]):
-                    raise fail("authorization_unavailable", "Runner registration authorization is unavailable",
-                               retryable=True)
-
-                await admit(intent)
-                result = {
-                    "request_id": request_id, "resource_id": None,
-                    "status": "accepted", "accepted": True,
-                }
-                await domain.storage_insert(record_id, "request", {"intent": intent, "result": result},
-                                            upsert=False)
-                return result
+                capacity = capacity_for_spec(config, intent["spec_id"])
+                if capacity == 0 or await held_slots(domain, capacity) >= capacity:
+                    raise fail("capacity_exhausted", "Provider capacity is exhausted", retryable=True)
             except DomainRequestError:
-                raise fail("unavailable", "Provider request storage is unavailable", retryable=True) from None
+                raise fail("unavailable", "Provider capacity storage is unavailable", retryable=True) from None
+
+            record = {
+                "intent": intent,
+                "request_id": data["request_id"],
+                "resource_id": None,
+                "spec_id": data["spec_id"],
+                "revision": 1,
+                "observed_at": utc_now(),
+                "status": "accepted",
+                "runner_id": None,
+                "holds_capacity": True,
+                "failure": None,
+                "usage": None,
+                "cleanup": "pending",
+            }
+            try:
+                await domain.storage_insert(record_id, REQUEST_CATEGORY, record, upsert=False)
+            except DomainRequestError:
+                raise fail("execution_unknown", "Confirm request admission by its original request ID",
+                           retryable=True) from None
+            return acceptance(record)
+
+    @domain.handler("get_status", registrations["get_status"])
+    async def get_status(msg):
+        request_id = msg.data.get("request_id")
+        if request_id is None:
+            raise fail("unavailable", "Only request ID status queries are implemented")
+        record = await read_one(request_record_id(request_id))
+        if record is None:
+            raise fail("not_found", "Provider request was not found")
+        if "resource_id" in msg.data and msg.data["resource_id"] != record["resource_id"]:
+            raise fail("identity_conflict", "Request and resource IDs do not identify the same obligation")
+        return {
+            "version": 1, "provider_id": domain.domain, "observed_at": utc_now(), "scope": "resource",
+            "fact": {key: value for key, value in record.items() if key != "intent"},
+        }
 
     async def unavailable(_msg):
         raise fail("unavailable", "This Provider operation is not implemented")
@@ -88,8 +147,6 @@ def register_handlers(domain, admit):
         if msg.source_domain != "cluster":
             raise fail("forbidden", "Only Cluster can release resources")
         await unavailable(msg)
-
-    domain.handler("get_status", registrations["get_status"])(unavailable)
 
     mapping = {"type": "object"}
     domain.handler("get_config", config_contract(

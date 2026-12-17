@@ -30,21 +30,18 @@ ACCEPTED = {
 }
 
 
-def run_provider():
+def seed_provider():
     from provider_local.domain import create_domain
 
-    async def admit(intent):
-        assert intent["spec_id"] == "linux"
-        marker = Path("admitted")
-        assert not marker.exists(), "The already accepted request reached admission again"
-        marker.touch()
-
-    domain = create_domain(admit)
+    domain = create_domain()
 
     async def seed():
         await domain.storage_insert("global", "config", {
             "runner_registration_authorizations": {GITEA_URL: "synthetic-fixture-authorization"},
+            "local_spec": {"spec_id": "linux", "capacity": 1},
         })
+        Path("seed.tmp").write_text("passed", encoding="utf-8")
+        Path("seed.tmp").replace("seed.result")
 
     asyncio.run(domain.run_async(on_start=seed))
 
@@ -64,19 +61,19 @@ def run_cluster(phase):
         }],
     })(lambda _msg: {})
 
-    async def call(handler, message_type, data, error=None):
+    async def call(handler, message_type, data, error=None, *, allow_success=False):
         try:
             receipt = await domain.request(f"{PROVIDER}.{handler}", message_type, {}, data, timeout=4)
         except DomainRequestError as exc:
             assert error and exc.status == "execution_failed" and exc.data.get("code") == error, (
                 handler, exc.status, exc.data,
             )
-            return
-        assert error is None, receipt
+            return exc.data
+        assert error is None or allow_success, receipt
         return receipt["data"]
 
-    async def request(data, error=None):
-        return await call("request_resource", "RequestResource", data, error)
+    async def request(data, error=None, *, allow_success=False):
+        return await call("request_resource", "RequestResource", data, error, allow_success=allow_success)
 
     async def rows():
         result = await domain.storage_query(domain=PROVIDER, category="request")
@@ -94,23 +91,47 @@ def run_cluster(phase):
         for name, expected in load_provider_registrations().items():
             assert {key: contracts[name][key] for key in expected} == expected
 
+        async def status(request_id, error=None):
+            return await call("get_status", "GetStatus", {"request_id": request_id}, error)
+
+        contender = {**INTENT, "request_id": "contender"}
         if phase == "initial":
+            await status(INTENT["request_id"], "not_found")
             wrong_url = {**INTENT, "runner": {**INTENT["runner"], "gitea_url": "https://other.invalid"}}
             await request(wrong_url, "authorization_unavailable")
+            await request({**INTENT, "spec_id": "unconfigured"}, "invalid_intent")
             assert await rows() == []
-            reordered = {**INTENT, "runner": {**INTENT["runner"], "labels": ["fixture", "linux"]}}
-            assert await asyncio.gather(request(INTENT), request(reordered)) == [ACCEPTED, ACCEPTED]
-            conflict = {**INTENT, "runner": {**INTENT["runner"], "name": "different"}}
-            await request(conflict, "identity_conflict")
-        else:
-            assert await request(INTENT) == ACCEPTED
-            await request({**INTENT, "request_id": "fresh"}, "unavailable")
+            outcomes = await asyncio.gather(
+                request(INTENT, "capacity_exhausted", allow_success=True),
+                request(contender, "capacity_exhausted", allow_success=True),
+            )
+            assert sum(result.get("accepted") is True for result in outcomes) == 1, outcomes
+            assert sum(result.get("code") == "capacity_exhausted" for result in outcomes) == 1, outcomes
 
         records = await rows()
         assert len(records) == 1
-        data = records[0]["data"]
-        expected_intent = {**INTENT, "runner": {**INTENT["runner"], "labels": ["fixture", "linux"]}}
-        assert data == {"intent": expected_intent, "result": ACCEPTED}, data
+        row = records[0]["data"]
+        request_id = row["request_id"]
+        winner = {**INTENT, "request_id": request_id}
+        accepted = {**ACCEPTED, "request_id": request_id}
+        reordered = {**winner, "runner": {**winner["runner"], "labels": ["fixture", "linux"]}}
+        expected_fact = {
+            "request_id": request_id, "resource_id": None, "spec_id": "linux", "revision": 1,
+            "observed_at": row["observed_at"], "status": "accepted", "runner_id": None,
+            "holds_capacity": True, "failure": None, "usage": None, "cleanup": "pending",
+        }
+        first, second = await status(request_id), await status(request_id)
+        assert first["scope"] == "resource" and first["provider_id"] == PROVIDER
+        assert first["fact"] == second["fact"] == expected_fact
+        assert row == {**expected_fact, "intent": reordered}
+        assert await rows() == records, "GetStatus must leave the stored record unchanged"
+        assert await asyncio.gather(request(winner), request(reordered)) == [accepted, accepted]
+        conflict = {**winner, "runner": {**winner["runner"], "name": "different"}}
+        await request(conflict, "identity_conflict")
+        loser = contender if request_id == INTENT["request_id"] else INTENT
+        await request(loser, "capacity_exhausted")
+        await status(loser["request_id"], "not_found")
+
         for name, message_type, payload in (
             ("get_config", "GetConfig", {}),
             ("get_config_schema", "GetConfigSchema", {}),
@@ -140,15 +161,14 @@ def run(kernel, installed, work):
     script = str(Path(__file__).resolve())
     with TemporaryDirectory(prefix="provider-v1-", dir=work) as temporary:
         root = Path(temporary)
-        for phase in ("initial", "restart"):
-            provider_args = (
-                ["-B", script, "provider"] if phase == "initial"
-                else ["-B", "-m", "provider_local.domain"]
-            )
-            domains = [
-                {"domain_id": PROVIDER, "args": provider_args},
-                {"domain_id": "cluster", "args": ["-B", script, "cluster", phase]},
-            ]
+        for phase in ("seed", "initial", "restart"):
+            if phase == "seed":
+                domains = [{"domain_id": PROVIDER, "args": ["-B", script, "seed"]}]
+            else:
+                domains = [
+                    {"domain_id": PROVIDER, "args": ["-B", "-m", "provider_local.domain"]},
+                    {"domain_id": "cluster", "args": ["-B", script, "cluster", phase]},
+                ]
             for domain in domains:
                 domain.update(command=sys.executable, auto_restart=False,
                               env={"PYTHONPATH": str(installed)})
@@ -176,8 +196,8 @@ def run(kernel, installed, work):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "provider":
-        run_provider()
+    if sys.argv[1] == "seed":
+        seed_provider()
     elif sys.argv[1] == "cluster":
         run_cluster(sys.argv[2])
     else:
