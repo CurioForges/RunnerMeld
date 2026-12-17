@@ -41,7 +41,7 @@ def register_handlers(domain, admit):
 
     async def read_one(record_id):
         reply = await domain.storage_query(record_id=record_id, limit=1)
-        records = reply["records"]
+        records = reply["items"]
         return records[0]["data"] if records else None
 
     @domain.handler("request_resource", registrations["request_resource"])
@@ -83,7 +83,12 @@ def register_handlers(domain, admit):
     async def unavailable(_msg):
         raise fail("unavailable", "This Provider operation is not implemented")
 
-    domain.handler("release_resource", registrations["release_resource"])(unavailable)
+    @domain.handler("release_resource", registrations["release_resource"])
+    async def release_resource(msg):
+        if msg.source_domain != "cluster":
+            raise fail("forbidden", "Only Cluster can release resources")
+        await unavailable(msg)
+
     domain.handler("get_status", registrations["get_status"])(unavailable)
 
     mapping = {"type": "object"}

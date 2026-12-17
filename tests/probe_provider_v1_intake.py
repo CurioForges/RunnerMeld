@@ -1,0 +1,184 @@
+"""Exercise installed Provider v1 handlers through an isolated Kernel v0.0.9."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import traceback
+
+
+PROVIDER = "provider_local"
+GITEA_URL = "https://gitea.example.invalid"
+EXPECTED_HANDLERS = {
+    "get_config_schema", "get_config", "set_config", "request_resource",
+    "release_resource", "get_status",
+}
+INTENT = {
+    "request_id": "req-demo",
+    "spec_id": "linux",
+    "runner": {
+        "gitea_url": GITEA_URL, "name": "runner-demo",
+        "labels": ["linux", "fixture"], "mode": "ephemeral",
+    },
+}
+ACCEPTED = {
+    "request_id": "req-demo", "resource_id": None, "status": "accepted", "accepted": True,
+}
+
+
+def run_provider():
+    from provider_local.domain import create_domain
+
+    async def admit(intent):
+        assert intent["spec_id"] == "linux"
+        marker = Path("admitted")
+        assert not marker.exists(), "The already accepted request reached admission again"
+        marker.touch()
+
+    domain = create_domain(admit)
+
+    async def seed():
+        await domain.storage_insert("global", "config", {
+            "runner_registration_authorizations": {GITEA_URL: "synthetic-fixture-authorization"},
+        })
+
+    asyncio.run(domain.run_async(on_start=seed))
+
+
+def run_cluster(phase):
+    from atelier_sdk import AtelierDomain, DomainRequestError
+    from runnermeld_provider_base.registration_contract import load_provider_registrations
+
+    domain = AtelierDomain("cluster")
+    domain.handler("fixture", {
+        "purpose": "Keep the isolated Cluster fixture registered",
+        "version": 1,
+        "messages": [{
+            "message_type": "Fixture", "params_schema": {"const": {}},
+            "data_schema": {"const": {}}, "result_schema": {"const": {}},
+            "example": {"params": {}, "data": {}, "result": {}},
+        }],
+    })(lambda _msg: {})
+
+    async def call(handler, message_type, data, error=None):
+        try:
+            receipt = await domain.request(f"{PROVIDER}.{handler}", message_type, {}, data, timeout=4)
+        except DomainRequestError as exc:
+            assert error and exc.status == "execution_failed" and exc.data.get("code") == error, (
+                handler, exc.status, exc.data,
+            )
+            return
+        assert error is None, receipt
+        return receipt["data"]
+
+    async def request(data, error=None):
+        return await call("request_resource", "RequestResource", data, error)
+
+    async def rows():
+        result = await domain.storage_query(domain=PROVIDER, category="request")
+        return result["items"]
+
+    async def verify():
+        while True:
+            receipt = await domain.request("kernel.registry", "QueryHandlers", {}, {}, timeout=4)
+            items = [row for row in receipt["data"]["handlers"] if row["domain"] == PROVIDER]
+            if items:
+                break
+            await asyncio.sleep(0.05)
+        assert {row["handler"] for row in items} == EXPECTED_HANDLERS, items
+        contracts = {row["handler"]: row["contract"] for row in items}
+        for name, expected in load_provider_registrations().items():
+            assert {key: contracts[name][key] for key in expected} == expected
+
+        if phase == "initial":
+            wrong_url = {**INTENT, "runner": {**INTENT["runner"], "gitea_url": "https://other.invalid"}}
+            await request(wrong_url, "authorization_unavailable")
+            assert await rows() == []
+            reordered = {**INTENT, "runner": {**INTENT["runner"], "labels": ["fixture", "linux"]}}
+            assert await asyncio.gather(request(INTENT), request(reordered)) == [ACCEPTED, ACCEPTED]
+            conflict = {**INTENT, "runner": {**INTENT["runner"], "name": "different"}}
+            await request(conflict, "identity_conflict")
+        else:
+            assert await request(INTENT) == ACCEPTED
+            await request({**INTENT, "request_id": "fresh"}, "unavailable")
+
+        records = await rows()
+        assert len(records) == 1
+        data = records[0]["data"]
+        expected_intent = {**INTENT, "runner": {**INTENT["runner"], "labels": ["fixture", "linux"]}}
+        assert data == {"intent": expected_intent, "result": ACCEPTED}, data
+        for name, message_type, payload in (
+            ("get_config", "GetConfig", {}),
+            ("get_config_schema", "GetConfigSchema", {}),
+            ("set_config", "SetConfig", {"values": {}}),
+            ("get_status", "GetStatus", {}),
+            ("release_resource", "ReleaseResource", {"request_id": INTENT["request_id"]}),
+        ):
+            await call(name, message_type, payload, "unavailable")
+
+    async def start():
+        async def report():
+            try:
+                await verify()
+                result = "passed"
+            except Exception:
+                result = traceback.format_exc()
+            report_file = Path(f"{phase}.tmp")
+            report_file.write_text(result, encoding="utf-8")
+            report_file.replace(f"{phase}.result")
+
+        asyncio.create_task(report())
+
+    asyncio.run(domain.run_async(on_start=start))
+
+
+def run(kernel, installed, work):
+    script = str(Path(__file__).resolve())
+    with TemporaryDirectory(prefix="provider-v1-", dir=work) as temporary:
+        root = Path(temporary)
+        for phase in ("initial", "restart"):
+            provider_args = (
+                ["-B", script, "provider"] if phase == "initial"
+                else ["-B", "-m", "provider_local.domain"]
+            )
+            domains = [
+                {"domain_id": PROVIDER, "args": provider_args},
+                {"domain_id": "cluster", "args": ["-B", script, "cluster", phase]},
+            ]
+            for domain in domains:
+                domain.update(command=sys.executable, auto_restart=False,
+                              env={"PYTHONPATH": str(installed)})
+            (root / "kernel_boot.json").write_text(json.dumps({
+                "db_path": "./kernel.db", "project_root": "./data", "domains": domains,
+            }), encoding="utf-8")
+            result_file = root / f"{phase}.result"
+            log = root / f"{phase}.log"
+            env = os.environ.copy()
+            with log.open("wb") as output:
+                process = subprocess.Popen([str(kernel)], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                           stdout=output, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 20
+                    while not result_file.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                finally:
+                    process.terminate()
+                    process.wait(timeout=10)
+            assert result_file.exists(), log.read_text(encoding="utf-8", errors="replace")
+            assert result_file.read_text(encoding="utf-8") == "passed", (
+                result_file.read_text(encoding="utf-8"), log.read_text(encoding="utf-8", errors="replace"),
+            )
+            print(f"{phase}: passed")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "provider":
+        run_provider()
+    elif sys.argv[1] == "cluster":
+        run_cluster(sys.argv[2])
+    else:
+        run(*(Path(arg).resolve() for arg in sys.argv[1:]))
