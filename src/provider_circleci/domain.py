@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from atelier_sdk import AtelierDomain, DomainExecutionFailed
 from runnermeld_provider_base.domain import ProviderDomain, fail
+from runnermeld_provider_base.contracts import BOOL, COUNT, STRING
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, IdentityConflict, VERSION
 from runnermeld_provider_base.store import StorageReadError
@@ -19,7 +20,7 @@ from .managed import CircleCiAdapter
 from .quota import BillingBaseline, projection
 from .shapes import SHAPES
 from .state import (
-    API_BASE, FREE_MACOS_JOB_LIMIT, PROVIDER_ID, build_settings_schema, default_config,
+    FIELDS, API_BASE, FREE_MACOS_JOB_LIMIT, PROVIDER_ID, build_settings_schema, default_config,
     default_quota, default_specs, format_config, free_job_limit, validate_config_update,
 )
 
@@ -221,7 +222,10 @@ class CircleCiComputeProvider(ProviderDomain):
 
 domain = AtelierDomain("provider_circleci")
 provider = CircleCiComputeProvider(domain)
-register_handlers(domain, provider)
+register_handlers(domain, provider, PROVIDER_ID, {
+    **dict.fromkeys(FIELDS, STRING),
+    "enabled": BOOL, "free_plan_confirmed": BOOL, "max_concurrent_jobs": COUNT,
+})
 
 
 if __name__ == "__main__":
