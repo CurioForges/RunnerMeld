@@ -1,6 +1,7 @@
 """Kernel entry point for the Local Provider v1 domain."""
 
 import asyncio
+from pathlib import Path
 
 from atelier_sdk import AtelierDomain
 
@@ -36,6 +37,48 @@ CONFIG_SCHEMA = {
     ],
 }
 
+RUNNER_PATHS = ("workspace_root", "runner_binary", "runner_supervisor")
+
+
+def validate_config_update(current, candidate, changes):
+    if "display_name" in changes:
+        name = candidate["display_name"].strip()
+        if not 1 <= len(name) <= 64:
+            raise fail("invalid_request", "display_name must contain 1 to 64 characters")
+        candidate["display_name"] = name
+
+    if "workspace_root" in changes:
+        path = candidate["workspace_root"].strip()
+        if len(path) > 240:
+            raise fail("invalid_request", "workspace_root must contain at most 240 characters")
+        candidate["workspace_root"] = path
+
+    for key in ("runner_binary", "runner_supervisor"):
+        if key in changes:
+            path = candidate[key].strip()
+            if len(candidate[key]) > 500 or (path and not Path(path).is_absolute()):
+                raise fail("invalid_request", f"{key} must be empty or an absolute Provider host path")
+            candidate[key] = path
+
+    if "max_concurrent_slots" in changes and candidate["max_concurrent_slots"] < 0:
+        raise fail("invalid_request", "max_concurrent_slots must be nonnegative")
+
+    replaced_spec = None
+    if {"spec_id", "capacity"} & changes.keys():
+        spec = candidate["local_spec"]
+        if "spec_id" in changes:
+            spec["spec_id"] = spec["spec_id"].strip()
+        if not spec.get("spec_id") or "capacity" not in spec:
+            raise fail("invalid_request", "Local specification requires a nonempty spec_id and capacity")
+        if "capacity" in changes and spec["capacity"] < 0:
+            raise fail("invalid_request", "capacity must be nonnegative")
+        previous_spec = current.get("local_spec", {}).get("spec_id")
+        if previous_spec != spec["spec_id"]:
+            replaced_spec = previous_spec
+
+    runner_identity_changed = any(current.get(key, "") != candidate.get(key, "") for key in RUNNER_PATHS)
+    return runner_identity_changed, replaced_spec
+
 
 def local_capacity(config, spec_id):
     spec = config.get("local_spec")
@@ -51,7 +94,7 @@ def local_capacity(config, spec_id):
 
 def create_domain():
     domain = AtelierDomain("provider_local")
-    register_handlers(domain, local_capacity, CONFIG_SCHEMA)
+    register_handlers(domain, local_capacity, CONFIG_SCHEMA, validate_config_update)
     return domain
 
 

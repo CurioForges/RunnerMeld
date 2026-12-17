@@ -38,6 +38,8 @@ def object_schema(**properties):
 REQUEST_CATEGORY = "request"
 STORAGE_PAGE_MAX_ROWS = 2000
 AUTHORIZATION_CONFIGURED_FIELD = "runner_registration_authorizations_configured"
+CONFIG_UNAVAILABLE = "Provider configuration storage is unavailable"
+FIELD_TYPES = {"text": str, "toggle": bool, "number": int}
 
 
 def utc_now():
@@ -82,7 +84,6 @@ def public_config_values(config, sections):
     ):
         raise fail("unavailable", invalid)
     values = {AUTHORIZATION_CONFIGURED_FIELD: any(authorizations.values())}
-    field_types = {"text": str, "toggle": bool, "number": int}
     for section in sections:
         source = section.get("source")
         saved = config.get(source, {}) if source else config
@@ -92,13 +93,13 @@ def public_config_values(config, sections):
             key = field["key"]
             if key in saved:
                 value = saved[key]
-                if type(value) is not field_types[field["widget"]]:
+                if type(value) is not FIELD_TYPES[field["widget"]]:
                     raise fail("unavailable", invalid)
                 values[key] = value
     return values
 
 
-def register_handlers(domain, capacity_for_spec, config_schema):
+def register_handlers(domain, capacity_for_spec, config_schema, validate_config_update):
     """Register v1 handlers for a Provider with one domain-wide capacity pool."""
     registrations = load_provider_registrations()
     lock = asyncio.Lock()
@@ -110,6 +111,13 @@ def register_handlers(domain, capacity_for_spec, config_schema):
             raise fail("unavailable", error_message, retryable=True) from None
         records = reply["items"]
         return records[0]["data"] if records else None
+
+    async def has_obligation(**selector):
+        try:
+            reply = await domain.storage_query(category=REQUEST_CATEGORY, filter=selector, limit=1)
+        except DomainRequestError:
+            raise fail("unavailable", "Provider obligation storage is unavailable", retryable=True) from None
+        return bool(reply["items"])
 
     @domain.handler("request_resource", registrations["request_resource"])
     async def request_resource(msg):
@@ -193,7 +201,7 @@ def register_handlers(domain, capacity_for_spec, config_schema):
         object_schema(values=mapping), {}, {"values": {AUTHORIZATION_CONFIGURED_FIELD: False}},
     ))
     async def get_config(_msg):
-        config = await read_one("global", error_message="Provider configuration storage is unavailable")
+        config = await read_one("global", error_message=CONFIG_UNAVAILABLE)
         values = public_config_values({} if config is None else config, config_schema["sections"])
         return {"values": values}
 
@@ -222,8 +230,54 @@ def register_handlers(domain, capacity_for_spec, config_schema):
 
     patch = object_schema(values=mapping, operation_id={"type": "string", "minLength": 1})
     patch["required"] = ["values"]
-    domain.handler("set_config", config_contract(
+    fields = {
+        field["key"]: (section.get("source"), FIELD_TYPES[field["widget"]])
+        for section in config_schema["sections"] for field in section["fields"]
+        if not field.get("readonly")
+    }
+
+    @domain.handler("set_config", config_contract(
         "Update Provider configuration", "SetConfig", patch,
         object_schema(updated={"type": "boolean"}, values=mapping, provider_status=mapping),
         {"values": {}}, {"updated": False, "values": {}, "provider_status": {}},
-    ))(unavailable)
+    ))
+    async def set_config(msg):
+        changes = msg.data["values"]
+        async with lock:
+            saved = await read_one("global", error_message=CONFIG_UNAVAILABLE)
+            current = {} if saved is None else saved
+            if not isinstance(current, dict):
+                raise fail("unavailable", "Saved Provider configuration is invalid")
+
+            candidate = current.copy()
+            for key, value in changes.items():
+                if key not in fields:
+                    raise fail("invalid_request", "Unknown or read-only Provider configuration field")
+                source, value_type = fields[key]
+                if type(value) is not value_type:
+                    raise fail("invalid_request", f"Invalid value type for {key}")
+                if source:
+                    section = candidate.get(source, {})
+                    if not isinstance(section, dict):
+                        raise fail("unavailable", "Saved Provider configuration is invalid")
+                    candidate[source] = {**section, key: value}
+                else:
+                    candidate[key] = value
+
+            runner_identity_changed, replaced_spec = validate_config_update(current, candidate, changes)
+            values = public_config_values(candidate, config_schema["sections"])
+            updated = candidate != current
+            if updated:
+                if runner_identity_changed and (
+                    await has_obligation(holds_capacity=True) or await has_obligation(cleanup="pending")
+                ):
+                    raise fail("conflict", "Cannot change Runner paths while obligations remain")
+                if replaced_spec is not None and await has_obligation(holds_capacity=True, spec_id=replaced_spec):
+                    raise fail("conflict", "Cannot repoint a specification with active allocations")
+                try:
+                    await domain.storage_insert("global", "config", candidate)
+                except DomainRequestError:
+                    raise fail("unavailable", CONFIG_UNAVAILABLE, retryable=True) from None
+
+            return {"updated": updated, "values": values,
+                    "provider_status": {"enabled": values.get("enabled"), "status": "unknown"}}

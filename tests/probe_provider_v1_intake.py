@@ -57,6 +57,8 @@ def seed_provider(phase):
                 "runner_registration_authorizations": {GITEA_URL: AUTHORIZATION},
                 "local_spec": {"spec_id": "linux", "capacity": capacity},
             }
+            if phase == "seed-write":
+                config.update(LEGACY_CONFIG, unknown_private_field=PRIVATE_VALUE)
         await domain.storage_insert("global", "config", config)
         if phase == "seed-paged":
             for index in range(capacity):
@@ -120,6 +122,64 @@ def run_cluster(phase):
         result = await domain.storage_query(domain=PROVIDER, category="request")
         return result["items"]
 
+    async def verify_config_write():
+        async def set_config(values, error=None):
+            result = await call("set_config", "SetConfig", {"values": values}, error)
+            assert all(secret not in json.dumps(result) for secret in (AUTHORIZATION, PRIVATE_VALUE))
+            return result
+
+        async def records():
+            return await domain.storage_query(domain=PROVIDER)
+
+        patch = {"display_name": "Updated Local", "runner_binary": str(Path.cwd() / "fixture-runner"),
+                 "enabled": True, "spec_id": "fixture-linux", "capacity": 2}
+        safe_patch = {"enabled": False, "capacity": 1}
+        expected = {**LEGACY_CONFIG, **patch, AUTH_CONFIGURED: True}
+        if phase == "config-write-restart":
+            await verify_config({**expected, **safe_patch})
+            return
+
+        before = await records()
+        for values in (
+            {"display_name": "should not persist", "capacity": -1},
+            {"capacity": True}, {"enabled": "true"}, {"display_name": " "},
+            {"spec_id": " "}, {"runner_binary": "relative/runner"},
+            {AUTH_CONFIGURED: False}, {PRIVATE_VALUE: "unknown field"},
+        ):
+            await set_config(values, "invalid_request")
+            assert await records() == before
+
+        assert await set_config({**patch, "display_name": " Updated Local "}) == {
+            "updated": True, "values": expected, "provider_status": {"enabled": True, "status": "unknown"},
+        }
+        updated = await domain.storage_query(domain=PROVIDER, record_id="global")
+        assert updated["items"][0]["data"] == {
+            **LEGACY_CONFIG,
+            **{key: patch[key] for key in ("display_name", "runner_binary", "enabled")},
+            "local_spec": {key: patch[key] for key in ("spec_id", "capacity")},
+            "runner_registration_authorizations": {GITEA_URL: AUTHORIZATION},
+            "unknown_private_field": PRIVATE_VALUE,
+        }
+        await verify_config(expected)
+        before = await records()
+        assert (await set_config(patch))["updated"] is False
+        assert await records() == before
+
+        assert (await request({**INTENT, "spec_id": patch["spec_id"]}))["accepted"]
+        before = await records()
+        for values in (
+            {"runner_binary": str(Path.cwd() / "other-runner"), "display_name": "should not persist"},
+            {"runner_supervisor": str(Path.cwd() / "other-supervisor")},
+            {"workspace_root": "other-workspace"}, {"spec_id": "other-spec"},
+        ):
+            await set_config(values, "conflict")
+            assert await records() == before
+
+        held = await rows()
+        assert (await set_config(safe_patch))["values"] == {**expected, **safe_patch}
+        assert await rows() == held
+        await verify_config({**expected, **safe_patch})
+
     async def verify_config(expected):
         before = await domain.storage_query(domain=PROVIDER)
         schema = await call("get_config_schema", "GetConfigSchema", {})
@@ -162,6 +222,13 @@ def run_cluster(phase):
             return
         if phase in ("config-invalid", "config-read-error"):
             await verify_config(None)
+            if phase == "config-read-error":
+                before = await domain.storage_query(domain=PROVIDER)
+                await call("set_config", "SetConfig", {"values": {"enabled": True}}, "unavailable")
+                assert await domain.storage_query(domain=PROVIDER) == before
+            return
+        if phase in ("config-write", "config-write-restart"):
+            await verify_config_write()
             return
         if phase == "initial":
             await verify_config({"spec_id": "linux", "capacity": 1, AUTH_CONFIGURED: True})
@@ -219,7 +286,6 @@ def run_cluster(phase):
         await status(loser["request_id"], "not_found")
 
         for name, message_type, payload in (
-            ("set_config", "SetConfig", {"values": {}}),
             ("get_status", "GetStatus", {}),
             ("release_resource", "ReleaseResource", {"request_id": INTENT["request_id"]}),
         ):
@@ -246,7 +312,8 @@ def run(kernel, installed, work):
         root = Path(temporary)
         config_phases = ("config-empty", "seed-legacy", "config-legacy", "config-read-error",
                          "seed-invalid", "config-invalid")
-        for phase in ("seed", "initial", "restart", "seed-paged", "paged", *config_phases):
+        write_phases = ("seed-write", "config-write", "config-write-restart")
+        for phase in ("seed", "initial", "restart", "seed-paged", "paged", *config_phases, *write_phases):
             if phase.startswith("seed"):
                 domains = [{"domain_id": PROVIDER, "args": ["-B", script, "seed", phase]}]
             else:
@@ -262,6 +329,8 @@ def run(kernel, installed, work):
             db_path = "./config.db" if phase in config_phases else "./kernel.db"
             if phase in ("seed-paged", "paged"):
                 db_path = "./paged.db"
+            if phase in write_phases:
+                db_path = "./write.db"
             (root / "kernel_boot.json").write_text(json.dumps({
                 "db_path": db_path,
                 "project_root": "./data", "domains": domains,
