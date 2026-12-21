@@ -58,6 +58,10 @@ The [RunnerMeld base environment](docs/运行器基础环境.md) defines the com
 
 A source checkout, a prebuilt host bundle, and the optional base tool ZIP are different delivery formats. They neither change the environment contract nor require every provider to ship the same package.
 
+## Cluster and Provider v1 interface
+
+The [shared JSON registration declarations](docs/cluster-provider-v1.json) are the sole wire definition for v1. See the [shared contract](docs/cluster-provider-v1.md) for behavior and Runner registration authorization.
+
 ## Documentation
 
 - [Architecture and domain contracts](docs/架构设计.md)

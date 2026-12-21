@@ -23,6 +23,7 @@ def main() -> None:
         shutil.copytree(repo / "src/runnermeld_provider_base",
                         stage / "src/runnermeld_provider_base",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copy2(repo / "docs/cluster-provider-v1.json", stage / "src/runnermeld_provider_base")
         # Use the preinstalled, repository-compatible setuptools and wheel.
         subprocess.run(
             [sys.executable, "-m", "pip", "wheel", "--no-index", "--no-deps", "--no-build-isolation",
