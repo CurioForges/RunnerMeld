@@ -1,5 +1,5 @@
 use crate::allocation::AllocationRecord;
-use crate::gitea_client::{get_gitea_action_job, get_gitea_runner, normalize_gitea_url, GiteaActionJob};
+use crate::gitea_client::{find_completed_gitea_jobs, get_gitea_action_job, get_gitea_runner, normalize_gitea_url, GiteaActionJob};
 use crate::service::{extract_rows_strict, fail, ClusterService};
 use atelier_sdk::DomainExecutionFailed;
 use chrono::DateTime;
@@ -114,18 +114,22 @@ impl ResourceJob {
         }
     }
 
-    fn set_history_order(&mut self) {
-        self.history_order_ms.get_or_insert(self.completed_at_ms.or(self.started_at_ms).unwrap_or(0));
+    fn from_recovered_job(a: &AllocationRecord, saved: &Self, job: &GiteaActionJob) -> Option<Self> {
+        if saved.view(a).is_none()
+            || job.id != saved.job_id || job.runner_id != Some(saved.runner_id)
+            || job.status != "completed"
+            || !owned_job(a, &saved.instance, saved.runner_id, job.runner_name.as_deref()) {
+            return None;
+        }
+        let display = job.display.as_ref()?;
+        Some(Self::from_event(a, &saved.instance, saved.job_id, saved.runner_id, "completed", &json!({
+            "name": job.name, "html_url": display.html_url, "started_at": display.started_at,
+            "completed_at": display.completed_at, "conclusion": display.conclusion,
+        })))
     }
 
-    fn repository_path(&self) -> Option<(&str, &str)> {
-        if let Some((owner, repo)) = &self.repository {
-            return Some((owner, repo));
-        }
-        let base = Url::parse(&self.instance).ok()?;
-        let path = self.url.as_deref()?.strip_prefix(&base[..url::Position::BeforePath])?;
-        let relative = path.strip_prefix(base.path().trim_end_matches('/'))?.strip_prefix('/')?;
-        repository(relative.split_once("/actions/runs/")?.0)
+    fn set_history_order(&mut self) {
+        self.history_order_ms.get_or_insert(self.completed_at_ms.or(self.started_at_ms).unwrap_or(0));
     }
 
     fn needs_details(&self) -> bool {
@@ -346,28 +350,25 @@ impl ClusterService {
             .map_err(|e| fail("storage_error", e, true))?;
         let running: std::collections::HashSet<_> = running.iter()
             .filter(|job| job.status == "in_progress").map(|job| job.id).collect();
-        let mut failed_read = None;
+        let mut pending = Vec::new();
         for saved in rows.into_iter().filter(|job| !running.contains(&job.job_id)) {
-            let Some((owner, repo)) = saved.repository_path() else { continue; };
             let Some(a) = self.load_allocation(&saved.allocation_id).await? else { continue; };
-            if !owned_job(&a, instance, saved.runner_id, None) { continue; }
-            let detail = match get_gitea_action_job(instance, token, owner, repo, saved.job_id).await {
-                Ok(detail) => detail,
-                Err(e) => {
-                    failed_read = Some(fail("gitea_job_detail_unavailable", e, true));
-                    continue;
-                }
-            };
-            if detail["id"].as_u64() == Some(saved.job_id)
-                && detail["runner_id"].as_u64() == Some(saved.runner_id)
-                && detail["status"] == "completed"
-                && owned_job(&a, instance, saved.runner_id, nonempty(&detail["runner_name"]))
-            {
-                let fact = ResourceJob::from_event(&a, instance, saved.job_id, saved.runner_id, "completed", &detail);
+            if saved.view(&a).is_some() && saved.instance == instance {
+                pending.push((a, saved));
+            }
+        }
+        let ids = pending.iter().map(|(_, job)| job.job_id).collect();
+        let completed = find_completed_gitea_jobs(instance, token, &ids).await
+            .map_err(|e| fail("gitea_job_detail_unavailable", e, true))?;
+        let completed: std::collections::HashMap<_, _> =
+            completed.into_iter().map(|job| (job.id, job)).collect();
+        for (a, saved) in pending {
+            let Some(job) = completed.get(&saved.job_id) else { continue; };
+            if let Some(fact) = ResourceJob::from_recovered_job(&a, &saved, job) {
                 self.retain_resource_job(&a, fact).await?;
             }
         }
-        failed_read.map_or(Ok(()), Err)
+        Ok(())
     }
 
     pub(crate) async fn has_owned_terminal_job(&self, a: &AllocationRecord) -> Result<bool, DomainExecutionFailed> {
@@ -782,6 +783,44 @@ mod tests {
         assert_eq!(repository("Atelier/domain-web"), Some(("Atelier", "domain-web")));
         assert!(repository("https://other.example/repo").is_none());
         assert!(repository("Atelier/..").is_none());
+    }
+
+    #[test]
+    fn terminal_recovery_uses_exact_gitea_job_and_keeps_release_fact() {
+        let a = allocation();
+        let mut saved = ResourceJob::from_event(&a, "https://forge.example", 2, 42, "in_progress",
+            &json!({"started_at":"2026-12-10T00:00:30Z"}));
+        saved.merge_release(ReleaseEvidence::from_row(&json!({
+            "state":"released","release_confirmed_at":"2026-12-10T00:02:00Z"
+        })).unwrap());
+        let mut authority = GiteaActionJob {
+            id: 2, name: "Build".into(), labels: vec![], status: "completed".into(),
+            runner_name: None, runner_id: Some(42),
+            display: Some(crate::gitea_client::GiteaJobDisplay {
+                html_url: Some("/org/repo/actions/runs/1/jobs/2".into()),
+                started_at: Some("2026-12-10T00:00:30Z".into()),
+                completed_at: Some("2026-12-10T00:01:30Z".into()),
+                conclusion: Some("success".into()),
+            }),
+        };
+        authority.runner_id = Some(41);
+        assert!(ResourceJob::from_recovered_job(&a, &saved, &authority).is_none());
+        authority.runner_id = Some(42);
+        authority.id = 3;
+        assert!(ResourceJob::from_recovered_job(&a, &saved, &authority).is_none());
+        authority.id = 2;
+        authority.status = "in_progress".into();
+        assert!(ResourceJob::from_recovered_job(&a, &saved, &authority).is_none());
+        authority.status = "completed".into();
+        let terminal = ResourceJob::from_recovered_job(&a, &saved, &authority).unwrap();
+        assert!(saved.merge_event(terminal));
+        saved.set_history_order();
+        let view = saved.history_view(&a).unwrap();
+        assert_eq!(view["status"], "completed");
+        assert_eq!(view["conclusion"], "success");
+        assert_eq!(view["duration_ms"], 60000);
+        assert_eq!(view["release_confirmed_at"], "2026-12-10T00:02:00Z");
+        assert_eq!(view["resource_state"], "released");
     }
 
 }

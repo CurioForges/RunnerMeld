@@ -291,6 +291,46 @@ pub async fn list_gitea_actions_jobs(
     }
 }
 
+/// Recover only known missing terminal facts from the instance-level Actions
+/// API. The administration token need not have repository-scoped Actions access.
+pub(crate) async fn find_completed_gitea_jobs(
+    instance: &str, token: &str, job_ids: &HashSet<u64>,
+) -> Result<Vec<GiteaActionJob>, String> {
+    if job_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    const PAGE_SIZE: usize = 50;
+    let mut missing = job_ids.clone();
+    let mut found = Vec::new();
+    let mut previous = None;
+    for page in 1.. {
+        let query = [
+            ("limit", PAGE_SIZE.to_string()), ("page", page.to_string()),
+            ("status", "completed".into()), ("sort", "id".into()), ("order", "desc".into()),
+        ];
+        let url = build_gitea_api_url(instance, &["api", "v1", "admin", "actions", "jobs"], &query)?;
+        let body = gitea_request_bytes(Method::GET, url, token, None).await?;
+        let rows = parse_gitea_actions_page(&body)?;
+        let complete = rows.len() < PAGE_SIZE;
+        for job in rows {
+            if job.id == 0 || previous.is_some_and(|id| job.id >= id) || job.status != "completed" {
+                return Err("Invalid descending completed Gitea jobs page".into());
+            }
+            previous = Some(job.id);
+            if missing.remove(&job.id) {
+                found.push(job);
+            }
+        }
+        // Gitea returns descending IDs. No reason to scan earlier history when
+        // all requested IDs have been found or passed.
+        if complete || missing.is_empty()
+            || previous.is_some_and(|last| missing.iter().all(|id| *id >= last)) {
+            return Ok(found);
+        }
+    }
+    unreachable!()
+}
+
 /// Extract `(owner, owner/repo)` from Gitea Actions job JSON (`repository.full_name`, `url`, or `html_url`).
 pub async fn list_gitea_runners(url: &str, token: &str) -> Result<Vec<GiteaRunner>, String> {
     #[derive(Deserialize)]
@@ -522,5 +562,48 @@ mod tests {
         server.abort();
     }
 
+
+    #[tokio::test]
+    async fn completed_recovery_uses_admin_scope_and_reads_only_relevant_pages() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let (url, server) = spawn_mock_gitea_server(move |method, path| {
+            assert_eq!(method, "GET");
+            assert!(path.starts_with("/api/v1/admin/actions/jobs?"));
+            assert!(path.contains("status=completed"));
+            assert!(path.contains("sort=id"));
+            assert!(path.contains("order=desc"));
+            seen.fetch_add(1, Ordering::SeqCst);
+            let page = if path.contains("page=1") { Some((101,150)) }
+                else if path.contains("page=2") { Some((51,100)) } else { None };
+            let rows: Vec<_> = page.into_iter().flat_map(|(low,high)| (low..=high).rev())
+                .map(|id| serde_json::json!({"id":id,"status":"completed","runner_id":42,
+                    "runner_name":null,"conclusion":"success","completed_at":"2026-12-10T00:01:00Z"})).collect();
+            (200, serde_json::json!({"jobs":rows}).to_string())
+        }).await;
+        assert!(find_completed_gitea_jobs(&url, "admin-only", &HashSet::new()).await.unwrap().is_empty());
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let rows = find_completed_gitea_jobs(&url, "admin-only", &HashSet::from([147, 80, 151])).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![147, 80]);
+        assert_eq!(rows[0].runner_id, Some(42));
+        assert_eq!(rows[0].display.as_ref().unwrap().conclusion.as_deref(), Some("success"));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn completed_recovery_rejects_nonterminal_or_unsorted_authority() {
+        let (url, server) = spawn_mock_gitea_server(|_, _|
+            (200, r#"{"jobs":[{"id":2,"status":"in_progress"}]}"#.into())
+        ).await;
+        assert!(find_completed_gitea_jobs(&url, "admin-only", &HashSet::from([2])).await.is_err());
+        server.abort();
+        let (url, server) = spawn_mock_gitea_server(|_, _|
+            (200, r#"{"jobs":[{"id":2,"status":"completed"},{"id":3,"status":"completed"}]}"#.into())
+        ).await;
+        assert!(find_completed_gitea_jobs(&url, "admin-only", &HashSet::from([2])).await.is_err());
+        server.abort();
+    }
 
 }
