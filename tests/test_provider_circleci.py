@@ -3,7 +3,7 @@ from unittest import IsolatedAsyncioTestCase
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from atelier_sdk import DomainExecutionFailed
+from runnermeld_provider_base.abi import DomainExecutionFailed
 from provider_circleci.client import CircleCiApiError
 from provider_circleci.domain import CircleCiComputeProvider
 from provider_circleci.managed import CircleCiAdapter, WORKFLOW

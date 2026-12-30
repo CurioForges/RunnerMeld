@@ -10,7 +10,7 @@ use crate::gitea_client::{
 };
 use crate::reconciler::{redacted_config_json, validate_config_update, ClusterConfig, ManagedHook};
 use crate::service::{extract_rows_strict, fail, ClusterService, OpDedupLookup};
-use atelier_sdk::DomainExecutionFailed;
+use crate::abi::DomainExecutionFailed;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

@@ -11,7 +11,7 @@ use crate::peer_watcher::{
 };
 use crate::reconciler::{build_settings_schema, gitea_setup_status, ClusterConfig};
 use crate::web_view::HistoryDelivery;
-use atelier_sdk::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
+use crate::abi::{AtelierDomain, DomainExecutionFailed, DomainRequestError};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::{

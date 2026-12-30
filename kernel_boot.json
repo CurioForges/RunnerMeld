@@ -5,7 +5,9 @@
     {
       "domain_id": "web",
       "command": "node",
-      "args": ["domain.mjs"],
+      "args": [
+        "domain.mjs"
+      ],
       "working_dir": "src/web",
       "ports": [
         {
@@ -18,7 +20,10 @@
     {
       "domain_id": "cluster",
       "command": "cargo",
-      "args": ["run", "--locked"],
+      "args": [
+        "run",
+        "--locked"
+      ],
       "working_dir": "src/cluster",
       "env": {
         "TMP": ".",
@@ -29,7 +34,10 @@
     {
       "domain_id": "provider_cnb",
       "command": "python3",
-      "args": ["-m", "provider_cnb.domain"],
+      "args": [
+        "-m",
+        "provider_cnb.domain"
+      ],
       "working_dir": ".",
       "env": {
         "PYTHONPATH": "src"
@@ -39,7 +47,10 @@
     {
       "domain_id": "provider_circleci",
       "command": "python3",
-      "args": ["-m", "provider_circleci.domain"],
+      "args": [
+        "-m",
+        "provider_circleci.domain"
+      ],
       "working_dir": ".",
       "env": {
         "PYTHONPATH": "src"
@@ -49,7 +60,23 @@
     {
       "domain_id": "provider_azure_pipelines",
       "command": "python3",
-      "args": ["-m", "provider_azure_pipelines.domain"],
+      "args": [
+        "-m",
+        "provider_azure_pipelines.domain"
+      ],
+      "working_dir": ".",
+      "env": {
+        "PYTHONPATH": "src"
+      },
+      "auto_restart": true
+    },
+    {
+      "domain_id": "provider_local",
+      "command": "python3",
+      "args": [
+        "-m",
+        "provider_local.domain"
+      ],
       "working_dir": ".",
       "env": {
         "PYTHONPATH": "src"

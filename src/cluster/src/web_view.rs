@@ -1,6 +1,6 @@
 //! Owner projections and addressed deliveries; no Web-owned business state.
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
-use atelier_sdk::DomainExecutionFailed;
+use crate::abi::DomainExecutionFailed;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 

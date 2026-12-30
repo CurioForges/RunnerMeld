@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from atelier_sdk import DomainExecutionFailed
+from runnermeld_provider_base.abi import DomainExecutionFailed
 from runnermeld_provider_base.handlers import register_handlers
 
 
@@ -22,7 +22,8 @@ class FakeDomain:
     def __init__(self):
         self.handlers = {}
 
-    def handler(self, name):
+    def handler(self, name, contract):
+        assert contract["messages"] and contract["purpose"]
         def register(fn):
             if name in self.handlers:
                 raise AssertionError(f"duplicate handler {name}")
@@ -37,16 +38,19 @@ class WireContractTests(unittest.IsolatedAsyncioTestCase):
         self.backend = SimpleNamespace(
             get_web_view=AsyncMock(return_value={"version":1}),
             get_cluster_supply=AsyncMock(return_value={"version":1}),
-            get_config_schema=Mock(return_value={"schema": "v1"}),
+            default_config=Mock(return_value={"enabled": True,"display_name":"Fixture"}),
+            default_specs=Mock(return_value={}),
+            format_config=Mock(return_value={"values":{"enabled":True,"display_name":"Fixture"}}),
+            get_config_schema=Mock(return_value={"group_title":"Fixture","sections":[{"section_id":"main","title":"Main","fields":[{"key":"enabled","widget":"switch","label":"Enabled"}]}]}),
             get_redacted_config=AsyncMock(return_value={"values": {}}),
             **{name: AsyncMock(return_value={"action": name}) for name in PAYLOAD_ACTIONS},
         )
-        register_handlers(self.sdk, self.backend)
+        register_handlers(self.sdk, self.backend, "provider_fixture", {"enabled":{"type":"boolean"},"display_name":{"type":"string"}})
 
     async def test_ten_handlers_and_payloads(self):
         self.assertEqual(set(self.sdk.handlers), {"get_cluster_supply", "get_web_view", "get_config_schema", "get_config", *PAYLOAD_ACTIONS})
         msg = SimpleNamespace(data={"spec_id": "test"}, source_domain="web")
-        self.assertEqual(await self.sdk.handlers["get_config_schema"](msg), {"schema": "v1"})
+        self.assertEqual(await self.sdk.handlers["get_config_schema"](msg), self.backend.get_config_schema.return_value)
         self.assertEqual(await self.sdk.handlers["get_config"](msg), {"values": {}})
         self.assertEqual(await self.sdk.handlers["get_web_view"](msg), {"version":1})
         self.backend.get_web_view.assert_awaited_once_with("web")

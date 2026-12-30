@@ -7,7 +7,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from atelier_sdk import DomainExecutionFailed
+from runnermeld_provider_base.abi import DomainExecutionFailed
 from runnermeld_provider_base.domain import ProviderDomain
 from runnermeld_provider_base.handlers import register_handlers
 from runnermeld_provider_base.lifecycle import AdapterUnavailable, RunnerFact
@@ -28,7 +28,8 @@ class Wire(FakeSdk):
             self.resource_events.append((deepcopy(data), deepcopy(row)))
         return await super().request(target, message_type, params, data, timeout)
 
-    def handler(self, name):
+    def handler(self, name, contract):
+        assert contract["messages"] and contract["purpose"]
         def bind(callback):
             self.handlers[name] = callback
         return bind
@@ -147,14 +148,14 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
             default_specs=lambda: {"sku": {"spec_id": "sku", "enabled": True, "os": "linux",
                                            "arch": "x64", "capacity": 2,
                                            "capabilities": {"runner_lifecycle_version": 1}}},
-            settings_schema=lambda: {"title": "Remote"},
+            settings_schema=lambda: {"group_title":"Remote", "sections":[{"section_id":"main","title":"Main","fields":[{"key":"enabled","widget":"switch","label":"Enabled"}]}]},
             validate_config=lambda cfg, values: ({**cfg, **values}, None),
             apply_spec_updates=lambda *_: [],
             format_config=lambda cfg, specs: {"values": cfg},
             fetch_supply=api.fetch_supply, runtime_adapter=api,
             allocate_identity=lambda spec: ReservationIdentity("ext-1", "logical:1", "creating"),
         )
-        register_handlers(self.wire, self.provider)
+        register_handlers(self.wire, self.provider, "provider_async_fixture", {"enabled":{"type":"boolean"}, "display_name":{"type":"string"}})
         await self.provider.bootstrap()
 
     async def test_cluster_supply_uses_one_index_sample_and_separates_linked_reads(self):
@@ -214,7 +215,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
             "get_cluster_supply", "get_web_view", "get_config_schema", "get_config", "set_config", "set_enabled", "create_resource",
             "acquire_access", "start_resource", "stop_resource", "release_resource", "reconcile",
         })
-        self.assertEqual(await w.call("get_config_schema"), {"title": "Remote"})
+        self.assertEqual(await w.call("get_config_schema"), self.provider.get_config_schema())
         self.assertEqual((await w.call("get_config"))["values"]["display_name"], "Remote")
         await w.call("set_config", {"values": {"display_name": "Changed"}})
         self.assertEqual((await w.call("get_config"))["values"]["display_name"], "Changed")

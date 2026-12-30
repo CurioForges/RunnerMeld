@@ -28,7 +28,7 @@ $installer = Join-Path $env:TEMP 'runnermeld-install.ps1'; Invoke-WebRequest -Us
 
 Review [install.sh](install.sh) or [install.ps1](install.ps1) before running if you want to inspect what it does. The deployment requires Git, Python 3.11.4+, Node.js 20+ (including npm), Rust/Cargo and a native linker. `runnermeld deploy --help` lists all options. The command verifies pinned Atelier artifacts, prepares Python and Node dependencies, builds Cluster and starts the console at [127.0.0.1:8795](http://127.0.0.1:8795/). It starts an unconfigured instance: no Gitea or cloud credentials are inferred and no cloud jobs are submitted. Configure Gitea and enable only the providers you intend to use in the console.
 
-The installer downloads the pinned Kernel and SDKs from [Kernel v0.0.6](https://github.com/CurioForges/Kernel/releases/tag/v0.0.6) and the separate [Provider HTTP wheel](https://github.com/CurioForges/RunnerMeld/releases/tag/provider-http-v0.1.0) from public GitHub Releases. No Gitea or GitHub token is required to install. The Gitea and provider credentials you configure in the running app are separate. For a pre-populated cache, toolchain requirements and persistent data, see [deployment details](docs/deployment.md).
+This development revision requires a matching unpacked Kernel runtime containing the native ABI 2 client library. Set `RUNNERMELD_KERNEL_RUNTIME` before running the installer, or use `runnermeld deploy --kernel-runtime <directory>` after installing the CLI. The new Kernel release is not yet published; no legacy language SDK is installed. The separate Provider HTTP wheel is still downloaded and checksum-verified from public GitHub Releases. See [deployment details](docs/deployment.md).
 
 ## How it works
 
@@ -68,7 +68,7 @@ A source checkout, a prebuilt host bundle, and the optional base tool ZIP are di
 
 ## Development
 
-Use matching prebuilt [Atelier Kernel and SDK artifacts](https://git.curioforge.top/Atelier/core-kernel/releases) rather than rebuilding the kernel inside RunnerMeld. For controller deployment, use the [public v0.0.6 artifacts](https://github.com/CurioForges/Kernel/releases/tag/v0.0.6). The development assembly is [`kernel_boot.json`](kernel_boot.json). Keep binaries and SDKs under the ignored `.runtime/` directory; see the configured paths in the assembly and [Cluster Cargo manifest](src/cluster/Cargo.toml).
+Use the matching Atelier Kernel executable and ABI 2 client library from the same build or release. The development assembly is [`kernel_boot.json`](kernel_boot.json); the CLI prepares individual process specs and attaches them through the Kernel's native control pipe. Keep binaries under the ignored `.runtime/` directory.
 
 ```text
 src/cluster/                 Capacity and allocation control

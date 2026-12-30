@@ -1,7 +1,7 @@
 use crate::allocation::AllocationRecord;
 use crate::gitea_client::{find_completed_gitea_jobs, get_gitea_action_job, get_gitea_runner, normalize_gitea_url, GiteaActionJob};
 use crate::service::{extract_rows_strict, fail, ClusterService};
-use atelier_sdk::DomainExecutionFailed;
+use crate::abi::DomainExecutionFailed;
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -498,12 +498,12 @@ impl ClusterService {
         Ok(Some(view))
     }
 
-    pub(crate) async fn prepare_history_order(&self) -> Result<(), atelier_sdk::DomainRequestError> {
+    pub(crate) async fn prepare_history_order(&self) -> Result<(), crate::abi::DomainRequestError> {
         self.history_order_ready.get_or_try_init(|| self.backfill_history_order()).await?;
         Ok(())
     }
 
-    async fn backfill_history_order(&self) -> Result<(), atelier_sdk::DomainRequestError> {
+    async fn backfill_history_order(&self) -> Result<(), crate::abi::DomainRequestError> {
         const KEY: &str = "resource_job_history_order";
         if self.sdk.storage_query(json!({"record_id":KEY,"limit":1})).await?["count"] == 1 {
             return Ok(());
@@ -518,7 +518,7 @@ impl ClusterService {
                 "page":true,"limit":200,"cursor":cursor,
             })).await?;
             let rows: Vec<ResourceJob> = crate::service::parse_rows_strict(&page, "history order backfill", false)
-                .map_err(|message| atelier_sdk::DomainRequestError {
+                .map_err(|message| crate::abi::DomainRequestError {
                     status: "storage_error".into(), data: json!({"error":message}), message_id: None,
                 })?;
             for mut job in rows.into_iter().filter(|job| job.history_order_ms.is_none()) {
@@ -728,7 +728,7 @@ mod tests {
 
     #[tokio::test]
     async fn mismatched_source_is_rejected_and_nonterminal_event_never_queries_storage() {
-        let service = ClusterService::new(atelier_sdk::AtelierDomain::new("cluster"));
+        let service = ClusterService::new(crate::abi::AtelierDomain::new("cluster"));
         let data = json!({"provider_id":"provider_local", "category":"resource", "record_id":"res:one",
             "resource_fact":{"version":1,"allocation_id":"alloc-one","resource_id":"one","state":"stopped"}});
         assert!(service.notify_provider_changed("provider_other", data.clone()).await.is_err());

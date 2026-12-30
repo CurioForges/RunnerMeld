@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from atelier_sdk import DomainExecutionFailed  # noqa: E402
+from runnermeld_provider_base.abi import DomainExecutionFailed  # noqa: E402
 from provider_cnb.client import CnbApiError  # noqa: E402
 from provider_cnb.domain import CnbComputeProvider  # noqa: E402
 from runnermeld_provider_base.domain import ProviderDomain  # noqa: E402

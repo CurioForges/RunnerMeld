@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from provider_azure_pipelines.domain import AzurePipelinesComputeProvider  # noqa: E402
 from provider_azure_pipelines.client import AzurePipelinesApiError  # noqa: E402
 from provider_azure_pipelines.state import build_organization_quota, default_config  # noqa: E402
-from atelier_sdk import DomainExecutionFailed  # noqa: E402
+from runnermeld_provider_base.abi import DomainExecutionFailed  # noqa: E402
 from runnermeld_provider_base.domain import ProviderDomain  # noqa: E402
 from runnermeld_provider_base.publication import SupplyFacts  # noqa: E402
 

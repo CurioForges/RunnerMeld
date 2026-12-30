@@ -5,7 +5,7 @@ use crate::reconcile_service::LiveSupplySnapshot;
 use crate::reconciler::derive_runner_labels;
 use crate::resource_jobs::{lifecycle_phase, ResourceRef};
 use crate::service::{fail, ClusterService};
-use atelier_sdk::DomainExecutionFailed;
+use crate::abi::DomainExecutionFailed;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
