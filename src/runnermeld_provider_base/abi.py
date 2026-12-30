@@ -136,10 +136,10 @@ class AtelierDomain:
                 native.take(native.handler(self.handle, encode(contract), self._callback(fn, handler=True)))
             for fn in self._listeners:
                 native.take(native.on(self.handle, b"observation", self._callback(fn)))
-            native.take(await asyncio.to_thread(native.run, self.handle, None,
-                self._callback(on_start,hook=True), self._callback(on_close,hook=True)))
+            start, close = self._callback(on_start,hook=True), self._callback(on_close,hook=True)
+            await asyncio.to_thread(lambda: native.take(native.run(self.handle, None, start, close)))
         finally:
-            native.take(await asyncio.to_thread(native.close, self.handle))
+            await asyncio.to_thread(lambda: native.take(native.close(self.handle)))
             self.handle = None
             self._pins.clear()
 
@@ -151,15 +151,17 @@ class AtelierDomain:
         body = {"params": params or {}, "data": {} if data is None else data}
         if timeout is not None:
             body["timeout_ms"] = int(timeout * 1000)
-        return self._native.take(await asyncio.to_thread(self._native.request, self._current(),
-            target.encode(), message_type.encode(), encode(body), None))
+        native, scope = self._native, self._current()
+        return await asyncio.to_thread(lambda: native.take(native.request(scope,
+            target.encode(), message_type.encode(), encode(body), None)))
 
     async def _facility(self, method, operation, params=None, data=None):
         body = {"params": params or {}}
         if data is not None:
             body["data"] = data
-        return self._native.take(await asyncio.to_thread(getattr(self._native, method), self._current(),
-            operation.encode(), encode(body)))
+        native, scope = self._native, self._current()
+        return await asyncio.to_thread(lambda: native.take(getattr(native, method)(scope,
+            operation.encode(), encode(body))))
 
     async def storage_query(self, **params):
         return await self._facility("storage", "StorageQuery", params)

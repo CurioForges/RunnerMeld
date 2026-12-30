@@ -81,7 +81,11 @@ unsafe extern "C" fn call_handler(scope:u64,data:S)->P {
         handler.map(|f|(f,m))
     });
     if let Some((f,msg))=result {
-        state.runtime.get().unwrap().spawn(SCOPE.scope(scope,async move {native().complete(scope,f(msg).await)}));
+        let runtime=state.runtime.get().unwrap();
+        runtime.spawn(async move {
+            let result=tokio::spawn(SCOPE.scope(scope,async move {f(msg).await})).await;
+            native().complete(scope,result.unwrap_or_else(|e|Err(DomainExecutionFailed(json!({"error":"handler_exception","reason":e.to_string()})))));
+        });
         unsafe{(native().defer)()}
     }else{unsafe{(native().fail)(encode(&json!({"error":"unknown_handler"})).as_ptr())}}
 }
