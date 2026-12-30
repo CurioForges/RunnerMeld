@@ -88,8 +88,8 @@ await domain.runAsync({
       component: "http_server",
     });
 
-    // Subscribe AFTER onStart returns so atelier-sdk sends {"frame_type":"ready"}
-    // immediately and the kernel activates managed port forwarding without deadlocking.
+    // The native client completes startup when onStart finishes; subscribe
+    // afterwards so the kernel can activate managed port forwarding.
     setImmediate(async () => {
       try {
         await domain.subscribeObserver();
