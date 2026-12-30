@@ -7,7 +7,7 @@ import { KernelBridge } from "./kernel_bridge.mjs";
 import { OwnerViews } from "./owner_views.mjs";
 import { SchemaValidationError, SettingsSchemaRegistry } from "./schema_registry.mjs";
 
-const domain = new AtelierDomain("web");
+const domain = new AtelierDomain("runnermeld_web");
 const schemaRegistry = new SettingsSchemaRegistry();
 let httpServer = null;
 const views = new OwnerViews(domain, (event, data) => httpServer?.broadcast(event, data));
@@ -21,7 +21,7 @@ domain.handler("accept_history", (msg) => ({ accepted: views.acceptHistory(msg.s
 domain.handler(
   "get_info",
   async () => ({
-    domain_id: "web",
+    domain_id: "runnermeld_web",
     bindings: domain.bindings,
     registered_settings_domains: schemaRegistry.listAll().map((s) => s.domain_id),
   }),
@@ -67,7 +67,7 @@ domain.handler(
 domain.onObservation((payload) => {
   const type = payload?.message_type || payload?.event_type || "";
   if (type === "DomainStatusChanged" || type === "DomainStateSnapshot") {
-    if (payload?.domain_id === "web") return;
+    if (payload?.domain_id === "runnermeld_web") return;
     bridge.resyncViews()?.catch(() => {});
   }
 });
@@ -95,7 +95,7 @@ await domain.runAsync({
         await domain.subscribeObserver();
       } catch (err) {
         domain.logger.warn(`Failed to subscribe kernel event streams: ${err?.message || err}`, {
-          component: "web",
+          component: "runnermeld_web",
         });
       } finally {
         bridge.resyncViews(true)?.catch(() => {});

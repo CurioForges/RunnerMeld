@@ -1,7 +1,7 @@
 /**
  * Single-page, sidebar-free CurioForge Web console + unified declarative settings widget renderer.
  *
- * Exported as an in-memory string so the `web` domain performs zero bare-path
+ * Exported as an in-memory string so the `runnermeld_web` domain performs zero bare-path
  * filesystem reads and complies cleanly with Atelier Kernel's C4 static gate.
  */
 

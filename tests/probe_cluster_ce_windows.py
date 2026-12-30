@@ -712,7 +712,7 @@ asyncio.run(domain.run_async(on_start=start))
     if args.sdk_node:
         web_src = root / "web"
         web_src.mkdir()
-        for file in (src_dir / "web").glob("*.mjs"):
+        for file in (src_dir / "runnermeld_web").glob("*.mjs"):
             shutil.copyfile(file, web_src / file.name)
         package_dir = web_src / "node_modules" / "atelier-sdk"
         package_dir.mkdir(parents=True)
@@ -734,7 +734,7 @@ asyncio.run(domain.run_async(on_start=start))
             driver_env["RM_AUTO_CALLBACK"] = web_url
         if args.automatic_gitea_setup or args.drop_completion:
             Gate.callback_upstream = web_url
-        web_domain = d("web", shutil.which("node"), [str(web_src / "domain.mjs")], {})
+        web_domain = d("runnermeld_web", shutil.which("node"), [str(web_src / "domain.mjs")], {})
         web_domain["ports"] = [{"name":"http", "listen":f"127.0.0.1:{web_port}"}]
         domains.append(web_domain)
     provider_args = ["-m", "provider_local.domain"]

@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 import json
 
-DOMAINS=("cluster","provider_local","provider_cnb","provider_circleci","provider_azure_pipelines","web")
+DOMAINS=("cluster","provider_local","provider_cnb","provider_circleci","provider_azure_pipelines")
 
 
 def read_only(path):
@@ -28,6 +28,11 @@ def transfer(source: Path, destination: Path, schema_db: Path):
         dest.execute("BEGIN IMMEDIATE")
         if dest.execute("SELECT count(*) FROM kernel_domain_assembly").fetchone()[0]:
             raise ValueError("Destination must be a newly initialized ABI2 instance with no domain assembly")
+        # Web was stateless before and after the domain rename; never import its old identity.
+        for web_table in ("store_web", "store_runnermeld_web"):
+            if old.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (web_table,)).fetchone():
+                if old.execute(f"SELECT count(*) FROM {web_table}").fetchone()[0]:
+                    raise ValueError("Unexpected Web-owned business records: " + web_table)
         for domain in DOMAINS:
             table="store_"+domain; ident='"'+table+'"'
             old_cols=old.execute("PRAGMA table_info("+ident+")").fetchall()

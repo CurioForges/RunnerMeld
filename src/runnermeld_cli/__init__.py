@@ -107,9 +107,9 @@ def configure(template, node, python, cluster, data, port, library=None):
             domain.setdefault("env", {})["ATELIER_CLIENT"] = str(library)
         if domain["domain_id"] == "cluster":
             domain.update(command=str(cluster), args=[])
-        elif domain["domain_id"] == "web":
+        elif domain["domain_id"] == "runnermeld_web":
             domain["command"] = str(node)
-            domain["args"] = [str(root / "src/web/domain.mjs")]
+            domain["args"] = [str(root / "src/runnermeld_web/domain.mjs")]
             domain["ports"][0]["listen"] = f"127.0.0.1:{port}"
         else:
             domain["command"] = str(python)
@@ -120,7 +120,7 @@ def configure(template, node, python, cluster, data, port, library=None):
 def prepare(args):
     root = args.project_dir.resolve()
     runtime = root / ".runtime"
-    for path in ("kernel_boot.json", "src/cluster/Cargo.toml", "src/web/package.json"):
+    for path in ("kernel_boot.json", "src/cluster/Cargo.toml", "src/runnermeld_web/package.json"):
         if not (root / path).is_file():
             raise ValueError(f"Not a RunnerMeld source checkout: {root}. Run from the checkout or use --project-dir.")
     if sys.version_info < (3, 11, 4):
@@ -162,7 +162,7 @@ def prepare(args):
     if not python.is_file():
         command(sys.executable, "-m", "venv", venv_dir)
     command(python, "-m", "pip", "--disable-pip-version-check", "install", http_wheel, "--editable", root)
-    command(*npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=root / "src/web")
+    command(*npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=root / "src/runnermeld_web")
     command(*npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=root / "src/provider_azure_pipelines")
     cargo_target = app / "cargo"
     command(tools["cargo"], "build", "--release", "--locked", "--target-dir", cargo_target,

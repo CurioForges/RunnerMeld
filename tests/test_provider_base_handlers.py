@@ -49,11 +49,11 @@ class WireContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ten_handlers_and_payloads(self):
         self.assertEqual(set(self.sdk.handlers), {"get_cluster_supply", "get_web_view", "get_config_schema", "get_config", *PAYLOAD_ACTIONS})
-        msg = SimpleNamespace(data={"spec_id": "test"}, source_domain="web")
+        msg = SimpleNamespace(data={"spec_id": "test"}, source_domain="runnermeld_web")
         self.assertEqual(await self.sdk.handlers["get_config_schema"](msg), self.backend.get_config_schema.return_value)
         self.assertEqual(await self.sdk.handlers["get_config"](msg), {"values": {}})
         self.assertEqual(await self.sdk.handlers["get_web_view"](msg), {"version":1})
-        self.backend.get_web_view.assert_awaited_once_with("web")
+        self.backend.get_web_view.assert_awaited_once_with("runnermeld_web")
         for name in PAYLOAD_ACTIONS:
             with self.subTest(handler=name):
                 self.assertEqual(await self.sdk.handlers[name](msg), {"action": name})
@@ -63,7 +63,7 @@ class WireContractTests(unittest.IsolatedAsyncioTestCase):
         for name in MANAGED_CONTROLS:
             with self.subTest(handler=name):
                 action = getattr(self.backend, name)
-                msg = SimpleNamespace(data={"runner_contract": 1, "source_domain": "cluster"}, source_domain="web")
+                msg = SimpleNamespace(data={"runner_contract": 1, "source_domain": "cluster"}, source_domain="runnermeld_web")
                 with self.assertRaises(DomainExecutionFailed) as caught:
                     await self.sdk.handlers[name](msg)
                 self.assertEqual(caught.exception.payload, {"error": {

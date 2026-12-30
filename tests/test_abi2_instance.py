@@ -47,6 +47,9 @@ class Abi2InstanceTests(unittest.TestCase):
         self.assertEqual(self.call("provider_local.get_config","GetConfig")["values"]["display_name"],old)
 
     def test_web_projection_and_settings(self):
+        info=self.call("runnermeld_web.get_info","GetWebInfo")
+        self.assertEqual(info["domain_id"],"runnermeld_web")
+        self.assertEqual(set(info["registered_settings_domains"]),PROVIDERS|{"cluster"})
         overview=self.read("/api/overview?refresh=1")
         self.assertTrue(overview["kernel_connected"])
         self.assertTrue(overview["cluster"]["online"])

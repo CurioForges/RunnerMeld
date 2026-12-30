@@ -115,7 +115,7 @@ export class KernelBridge {
   async getSettingsGroups() {
     const runtimeDomains = await this.getRuntimeDomains() ?? {};
 
-    // Fallback discovery for active domains that booted before `web`
+    // Fallback discovery for active domains that booted before `runnermeld_web`
     const candidates = Object.entries(runtimeDomains)
       .filter(([did, rt]) => rt.active && (did === "cluster" || did.startsWith("provider_")))
       .map(([did]) => did)

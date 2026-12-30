@@ -137,7 +137,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(CLUSTER_HANDLERS, actual)
 
     def test_web_handlers(self):
-        actual = registered_handlers(find_domain_entrypoint(SRC / "web"))
+        actual = registered_handlers(find_domain_entrypoint(SRC / "runnermeld_web"))
         self.assertEqual(WEB_HANDLERS, actual)
 
     def test_domain_ids_match_directory_names(self):
@@ -162,7 +162,7 @@ class ContractTests(unittest.TestCase):
             "runner_id",
             "runner_name",
             "store_cluster",
-            "store_web",
+            "store_runnermeld_web",
         )
         for provider in sorted(path for path in SRC.glob("provider_*") if path.is_dir()):
             for src_file in sorted(provider.rglob("*")):

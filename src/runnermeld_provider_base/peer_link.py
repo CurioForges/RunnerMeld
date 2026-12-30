@@ -422,8 +422,8 @@ def create_provider_peer_link(
     """Create the standard peer link for any compute provider domain."""
     link = PeerRegistrationLink(sdk, provider_id)
     link.add_registration(
-        "web",
-        "web.register_settings_schema",
+        "runnermeld_web",
+        "runnermeld_web.register_settings_schema",
         "RegisterSettingsSchema",
         schema_factory,
         timeout=3.0,

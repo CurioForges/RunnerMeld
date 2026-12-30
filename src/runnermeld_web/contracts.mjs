@@ -75,13 +75,13 @@ export const webContracts = {
   ),
   get_info: contract(
     "Read Web's runtime bindings and registered settings owners", "GetWebInfo", empty,
-    record({ domain_id: { const: "web" },
+    record({ domain_id: { const: "runnermeld_web" },
       bindings: { type: "object", additionalProperties: record({
         host: id, port: { type: "integer", minimum: 1, maximum: 65535 },
       }) },
       registered_settings_domains: array(id),
     }),
-    {}, { domain_id: "web", bindings: { http: { host: "127.0.0.1", port: 18800 } }, registered_settings_domains: [] },
+    {}, { domain_id: "runnermeld_web", bindings: { http: { host: "127.0.0.1", port: 18800 } }, registered_settings_domains: [] },
   ),
   register_settings_schema: contract(
     "Register declarative settings fields under the authenticated owner", "RegisterSettingsSchema",

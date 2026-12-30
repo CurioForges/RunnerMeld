@@ -1,5 +1,5 @@
 /**
- * Declarative UI settings schema validation and in-memory registry for `web`.
+ * Declarative UI settings schema validation and in-memory registry for `runnermeld_web`.
  *
  * Only declarative UI widget metadata is held here — never configuration values
  * or business state replicas. Actual settings values are owned solely by each

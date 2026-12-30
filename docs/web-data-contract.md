@@ -5,9 +5,9 @@ storage and does not derive available capacity, job state, or quota balances.
 
 | Section | Owner | Initial/reconnect | Live |
 | --- | --- | --- | --- |
-| Gitea and scheduling health, slots, active task cards | Cluster | `cluster.get_web_view` | addressed `web.accept_view` |
-| Vendor readiness, specs, shared pools, quota and reset date | Each Provider through the common package | `provider_*.get_web_view` | addressed `web.accept_view` |
-| Terminal tasks, execution duration and Provider release/usage | Cluster | `cluster.get_web_history` automatically after first paint, then on scroll | addressed `web.accept_history` |
+| Gitea and scheduling health, slots, active task cards | Cluster | `cluster.get_web_view` | addressed `runnermeld_web.accept_view` |
+| Vendor readiness, specs, shared pools, quota and reset date | Each Provider through the common package | `provider_*.get_web_view` | addressed `runnermeld_web.accept_view` |
+| Terminal tasks, execution duration and Provider release/usage | Cluster | `cluster.get_web_history` automatically after first paint, then on scroll | addressed `runnermeld_web.accept_history` |
 | Settings, secret configured flags, action receipts | Owning domain | existing schema/config and action handlers | schema registration and explicit edits |
 | Process presence | Kernel runtime | startup and reconnect | Kernel lifecycle observation, not business-data invalidation |
 

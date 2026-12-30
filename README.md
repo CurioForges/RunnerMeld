@@ -74,7 +74,7 @@ Use the matching Atelier Kernel executable and ABI 2 client library from the sam
 src/cluster/                 Capacity and allocation control
 src/provider_*/              Independently hosted provider adapters
 src/runnermeld_provider_base/ Shared library, not a hosted domain
-src/web/                     Web console and settings
+src/runnermeld_web/                     Web console and settings
 packages/provider-base/       Shared host packaging and native supervisor
 docs/                        Architecture, contracts and acceptance notes
 ```
@@ -84,7 +84,7 @@ Prerequisites are Python 3.11+, Node.js 20+ for the Web domain, Rust/Cargo for C
 ```sh
 python3 -m pip install -e .
 python3 -m unittest discover -s tests -v
-node --test src/web/test/web.test.mjs
+node --test src/runnermeld_web/test/web.test.mjs
 cargo test --locked --manifest-path src/cluster/Cargo.toml
 .runtime/kernel/atelier-kernel --check ./kernel_boot.json
 ```

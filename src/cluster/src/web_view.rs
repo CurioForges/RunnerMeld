@@ -46,7 +46,7 @@ impl ClusterService {
     }
 
     pub(crate) async fn get_web_view(&self, source: &str) -> Result<Value, DomainExecutionFailed> {
-        if source == "web" {
+        if source == "runnermeld_web" {
             self.web_enabled.store(true, Ordering::Release);
             if self.web_view_pending.load(Ordering::Acquire) || !self.web_task_patch.lock().await.is_empty() {
                 self.web_dirty.notify_one();
@@ -77,7 +77,7 @@ impl ClusterService {
     }
 
     async fn send_history(&self, data: Value) -> bool {
-        self.sdk.request("web.accept_history", "PushHistoryTask", json!({}), data,
+        self.sdk.request("runnermeld_web.accept_history", "PushHistoryTask", json!({}), data,
             Some(Duration::from_secs(2))).await.is_ok_and(|receipt| receipt.data["accepted"] == true)
     }
 
@@ -118,7 +118,7 @@ impl ClusterService {
                 pending.restore(std::mem::take(&mut *self.web_task_patch.lock().await));
                 if view_pending {
                     if let Ok(view) = self.build_web_view().await {
-                        view_pending = !self.sdk.request("web.accept_view", "PushDashboardView",
+                        view_pending = !self.sdk.request("runnermeld_web.accept_view", "PushDashboardView",
                             json!({}), view, Some(Duration::from_secs(3))).await
                             .is_ok_and(|receipt| receipt.data["accepted"] == true);
                     }

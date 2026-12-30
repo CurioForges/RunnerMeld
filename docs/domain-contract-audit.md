@@ -85,7 +85,7 @@
 | A06 | Web 用等值过滤完整读取活跃 Allocation、资源及清理义务，并按原资源 ID 定向补查；历史另限量，不参加活跃计数或归属。Runner 必须同时匹配资源 ID、规格、域、客户引用和 create 操作 ID。核实 Kernel 只能按创建顺序升序返回且无 offset，现有历史表明确为限量样本，不宣称是全局最后 50 条。501 条历史的 SDK 等价夹具确认活跃记录仍可见；测试了读取失败、截断、缺 meta、真正空集合，以及实际前端渲染“读取不完整”与未知计数。 |
 | A07 | 移除 Cluster 无消费者的 `default_acquire_timeout_seconds` 字段、设置项及校验；旧记录仍可反序列化，凭据和注册核验逻辑不变。 |
 
-复现入口：`cargo test --locked --offline --manifest-path src/cluster/Cargo.toml`；`python -m pytest -q`；`node --test src/web/test/web.test.mjs`；`tests/probe_provider_storage.py`（使用隔离 Kernel、本地 SDK wheel 及临时账本）。
+复现入口：`cargo test --locked --offline --manifest-path src/cluster/Cargo.toml`；`python -m pytest -q`；`node --test src/runnermeld_web/test/web.test.mjs`；`tests/probe_provider_storage.py`（使用隔离 Kernel、本地 SDK wheel 及临时账本）。
 
 最终回归：Python 60 通过（371 子测试，1 个旧参考跳过），Cluster Rust 20 通过，Web Node 6 通过。Windows x64 隔离实链回归：真实签名系统 Webhook 的第二单获 HTTP 202，两个原生一次性 Runner 各自完成并收尾；T23 双域重启与丢释放回执后四笔 Allocation 关闭；首单授权前撤销与丢 create 回执通过；异步注册的正常恢复、无 Runner ID 撤销、真正未知并迟到清理三条路径均通过。没有以模拟供给或环境测试替代真实云验收。
 

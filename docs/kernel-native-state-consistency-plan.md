@@ -157,7 +157,7 @@ Gitea 拥有任务/注册/运行观察事实；Provider 拥有计算资源、执
 ```sh
 cargo test --locked --manifest-path src/cluster/Cargo.toml
 python -m pytest -q
-node --test src/web/test/web.test.mjs
+node --test src/runnermeld_web/test/web.test.mjs
 ```
 复用 tests/probe_provider_storage.py、tests/test_provider_ssot_fi.py、tests/test_a01_event_driven_capacity.py、既有 Cluster/Provider/Web 契约测试，补充真实隔离 Kernel + SDK 测试及 #23 Go worker 测试。严禁以纯 mock 取代全部真实内核实验。云厂商先用夹具/沙箱，真实云操作需另行授权。
 
