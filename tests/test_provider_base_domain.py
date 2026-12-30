@@ -177,7 +177,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(result["linked"]), {"done", "late"})
         self.assertEqual(result["linked"]["late"]["state"], "starting")
         self.assertNotIn("credential", result["occupied"][0])
-        await self.rejected("get_cluster_supply", {}, "unauthorized", source="web")
+        await self.rejected("get_cluster_supply", {}, "unauthorized", source="runnermeld_web")
 
     async def test_web_quota_uses_the_same_unit_for_bar_and_card(self):
         from unittest.mock import AsyncMock
@@ -223,7 +223,7 @@ class ExternalProviderTests(unittest.IsolatedAsyncioTestCase):
         await w.call("reconcile")
 
         c = {"spec_id": "sku", "client_ref": "first", "runner_contract": 1, "operation_id": "create"}
-        await self.rejected("create_resource", c, "unauthorized", source="web")
+        await self.rejected("create_resource", c, "unauthorized", source="runnermeld_web")
         await w.call("set_enabled", {"enabled": False, "spec_id": "sku"})
         await self.rejected("create_resource", c, "disabled")
         await w.call("set_enabled", {"enabled": True, "spec_id": "sku"})
@@ -384,7 +384,7 @@ class WebDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 dirty.set()
                 await asyncio.wait_for(acked.wait(), timeout=1)
                 await asyncio.sleep(0)
-                self.assertEqual(attempts, ["web.accept_view"] * 6)
+                self.assertEqual(attempts, ["runnermeld_web.accept_view"] * 6)
                 self.assertEqual(delays, [.12, .25, 1, 4, 4, 4])
                 self.assertFalse(owner._web_pending)
             finally:

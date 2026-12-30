@@ -1,5 +1,5 @@
 /**
- * Zero-dependency HTTP/1.1 + SSE server for the `web` domain.
+ * Zero-dependency HTTP/1.1 + SSE server for the `runnermeld_web` domain.
  *
  * Binds to the kernel-assigned internal endpoint `domain.bindings.http`
  * (or a configurable loopback fallback for local unit tests).

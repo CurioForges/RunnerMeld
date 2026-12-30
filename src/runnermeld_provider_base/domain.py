@@ -214,7 +214,7 @@ class ProviderDomain:
                                        for row in quota.get("dimensions", [])]}}
 
     async def get_web_view(self, source: str) -> dict:
-        if source == "web":
+        if source == "runnermeld_web":
             self._web_enabled = True
             if self._web_pending:
                 self._web_dirty.set()
@@ -270,7 +270,7 @@ class ProviderDomain:
                 self._web_dirty.clear()
                 try:
                     view = await self._build_web_view()
-                    receipt = await self.sdk.request("web.accept_view", "PushDashboardView", {}, view, timeout=3)
+                    receipt = await self.sdk.request("runnermeld_web.accept_view", "PushDashboardView", {}, view, timeout=3)
                     if receipt["data"].get("accepted") is True:
                         self._web_pending = False
                         break

@@ -730,7 +730,7 @@ impl ClusterService {
     pub async fn register_settings_with_ui(&self, generation: Option<u64>) -> bool {
         let gen = match generation {
             Some(g) => g,
-            None => match self.lookup_domain_generation("web").await {
+            None => match self.lookup_domain_generation("runnermeld_web").await {
                 Some(g) => g,
                 None => return false,
             },
@@ -740,17 +740,17 @@ impl ClusterService {
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let tracker = self.peers.lock().await;
-                if tracker.is_registered("web", gen) {
+                if tracker.is_registered("runnermeld_web", gen) {
                     return true;
                 }
-                if tracker.current_active_generation("web") != Some(gen) {
+                if tracker.current_active_generation("runnermeld_web") != Some(gen) {
                     return false;
                 }
             }
             if self
                 .sdk
                 .request(
-                    "web.register_settings_schema",
+                    "runnermeld_web.register_settings_schema",
                     "RegisterSettingsSchema",
                     json!({}),
                     build_settings_schema(),
@@ -759,7 +759,7 @@ impl ClusterService {
                 .await
                 .is_ok()
             {
-                let committed = self.peers.lock().await.mark_registered_if_current("web", gen);
+                let committed = self.peers.lock().await.mark_registered_if_current("runnermeld_web", gen);
                 if committed {
                     let _ = self
                         .sdk
@@ -768,7 +768,7 @@ impl ClusterService {
                 }
                 return committed;
             }
-            self.peers.lock().await.mark_unregistered("web");
+            self.peers.lock().await.mark_unregistered("runnermeld_web");
         }
         false
     }
@@ -799,7 +799,7 @@ impl ClusterService {
             let mut present_domains: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for st in &env.states {
                 present_domains.insert(st.domain_id.as_str());
-                if st.domain_id == "web" {
+                if st.domain_id == "runnermeld_web" {
                     if let Some(PeerTransition::NeedsRegister { generation }) = tracker.observe(st) {
                         need_web_register = Some(generation);
                     }

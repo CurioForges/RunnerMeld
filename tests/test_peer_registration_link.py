@@ -52,16 +52,25 @@ class FakeObserverSdk:
 
 
 class PeerRegistrationLinkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unrelated_web_is_not_a_registration_target(self) -> None:
+        sdk = FakeObserverSdk()
+        sdk.online_domains["web"] = 1
+        sdk.online_domains["runnermeld_web"] = 2
+        link = create_provider_peer_link(sdk, "provider_cnb", lambda: {"group_title": "CNB"})
+        await link.start()
+        self.assertEqual(sdk.requests, [("runnermeld_web.register_settings_schema", "RegisterSettingsSchema", {"group_title": "CNB"})])
+        self.assertEqual(link.registered_generation("runnermeld_web"), 2)
+
     async def test_startup_failure_waits_for_peer_online_and_reregisters_on_restart(self) -> None:
         sdk = FakeObserverSdk()
-        # Neither `cluster` nor `web` is online at startup
+        # Neither `cluster` nor `runnermeld_web` is online at startup
         link = create_provider_peer_link(sdk, "provider_cnb", lambda: {"group_title": "CNB"})
         await link.start()
 
         self.assertTrue(sdk.subscribed)
         self.assertEqual(sdk.requests, [])
         self.assertIsNone(link.registered_generation("cluster"))
-        self.assertIsNone(link.registered_generation("web"))
+        self.assertIsNone(link.registered_generation("runnermeld_web"))
 
         # 1. `cluster` comes online at generation 1 -> automatically registers
         sdk.online_domains["cluster"] = 1
@@ -84,14 +93,14 @@ class PeerRegistrationLinkTests(unittest.IsolatedAsyncioTestCase):
                 "details": {
                     "domains": [
                         {"domain_id": "cluster", "generation": 1, "status": "active"},
-                        {"domain_id": "web", "generation": 1, "status": "active"},
+                        {"domain_id": "runnermeld_web", "generation": 1, "status": "active"},
                     ]
                 },
             }
         )
-        # Note: `web` wasn't online in sdk.online_domains yet, so its attempt failed silently
+        # Note: `runnermeld_web` wasn't online in sdk.online_domains yet, so its attempt failed silently
         self.assertEqual(len(sdk.requests), 1)
-        self.assertIsNone(link.registered_generation("web"))
+        self.assertIsNone(link.registered_generation("runnermeld_web"))
 
         # 3. `cluster` stops and restarts at generation 2 -> automatically re-registers
         sdk.online_domains.pop("cluster")

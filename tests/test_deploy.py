@@ -31,7 +31,7 @@ class DeploymentTests(unittest.TestCase):
                                       "cluster-bin", data, 18795)
             self.assertEqual(config["db_path"], str(data / "runner-meld-v3.db"))
             domains = {d["domain_id"]: d for d in config["domains"]}
-            self.assertEqual(domains["web"]["ports"][0]["listen"], "127.0.0.1:18795")
+            self.assertEqual(domains["runnermeld_web"]["ports"][0]["listen"], "127.0.0.1:18795")
             self.assertEqual(domains["cluster"]["command"], "cluster-bin")
             self.assertTrue(all(Path(d["working_dir"]).is_absolute() for d in domains.values()))
 

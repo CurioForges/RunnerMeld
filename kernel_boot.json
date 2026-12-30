@@ -3,12 +3,12 @@
   "project_root": "./data",
   "domains": [
     {
-      "domain_id": "web",
+      "domain_id": "runnermeld_web",
       "command": "node",
       "args": [
         "domain.mjs"
       ],
-      "working_dir": "src/web",
+      "working_dir": "src/runnermeld_web",
       "ports": [
         {
           "name": "http",

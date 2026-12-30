@@ -244,7 +244,7 @@ mod tests {
         let single = json!({
             "message_type": "DomainStatusChanged",
             "details": {
-                "domain_id": "web",
+                "domain_id": "runnermeld_web",
                 "generation": 3,
                 "revision": 9,
                 "status": "active"
@@ -255,7 +255,7 @@ mod tests {
         assert_eq!(
             env.states,
             vec![ObservedDomainState {
-                domain_id: "web".into(),
+                domain_id: "runnermeld_web".into(),
                 generation: 3,
                 status: "active".into(),
             }]
@@ -267,7 +267,7 @@ mod tests {
                 "stream_id": "stream-a",
                 "revision": 7,
                 "domains": [
-                    {"domain_id": "web", "instance_id": 2, "status": "active"},
+                    {"domain_id": "runnermeld_web", "instance_id": 2, "status": "active"},
                     {"domain_id": "provider_cnb", "generation": 5, "status": "stopped"}
                 ]
             }
@@ -289,7 +289,7 @@ mod tests {
             "details": {
                 "stream_id": "stream-a",
                 "revision": 10,
-                "domains": [{"domain_id": "web", "generation": 2, "status": "active"}]
+                "domains": [{"domain_id": "runnermeld_web", "generation": 2, "status": "active"}]
             }
         }));
         assert!(tracker.accept_envelope(&env10));
@@ -301,7 +301,7 @@ mod tests {
             "details": {
                 "stream_id": "stream-a",
                 "revision": 8,
-                "domains": [{"domain_id": "web", "generation": 1, "status": "stopped"}]
+                "domains": [{"domain_id": "runnermeld_web", "generation": 1, "status": "stopped"}]
             }
         }));
         assert!(!tracker.accept_envelope(&env8));
@@ -309,7 +309,7 @@ mod tests {
         // Stale offline event from older gen 1 after gen 2 is active must be ignored
         assert_eq!(
             tracker.observe(&ObservedDomainState {
-                domain_id: "web".into(),
+                domain_id: "runnermeld_web".into(),
                 generation: 1,
                 status: "stopped".into(),
             }),
@@ -317,9 +317,9 @@ mod tests {
         );
 
         // Late RPC completion for gen 1 cannot overwrite gen 2
-        assert!(!tracker.mark_registered_if_current("web", 1));
-        assert!(tracker.mark_registered_if_current("web", 2));
-        assert!(tracker.is_registered("web", 2));
+        assert!(!tracker.mark_registered_if_current("runnermeld_web", 1));
+        assert!(tracker.mark_registered_if_current("runnermeld_web", 2));
+        assert!(tracker.is_registered("runnermeld_web", 2));
 
         // New stream-b replaces baseline completely: even lower generation (1 < 2) triggers re-register (R15/FI-20)
         let env_new_stream = extract_observation_envelope(&json!({
@@ -327,7 +327,7 @@ mod tests {
             "details": {
                 "stream_id": "stream-b",
                 "revision": 1,
-                "domains": [{"domain_id": "web", "generation": 1, "status": "active"}]
+                "domains": [{"domain_id": "runnermeld_web", "generation": 1, "status": "active"}]
             }
         }));
         assert!(tracker.accept_envelope(&env_new_stream));
@@ -336,11 +336,11 @@ mod tests {
             tracker.observe(&env_new_stream.states[0]),
             Some(PeerTransition::NeedsRegister { generation: 1 })
         );
-        assert!(tracker.mark_registered_if_current("web", 1));
+        assert!(tracker.mark_registered_if_current("runnermeld_web", 1));
 
         // Full snapshot omitting a previously active domain prunes it (e.g., after detach)
         let empty: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        assert_eq!(tracker.prune_missing_from_snapshot(&empty), vec!["web".to_string()]);
-        assert_eq!(tracker.current_active_generation("web"), None);
+        assert_eq!(tracker.prune_missing_from_snapshot(&empty), vec!["runnermeld_web".to_string()]);
+        assert_eq!(tracker.current_active_generation("runnermeld_web"), None);
     }
 }
