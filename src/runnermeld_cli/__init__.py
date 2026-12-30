@@ -10,26 +10,15 @@ import shutil
 import socket
 import subprocess
 import sys
-import tarfile
 import tempfile
+import time
+import ctypes
+import secrets
 import urllib.error
 import urllib.request
-import zipfile
 
 GITHUB_RELEASE = "https://github.com/CurioForges/Kernel/releases/download"
 PROVIDER_HTTP_RELEASE = "https://github.com/CurioForges/RunnerMeld/releases/download/provider-http-v0.1.0"
-KERNEL = SDK = "0.0.7"
-TARGETS = {
-    ("Windows", "x64"): ("windows-x86_64", "zip", "8a739eef10068415917425b46b89c7b0618616da06481e3ebedf2a1f237599aa"),
-    ("Linux", "x64"): ("linux-x86_64", "tar.gz", "d20109bb0eb7bd79116a645395907e61a643424e836fd951ea11823d48b17147"),
-    ("Linux", "arm64"): ("linux-aarch64", "tar.gz", "65709c973e85aa805a76c950d3b02e3e11ce6bcd663657189fe48215b0ac33c4"),
-    ("Darwin", "arm64"): ("darwin-arm64", "tar.gz", "be4245a3f5c47b673600c3317a3c6ffdf9b1106d51debba9c627cb040fbf41df"),
-}
-SDK_ASSETS = (
-    (f"atelier_sdk-{SDK}-py3-none-any.whl", "104e4e72a202dc39ffe5732effcaaca75b6a25027083b20f48975a51888b819d"),
-    (f"atelier-sdk-{SDK}.tgz", "6eb89fe721514407e50438243e24da8465f59f553cc00dde0b216fdbe7c9f069"),
-    (f"atelier-sdk-{SDK}.crate", "0ac4d5a03e1cf9df5493fda1ad169a3c1ed40a3905492b07a3e50733cffd01fb"),
-)
 HTTP_WHEEL = "atelier_provider_http-0.1.0-py3-none-any.whl"
 HTTP_DIGEST = "d25974129a05aa1d89cb006838e7996fb005c03d007dd01922aaa7dd7d2e5ebf"
 
@@ -93,61 +82,38 @@ def command(*args, cwd=None, capture=False):
                           stdout=subprocess.PIPE if capture else None).stdout
 
 
-def archive_kernel(source, app, exe):
-    with tempfile.TemporaryDirectory(dir=app) as d:
-        stage = Path(d) / exe.name
-        if source.suffix == ".zip":
-            with zipfile.ZipFile(source) as package:
-                names = [n for n in package.infolist() if Path(n.filename).name == exe.name and not n.is_dir()]
-                if len(names) != 1:
-                    raise ValueError("Expected exactly one kernel executable in the release")
-                with package.open(names[0]) as src, stage.open("wb") as out:
-                    shutil.copyfileobj(src, out)
-        else:
-            with tarfile.open(source, "r:gz") as package:
-                names = [n for n in package.getmembers() if Path(n.name).name == exe.name and n.isfile()]
-                if len(names) != 1:
-                    raise ValueError("Expected exactly one kernel executable in the release")
-                with package.extractfile(names[0]) as src, stage.open("wb") as out:
-                    shutil.copyfileobj(src, out)
-        stage.chmod(0o755)
-        if not exe.is_file() or digest(exe) != digest(stage):
-            os.replace(stage, exe)
+def native_runtime(directory):
+    """Use a matched, explicitly supplied ABI2 runtime (release or source build)."""
+    directory = directory.resolve()
+    system = platform.system()
+    exe = directory / ("atelier-kernel.exe" if system == "Windows" else "atelier-kernel")
+    library = directory / {"Windows":"atelier_client.dll", "Darwin":"libatelier_client.dylib"}.get(system,"libatelier_client.so")
+    if not exe.is_file() or not library.is_file():
+        raise ValueError("--kernel-runtime must contain the matching Kernel executable and native client library")
+    abi = ctypes.CDLL(str(library))
+    abi.atelier_version.restype = ctypes.c_uint32
+    if abi.atelier_version() >> 16 != 2:
+        raise ValueError("RunnerMeld requires the native Atelier ABI 2 runtime")
+    return exe, library
 
 
-def rust_sdk(crate, runtime):
-    sdk = runtime / "sdk" / "rust"
-    sdk.mkdir(parents=True, exist_ok=True)
-    dest = sdk / f"atelier-sdk-{SDK}"
-    with tempfile.TemporaryDirectory(dir=sdk) as d:
-        with tarfile.open(crate, "r:gz") as package:
-            package.extractall(d, filter="data")
-        source = Path(d) / dest.name
-        if not (source / "Cargo.toml").is_file():
-            raise ValueError("Unexpected Rust SDK archive layout")
-        if dest.exists():
-            for original in source.rglob("*"):
-                if original.is_file():
-                    present = dest / original.relative_to(source)
-                    if not present.is_file() or digest(original) != digest(present):
-                        raise ValueError(f"The existing Rust SDK at {dest} does not match the pinned release")
-        else:
-            source.rename(dest)
-
-
-def configure(template, node, python, cluster, data, port):
+def configure(template, node, python, cluster, data, port, library=None):
     root = template.parent
     config = json.loads(template.read_text(encoding="utf-8"))
     config.update(db_path=str(data / "runner-meld-v3.db"), project_root=str(data))
     for domain in config["domains"]:
         domain["working_dir"] = str((root / domain.get("working_dir", ".")).resolve())
+        if library is not None:
+            domain.setdefault("env", {})["ATELIER_CLIENT"] = str(library)
         if domain["domain_id"] == "cluster":
             domain.update(command=str(cluster), args=[])
         elif domain["domain_id"] == "web":
             domain["command"] = str(node)
+            domain["args"] = [str(root / "src/web/domain.mjs")]
             domain["ports"][0]["listen"] = f"127.0.0.1:{port}"
         else:
             domain["command"] = str(python)
+            domain.setdefault("env", {})["PYTHONPATH"] = str(root / "src")
     return config
 
 
@@ -160,10 +126,9 @@ def prepare(args):
     if sys.version_info < (3, 11, 4):
         raise ValueError("Python 3.11.4 or newer is required")
     system = platform.system()
-    machine = platform.machine().lower()
-    arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
-    if (system, arch) not in TARGETS:
-        raise ValueError(f"No pinned kernel release for {system}/{machine}")
+    if args.kernel_runtime is None:
+        raise ValueError("Supply --kernel-runtime with a matching ABI 2 build or unpacked release")
+    exe, library = native_runtime(args.kernel_runtime)
     tools = {name: shutil.which(name) for name in ("node", "cargo")}
     if not all(tools.values()):
         raise ValueError("Install Node.js (with npm) and Rust/Cargo first")
@@ -186,30 +151,18 @@ def prepare(args):
             except OSError:
                 raise ValueError(f"127.0.0.1:{args.port} is unavailable; choose another --port") from None
     data = args.data_dir.resolve() if args.data_dir else root / "data" / "deploy"
-    cache = args.assets.resolve() if args.assets else runtime / "deploy-assets" / f"github-v{KERNEL}"
+    cache = args.assets.resolve() if args.assets else runtime / "deploy-assets"
     app = runtime / "deploy"
     app.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
-    target, suffix, expected = TARGETS[(system, arch)]
-    name = f"Atelier-Kernel-runtime-{target}-v{KERNEL}.{suffix}"
-    runtime_release = f"{GITHUB_RELEASE}/v{KERNEL}"
-    sdk_release = f"{GITHUB_RELEASE}/v{SDK}"
-    kernel_zip = fetch_release_asset(cache, name, runtime_release, expected)
-    wheel, tgz, crate = [fetch_release_asset(cache, n, sdk_release, h) for n, h in SDK_ASSETS]
     http_wheel = fetch_release_asset(cache, HTTP_WHEEL, PROVIDER_HTTP_RELEASE, HTTP_DIGEST)
     ext = ".exe" if system == "Windows" else ""
-    exe = app / f"atelier-kernel{ext}"
-    archive_kernel(kernel_zip, app, exe)
-    if command(exe, "--version", capture=True).strip() != f"atelier-kernel {KERNEL}":
-        raise ValueError(f"Expected Atelier Kernel {KERNEL}")
-    rust_sdk(crate, runtime)
     venv_dir = app / "venv"
     python = venv_dir / ("Scripts/python.exe" if ext else "bin/python")
     if not python.is_file():
         command(sys.executable, "-m", "venv", venv_dir)
-    command(python, "-m", "pip", "--disable-pip-version-check", "install", wheel, http_wheel, "--editable", root)
-    command(*npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
-            tgz, cwd=root / "src/web")
+    command(python, "-m", "pip", "--disable-pip-version-check", "install", http_wheel, "--editable", root)
+    command(*npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=root / "src/web")
     command(*npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=root / "src/provider_azure_pipelines")
     cargo_target = app / "cargo"
     command(tools["cargo"], "build", "--release", "--locked", "--target-dir", cargo_target,
@@ -217,17 +170,80 @@ def prepare(args):
     cluster = cargo_target / "release" / f"runnermeld-cluster{ext}"
     data.mkdir(parents=True, exist_ok=True)
     cfg = app / f"boot-{args.port}.json"
-    with tempfile.TemporaryDirectory(dir=app) as d:
-        staged = Path(d) / "boot.json"
-        staged.write_text(json.dumps(configure(root / "kernel_boot.json", node, python, cluster, data, args.port),
-                                     indent=2) + "\n", encoding="utf-8")
-        command(exe, "--check", staged, cwd=root)
-        os.replace(staged, cfg)
-    if not args.prepare_only:
-        print(f"RunnerMeld: http://127.0.0.1:{args.port}/ — Ctrl+C to stop", flush=True)
-        command(exe, "--config", cfg, "--headless", cwd=root)
-    else:
+    config = configure(root / "kernel_boot.json", node, python, cluster, data, args.port, library)
+    specs = app / f"domains-{args.port}"
+    specs.mkdir(exist_ok=True)
+    for domain in config["domains"]:
+        path = specs / f'{domain["domain_id"]}.json'
+        path.write_text(json.dumps(domain,indent=2)+"\n", encoding="utf-8")
+        command(exe, "--check", path, cwd=root)
+    cfg.write_text(json.dumps(config,indent=2)+"\n",encoding="utf-8")
+    if args.prepare_only:
         print(f"Prepared and checked {cfg}", flush=True)
+        return
+    start_instance(exe, config, specs, root, args.port)
+
+
+def start_instance(exe, config, specs, root, port):
+    """Only launch the kernel and ask its native supervisor to assemble domains."""
+    pipe = "runnermeld-" + hashlib.sha256(config["db_path"].encode()).hexdigest()[:16]
+    token = secrets.token_hex(32)
+    env = dict(os.environ, ATELIER_CONTROL_TOKEN=token)
+    process = subprocess.Popen([str(exe), "--db", config["db_path"], "--root", config["project_root"],
+                                "--control-pipe", pipe, "--control-token", token], cwd=root)
+    def control(*args):
+        p = subprocess.run([str(exe),"control",*map(str,args),"--pipe",pipe],env=env,
+                           capture_output=True,text=True,encoding="utf-8")
+        if p.returncode:
+            raise ValueError(p.stderr or p.stdout or "Kernel control failed")
+        reply=json.loads(p.stdout)
+        if not reply.get("ok"):
+            raise ValueError(str(reply))
+        return reply["data"]
+    def domains():
+        return {d["domain_id"]:d for d in control("list")["domains"]}
+    try:
+        deadline=time.monotonic()+30
+        while True:
+            if process.poll() is not None:
+                raise ValueError(f"Kernel exited during startup ({process.returncode})")
+            try:
+                current=domains()
+                break
+            except (ValueError,OSError):
+                if time.monotonic()>=deadline: raise
+                time.sleep(.2)
+        # An existing assembly belongs to the kernel; don't attach a second copy.
+        for d in config["domains"]:
+            name=d["domain_id"]
+            if name not in current:
+                control("attach","--spec",specs/f"{name}.json")
+        deadline=time.monotonic()+60
+        wanted={d["domain_id"] for d in config["domains"]}
+        while True:
+            current=domains()
+            if all(current.get(name,{}).get("status")=="active" for name in wanted): break
+            if any(current.get(name,{}).get("status")=="faulted" for name in wanted):
+                raise ValueError("A RunnerMeld domain failed startup: "+str({n:current.get(n,{}).get("status") for n in wanted}))
+            if process.poll() is not None or time.monotonic()>=deadline:
+                raise ValueError("RunnerMeld domain startup did not complete")
+            time.sleep(.2)
+        print(f"RunnerMeld: http://127.0.0.1:{port}/ — Ctrl+C to stop",flush=True)
+        code=process.wait()
+        if code: raise ValueError(f"Kernel exited ({code})")
+    except KeyboardInterrupt:
+        # The foreground console delivers Ctrl+C to the kernel as well.
+        # Let it close its persisted assembly; do not detach the domains.
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait()
+        raise
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait()
 
 
 def main(argv=None):
@@ -243,7 +259,8 @@ def main(argv=None):
     deploy.add_argument("--port", type=int, default=8795, help="Local HTTP port (default: 8795)")
     deploy.add_argument("--data-dir", type=Path, help="Persistent data (default: checkout/data/deploy)")
     deploy.add_argument("--assets", type=Path,
-                        help=f"Read and cache pinned files (default: checkout/.runtime/deploy-assets/github-v{KERNEL})")
+                        help="Read and cache verified provider dependency files")
+    deploy.add_argument("--kernel-runtime", type=Path, default=os.environ.get("RUNNERMELD_KERNEL_RUNTIME"), help="Matching ABI 2 native runtime directory (or RUNNERMELD_KERNEL_RUNTIME)")
     deploy.add_argument("--prepare-only", action="store_true", help="Install, build and validate without starting")
     args = cli.parse_args(argv)
     if not 1024 <= args.port <= 65535:

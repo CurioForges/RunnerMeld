@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import unittest
 
-from atelier_sdk import DomainExecutionFailed
+from runnermeld_provider_base.abi import DomainExecutionFailed
 from provider_azure_pipelines.domain import AzurePipelinesComputeProvider
 from provider_circleci.domain import CircleCiComputeProvider
 from provider_cnb.domain import CnbComputeProvider

@@ -9,7 +9,7 @@ from itertools import chain, repeat
 from weakref import WeakValueDictionary
 from typing import Any
 
-from atelier_sdk import DomainExecutionFailed
+from runnermeld_provider_base.abi import DomainExecutionFailed
 
 from .admission import AdmissionDenied
 from .lifecycle import AdapterUnavailable, ManagedError, ManagedRunner, VERSION

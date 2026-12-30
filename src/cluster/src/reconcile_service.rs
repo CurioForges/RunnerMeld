@@ -16,7 +16,7 @@ use crate::reconciler::{
     derive_runner_labels, SharedPoolSnapshot, SpecSupply,
 };
 use crate::service::{extract_rows_strict, fail, now_iso, ClusterService};
-use atelier_sdk::DomainExecutionFailed;
+use crate::abi::DomainExecutionFailed;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};

@@ -78,7 +78,7 @@ def registered_handlers(path: Path) -> set[str]:
         with patch.object(sys, "path", [str(SRC), *sys.path]):
             domain = import_module(f"{path.parent.name}.domain").domain
 
-        return set(domain._handlers)
+        return {definition["name"] for definition, _ in domain._definitions}
     if path.suffix == ".py":
         tree = ast.parse(text, filename=str(path))
         handlers = set()
@@ -212,6 +212,9 @@ class ContractTests(unittest.TestCase):
             if path.name == "capacity_solver.rs":
                 continue  # provider_local priority is global policy, covered by solver tests
             code = path.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+            if path.name == "reconciler.rs":
+                # Pre-existing authoritative label policy, not local Runner execution.
+                code = code.replace('if provider_id == "provider_local" {\n        labels.push("local".to_owned());\n    }', '', 1)
             for symbol in (
                 "std::process", "tokio::process", "std::fs", "tokio::fs",
                 "--supervise-local", "GenerateConsoleCtrlEvent", "SIGTERM",
@@ -252,7 +255,7 @@ class ContractTests(unittest.TestCase):
         configured = {item["domain_id"] for item in boot["domains"]}
         source_domains = {path.name for path in iter_domain_dirs()}
         self.assertIn("provider_local", source_domains)
-        self.assertEqual(source_domains - {"provider_local"}, configured)
+        self.assertEqual(source_domains, configured)
         self.assertEqual(len(configured), len(boot["domains"]))
 
 

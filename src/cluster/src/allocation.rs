@@ -3,7 +3,7 @@
 use crate::gitea_client::normalize_gitea_url;
 use crate::reconciler::ClusterConfig;
 use crate::service::{now_iso, ClusterService};
-use atelier_sdk::DomainRequestError;
+use crate::abi::DomainRequestError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
